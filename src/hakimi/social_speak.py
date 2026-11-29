@@ -459,8 +459,8 @@ async def speak_proactive(
     )
     status = str(res.get("status", "not_dispatched"))
     if status == "sent":
+        delivered_at = max(ts, _life_clock())
         if resonance_engine is not None:
-            delivered_at = max(ts, _life_clock())
             try:
                 if resonance_share_id and hasattr(resonance_engine, "mark_delivered"):
                     mark_fn = resonance_engine.mark_delivered
@@ -478,6 +478,40 @@ async def speak_proactive(
                 raise
             except Exception:
                 pass
+        if (
+            resonance_share_id
+            and isinstance(resonance_bundle, dict)
+            and target_msg.kind == "group"
+            and not private_owner
+        ):
+            exp_mgr = getattr(ws, "experience", None)
+            mark_news_fn = (
+                getattr(exp_mgr, "mark_news_shared", None) if exp_mgr is not None else None
+            )
+            if callable(mark_news_fn):
+                raw_exp = resonance_bundle.get("experience")
+                exp_data = raw_exp if isinstance(raw_exp, dict) else {}
+                src_event_id = str(resonance_bundle.get("source_event_id") or "").strip()
+                exp_source = str(
+                    exp_data.get("source") or resonance_experience.get("source") or ""
+                ).strip()
+                exp_ref = str(exp_data.get("ref") or resonance_experience.get("ref") or "").strip()
+                exp_title = str(
+                    exp_data.get("title") or resonance_experience.get("title") or ""
+                ).strip()
+                if src_event_id or exp_ref or exp_title:
+                    try:
+                        await mark_news_fn(
+                            event_id=src_event_id,
+                            source=exp_source,
+                            ref=exp_ref,
+                            title=exp_title,
+                            now=delivered_at,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
         return Outcome("done", "proactive_sent", {"delivery": res})
     if status in ("not_dispatched", "uncertain"):
         return Outcome(status, status, {"delivery": res})

@@ -98,6 +98,75 @@ from .world_state import WorldStateManager
 
 log = logging.getLogger("hakimi")
 
+_MC_COORDS_RE = re.compile(r"\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)")
+_MC_COUNT_RE = re.compile(r"\s*[x×]\s*\d+\b", re.IGNORECASE)
+_TOPIC_STRIP_CHARS = " :：-—_()[]【】《》\"'“”‘’"
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind == inspect.Parameter.VAR_KEYWORD
+        or (
+            p.name == name
+            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for p in sig.parameters.values()
+    )
+
+
+def _clean_mc_topic_target(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("minecraft:"):
+        text = text[10:]
+    text = _MC_COORDS_RE.sub(" ", text)
+    text = _MC_COUNT_RE.sub(" ", text)
+    text = " ".join(text.split()).strip(_TOPIC_STRIP_CHARS).lower()
+    return text[:48]
+
+
+def _build_resonance_topic_key(
+    source: str,
+    event_type: str,
+    payload: dict[str, Any],
+    title: str,
+) -> str:
+    src = (source or "world").strip().lower()
+    ev = (event_type or "experience").strip().lower()
+    clean_title = " ".join(str(title or "").split()).strip()[:48].lower()
+    bvid = str(payload.get("bvid") or "").strip()
+    song_id = str(payload.get("song_id") or "").strip()
+    song_title = str(payload.get("song_title") or "").strip()
+    raw_ref = str(payload.get("bvid") or payload.get("ref") or payload.get("song_id") or "").strip()
+
+    if bvid or src == "bilibili_surf" or ev == "bili_video_watched":
+        return f"bili:{bvid}" if bvid else f"bili:{clean_title}"
+
+    if song_id or song_title or src == "song_studio" or ev == "song_learned":
+        song_token = (song_id or song_title or clean_title)[:48].strip().lower()
+        return f"song:{song_token}"
+
+    if src == "minecraft" or ev.startswith("mc_"):
+        raw_target = next(
+            (
+                str(payload.get(key) or "").strip()
+                for key in ("block", "item", "target", "goal", "action_type")
+                if str(payload.get(key) or "").strip()
+            ),
+            "",
+        )
+        target_key = _clean_mc_topic_target(raw_target) or _clean_mc_topic_target(title)
+        return f"mc:{ev}:{target_key}" if target_key else f"mc:{ev}"
+
+    if raw_ref:
+        return f"{src}:{raw_ref}"
+    return f"{src}:{ev}:{clean_title}"
+
 
 class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixin):
     def __init__(
@@ -336,12 +405,11 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             return
         if event_type in {"life_block", "heartbeat", "status_sync"}:
             return
-        if (
-            source == "minecraft"
-            and event_type == "mc_goal_completed"
-            and str(payload.get("action_type") or "").strip().lower() in NON_MILESTONE_MC_ACTIONS
-        ):
-            return
+        if source == "minecraft" and event_type == "mc_goal_completed":
+            if importance != "high":
+                return
+            if str(payload.get("action_type") or "").strip().lower() in NON_MILESTONE_MC_ACTIONS:
+                return
 
         is_known_experience = (
             payload.get("activity_kind") == "video_learning"
@@ -370,9 +438,17 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         summary = str(payload.get("summary") or payload.get("detail") or title).strip()
         if not (title or summary):
             return
+        effective_title = title or summary[:48]
         ref = str(
             payload.get("bvid") or payload.get("ref") or payload.get("song_id") or event_id or ""
         ).strip()
+        topic_key = _build_resonance_topic_key(source, event_type, payload, effective_title)
+        is_high_value = (
+            importance == "high"
+            or event_type in {"mc_rare_find", "bili_video_watched", "song_learned"}
+            or payload.get("activity_kind") == "video_learning"
+        )
+        ttl_seconds = 24 * 3600.0 if is_high_value else 6 * 3600.0
         novelty = 0.75 if (importance == "high" or event_type == "mc_rare_find") else 0.55
         if event_type == "bili_video_watched" and importance != "high":
             novelty = 0.62
@@ -387,14 +463,24 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         async def _run_resonance() -> None:
             async with self._resonance_slots:
                 try:
-                    await resonance.on_public_experience(
+                    on_exp = resonance.on_public_experience
+                    extra_kwargs: dict[str, Any] = {}
+                    for kw_name, kw_val in (
+                        ("topic_key", topic_key),
+                        ("source_event_id", event_id),
+                        ("ttl_seconds", ttl_seconds),
+                    ):
+                        if _supports_kwarg(on_exp, kw_name):
+                            extra_kwargs[kw_name] = kw_val
+                    await on_exp(
                         source=source or "world",
                         event_type=event_type or "experience",
-                        title=title or summary[:48],
+                        title=effective_title,
                         summary=summary,
                         ref=ref,
                         novelty=novelty,
                         now=now_ts,
+                        **extra_kwargs,
                     )
                 except asyncio.CancelledError:
                     raise

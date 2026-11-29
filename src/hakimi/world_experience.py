@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import html
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, time, timedelta
 from math import trunc
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .modules.base import sanitize_sensor_text
@@ -37,6 +39,330 @@ _MC_TITLE_KEYWORDS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
         re.compile(r"烤肉|牛排|猪排|羊肉|鸡肉|肉"),
     ),
 )
+_URL_RE = re.compile(r"https?://\S+", re.I)
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9]+", re.I)
+_INTEREST_SUFFIX_RE = re.compile(r"(?:…\[节选\]|\[节选\]|…|\.{2,}|\s)+$")
+_EDGE_ZH_PARTICLES = "的了着过吗呢啊吧呀哦哇嘛啦呗哈嗯诶哎喔"
+_GENERIC_ZH_WORDS = frozenset(
+    {
+        "视频",
+        "今天",
+        "刚刚",
+        "这个",
+        "那个",
+        "一个",
+        "大家",
+        "什么",
+        "觉得",
+        "不错",
+        "好玩",
+        "真的",
+        "一下",
+        "还是",
+        "可以",
+        "推荐",
+        "最近",
+        "看到",
+        "刷到",
+        "哈哈",
+        "哈哈哈",
+        "哈哈哈哈",
+        "呵呵",
+        "嘿嘿",
+        "呜呜",
+        "刚才",
+        "现在",
+        "昨天",
+        "明天",
+        "每日",
+        "每天",
+        "时候",
+        "时间",
+        "之前",
+        "之后",
+        "以前",
+        "以后",
+        "已经",
+        "一直",
+        "正在",
+        "终于",
+        "突然",
+        "其实",
+        "本来",
+        "原来",
+        "居然",
+        "竟然",
+        "确实",
+        "就是",
+        "然后",
+        "接着",
+        "但是",
+        "不过",
+        "因为",
+        "所以",
+        "如果",
+        "虽然",
+        "而且",
+        "或者",
+        "关于",
+        "如何",
+        "怎么",
+        "为什么",
+        "多少",
+        "一些",
+        "一点",
+        "一次",
+        "这样",
+        "那样",
+        "这么",
+        "那么",
+        "非常",
+        "特别",
+        "超级",
+        "有点",
+        "好看",
+        "好听",
+        "有趣",
+        "厉害",
+        "离谱",
+        "震惊",
+        "太棒",
+        "超赞",
+        "绝了",
+        "笑死",
+        "泪目",
+        "感觉",
+        "以为",
+        "好像",
+        "应该",
+        "可能",
+        "大概",
+        "需要",
+        "想要",
+        "喜欢",
+        "知道",
+        "明白",
+        "理解",
+        "发现",
+        "希望",
+        "准备",
+        "打算",
+        "开始",
+        "结束",
+        "完成",
+        "继续",
+        "不是",
+        "没有",
+        "不要",
+        "不能",
+        "不会",
+        "自己",
+        "我们",
+        "你们",
+        "他们",
+        "别人",
+        "这里",
+        "那里",
+        "哪里",
+        "东西",
+        "事情",
+        "问题",
+        "地方",
+        "内容",
+        "方式",
+        "方法",
+        "过程",
+        "结果",
+        "原因",
+        "意思",
+        "情况",
+        "状态",
+        "日常",
+        "记录",
+        "分享",
+        "搬运",
+        "转载",
+        "合集",
+        "系列",
+        "最新",
+        "更新",
+        "完整",
+        "完整版",
+        "官方",
+        "中字",
+        "熟肉",
+        "生肉",
+        "原版",
+        "高清",
+        "蓝光",
+        "教程",
+        "攻略",
+        "测评",
+        "评测",
+        "盘点",
+        "解说",
+        "实况",
+        "直播",
+        "回放",
+        "录播",
+        "切片",
+        "打卡",
+        "开箱",
+        "试玩",
+        "体验",
+        "展示",
+        "介绍",
+        "科普",
+        "安利",
+        "必看",
+        "全网",
+        "爆火",
+        "来了",
+        "动画",
+        "番剧",
+        "音乐",
+        "歌曲",
+        "翻唱",
+        "听到",
+        "聊到",
+        "说到",
+        "提到",
+        "遇到",
+        "碰到",
+    }
+)
+_GENERIC_ZH_RE = re.compile(
+    "|".join(re.escape(word) for word in sorted(_GENERIC_ZH_WORDS, key=len, reverse=True))
+)
+_GENERIC_EN_WORDS = frozenset(
+    {
+        "video",
+        "videos",
+        "music",
+        "audio",
+        "song",
+        "songs",
+        "cover",
+        "remix",
+        "official",
+        "live",
+        "vlog",
+        "news",
+        "test",
+        "demo",
+        "game",
+        "games",
+        "play",
+        "show",
+        "time",
+        "good",
+        "best",
+        "nice",
+        "very",
+        "just",
+        "this",
+        "that",
+        "with",
+        "from",
+        "have",
+        "been",
+        "what",
+        "when",
+        "where",
+        "here",
+        "there",
+        "haha",
+        "hehe",
+        "hello",
+        "world",
+        "today",
+        "about",
+        "after",
+        "again",
+        "every",
+        "first",
+        "final",
+        "great",
+        "happy",
+        "funny",
+        "daily",
+        "share",
+        "watch",
+        "movie",
+        "anime",
+        "study",
+        "learn",
+        "check",
+        "start",
+        "still",
+        "never",
+        "maybe",
+        "might",
+        "could",
+        "would",
+        "should",
+        "other",
+        "which",
+        "while",
+        "their",
+        "these",
+        "those",
+        "super",
+        "really",
+        "please",
+        "thanks",
+        "thank",
+        "think",
+        "people",
+        "thing",
+        "story",
+        "guide",
+        "review",
+        "update",
+        "channel",
+        "episode",
+        "shorts",
+        "part",
+        "full",
+        "bilibili",
+        "youtube",
+        "1080p",
+        "2160p",
+        "4k60",
+    }
+)
+
+
+def _clean_zh_spans(text: str, *, max_len: int = 64) -> list[str]:
+    cleaned = _URL_RE.sub(" ", str(text or ""))
+    spans: list[str] = []
+    for run in _CJK_RUN_RE.findall(cleaned):
+        stripped = _GENERIC_ZH_RE.sub(" ", run)
+        for piece in stripped.split():
+            piece = piece.strip(_EDGE_ZH_PARTICLES)
+            if len(piece) >= 2 and piece not in _GENERIC_ZH_WORDS:
+                spans.append(piece[:max_len])
+    return spans
+
+
+def _extract_non_mc_title_features(title: str) -> tuple[list[str], list[str]]:
+    zh_spans = _clean_zh_spans(title, max_len=64)
+    cleaned_low = _URL_RE.sub(" ", str(title or "")).lower()
+    ascii_tokens: list[str] = []
+    seen: set[str] = set()
+    for tok in _ASCII_TOKEN_RE.findall(cleaned_low):
+        if (
+            len(tok) >= 4
+            and tok not in seen
+            and tok not in _GENERIC_EN_WORDS
+            and any("a" <= ch <= "z" for ch in tok)
+        ):
+            seen.add(tok)
+            ascii_tokens.append(tok)
+    return zh_spans, ascii_tokens
+
+
 INTEREST_TTL = 9000
 SOCIAL_LOW = 30
 CHAT_SOCIAL_COST = 1.25
@@ -765,36 +1091,254 @@ class WorldExperience:
         return recovered
 
     @staticmethod
-    def _news_item_mentioned(item, texts, *, proactive: bool) -> bool:
+    def _non_mc_title_mentioned(
+        title: str, texts: list[str] | tuple[str, ...], *, proactive: bool
+    ) -> bool:
+        if not title or not texts:
+            return False
+        zh_spans, ascii_tokens = _extract_non_mc_title_features(title)
+        if not zh_spans and not ascii_tokens:
+            return False
+
+        reply_raw = "\n".join(str(t or "") for t in texts)[:4000]
+        reply_low = _URL_RE.sub(" ", reply_raw).lower()
+        reply_zh_runs = _clean_zh_spans(reply_raw, max_len=256)
+        reply_zh_joined = "\n".join(reply_zh_runs)
+
+        distinct_matches: set[str] = set()
+        core_threshold = 4 if proactive else 5
+
+        if reply_zh_joined:
+            for span in zh_spans:
+                queue = [span]
+                while queue:
+                    piece = queue.pop()
+                    if len(piece) < 2:
+                        continue
+                    found: tuple[int, int, str] | None = None
+                    max_len = len(piece)
+                    for length in range(max_len, 1, -1):
+                        for start in range(0, max_len - length + 1):
+                            sub = piece[start : start + length]
+                            if sub not in reply_zh_joined:
+                                continue
+                            cleaned_sub = sub.strip(_EDGE_ZH_PARTICLES)
+                            if (
+                                len(cleaned_sub) >= 2
+                                and cleaned_sub not in _GENERIC_ZH_WORDS
+                                and not _GENERIC_ZH_RE.fullmatch(cleaned_sub)
+                            ):
+                                found = (start, start + length, cleaned_sub)
+                                break
+                        if found is not None:
+                            break
+                    if found is None:
+                        continue
+                    start, end, cleaned_sub = found
+                    if len(cleaned_sub) >= core_threshold:
+                        return True
+                    distinct_matches.add(cleaned_sub)
+                    if len(distinct_matches) >= 2:
+                        return True
+                    if start >= 2:
+                        queue.append(piece[:start])
+                    if max_len - end >= 2:
+                        queue.append(piece[end:])
+
+        for tok in ascii_tokens:
+            if re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", reply_low):
+                if len(tok) >= core_threshold:
+                    return True
+                distinct_matches.add(tok)
+                if len(distinct_matches) >= 2:
+                    return True
+        return False
+
+    @classmethod
+    def _news_item_mentioned(cls, item, texts, *, proactive: bool) -> bool:
+        if not texts:
+            return False
         ref = item["ref"] or ""
         title = item["title"] or ""
-        if any((ref and ref in text) or (len(title) >= 4 and title in text) for text in texts):
+        if any(
+            (ref and ref in text) or (len(title) >= 4 and title.lower() in text.lower())
+            for text in texts
+        ):
             return True
-        if item["source"] != "minecraft":
+        if item["source"] == "minecraft":
+            if proactive and any(_MC_PROACTIVE_RE.search(text) for text in texts):
+                return True
+            for title_pat, reply_pat in _MC_TITLE_KEYWORDS:
+                if title_pat.search(title) and any(reply_pat.search(text) for text in texts):
+                    return True
             return False
-        if proactive and any(_MC_PROACTIVE_RE.search(text) for text in texts):
-            return True
-        for title_pat, reply_pat in _MC_TITLE_KEYWORDS:
-            if title_pat.search(title) and any(reply_pat.search(text) for text in texts):
+        return cls._non_mc_title_mentioned(title, texts, proactive=proactive)
+
+    @classmethod
+    def _interest_matches_news(cls, interest_topic: str, item: dict[str, str]) -> bool:
+        topic = str(interest_topic or "").strip()
+        if not topic:
+            return False
+        topic_unescaped = " ".join(html.unescape(topic).split()).strip()
+        topic_norm = _INTEREST_SUFFIX_RE.sub("", topic_unescaped).strip()
+        if not topic_norm:
+            return False
+        topic_low = topic_norm.lower()
+        ref = str(item.get("ref") or "").strip()
+        title = str(item.get("title") or "").strip()
+        if ref:
+            ref_low = ref.lower()
+            if ref_low in topic_low or (len(topic_low) >= 4 and topic_low in ref_low):
+                return True
+        if title:
+            title_norm = " ".join(html.unescape(title).split()).strip()
+            title_low = title_norm.lower()
+            if (len(title_low) >= 2 and title_low in topic_low) or (
+                len(topic_low) >= 2 and topic_low in title_low
+            ):
+                return True
+            if item.get("source") == "minecraft":
+                if cls._news_item_mentioned(item, [topic_norm], proactive=False):
+                    return True
+            elif cls._non_mc_title_mentioned(title_norm, [topic_norm], proactive=True):
                 return True
         return False
 
-    async def confirmed_tx(self, message, reply, now, texts, *, dedicated=None):
+    async def _clear_matching_interest_tx(self, items: list[dict[str, str]]) -> bool:
+        if not items:
+            return False
+        row = await self.store.one(
+            "SELECT interest_topic, interest_until FROM world_rhythm WHERE id=1"
+        )
+        if row is None:
+            return False
+        topic = str(row["interest_topic"] or "").strip()
+        if not topic:
+            return False
+        if any(self._interest_matches_news(topic, item) for item in items):
+            await self.store.db.execute(
+                "UPDATE world_rhythm SET interest_topic='', interest_until=0 WHERE id=1"
+            )
+            return True
+        return False
+
+    async def mark_news_shared_tx(
+        self,
+        *,
+        event_id: str = "",
+        source: str = "",
+        ref: str = "",
+        title: str = "",
+        now: float | None = None,
+    ) -> list[dict[str, str]]:
+        """Mark matching unshared public world_news shared and clear matching interest_lingering."""
+        ts = self.world.clock() if now is None else float(now)
+        ev_id = str(event_id or "").strip()
+        src = str(source or "").strip()
+        ref_val = str(ref or "").strip()
+        title_val = str(title or "").strip()
+
+        clauses: list[str] = []
+        params: list[Any] = [ts]
+        if ev_id:
+            clauses.append("event_id=?")
+            params.append(ev_id)
+        if ref_val:
+            if src:
+                clauses.append("(source=? AND (ref=? OR event_id=?))")
+                params.extend([src, ref_val, ref_val])
+            else:
+                clauses.append("(ref=? OR event_id=?)")
+                params.extend([ref_val, ref_val])
+        if title_val:
+            if src:
+                clauses.append("(source=? AND title=?)")
+                params.extend([src, title_val])
+            else:
+                clauses.append("title=?")
+                params.append(title_val)
+        if not clauses:
+            return []
+
+        rows = await self.store.all(
+            "SELECT event_id, source, ref, title FROM world_news "
+            f"WHERE audience='' AND shared_at IS NULL AND expires>? AND ({' OR '.join(clauses)})",
+            tuple(params),
+        )
+        marked: list[dict[str, str]] = []
+        for row in rows:
+            cur = await self.store.db.execute(
+                "UPDATE world_news SET shared_at=? "
+                "WHERE event_id=? AND audience='' AND shared_at IS NULL",
+                (ts, row["event_id"]),
+            )
+            if cur.rowcount:
+                marked.append(
+                    {
+                        "event_id": str(row["event_id"]),
+                        "source": str(row["source"]),
+                        "ref": str(row["ref"]),
+                        "title": str(row["title"]),
+                    }
+                )
+        if marked:
+            await self._clear_matching_interest_tx(marked)
+        return marked
+
+    async def mark_news_shared(
+        self,
+        *,
+        event_id: str = "",
+        source: str = "",
+        ref: str = "",
+        title: str = "",
+        now: float | None = None,
+    ) -> list[dict[str, str]]:
+        """Public transaction wrapper to mark public world_news shared."""
+        if not self.ready:
+            return []
+        ts = self.world.clock() if now is None else float(now)
+        async with self.store.transaction():
+            return await self.mark_news_shared_tx(
+                event_id=event_id,
+                source=source,
+                ref=ref,
+                title=title,
+                now=ts,
+            )
+
+    async def confirmed_tx(
+        self, message, reply, now, texts, *, dedicated=None
+    ) -> list[dict[str, str]]:
         await self.spend_chat_tx(reply, now, message=message)
         audience = self.audience(message)
         proactive = isinstance(reply, str) and reply.startswith("jit:")
         rows = await self.store.all(
-            "SELECT event_id,source,ref,title FROM world_news "
+            "SELECT event_id,audience,source,ref,title FROM world_news "
             "WHERE shared_at IS NULL AND expires>? AND at<=? AND audience IN ('',?)",
             (now, now, audience),
         )
+        shared_public: list[dict[str, str]] = []
         for item in rows:
             if item["event_id"] == dedicated or self._news_item_mentioned(
                 item, texts, proactive=proactive
             ):
-                await self.store.db.execute(
-                    "UPDATE world_news SET shared_at=? WHERE event_id=?", (now, item["event_id"])
+                cur = await self.store.db.execute(
+                    "UPDATE world_news SET shared_at=? WHERE event_id=? AND shared_at IS NULL",
+                    (now, item["event_id"]),
                 )
+                if cur.rowcount and item["audience"] == "":
+                    shared_public.append(
+                        {
+                            "event_id": str(item["event_id"]),
+                            "source": str(item["source"]),
+                            "ref": str(item["ref"]),
+                            "title": str(item["title"]),
+                        }
+                    )
+        if shared_public:
+            await self._clear_matching_interest_tx(shared_public)
+        return shared_public
 
     async def reserve_news(self, message, ticket, now):
         """A targeted sharing turn owns one item while its dispatch is in flight."""
