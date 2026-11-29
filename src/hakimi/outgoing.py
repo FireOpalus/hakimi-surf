@@ -707,6 +707,8 @@ async def apply_receipts(service, reply_id):
         if service.diary and combined_text.strip():
             await service.diary.bot_reply(reply_id, message, combined_text)
     # Idempotent B receipts/public index make crashes before this marker safe to recover.
+    newly_shared_public: list[dict[str, str]] = []
+    confirmed_at = min(r["created"] for r in rows)
     async with service.store.transaction():
         world = getattr(service, "world_state", None)
         if world and world.experience.ready:
@@ -721,19 +723,46 @@ async def apply_receipts(service, reply_id):
                     (reply_id[4:], reply_id),
                 )
                 dedicated = ticket[0] if ticket else None
-            await world.experience.confirmed_tx(
+            shared = await world.experience.confirmed_tx(
                 message,
                 reply_id,
-                min(r["created"] for r in rows),
+                confirmed_at,
                 [item["text"] for item in data],
                 dedicated=dedicated,
             )
+            if isinstance(shared, list):
+                newly_shared_public = shared
         await service.store.db.executemany(
             "UPDATE outbox_bubble_receipts SET applied=1 WHERE reply_id=? AND position=?",
             [(reply_id, row["position"]) for row in rows],
         )
     if world and world.experience.ready:
         await world.refresh()
+    if message.kind == "group" and newly_shared_public:
+        resonance = getattr(service, "share_resonance", None)
+        dismiss_fn = (
+            getattr(resonance, "dismiss_group_shares_for_event", None)
+            if resonance is not None
+            else None
+        )
+        if callable(dismiss_fn):
+            for news_item in newly_shared_public:
+                if not isinstance(news_item, dict):
+                    continue
+                try:
+                    dismiss_kwargs: dict[str, Any] = {
+                        "source_event_id": str(news_item.get("event_id") or ""),
+                        "source": str(news_item.get("source") or ""),
+                        "ref": str(news_item.get("ref") or ""),
+                        "title": str(news_item.get("title") or ""),
+                    }
+                    if _accepts_kwarg(dismiss_fn, "now"):
+                        dismiss_kwargs["now"] = confirmed_at
+                    await dismiss_fn(**dismiss_kwargs)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
     return data if appended else []
 
 

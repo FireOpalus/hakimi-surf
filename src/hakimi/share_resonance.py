@@ -38,13 +38,14 @@ from .social import (
     owner_target,
     owner_target_scope,
 )
+from .social_policy import DEFAULT_GROUP_COOLDOWN_SECONDS, SocialProactivePolicy
 from .social_speak import resolve_social_message
 from .world_experience import ENGAGEMENT_SOCIAL_RECOVERY, SOCIAL_LOW
 from .world_state import _check_no_prewritten_speech
 
 log = logging.getLogger("hakimi")
 
-SCHEMA_STATEMENTS: tuple[str, ...] = (
+_TABLE_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS pending_shares (
       id TEXT PRIMARY KEY,
@@ -58,16 +59,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
       created_at REAL NOT NULL,
       expires_at REAL NOT NULL,
       delivered_at REAL,
+      topic_key TEXT NOT NULL DEFAULT '',
+      source_event_id TEXT NOT NULL DEFAULT '',
       payload_blob BLOB NOT NULL
     )
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_pending_shares_scope_status
-      ON pending_shares(target_scope, status, expires_at, score DESC)
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_pending_shares_expires
-      ON pending_shares(expires_at)
     """,
     """
     CREATE TABLE IF NOT EXISTS share_engagement (
@@ -81,6 +76,27 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
 )
+
+_INDEX_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_pending_shares_scope_status
+      ON pending_shares(target_scope, status, expires_at, score DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pending_shares_expires
+      ON pending_shares(expires_at)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pending_shares_topic_owner_status
+      ON pending_shares(topic_key, is_owner, status, expires_at)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_pending_shares_event_owner_status
+      ON pending_shares(source_event_id, is_owner, status)
+    """,
+)
+
+SCHEMA_STATEMENTS: tuple[str, ...] = _TABLE_STATEMENTS + _INDEX_STATEMENTS
 
 _FALLBACK_INTENT_NOTE = "刚看到与近期聊过话题相关的新见闻，顺势自然分享一下"
 _STRIP_NOTE_CHARS_RE = re.compile(r"[“”「」『』\"'\n\r\t]+")
@@ -145,6 +161,9 @@ class ResonanceConfig:
     owner_threshold: float = 0.42
     group_threshold: float = 0.54
     share_ttl_seconds: float = 24 * 3600.0
+    routine_share_ttl_seconds: float = 6 * 3600.0
+    group_topic_cooldown_seconds: float = 6 * 3600.0
+    max_group_targets_per_topic: int = 1
     ticket_ttl_seconds: float = 3600.0
     owner_base_cooldown_seconds: float = 30 * 60.0
     group_base_cooldown_seconds: float = 45 * 60.0
@@ -159,6 +178,50 @@ class ResonanceConfig:
     engagement_battery_recovery: float = ENGAGEMENT_SOCIAL_RECOVERY
     max_probe_groups: int = 16
     max_memories_per_target: int = 2
+
+
+def _row_str(row: Any, key: str) -> str:
+    try:
+        val = row[key]
+    except (KeyError, IndexError, TypeError):
+        return ""
+    return str(val or "")
+
+
+def _remember_bounded_ts(
+    bucket: dict[str, float],
+    key: str,
+    now_mono: float,
+    *,
+    max_size: int = 256,
+    ttl_seconds: float = 300.0,
+) -> None:
+    if not key:
+        return
+    cutoff = now_mono - ttl_seconds
+    stale = [k for k, v in bucket.items() if v < cutoff]
+    for k in stale:
+        bucket.pop(k, None)
+    bucket.pop(key, None)
+    bucket[key] = now_mono
+    while len(bucket) > max_size:
+        bucket.pop(next(iter(bucket)))
+
+
+def _is_recent_ts(
+    bucket: dict[str, float],
+    key: str,
+    now_mono: float,
+    *,
+    ttl_seconds: float = 300.0,
+) -> bool:
+    seen = bucket.get(key)
+    if seen is None:
+        return False
+    if (now_mono - seen) > ttl_seconds:
+        bucket.pop(key, None)
+        return False
+    return True
 
 
 def _zone(tz_name: str) -> ZoneInfo:
@@ -239,14 +302,30 @@ class ShareResonanceEngine:
         self.config = config or ResonanceConfig()
         self.ready = False
         self._init_lock = asyncio.Lock()
+        self._in_flight_loaded: dict[str, float] = {}
+        self._recently_dismissed_by_event: dict[str, float] = {}
 
     async def initialize(self) -> None:
-        """Create pending_shares and share_engagement tables in the main SQLite store."""
+        """Create/migrate pending_shares and share_engagement tables in the main SQLite store."""
         async with self._init_lock:
             if self.ready:
                 return
             async with self.store.transaction():
-                for stmt in SCHEMA_STATEMENTS:
+                for stmt in _TABLE_STATEMENTS:
+                    await self.store.db.execute(stmt)
+                cols = {
+                    str(row["name"])
+                    for row in await self.store.all("PRAGMA table_info(pending_shares)")
+                }
+                for col_name, col_decl in (
+                    ("topic_key", "TEXT NOT NULL DEFAULT ''"),
+                    ("source_event_id", "TEXT NOT NULL DEFAULT ''"),
+                ):
+                    if col_name not in cols:
+                        await self.store.db.execute(
+                            f"ALTER TABLE pending_shares ADD COLUMN {col_name} {col_decl}"
+                        )
+                for stmt in _INDEX_STATEMENTS:
                     await self.store.db.execute(stmt)
             self.ready = True
 
@@ -313,6 +392,38 @@ class ShareResonanceEngine:
             "summary": _clean(summary, 140),
             "ref": _clean(ref, 32),
         }
+
+    def _clean_topic_text(self, raw_topic: str) -> str:
+        text = str(raw_topic or "").strip()
+        if not text:
+            return ""
+        scrubbed = redact_secrets(text, self.s, neutralize_role_tags=True)
+        return sanitize_sensor_text(scrubbed, self.s, max_tokens=48).strip()
+
+    def _resolve_topic_key(self, raw_topic_key: str, *, fallback: str = "") -> str:
+        clean_topic = self._clean_topic_text(raw_topic_key)
+        basis = clean_topic or str(fallback or "").strip()
+        if not basis:
+            return ""
+        return self.store.vault.digest("share-resonance-topic", basis)
+
+    def _clean_source_event_id(self, raw_event_id: str) -> str:
+        text = str(raw_event_id or "").strip()
+        if not text:
+            return ""
+        scrubbed = redact_secrets(text, self.s, neutralize_role_tags=True)
+        return sanitize_sensor_text(scrubbed, self.s, max_tokens=32).strip()
+
+    def _resolve_ttl_seconds(self, norm_novelty: float, ttl_seconds: float | None) -> float:
+        if ttl_seconds is not None:
+            try:
+                parsed = float(ttl_seconds)
+            except (TypeError, ValueError):
+                parsed = 0.0
+            if parsed == parsed and parsed > 0.0:
+                return max(60.0, parsed)
+        cfg = self.config
+        return cfg.share_ttl_seconds if norm_novelty >= 0.70 else cfg.routine_share_ttl_seconds
 
     def _sanitize_memory_hit(self, raw: Any) -> dict[str, Any] | None:
         if not isinstance(raw, dict):
@@ -917,10 +1028,22 @@ class ShareResonanceEngine:
             return False, "cooldown"
 
         ws = getattr(self.service, "world_state", None)
+        policy = (
+            SocialProactivePolicy(self.service, target_msg.platform, lambda: target_msg.bot_id)
+            if not is_owner
+            else None
+        )
+        policy_cd = (
+            policy._option_int(cfg, "group_cooldown_seconds", DEFAULT_GROUP_COOLDOWN_SECONDS)
+            if policy is not None
+            else 0
+        )
         if ws is not None:
             if not is_owner and hasattr(ws, "group_cooldown_ok"):
                 group_scope = self.store.session_scope(target_msg)
-                if not await ws.group_cooldown_ok(group_scope, cooldown, now):
+                if not await ws.group_cooldown_ok(
+                    group_scope, max(cooldown, float(policy_cd)), now
+                ):
                     return False, "group_cooldown"
             exp = getattr(ws, "experience", None)
             if exp is not None and getattr(exp, "ready", False):
@@ -939,6 +1062,21 @@ class ShareResonanceEngine:
                 return False, "unauthorized_scope"
             if not modules.permits_recipient(target_scope, cfg):
                 return False, "recipient_disabled"
+
+        if not is_owner and policy is not None:
+            filters = getattr(runtime, "filters", None) if runtime is not None else None
+            if filters is not None:
+                last_pro_map = getattr(filters, "last_proactive_spoke", None)
+                if isinstance(last_pro_map, dict) and hasattr(filters, "_group_scope"):
+                    last_pro = float(last_pro_map.get(filters._group_scope(target_msg), 0.0) or 0.0)
+                    if 0.0 < last_pro <= now + 5.0 and (now - last_pro) < policy_cd:
+                        return False, "group_cooldown"
+                if hasattr(filters, "speaking_state"):
+                    if await filters.speaking_state(target_msg) != "ready":
+                        return False, "group_cooldown"
+            if getattr(self.service, "hot", None) is not None:
+                if not await policy._group_activity_ok(target_msg, now, cfg):
+                    return False, "group_inactive"
 
         return True, ""
 
@@ -995,6 +1133,213 @@ class ShareResonanceEngine:
     # Core public API: on_public_experience / pop_due_shares / context / load / mark_delivered
     # ------------------------------------------------------------------
 
+    async def _has_group_topic_conflict_tx(
+        self,
+        topic_key: str,
+        source_event_id: str,
+        now: float,
+        *,
+        include_pending: bool = True,
+    ) -> bool:
+        match_conds: list[str] = []
+        match_params: list[Any] = []
+        if topic_key:
+            match_conds.append("topic_key=?")
+            match_params.append(topic_key)
+        if source_event_id:
+            match_conds.append("source_event_id=?")
+            match_params.append(source_event_id)
+        if not match_conds:
+            return False
+        cooldown_cutoff = now - max(0.0, float(self.config.group_topic_cooldown_seconds))
+        match_sql = " OR ".join(match_conds)
+        if include_pending:
+            sql = (
+                "SELECT 1 FROM pending_shares WHERE is_owner=0 "
+                "AND ((status='pending' AND expires_at>?) "
+                "OR (status='delivered' AND delivered_at IS NOT NULL AND delivered_at>=?)) "
+                f"AND ({match_sql}) LIMIT 1"
+            )
+            params: list[Any] = [now, cooldown_cutoff, *match_params]
+        else:
+            sql = (
+                "SELECT 1 FROM pending_shares WHERE is_owner=0 "
+                "AND status='delivered' AND delivered_at IS NOT NULL AND delivered_at>=? "
+                f"AND ({match_sql}) LIMIT 1"
+            )
+            params = [cooldown_cutoff, *match_params]
+        return (await self.store.one(sql, tuple(params))) is not None
+
+    async def _has_other_group_active_ticket_tx(
+        self,
+        share_id: str,
+        topic_key: str,
+        source_event_id: str,
+    ) -> bool:
+        match_conds: list[str] = []
+        match_params: list[Any] = [share_id]
+        if topic_key:
+            match_conds.append("topic_key=?")
+            match_params.append(topic_key)
+        if source_event_id:
+            match_conds.append("source_event_id=?")
+            match_params.append(source_event_id)
+        if not match_conds:
+            return False
+        has_intents = await self.store.one(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='scheduled_intents'"
+        )
+        if not has_intents:
+            return False
+        siblings = await self.store.all(
+            "SELECT id FROM pending_shares WHERE is_owner=0 AND status='pending' AND id!=? "
+            f"AND ({' OR '.join(match_conds)})",
+            tuple(match_params),
+        )
+        for sib in siblings:
+            sib_key = f"resonance:{sib['id']}"
+            hit = await self.store.one(
+                "SELECT 1 FROM scheduled_intents WHERE "
+                "(dedupe_key=? OR dedupe_key LIKE ?) "
+                "AND status IN ('pending','executing','done','uncertain') LIMIT 1",
+                (sib_key, f"{sib_key}:%"),
+            )
+            if hit is not None:
+                return True
+        return False
+
+    async def _persist_pending_share_tx(
+        self,
+        *,
+        target_scope: str,
+        is_owner: bool,
+        impulse: float,
+        novelty: float,
+        resolved_topic_key: str,
+        source_event_id: str,
+        ttl_seconds: float,
+        experience: dict[str, str],
+        memories: list[dict[str, Any]],
+        now: float,
+        has_explicit_topic: bool = False,
+    ) -> tuple[str, float, bool, str]:
+        """Insert or reuse a deduped Vault-sealed pending_share row inside an active transaction."""
+        dedupe_key = self.store.vault.digest(
+            "share-resonance-dedupe", target_scope, resolved_topic_key
+        )
+        expires_at = now + ttl_seconds
+        existing = await self.store.one(
+            "SELECT * FROM pending_shares WHERE dedupe_key=?",
+            (dedupe_key,),
+        )
+        if existing is not None:
+            existing_id = str(existing["id"])
+            existing_status = str(existing["status"])
+            existing_expires = float(existing["expires_at"])
+            existing_event_id = _row_str(existing, "source_event_id").strip()
+            existing_delivered_at = (
+                float(existing["delivered_at"]) if existing["delivered_at"] is not None else 0.0
+            )
+            if existing_status == "pending":
+                if existing_expires > now:
+                    return existing_id, existing_expires, False, "pending"
+                await self.store.db.execute(
+                    "UPDATE pending_shares SET status='expired', dedupe_key=NULL WHERE id=?",
+                    (existing_id,),
+                )
+            elif existing_status == "expired":
+                await self.store.db.execute(
+                    "UPDATE pending_shares SET dedupe_key=NULL WHERE id=?",
+                    (existing_id,),
+                )
+            elif existing_status == "dismissed":
+                if source_event_id and existing_event_id == source_event_id:
+                    return existing_id, existing_expires, False, "dismissed"
+                if not source_event_id and existing_expires > now and experience.get("ref"):
+                    unsealed = self._unseal_row(existing, expected_scope=target_scope)
+                    old_ref = (
+                        str((unsealed.get("experience") or {}).get("ref") or "")
+                        if unsealed is not None
+                        else ""
+                    )
+                    if old_ref and old_ref == experience.get("ref"):
+                        return existing_id, existing_expires, False, "dismissed"
+                await self.store.db.execute(
+                    "UPDATE pending_shares SET dedupe_key=NULL WHERE id=?",
+                    (existing_id,),
+                )
+            elif existing_status == "delivered":
+                if source_event_id and existing_event_id == source_event_id:
+                    return existing_id, existing_expires, False, "delivered"
+                unsealed = self._unseal_row(existing, expected_scope=target_scope)
+                old_ref = (
+                    str((unsealed.get("experience") or {}).get("ref") or "")
+                    if unsealed is not None
+                    else ""
+                )
+                new_ref = str(experience.get("ref") or "")
+                has_distinct_event_id = bool(
+                    source_event_id and existing_event_id and source_event_id != existing_event_id
+                )
+                if old_ref and new_ref and old_ref == new_ref and not has_distinct_event_id:
+                    return existing_id, existing_expires, False, "delivered"
+                cooldown_cutoff = now - max(0.0, float(self.config.group_topic_cooldown_seconds))
+                in_cooldown = (
+                    existing_delivered_at > 0.0 and existing_delivered_at >= cooldown_cutoff
+                )
+                if not is_owner:
+                    if in_cooldown:
+                        return existing_id, existing_expires, False, "delivered"
+                    await self.store.db.execute(
+                        "UPDATE pending_shares SET dedupe_key=NULL WHERE id=?",
+                        (existing_id,),
+                    )
+                else:
+                    is_distinct_owner_event = (
+                        has_distinct_event_id
+                        or bool(new_ref and old_ref and new_ref != old_ref)
+                        or (not in_cooldown and has_explicit_topic)
+                    )
+                    if is_distinct_owner_event:
+                        await self.store.db.execute(
+                            "UPDATE pending_shares SET dedupe_key=NULL WHERE id=?",
+                            (existing_id,),
+                        )
+                    else:
+                        return existing_id, existing_expires, False, "delivered"
+
+        share_id = uuid.uuid4().hex
+        payload = {
+            "experience": experience,
+            "memories": memories,
+            "impulse": round(impulse, 4),
+            "topic_key": resolved_topic_key,
+            "source_event_id": source_event_id,
+        }
+        sealed = self.store.vault.seal(_seal_context(target_scope, share_id), payload)
+        await self.store.db.execute(
+            "INSERT INTO pending_shares("
+            "id, dedupe_key, target_scope, is_owner, status, score, novelty, "
+            "created_at, expires_at, delivered_at, topic_key, source_event_id, payload_blob"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                share_id,
+                dedupe_key,
+                target_scope,
+                int(is_owner),
+                "pending",
+                round(impulse, 4),
+                round(novelty, 4),
+                now,
+                expires_at,
+                None,
+                resolved_topic_key,
+                source_event_id,
+                sealed,
+            ),
+        )
+        return share_id, expires_at, True, "pending"
+
     async def _persist_pending_share(
         self,
         *,
@@ -1002,53 +1347,36 @@ class ShareResonanceEngine:
         is_owner: bool,
         impulse: float,
         novelty: float,
-        ref_or_digest: str,
+        ref_or_digest: str = "",
+        resolved_topic_key: str = "",
+        source_event_id: str = "",
+        ttl_seconds: float | None = None,
         experience: dict[str, str],
         memories: list[dict[str, Any]],
         now: float,
+        has_explicit_topic: bool = False,
     ) -> tuple[str, float, bool, str]:
         """Insert or reuse a deduped Vault-sealed pending_share row."""
-        dedupe_key = self.store.vault.digest("share-resonance-dedupe", target_scope, ref_or_digest)
-        expires_at = now + self.config.share_ttl_seconds
+        topic = resolved_topic_key or self._resolve_topic_key("", fallback=ref_or_digest)
+        ttl = (
+            float(ttl_seconds)
+            if ttl_seconds is not None and float(ttl_seconds) > 0.0
+            else self.config.share_ttl_seconds
+        )
         async with self.store.transaction():
-            existing = await self.store.one(
-                "SELECT id, status, expires_at FROM pending_shares WHERE dedupe_key=?",
-                (dedupe_key,),
+            return await self._persist_pending_share_tx(
+                target_scope=target_scope,
+                is_owner=is_owner,
+                impulse=impulse,
+                novelty=novelty,
+                resolved_topic_key=topic,
+                source_event_id=source_event_id,
+                ttl_seconds=ttl,
+                experience=experience,
+                memories=memories,
+                now=now,
+                has_explicit_topic=has_explicit_topic,
             )
-            if existing is not None:
-                return (
-                    str(existing["id"]),
-                    float(existing["expires_at"]),
-                    False,
-                    str(existing["status"]),
-                )
-            share_id = uuid.uuid4().hex
-            payload = {
-                "experience": experience,
-                "memories": memories,
-                "impulse": round(impulse, 4),
-            }
-            sealed = self.store.vault.seal(_seal_context(target_scope, share_id), payload)
-            await self.store.db.execute(
-                "INSERT INTO pending_shares("
-                "id, dedupe_key, target_scope, is_owner, status, score, novelty, "
-                "created_at, expires_at, delivered_at, payload_blob"
-                ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    share_id,
-                    dedupe_key,
-                    target_scope,
-                    int(is_owner),
-                    "pending",
-                    round(impulse, 4),
-                    round(novelty, 4),
-                    now,
-                    expires_at,
-                    None,
-                    sealed,
-                ),
-            )
-            return share_id, expires_at, True, "pending"
 
     async def on_public_experience(
         self,
@@ -1060,8 +1388,11 @@ class ShareResonanceEngine:
         ref: str = "",
         novelty: float = 0.5,
         now: float | None = None,
+        topic_key: str = "",
+        source_event_id: str = "",
+        ttl_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Probe Owner and active public groups independently for resonance with a public event."""
+        """Probe Owner independently and select Top-K (default Top-1) public group(s) per topic."""
         await self._ensure_ready()
         ts = self.clock() if now is None else float(now)
         engine = getattr(self.service, "life_engine", None)
@@ -1089,6 +1420,10 @@ class ShareResonanceEngine:
                 experience["summary"],
             )
         )
+        clean_topic_input = self._clean_topic_text(topic_key)
+        resolved_topic_key = self._resolve_topic_key(topic_key, fallback=ref_or_digest)
+        clean_source_event_id = self._clean_source_event_id(source_event_id)
+        resolved_ttl = self._resolve_ttl_seconds(norm_novelty, ttl_seconds)
 
         # Compute ONE semantic query vector across all target probes (None = lexical fallback).
         query_vector = await self._embed_query(query_text)
@@ -1105,7 +1440,7 @@ class ShareResonanceEngine:
         if not candidates:
             return []
 
-        async def _evaluate_target(
+        async def _probe_and_score(
             target_scope: str, target_msg: Message, is_owner: bool
         ) -> dict[str, Any] | None:
             if is_owner:
@@ -1136,17 +1471,49 @@ class ShareResonanceEngine:
             if impulse < threshold:
                 return None
 
+            return {
+                "target_scope": target_scope,
+                "target_msg": target_msg,
+                "is_owner": is_owner,
+                "memories": memories,
+                "best_score": best_score,
+                "engagement": engagement,
+                "impulse": impulse,
+            }
+
+        probed = await asyncio.gather(
+            *(_probe_and_score(scope, msg, is_owner) for scope, msg, is_owner in candidates)
+        )
+        qualified = [item for item in probed if item is not None]
+        if not qualified:
+            return []
+
+        owner_candidates = [item for item in qualified if item["is_owner"]]
+        group_candidates = [item for item in qualified if not item["is_owner"]]
+        final_results: list[dict[str, Any]] = []
+
+        # 1. Owner DM path: completely independent of public group dedupe & cooldowns.
+        for item in owner_candidates:
+            target_scope = item["target_scope"]
+            target_msg = item["target_msg"]
+            engagement = item["engagement"]
+            impulse = item["impulse"]
+            best_score = item["best_score"]
+            memories = item["memories"]
+
             share_id, expires_at, created, existing_status = await self._persist_pending_share(
                 target_scope=target_scope,
-                is_owner=is_owner,
+                is_owner=True,
                 impulse=impulse,
                 novelty=norm_novelty,
-                ref_or_digest=ref_or_digest,
+                resolved_topic_key=resolved_topic_key,
+                source_event_id=clean_source_event_id,
+                ttl_seconds=resolved_ttl,
                 experience=experience,
                 memories=memories,
                 now=ts,
+                has_explicit_topic=bool(clean_topic_input),
             )
-
             intent_id: str | None = None
             enqueued = False
             block_reason = ""
@@ -1158,7 +1525,7 @@ class ShareResonanceEngine:
                 can_now, block_reason = await self._can_receive_now(
                     target_scope,
                     target_msg,
-                    is_owner=is_owner,
+                    is_owner=True,
                     engagement=engagement,
                     now=ts,
                 )
@@ -1167,7 +1534,7 @@ class ShareResonanceEngine:
                         share_id=share_id,
                         target_scope=target_scope,
                         target_msg=target_msg,
-                        is_owner=is_owner,
+                        is_owner=True,
                         experience=experience,
                         expires_at=expires_at,
                         now=ts,
@@ -1176,25 +1543,140 @@ class ShareResonanceEngine:
                     if not enqueued:
                         block_reason = "enqueue_rejected"
 
-            return {
-                "share_id": share_id,
-                "target_scope": target_scope,
-                "is_owner": is_owner,
-                "score": round(impulse, 4),
-                "best_resonance": round(best_score, 4),
-                "novelty": round(norm_novelty, 4),
-                "boost": round(float(engagement["boost"]), 4),
-                "created": created,
-                "enqueued": enqueued,
-                "intent_id": intent_id,
-                "queued_reason": "" if enqueued else block_reason,
-                "memory_count": len(memories),
-            }
+            final_results.append(
+                {
+                    "share_id": share_id,
+                    "target_scope": target_scope,
+                    "is_owner": True,
+                    "topic_key": resolved_topic_key,
+                    "source_event_id": clean_source_event_id,
+                    "score": round(impulse, 4),
+                    "best_resonance": round(best_score, 4),
+                    "novelty": round(norm_novelty, 4),
+                    "boost": round(float(engagement["boost"]), 4),
+                    "created": created,
+                    "enqueued": enqueued,
+                    "intent_id": intent_id,
+                    "queued_reason": "" if enqueued else block_reason,
+                    "memory_count": len(memories),
+                }
+            )
 
-        results = await asyncio.gather(
-            *(_evaluate_target(scope, msg, is_owner) for scope, msg, is_owner in candidates)
-        )
-        return [item for item in results if item is not None]
+        # 2. Public groups path: cross-group topic dedupe + Top-K (default Top-1) selection.
+        max_group_targets = max(0, int(self.config.max_group_targets_per_topic))
+        if group_candidates and max_group_targets > 0:
+            async with self.store.lock:
+                has_conflict = await self._has_group_topic_conflict_tx(
+                    resolved_topic_key,
+                    clean_source_event_id,
+                    ts,
+                    include_pending=True,
+                )
+            if not has_conflict:
+                for item in group_candidates:
+                    can_now, block_reason = await self._can_receive_now(
+                        item["target_scope"],
+                        item["target_msg"],
+                        is_owner=False,
+                        engagement=item["engagement"],
+                        now=ts,
+                    )
+                    item["can_now"] = can_now
+                    item["block_reason"] = block_reason
+
+                group_candidates.sort(
+                    key=lambda item: (
+                        -int(bool(item["can_now"])),
+                        -round(float(item["impulse"]), 6),
+                        -round(float(item["best_score"]), 6),
+                        str(item["target_scope"]),
+                    )
+                )
+                winners = group_candidates[:max_group_targets]
+
+                persisted_winners: list[tuple[dict[str, Any], str, float, bool, str]] = []
+                async with self.store.transaction():
+                    # Atomic re-check guards concurrent on_public_experience tasks on same topic.
+                    if not await self._has_group_topic_conflict_tx(
+                        resolved_topic_key,
+                        clean_source_event_id,
+                        ts,
+                        include_pending=True,
+                    ):
+                        for item in winners:
+                            (
+                                share_id,
+                                expires_at,
+                                created,
+                                existing_status,
+                            ) = await self._persist_pending_share_tx(
+                                target_scope=item["target_scope"],
+                                is_owner=False,
+                                impulse=item["impulse"],
+                                novelty=norm_novelty,
+                                resolved_topic_key=resolved_topic_key,
+                                source_event_id=clean_source_event_id,
+                                ttl_seconds=resolved_ttl,
+                                experience=experience,
+                                memories=item["memories"],
+                                now=ts,
+                                has_explicit_topic=bool(clean_topic_input),
+                            )
+                            persisted_winners.append(
+                                (item, share_id, expires_at, created, existing_status)
+                            )
+
+                for item, share_id, expires_at, created, existing_status in persisted_winners:
+                    target_scope = item["target_scope"]
+                    target_msg = item["target_msg"]
+                    engagement = item["engagement"]
+                    impulse = item["impulse"]
+                    best_score = item["best_score"]
+                    memories = item["memories"]
+                    can_now = bool(item["can_now"])
+                    block_reason = str(item["block_reason"])
+                    intent_id = None
+                    enqueued = False
+                    if existing_status != "pending" or expires_at <= ts:
+                        block_reason = (
+                            f"already_{existing_status}"
+                            if existing_status != "pending"
+                            else "expired"
+                        )
+                    elif can_now:
+                        intent_id = await self._enqueue_share_ticket(
+                            share_id=share_id,
+                            target_scope=target_scope,
+                            target_msg=target_msg,
+                            is_owner=False,
+                            experience=experience,
+                            expires_at=expires_at,
+                            now=ts,
+                        )
+                        enqueued = intent_id is not None
+                        if not enqueued:
+                            block_reason = "enqueue_rejected"
+
+                    final_results.append(
+                        {
+                            "share_id": share_id,
+                            "target_scope": target_scope,
+                            "is_owner": False,
+                            "topic_key": resolved_topic_key,
+                            "source_event_id": clean_source_event_id,
+                            "score": round(impulse, 4),
+                            "best_resonance": round(best_score, 4),
+                            "novelty": round(norm_novelty, 4),
+                            "boost": round(float(engagement["boost"]), 4),
+                            "created": created,
+                            "enqueued": enqueued,
+                            "intent_id": intent_id,
+                            "queued_reason": "" if enqueued else block_reason,
+                            "memory_count": len(memories),
+                        }
+                    )
+
+        return final_results
 
     async def pop_due_shares(
         self,
@@ -1227,17 +1709,21 @@ class ShareResonanceEngine:
                 rows = await self.store.all(
                     "SELECT * FROM pending_shares WHERE target_scope=? AND status='pending' "
                     "AND expires_at>? ORDER BY score DESC, created_at DESC LIMIT ?",
-                    (target_scope, ts, bounded_limit * 2),
+                    (target_scope, ts, max(bounded_limit * 2, 10)),
                 )
             else:
                 rows = await self.store.all(
                     "SELECT * FROM pending_shares WHERE status='pending' AND expires_at>? "
                     "ORDER BY is_owner DESC, score DESC, created_at DESC LIMIT ?",
-                    (ts, bounded_limit * 4),
+                    (ts, max(bounded_limit * 4, 20)),
                 )
 
         promoted: list[dict[str, Any]] = []
         handled_scopes: set[str] = set()
+        blocked_scopes: set[str] = set()
+        promoted_group_topics: set[str] = set()
+        promoted_group_events: set[str] = set()
+        stale_group_share_ids: list[str] = []
         modules = getattr(self.service, "modules", None)
 
         for row in rows:
@@ -1247,6 +1733,41 @@ class ShareResonanceEngine:
             if scope in handled_scopes:
                 continue
             is_owner = bool(row["is_owner"])
+            row_id = str(row["id"])
+            row_topic_key = _row_str(row, "topic_key").strip()
+            row_event_id = _row_str(row, "source_event_id").strip()
+
+            if not is_owner:
+                if (row_topic_key and row_topic_key in promoted_group_topics) or (
+                    row_event_id and row_event_id in promoted_group_events
+                ):
+                    continue
+                if row_topic_key or row_event_id:
+                    async with self.store.lock:
+                        already_delivered = await self._has_group_topic_conflict_tx(
+                            row_topic_key,
+                            row_event_id,
+                            ts,
+                            include_pending=False,
+                        )
+                        sibling_active = (
+                            False
+                            if already_delivered
+                            else await self._has_other_group_active_ticket_tx(
+                                row_id,
+                                row_topic_key,
+                                row_event_id,
+                            )
+                        )
+                    if already_delivered:
+                        stale_group_share_ids.append(row_id)
+                        continue
+                    if sibling_active:
+                        continue
+
+            if scope in blocked_scopes:
+                continue
+
             if is_owner and not is_verified_owner_scope(
                 scope, self.s, include_inactive=(modules is None)
             ):
@@ -1259,6 +1780,7 @@ class ShareResonanceEngine:
                 else self._fallback_message_for_scope(scope, is_owner=is_owner, now=ts)
             )
             if target_msg is None:
+                blocked_scopes.add(scope)
                 continue
             if not is_owner and target_msg.kind != "group":
                 continue
@@ -1272,6 +1794,7 @@ class ShareResonanceEngine:
                 scope, target_msg, is_owner=is_owner, engagement=engagement, now=ts
             )
             if not can_now:
+                blocked_scopes.add(scope)
                 continue
 
             loaded = self._unseal_row(row, expected_scope=scope)
@@ -1317,7 +1840,22 @@ class ShareResonanceEngine:
             )
             if intent_id is not None:
                 handled_scopes.add(scope)
+                if not is_owner:
+                    if row_topic_key:
+                        promoted_group_topics.add(row_topic_key)
+                    if row_event_id:
+                        promoted_group_events.add(row_event_id)
                 promoted.append({**loaded, "intent_id": intent_id, "enqueued": True})
+
+        if stale_group_share_ids:
+            async with self.store.transaction():
+                placeholders = ",".join("?" for _ in stale_group_share_ids)
+                await self.store.db.execute(
+                    f"UPDATE pending_shares SET status='dismissed' "
+                    f"WHERE is_owner=0 AND status='pending' AND id IN ({placeholders})",
+                    tuple(stale_group_share_ids),
+                )
+
         return promoted
 
     def _fallback_message_for_scope(
@@ -1370,6 +1908,10 @@ class ShareResonanceEngine:
             return None
         if not isinstance(payload, dict):
             return None
+        topic_key = _row_str(row, "topic_key") or str(payload.get("topic_key") or "")
+        source_event_id = _row_str(row, "source_event_id") or str(
+            payload.get("source_event_id") or ""
+        )
         return {
             "id": share_id,
             "target_scope": row_scope,
@@ -1380,6 +1922,8 @@ class ShareResonanceEngine:
             "created_at": float(row["created_at"]),
             "expires_at": float(row["expires_at"]),
             "delivered_at": float(row["delivered_at"]) if row["delivered_at"] is not None else None,
+            "topic_key": topic_key,
+            "source_event_id": source_event_id,
             "experience": dict(payload.get("experience") or {}),
             "memories": list(payload.get("memories") or []),
         }
@@ -1440,30 +1984,76 @@ class ShareResonanceEngine:
             return None
         if not include_delivered and float(row["expires_at"]) <= ts:
             return None
-        return self._unseal_row(row, expected_scope=scope)
+        loaded = self._unseal_row(row, expected_scope=scope)
+        if loaded is not None and not include_delivered and loaded["status"] == "pending":
+            _remember_bounded_ts(self._in_flight_loaded, sid, time.monotonic())
+        return loaded
 
     async def mark_delivered(self, share_id: str, *, now: float | None = None) -> bool:
-        """Mark a pending share delivered and update target_scope's last_shared_at atomically."""
+        """Mark a share delivered, cascade-dismiss sibling group shares, and update cooldown."""
         await self._ensure_ready()
         sid = str(share_id or "").strip()
         if not sid:
             return False
         ts = self.clock() if now is None else float(now)
+        mono = time.monotonic()
+        allow_in_flight_dismissed = _is_recent_ts(
+            self._in_flight_loaded, sid, mono
+        ) and _is_recent_ts(self._recently_dismissed_by_event, sid, mono)
         async with self.store.transaction():
             row = await self.store.one(
-                "SELECT target_scope, status FROM pending_shares WHERE id=?",
+                "SELECT target_scope, is_owner, status, delivered_at, topic_key, source_event_id "
+                "FROM pending_shares WHERE id=?",
                 (sid,),
             )
-            if row is None or str(row["status"]) != "pending":
+            if row is None:
                 return False
-            scope = str(row["target_scope"])
-            cur = await self.store.db.execute(
-                "UPDATE pending_shares SET status='delivered', delivered_at=? "
-                "WHERE id=? AND status='pending'",
-                (ts, sid),
-            )
+            row_status = str(row["status"])
+            if row_status == "pending":
+                cur = await self.store.db.execute(
+                    "UPDATE pending_shares SET status='delivered', delivered_at=? "
+                    "WHERE id=? AND status='pending'",
+                    (ts, sid),
+                )
+            elif (
+                row_status == "dismissed"
+                and row["delivered_at"] is None
+                and allow_in_flight_dismissed
+            ):
+                cur = await self.store.db.execute(
+                    "UPDATE pending_shares SET status='delivered', delivered_at=? "
+                    "WHERE id=? AND status='dismissed' AND delivered_at IS NULL",
+                    (ts, sid),
+                )
+            else:
+                return False
             if not cur.rowcount:
                 return False
+
+            scope = str(row["target_scope"])
+            is_owner = bool(row["is_owner"])
+            row_topic_key = _row_str(row, "topic_key").strip()
+            row_event_id = _row_str(row, "source_event_id").strip()
+
+            # Cascade-dismiss any sibling public group pending rows for the same topic or event.
+            # Never touch Owner rows (is_owner=1).
+            if not is_owner and (row_topic_key or row_event_id):
+                conds: list[str] = []
+                params: list[Any] = [sid]
+                if row_topic_key:
+                    conds.append("topic_key=?")
+                    params.append(row_topic_key)
+                if row_event_id:
+                    conds.append("source_event_id=?")
+                    params.append(row_event_id)
+                await self.store.db.execute(
+                    "UPDATE pending_shares SET status='dismissed' "
+                    "WHERE is_owner=0 AND status='pending' AND id!=? AND ("
+                    + " OR ".join(conds)
+                    + ")",
+                    tuple(params),
+                )
+
             await self.store.db.execute(
                 "INSERT INTO share_engagement("
                 "target_scope, last_shared_at, last_engaged_at, "
@@ -1474,7 +2064,127 @@ class ShareResonanceEngine:
                 "updated_at=MAX(share_engagement.updated_at, excluded.updated_at)",
                 (scope, ts, ts),
             )
-            return True
+        self._in_flight_loaded.pop(sid, None)
+        self._recently_dismissed_by_event.pop(sid, None)
+        return True
+
+    async def dismiss_group_shares_for_event(
+        self,
+        *,
+        source_event_id: str = "",
+        topic_key: str = "",
+        source: str = "",
+        ref: str = "",
+        title: str = "",
+        now: float | None = None,
+    ) -> int:
+        """Dismiss active public-group pending_shares matching an already-shared world event."""
+        await self._ensure_ready()
+        ts = self.clock() if now is None else float(now)
+
+        raw_event_id = str(source_event_id or "").strip()
+        clean_event_id = self._clean_source_event_id(raw_event_id)
+        event_id_candidates = {val for val in (raw_event_id, clean_event_id) if val}
+
+        raw_topic = str(topic_key or "").strip()
+        topic_candidates: set[str] = set()
+        if raw_topic:
+            topic_candidates.add(raw_topic)
+            topic_candidates.add(self.store.vault.digest("share-resonance-topic", raw_topic))
+            resolved_t = self._resolve_topic_key(raw_topic)
+            if resolved_t:
+                topic_candidates.add(resolved_t)
+
+        def _norm_variants(raw: str, max_tokens: int) -> set[str]:
+            stripped = str(raw or "").strip()
+            if not stripped:
+                return set()
+            scrubbed = redact_secrets(stripped, self.s, neutralize_role_tags=True)
+            cleaned = sanitize_sensor_text(scrubbed, self.s, max_tokens=max_tokens).strip()
+            return {val for val in (stripped, cleaned) if val}
+
+        src_candidates = _norm_variants(source, 16)
+        ref_candidates = _norm_variants(ref, 32)
+        title_candidates = _norm_variants(title, 48)
+
+        if not (event_id_candidates or topic_candidates or ref_candidates or title_candidates):
+            return 0
+
+        async with self.store.lock:
+            rows = await self.store.all(
+                "SELECT * FROM pending_shares "
+                "WHERE is_owner=0 AND status='pending' AND expires_at>?",
+                (ts,),
+            )
+        if not rows:
+            return 0
+
+        matched_ids: list[str] = []
+        need_payload_check = bool(ref_candidates or title_candidates)
+        for row in rows:
+            sid = str(row["id"])
+            row_event_id = _row_str(row, "source_event_id").strip()
+            row_topic_key = _row_str(row, "topic_key").strip()
+            if (row_event_id and row_event_id in event_id_candidates) or (
+                row_topic_key and row_topic_key in topic_candidates
+            ):
+                matched_ids.append(sid)
+                continue
+            if not (
+                need_payload_check
+                or (event_id_candidates and not row_event_id)
+                or (topic_candidates and not row_topic_key)
+            ):
+                continue
+            loaded = self._unseal_row(row, expected_scope=str(row["target_scope"]))
+            if loaded is None:
+                continue
+            if (loaded["source_event_id"] and loaded["source_event_id"] in event_id_candidates) or (
+                loaded["topic_key"] and loaded["topic_key"] in topic_candidates
+            ):
+                matched_ids.append(sid)
+                continue
+            exp = loaded.get("experience") or {}
+            exp_source = str(exp.get("source") or "").strip()
+            exp_ref = str(exp.get("ref") or "").strip()
+            exp_title = str(exp.get("title") or "").strip()
+            source_ok = not src_candidates or exp_source in src_candidates
+            if source_ok and (
+                (ref_candidates and exp_ref in ref_candidates)
+                or (title_candidates and exp_title in title_candidates)
+                or (event_id_candidates and exp_ref in event_id_candidates)
+            ):
+                matched_ids.append(sid)
+
+        if not matched_ids:
+            return 0
+
+        actually_dismissed: list[str] = []
+        async with self.store.transaction():
+            placeholders = ",".join("?" for _ in matched_ids)
+            still_pending = await self.store.all(
+                "SELECT id FROM pending_shares "
+                "WHERE is_owner=0 AND status='pending' AND expires_at>? "
+                f"AND id IN ({placeholders})",
+                (ts, *matched_ids),
+            )
+            actually_dismissed = [str(r["id"]) for r in still_pending]
+            if not actually_dismissed:
+                return 0
+            upd_placeholders = ",".join("?" for _ in actually_dismissed)
+            cur = await self.store.db.execute(
+                "UPDATE pending_shares SET status='dismissed' "
+                "WHERE is_owner=0 AND status='pending' AND expires_at>? "
+                f"AND id IN ({upd_placeholders})",
+                (ts, *actually_dismissed),
+            )
+            updated = max(0, int(cur.rowcount or 0))
+
+        if updated > 0:
+            mono = time.monotonic()
+            for sid in actually_dismissed:
+                _remember_bounded_ts(self._recently_dismissed_by_event, sid, mono)
+        return updated
 
     async def admin_status(self, *, now: float | None = None) -> dict[str, Any]:
         """Return display-safe non-secret counts for admin observability."""
