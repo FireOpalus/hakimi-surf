@@ -19,7 +19,11 @@ from hakimi_plugin_sdk.bili_common import extract_bvid as extract_bvid
 
 from . import text_card
 from .audio_media import MAX_INLINE_AUDIO_BYTES, AudioLoader
-from .bili_bridge import RemoteBiliClient, RemoteBiliWatcher
+from .bili_bridge import (
+    RemoteBiliClient,
+    RemoteBiliWatcher,
+    register_bili_plugin_bus_hooks,
+)
 from .bot_server import is_persona_owner, untrusted_input
 from .commands import (
     HELP as HELP,
@@ -310,6 +314,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 self.sessions.dual._embedder = self.embedder
         self.memes = self.modules.systems["meme_library"].library
         self.plugin_bus = self.modules.systems["plugin_bus"].plugin_bus
+        register_bili_plugin_bus_hooks(self.plugin_bus)
         self.images.plugin_bus = self.plugin_bus
         self.audios.plugin_bus = self.plugin_bus
         self.files.plugin_bus = self.plugin_bus

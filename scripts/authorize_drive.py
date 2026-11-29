@@ -23,6 +23,8 @@ from aiohttp import web
 from hakimi.drive_client import API, SCOPE, TOKEN_URI
 from hakimi.drive_oauth import (
     AUTH_URI,
+    DRIVE_FILE_SCOPE,
+    DRIVE_FULL_SCOPE,
     FOLDER_MARKER,
     OAuthDriveAuth,
     load_oauth_credentials,
@@ -33,12 +35,33 @@ from hakimi.drive_oauth import (
 from hakimi.security import Rejected
 
 FOLDER_FIELDS = "id,name,mimeType,trashed,appProperties,capabilities(canAddChildren)"
+DRIVE_SCOPES = {
+    "drive.file": DRIVE_FILE_SCOPE,
+    "drive": DRIVE_FULL_SCOPE,
+}
+DEFAULT_OUTPUT_BY_SCOPE = {
+    "drive.file": Path("secrets/roaming-oauth.json"),
+    "drive": Path("secrets/colab-drive-oauth.json"),
+}
 WEB_HEADERS = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
     "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
     "X-Content-Type-Options": "nosniff",
 }
+
+
+def resolve_scope(scope_choice: str) -> str:
+    if scope_choice not in DRIVE_SCOPES:
+        raise Rejected("drive_oauth_scope_mismatch")
+    return DRIVE_SCOPES[scope_choice]
+
+
+def resolve_output_path(output: Path | None, scope_choice: str) -> Path:
+    if output is not None:
+        return output
+    resolve_scope(scope_choice)
+    return DEFAULT_OUTPUT_BY_SCOPE[scope_choice]
 
 
 def load_desktop_client(path: Path) -> dict:
@@ -52,7 +75,9 @@ def load_desktop_client(path: Path) -> dict:
     return value
 
 
-def authorization_url(client_id: str, redirect: str, state: str, verifier: str) -> str:
+def authorization_url(
+    client_id: str, redirect: str, state: str, verifier: str, *, scope: str = SCOPE
+) -> str:
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode()
     return (
         AUTH_URI
@@ -62,7 +87,7 @@ def authorization_url(client_id: str, redirect: str, state: str, verifier: str) 
                 "client_id": client_id,
                 "redirect_uri": redirect,
                 "response_type": "code",
-                "scope": SCOPE,
+                "scope": scope,
                 "state": state,
                 "code_challenge": challenge.rstrip("="),
                 "code_challenge_method": "S256",
@@ -91,12 +116,12 @@ def allowed_loopback_host(host: str, port: int) -> bool:
     return bool(match and (match[1] is None or int(match[1]) == port))
 
 
-async def receive_code(client_id: str, port: int) -> tuple[str, str, str]:
+async def receive_code(client_id: str, port: int, *, scope: str = SCOPE) -> tuple[str, str, str]:
     state, verifier = secrets.token_urlsafe(32), secrets.token_urlsafe(64)
     authority = f"127.0.0.1:{port}"
     redirect = f"http://{authority}/oauth/callback"
     start_path = "/start/" + secrets.token_urlsafe(32)
-    url = authorization_url(client_id, redirect, state, verifier)
+    url = authorization_url(client_id, redirect, state, verifier, scope=scope)
     future = asyncio.get_running_loop().create_future()
 
     @web.middleware
@@ -155,6 +180,7 @@ def save_credentials(path: Path, value: dict):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".oauth-", dir=path.parent)
     try:
+        os.chmod(temporary, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
@@ -225,11 +251,92 @@ async def ensure_folder(http, token: str, info: dict, *, allow_create: bool):
     check_folder(item, info)
 
 
-async def run(args):
-    old = load_oauth_credentials(args.output) if args.output.exists() else None
+def _load_full_drive_credentials(path: Path) -> dict:
+    info = read_private_json(path)
+    if "folder_marker" in info:
+        # Never overwrite or escalate a folder-bound roaming diary credential to full Drive scope.
+        raise Rejected("drive_oauth_scope_mismatch")
+    if (
+        info.get("type") != "authorized_user"
+        or not valid_client(info)
+        or info.get("scopes") != [DRIVE_FULL_SCOPE]
+        or not isinstance(info.get("refresh_token"), str)
+        or not 1 <= len(info["refresh_token"]) <= 8192
+    ):
+        raise Rejected("drive_oauth_credentials_invalid")
+    return info
+
+
+def _load_full_drive_credentials_if_exists(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    return _load_full_drive_credentials(path)
+
+
+async def _run_full_drive_oauth(args, output_path: Path) -> None:
+    old = await asyncio.to_thread(_load_full_drive_credentials_if_exists, output_path)
     async with httpx.AsyncClient(timeout=20, trust_env=False, follow_redirects=False) as http:
         if old is not None and not args.reauthorize:
-            token = await OAuthDriveAuth(args.output, old["folder_id"], http).access_token()
+            await request_oauth_token(
+                http,
+                {
+                    "grant_type": "refresh_token",
+                    "client_id": old["client_id"],
+                    "client_secret": old["client_secret"],
+                    "refresh_token": old["refresh_token"],
+                    "scope": DRIVE_FULL_SCOPE,
+                },
+                expected_scopes=frozenset({DRIVE_FULL_SCOPE}),
+            )
+        else:
+            client = load_desktop_client(args.client)
+            if old is not None and client["client_id"] != old["client_id"]:
+                raise Rejected("drive_oauth_client_mismatch")
+            code, verifier, redirect = await receive_code(
+                client["client_id"], args.port, scope=DRIVE_FULL_SCOPE
+            )
+            tokens = await request_oauth_token(
+                http,
+                {
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "code_verifier": verifier,
+                    "redirect_uri": redirect,
+                    "client_id": client["client_id"],
+                    "client_secret": client["client_secret"],
+                },
+                require_scope=True,
+                expected_scopes=frozenset({DRIVE_FULL_SCOPE}),
+            )
+            refresh = tokens.get("refresh_token")
+            if not isinstance(refresh, str) or not 1 <= len(refresh) <= 8192:
+                raise Rejected("drive_oauth_refresh_token_required")
+            info = {
+                "type": "authorized_user",
+                "client_id": client["client_id"],
+                "client_secret": client["client_secret"],
+                "token_uri": TOKEN_URI,
+                "scopes": [DRIVE_FULL_SCOPE],
+                "refresh_token": refresh,
+            }
+            save_credentials(output_path, info)
+        print("OAUTH_SETUP_OK", flush=True)
+        print("OAUTH_SCOPE=drive", flush=True)
+        print("Credentials saved locally; no tokens or secrets were printed.", flush=True)
+
+
+async def run(args):
+    scope_choice = getattr(args, "scope", "drive.file") or "drive.file"
+    target_scope = resolve_scope(scope_choice)
+    output_path = resolve_output_path(getattr(args, "output", None), scope_choice)
+    if target_scope == DRIVE_FULL_SCOPE:
+        await _run_full_drive_oauth(args, output_path)
+        return
+
+    old = load_oauth_credentials(output_path) if output_path.exists() else None
+    async with httpx.AsyncClient(timeout=20, trust_env=False, follow_redirects=False) as http:
+        if old is not None and not args.reauthorize:
+            token = await OAuthDriveAuth(output_path, old["folder_id"], http).access_token()
             await ensure_folder(http, token, old, allow_create=True)
             info = old
         else:
@@ -282,23 +389,63 @@ async def run(args):
             }
             if old is None:
                 # Persist the reserved ID before an ambiguous network write can occur.
-                save_credentials(args.output, info)
+                save_credentials(output_path, info)
             await ensure_folder(http, tokens["access_token"], info, allow_create=old is None)
             if old is not None:
                 # A wrong Google account must not replace working credentials.
-                save_credentials(args.output, info)
+                save_credentials(output_path, info)
         print("OAUTH_SETUP_OK", flush=True)
         print("GDRIVE_ROAMING_FOLDER_ID=" + info["folder_id"], flush=True)
         print("Credentials saved locally; no private Drive files were listed or read.", flush=True)
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--client", type=Path, default=Path("secrets/roaming-oauth-client.json"))
-    parser.add_argument("--output", type=Path, default=Path("secrets/roaming-oauth.json"))
-    parser.add_argument("--port", type=int, default=12142)
-    parser.add_argument("--reauthorize", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--client",
+        type=Path,
+        default=Path("secrets/roaming-oauth-client.json"),
+        help=(
+            "Path to the Google Desktop OAuth client JSON "
+            "(default: secrets/roaming-oauth-client.json)."
+        ),
+    )
+    parser.add_argument(
+        "--output",
+        "--out",
+        dest="output",
+        type=Path,
+        default=None,
+        help=(
+            "Output path for saved authorized_user OAuth credentials "
+            "(default: secrets/roaming-oauth.json for drive.file, "
+            "secrets/colab-drive-oauth.json for drive)."
+        ),
+    )
+    parser.add_argument(
+        "--scope",
+        choices=("drive.file", "drive"),
+        default="drive.file",
+        help="Requested Google Drive OAuth scope (default: drive.file).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=12142,
+        help="Loopback callback port for SSH tunnel (1024-65535, default: 12142).",
+    )
+    parser.add_argument(
+        "--reauthorize",
+        action="store_true",
+        help="Force a fresh browser consent flow and refresh token rotation.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    args.output = resolve_output_path(args.output, args.scope)
     if not 1024 <= args.port <= 65535:
         parser.error("Use a loopback port between 1024 and 65535")
     try:

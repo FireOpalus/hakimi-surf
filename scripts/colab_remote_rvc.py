@@ -27,6 +27,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import wave
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -902,14 +903,25 @@ def _has_svc_cached_weights(
     return False
 
 
-def _is_safe_rel_symlink(parts: tuple[str, ...], linkname: str, stage_root: Path) -> bool:
-    """Validate that an archive symlink under `svc_hf_cache` is relative and stays inside root."""
-    if not linkname or "\x00" in linkname or "\\" in linkname or os.path.isabs(linkname):
+def _is_safe_archive_symlink(
+    parts: tuple[str, ...],
+    linkname: str,
+    stage_root: Path,
+    *,
+    allow_abs_venv_python: bool = False,
+) -> bool:
+    """Validate that an archive symlink stays inside its root (or exact bin/python for venv)."""
+    if not linkname or "\x00" in linkname or "\\" in linkname:
         return False
+    if os.path.isabs(linkname):
+        if not allow_abs_venv_python or len(parts) != 3 or parts[1] != "bin":
+            return False
+        if ".." in linkname.split("/") or linkname.endswith("/"):
+            return False
+        return bool(_ALLOWED_VENV_ABS_PYTHON_RE.fullmatch(os.path.normpath(linkname)))
     top_root = (stage_root / parts[0]).resolve()
     link_parent = stage_root.joinpath(*parts[:-1])
-    resolved = Path(os.path.normpath(str(link_parent / linkname)))
-    return resolved.is_relative_to(top_root)
+    return Path(os.path.normpath(str(link_parent / linkname))).is_relative_to(top_root)
 
 
 def _compress_tar_to_zst(raw_tar: Path, output_path: Path) -> str:
@@ -962,6 +974,194 @@ def _decompress_zst_if_needed(archive_path: Path, work_dir: Path) -> tuple[Path,
     return out_tar, True
 
 
+def _collect_weight_entries(root_dir: Path, prefix: str) -> list[tuple[Path, str]]:
+    """Collect non-hidden, non-symlink weight files under `root_dir` under archive `prefix`."""
+    if not root_dir.is_dir():
+        return []
+    return [
+        (p, f"{prefix}/{p.relative_to(root_dir).as_posix()}")
+        for p in sorted(root_dir.rglob("*"))
+        if (
+            p.is_file()
+            and not p.is_symlink()
+            and not p.name.startswith(".")
+            and p.suffix.lower() in _WEIGHT_CACHE_EXTS
+        )
+    ]
+
+
+def _collect_hf_cache_entries(svc_hf_cache: Path) -> list[tuple[Path, str]]:
+    """Collect HuggingFace cache files and safe internal relative symlinks."""
+    if not svc_hf_cache.is_dir():
+        return []
+    hf_root = svc_hf_cache.resolve()
+    entries: list[tuple[Path, str]] = []
+    for p in sorted(svc_hf_cache.rglob("*")):
+        rel_parts = p.relative_to(svc_hf_cache).parts
+        if (
+            not rel_parts
+            or ".locks" in rel_parts
+            or p.name.endswith((".lock", ".tmp", ".incomplete"))
+        ):
+            continue
+        if p.is_symlink():
+            raw_target = os.readlink(p)
+            if os.path.isabs(raw_target):
+                continue
+            resolved = Path(os.path.normpath(str(p.parent / raw_target)))
+            if not resolved.is_relative_to(hf_root):
+                continue
+            entries.append((p, f"svc_hf_cache/{p.relative_to(svc_hf_cache).as_posix()}"))
+        elif p.is_file():
+            entries.append((p, f"svc_hf_cache/{p.relative_to(svc_hf_cache).as_posix()}"))
+    return entries
+
+
+def _pack_tar_entries(
+    entries: list[tuple[Path, str]],
+    output_path: Path,
+    *,
+    compress_zst: bool = False,
+) -> str | None:
+    """Atomically write `(src_path, arcname)` entries to a tar (or zstd/gzip-compressed tar)."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_tar = output_path.parent / f".tmp_pack_{uuid.uuid4().hex[:8]}.tar"
+    try:
+        with tarfile.open(tmp_tar, "w") as tf:
+            for src_path, arcname in entries:
+                tf.add(src_path, arcname=arcname, recursive=False)
+        if compress_zst:
+            return _compress_tar_to_zst(tmp_tar, output_path)
+        tmp_tar.replace(output_path)
+        return None
+    finally:
+        tmp_tar.unlink(missing_ok=True)
+
+
+def _verify_archive_sha256(
+    archive_path: Path,
+    expected_sha256: str,
+    *,
+    required: bool,
+    missing_label: str,
+    mismatch_error: str,
+) -> str:
+    if not archive_path.is_file():
+        raise FileNotFoundError(f"{missing_label} missing: {archive_path}")
+    actual_sha = sha256_file(archive_path)
+    clean_exp = expected_sha256.strip()
+    if required or clean_exp:
+        if not _SHA256_RE.fullmatch(clean_exp) or actual_sha.lower() != clean_exp.lower():
+            raise ValueError(mismatch_error)
+    return actual_sha
+
+
+def _normalize_archive_member_parts(
+    raw_name: str,
+    allowed_top: frozenset[str],
+    archive_label: str,
+) -> tuple[str, ...]:
+    if not raw_name or raw_name.startswith("/") or "\\" in raw_name:
+        raise ValueError(f"Disallowed path in {archive_label}: {raw_name}")
+    cleaned: list[str] = []
+    for part in raw_name.split("/"):
+        if part in {"", "."}:
+            continue
+        if part == "..":
+            raise ValueError(f"Disallowed path in {archive_label}: {raw_name}")
+        cleaned.append(part)
+    if not cleaned or cleaned[0] not in allowed_top:
+        raise ValueError(f"Disallowed path in {archive_label}: {raw_name}")
+    return tuple(cleaned)
+
+
+def _validate_tar_members(
+    members: list[tarfile.TarInfo],
+    stage_root: Path,
+    *,
+    archive_label: str,
+    allowed_top: frozenset[str],
+    is_safe_symlink: Callable[[tuple[str, ...], str, Path], bool],
+    symlink_error_prefix: str,
+) -> list[tuple[tarfile.TarInfo, tuple[str, ...]]]:
+    """Validate all tar members against traversal, disallowed roots, and unsafe symlinks."""
+    validated: list[tuple[tarfile.TarInfo, tuple[str, ...]]] = []
+    symlink_paths: set[tuple[str, ...]] = set()
+    non_symlink_paths: set[tuple[str, ...]] = set()
+
+    for member in members:
+        if member.islnk() or member.isdev() or member.isfifo():
+            raise ValueError(f"Unsafe member in {archive_label}: {member.name}")
+        if not (member.isdir() or member.isreg() or member.issym()):
+            raise ValueError(f"Unsafe member in {archive_label}: {member.name}")
+        parts = _normalize_archive_member_parts(member.name, allowed_top, archive_label)
+        target = Path(os.path.normpath(str(stage_root.joinpath(*parts))))
+        if not target.is_relative_to(stage_root):
+            raise ValueError(f"Path traversal in {archive_label}: {member.name}")
+        if member.issym():
+            if not is_safe_symlink(parts, member.linkname or "", stage_root):
+                raise ValueError(f"{symlink_error_prefix} in {archive_label}: {member.name}")
+            if parts in non_symlink_paths:
+                raise ValueError(f"Symlink collision in {archive_label}: {member.name}")
+            symlink_paths.add(parts)
+        else:
+            if parts in symlink_paths:
+                raise ValueError(f"Symlink collision in {archive_label}: {member.name}")
+            non_symlink_paths.add(parts)
+        validated.append((member, parts))
+
+    for member, parts in validated:
+        for depth in range(1, len(parts)):
+            if parts[:depth] in symlink_paths:
+                raise ValueError(f"Path traverses symlink in {archive_label}: {member.name}")
+    return validated
+
+
+def _extract_validated_tar_members(
+    tf: tarfile.TarFile,
+    validated: list[tuple[tarfile.TarInfo, tuple[str, ...]]],
+    stage_root: Path,
+    *,
+    archive_label: str,
+    target_prefixes: frozenset[str] | None = None,
+    preserve_exec_mode: bool = False,
+) -> None:
+    """Extract validated dirs/files first, then materialize validated symlinks."""
+    selected = [
+        (member, parts)
+        for member, parts in validated
+        if target_prefixes is None or parts[0] in target_prefixes
+    ]
+    for member, parts in selected:
+        if member.issym():
+            continue
+        dest = stage_root.joinpath(*parts)
+        if member.isdir():
+            dest.mkdir(parents=True, exist_ok=True)
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not dest.parent.resolve().is_relative_to(stage_root):
+            raise ValueError(f"Path traversal in {archive_label}: {member.name}")
+        src_fp = tf.extractfile(member)
+        if src_fp is None:
+            raise ValueError(f"Unreadable member in {archive_label}: {member.name}")
+        with src_fp, dest.open("wb") as out_fp:
+            shutil.copyfileobj(src_fp, out_fp, length=1024 * 1024)
+        if preserve_exec_mode:
+            os.chmod(dest, 0o755 if (member.mode & 0o111) else 0o644)
+
+    for member, parts in selected:
+        if not member.issym():
+            continue
+        dest = stage_root.joinpath(*parts)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not dest.parent.resolve().is_relative_to(stage_root):
+            raise ValueError(f"Path traversal in {archive_label}: {member.name}")
+        if os.path.lexists(dest):
+            dest.unlink()
+        os.symlink(member.linkname, dest)
+
+
 def pack_svc_weight_cache(
     output_archive: Path,
     *,
@@ -969,66 +1169,21 @@ def pack_svc_weight_cache(
     svc_hf_cache: Path = DEFAULT_SVC_HF_CACHE,
 ) -> dict[str, Any]:
     """Pack BS-RoFormer `sep_models` + `/content/svc-hf-cache` weights into `.tar.zst`."""
-    entries: list[tuple[Path, str]] = []
-    sep_count = 0
-    svc_count = 0
-
-    if sep_models_dir.is_dir():
-        for p in sorted(sep_models_dir.rglob("*")):
-            if (
-                p.is_file()
-                and not p.is_symlink()
-                and not p.name.startswith(".")
-                and p.suffix.lower() in _WEIGHT_CACHE_EXTS
-            ):
-                rel = p.relative_to(sep_models_dir).as_posix()
-                entries.append((p, f"sep_models/{rel}"))
-                sep_count += 1
-
-    if svc_hf_cache.is_dir():
-        hf_root = svc_hf_cache.resolve()
-        for p in sorted(svc_hf_cache.rglob("*")):
-            rel_parts = p.relative_to(svc_hf_cache).parts
-            if not rel_parts or ".locks" in rel_parts:
-                continue
-            if p.name.endswith((".lock", ".tmp", ".incomplete")):
-                continue
-            if p.is_symlink():
-                raw_target = os.readlink(p)
-                if os.path.isabs(raw_target):
-                    continue
-                resolved = Path(os.path.normpath(str(p.parent / raw_target)))
-                if not resolved.is_relative_to(hf_root):
-                    continue
-                rel = p.relative_to(svc_hf_cache).as_posix()
-                entries.append((p, f"svc_hf_cache/{rel}"))
-                svc_count += 1
-            elif p.is_file():
-                rel = p.relative_to(svc_hf_cache).as_posix()
-                entries.append((p, f"svc_hf_cache/{rel}"))
-                svc_count += 1
-
+    sep_entries = _collect_weight_entries(sep_models_dir, "sep_models")
+    svc_entries = _collect_hf_cache_entries(svc_hf_cache)
+    entries = sep_entries + svc_entries
     if not entries:
         raise FileNotFoundError("No SVC or separator weight files found to pack into cache archive")
 
-    output_archive.parent.mkdir(parents=True, exist_ok=True)
-    tmp_raw = output_archive.parent / f".tmp_svc_pack_{uuid.uuid4().hex[:8]}.tar"
-    try:
-        with tarfile.open(tmp_raw, "w") as tf:
-            for src_path, arcname in entries:
-                tf.add(src_path, arcname=arcname, recursive=False)
-        compression = _compress_tar_to_zst(tmp_raw, output_archive)
-    finally:
-        tmp_raw.unlink(missing_ok=True)
-
+    compression = _pack_tar_entries(entries, output_archive, compress_zst=True)
     return {
         "path": output_archive,
         "sha256": sha256_file(output_archive),
         "size": output_archive.stat().st_size,
         "file_count": len(entries),
-        "sep_model_files": sep_count,
-        "svc_model_files": svc_count,
-        "compression": compression,
+        "sep_model_files": len(sep_entries),
+        "svc_model_files": len(svc_entries),
+        "compression": compression or "gzip",
     }
 
 
@@ -1039,69 +1194,43 @@ def pack_weight_cache(
     sep_models_dir: Path = DEFAULT_SEP_MODELS_DIR,
 ) -> dict[str, Any]:
     """Pack high-frequency separation + Applio pretrained weights into an uncompressed tar."""
-    entries: list[tuple[Path, str]] = []
-    sep_count = 0
-    applio_count = 0
-
-    if sep_models_dir.is_dir():
-        for p in sorted(sep_models_dir.rglob("*")):
-            if (
-                p.is_file()
-                and not p.is_symlink()
-                and not p.name.startswith(".")
-                and p.suffix.lower() in _WEIGHT_CACHE_EXTS
-            ):
-                rel = p.relative_to(sep_models_dir).as_posix()
-                entries.append((p, f"sep_models/{rel}"))
-                sep_count += 1
-
-    applio_rvc_models = applio_dir / "rvc" / "models"
-    if applio_rvc_models.is_dir():
-        for p in sorted(applio_rvc_models.rglob("*")):
-            if (
-                p.is_file()
-                and not p.is_symlink()
-                and not p.name.startswith(".")
-                and p.suffix.lower() in _WEIGHT_CACHE_EXTS
-            ):
-                rel = p.relative_to(applio_rvc_models).as_posix()
-                entries.append((p, f"applio_rvc_models/{rel}"))
-                applio_count += 1
-
-    applio_assets = applio_dir / "assets"
-    if applio_assets.is_dir():
-        for p in sorted(applio_assets.rglob("*")):
-            if (
-                p.is_file()
-                and not p.is_symlink()
-                and not p.name.startswith(".")
-                and p.suffix.lower() in _WEIGHT_CACHE_EXTS
-            ):
-                rel = p.relative_to(applio_assets).as_posix()
-                entries.append((p, f"applio_assets/{rel}"))
-                applio_count += 1
-
+    sep_entries = _collect_weight_entries(sep_models_dir, "sep_models")
+    applio_entries = _collect_weight_entries(
+        applio_dir / "rvc" / "models", "applio_rvc_models"
+    ) + _collect_weight_entries(applio_dir / "assets", "applio_assets")
+    entries = sep_entries + applio_entries
     if not entries:
         raise FileNotFoundError("No weight files found to pack into cache archive")
 
-    output_tar.parent.mkdir(parents=True, exist_ok=True)
-    tmp_tar = output_tar.with_suffix(output_tar.suffix + ".tmp")
-    try:
-        with tarfile.open(tmp_tar, "w") as tf:
-            for src_path, arcname in entries:
-                tf.add(src_path, arcname=arcname, recursive=False)
-        tmp_tar.replace(output_tar)
-    finally:
-        tmp_tar.unlink(missing_ok=True)
-
+    _pack_tar_entries(entries, output_tar, compress_zst=False)
     return {
         "path": output_tar,
         "sha256": sha256_file(output_tar),
         "size": output_tar.stat().st_size,
         "file_count": len(entries),
-        "sep_model_files": sep_count,
-        "applio_model_files": applio_count,
+        "sep_model_files": len(sep_entries),
+        "applio_model_files": len(applio_entries),
     }
+
+
+def _move_staged_weight_prefix(src_sub: Path, dest_base: Path) -> int:
+    moved = 0
+    for item in sorted(src_sub.rglob("*")):
+        if item.is_dir() and not item.is_symlink():
+            continue
+        dst = dest_base / item.relative_to(src_sub)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if item.is_symlink():
+            link_target = os.readlink(item)
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            os.symlink(link_target, dst)
+        elif item.is_file():
+            shutil.move(str(item), str(dst))
+        else:
+            continue
+        moved += 1
+    return moved
 
 
 def restore_weight_cache(
@@ -1114,15 +1243,13 @@ def restore_weight_cache(
     only_prefixes: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Verify SHA-256 and safely restore cached separation + Applio/SVC weights."""
-    if not tar_path.is_file():
-        raise FileNotFoundError(f"Weight cache archive missing: {tar_path}")
-    actual_sha = sha256_file(tar_path)
-    if expected_sha256:
-        if not _SHA256_RE.fullmatch(expected_sha256.strip()) or (
-            actual_sha.lower() != expected_sha256.strip().lower()
-        ):
-            raise ValueError("weight_cache_sha256_mismatch")
-
+    actual_sha = _verify_archive_sha256(
+        tar_path,
+        expected_sha256,
+        required=False,
+        missing_label="Weight cache archive",
+        mismatch_error="weight_cache_sha256_mismatch",
+    )
     allowed_roots = {
         "sep_models": sep_models_dir,
         "applio_rvc_models": applio_dir / "rvc" / "models",
@@ -1132,55 +1259,31 @@ def restore_weight_cache(
     target_prefixes = (
         frozenset(only_prefixes) if only_prefixes is not None else frozenset(allowed_roots)
     )
-    restored = 0
-    sep_restored = 0
-    applio_restored = 0
-    svc_restored = 0
+    counts = {"sep_models": 0, "applio": 0, "svc_hf_cache": 0}
 
     with tempfile.TemporaryDirectory(prefix="hakimi_wcache_", dir=tar_path.parent) as stage_str:
         stage_root = Path(stage_str).resolve()
         open_tar_path, created_temp_tar = _decompress_zst_if_needed(tar_path, stage_root)
         try:
             with tarfile.open(open_tar_path, "r:*") as tf:
-                members = tf.getmembers()
-                for member in members:
-                    if member.islnk() or member.isdev() or member.isfifo():
-                        raise ValueError(f"Unsafe member in weight cache archive: {member.name}")
-                    clean_parts = Path(member.name).parts
-                    if (
-                        not clean_parts
-                        or clean_parts[0] not in allowed_roots
-                        or any(part in {"..", "/"} for part in clean_parts)
-                    ):
-                        raise ValueError(f"Disallowed path in weight cache archive: {member.name}")
-                    if member.issym():
-                        if clean_parts[0] != "svc_hf_cache" or not _is_safe_rel_symlink(
-                            clean_parts, member.linkname, stage_root
-                        ):
-                            raise ValueError(
-                                f"Unsafe member in weight cache archive: {member.name}"
-                            )
-                    target = Path(os.path.normpath(str(stage_root / member.name)))
-                    if not target.is_relative_to(stage_root):
-                        raise ValueError(f"Path traversal in weight cache archive: {member.name}")
-                for member in members:
-                    clean_parts = Path(member.name).parts
-                    if clean_parts[0] not in target_prefixes:
-                        continue
-                    dst_stage = stage_root.joinpath(*clean_parts)
-                    if member.isdir():
-                        dst_stage.mkdir(parents=True, exist_ok=True)
-                    elif member.issym():
-                        dst_stage.parent.mkdir(parents=True, exist_ok=True)
-                        if dst_stage.exists() or dst_stage.is_symlink():
-                            dst_stage.unlink()
-                        os.symlink(member.linkname, dst_stage)
-                    elif member.isfile():
-                        dst_stage.parent.mkdir(parents=True, exist_ok=True)
-                        src_f = tf.extractfile(member)
-                        if src_f is not None:
-                            with src_f, dst_stage.open("wb") as out_f:
-                                shutil.copyfileobj(src_f, out_f, length=1024 * 1024)
+                validated = _validate_tar_members(
+                    tf.getmembers(),
+                    stage_root,
+                    archive_label="weight cache archive",
+                    allowed_top=frozenset(allowed_roots),
+                    is_safe_symlink=lambda parts, link, root: (
+                        parts[0] == "svc_hf_cache" and _is_safe_archive_symlink(parts, link, root)
+                    ),
+                    symlink_error_prefix="Unsafe member",
+                )
+                _extract_validated_tar_members(
+                    tf,
+                    validated,
+                    stage_root,
+                    archive_label="weight cache archive",
+                    target_prefixes=target_prefixes,
+                    preserve_exec_mode=False,
+                )
         finally:
             if created_temp_tar:
                 open_tar_path.unlink(missing_ok=True)
@@ -1191,76 +1294,20 @@ def restore_weight_cache(
             src_sub = stage_root / prefix
             if not src_sub.is_dir():
                 continue
-            for item in sorted(src_sub.rglob("*")):
-                if item.is_dir() and not item.is_symlink():
-                    continue
-                rel = item.relative_to(src_sub)
-                dst = dest_base / rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                if item.is_symlink():
-                    link_target = os.readlink(item)
-                    if dst.exists() or dst.is_symlink():
-                        dst.unlink()
-                    os.symlink(link_target, dst)
-                elif item.is_file():
-                    shutil.move(str(item), str(dst))
-                else:
-                    continue
-                restored += 1
-                if prefix == "sep_models":
-                    sep_restored += 1
-                elif prefix == "svc_hf_cache":
-                    svc_restored += 1
-                else:
-                    applio_restored += 1
+            moved = _move_staged_weight_prefix(src_sub, dest_base)
+            bucket = prefix if prefix in counts else "applio"
+            counts[bucket] += moved
 
+    restored = sum(counts.values())
     if restored == 0:
         raise ValueError("weight_cache_empty")
     return {
         "file_count": restored,
-        "sep_model_files": sep_restored,
-        "applio_model_files": applio_restored,
-        "svc_model_files": svc_restored,
+        "sep_model_files": counts["sep_models"],
+        "applio_model_files": counts["applio"],
+        "svc_model_files": counts["svc_hf_cache"],
         "sha256": actual_sha,
     }
-
-
-def _normalize_venv_member_parts(raw_name: str) -> tuple[str, ...]:
-    if not raw_name or raw_name.startswith("/") or "\\" in raw_name:
-        raise ValueError(f"Disallowed path in venv cache archive: {raw_name}")
-    raw_parts = raw_name.split("/")
-    cleaned: list[str] = []
-    for part in raw_parts:
-        if part in {"", "."}:
-            continue
-        if part == "..":
-            raise ValueError(f"Disallowed path in venv cache archive: {raw_name}")
-        cleaned.append(part)
-    if not cleaned or cleaned[0] not in {"rvc-venv", "sep-venv"}:
-        raise ValueError(f"Disallowed path in venv cache archive: {raw_name}")
-    return tuple(cleaned)
-
-
-def _is_safe_venv_symlink(
-    parts: tuple[str, ...],
-    linkname: str,
-    stage_root: Path,
-) -> bool:
-    if not linkname or "\x00" in linkname or "\\" in linkname:
-        return False
-    if os.path.isabs(linkname):
-        # Absolute symlinks are allowed ONLY directly under <venv>/bin/ pointing to an exact
-        # system/uv Python executable (never a directory prefix or arbitrary binary).
-        if len(parts) != 3 or parts[1] != "bin":
-            return False
-        if ".." in linkname.split("/") or linkname.endswith("/"):
-            return False
-        norm = os.path.normpath(linkname)
-        return bool(_ALLOWED_VENV_ABS_PYTHON_RE.fullmatch(norm))
-    top_root = (stage_root / parts[0]).resolve()
-    link_parent = stage_root.joinpath(*parts[:-1])
-    resolved = Path(os.path.normpath(str(link_parent / linkname)))
-    return resolved.is_relative_to(top_root)
 
 
 def pack_venv_cache(
@@ -1309,80 +1356,34 @@ def restore_venv_cache(
         or actual_fingerprint != expected_fingerprint
     ):
         raise ValueError("venv_fingerprint_mismatch")
-    if not tar_path.is_file():
-        raise FileNotFoundError(f"Venv cache archive missing: {tar_path}")
-    actual_sha = sha256_file(tar_path)
-    if not _SHA256_RE.fullmatch(expected_sha256.strip()) or (
-        actual_sha.lower() != expected_sha256.strip().lower()
-    ):
-        raise ValueError("venv_cache_sha256_mismatch")
+    actual_sha = _verify_archive_sha256(
+        tar_path,
+        expected_sha256,
+        required=True,
+        missing_label="Venv cache archive",
+        mismatch_error="venv_cache_sha256_mismatch",
+    )
 
     with tempfile.TemporaryDirectory(prefix="hakimi_vcache_", dir=tar_path.parent) as stage_str:
         stage_root = Path(stage_str).resolve()
         with tarfile.open(tar_path, "r:*") as tf:
-            members = tf.getmembers()
-            validated: list[tuple[tarfile.TarInfo, tuple[str, ...]]] = []
-            symlink_paths: set[tuple[str, ...]] = set()
-            non_symlink_paths: set[tuple[str, ...]] = set()
-
-            for member in members:
-                if member.islnk() or member.isdev() or member.isfifo():
-                    raise ValueError(f"Unsafe member in venv cache archive: {member.name}")
-                if not (member.isdir() or member.isreg() or member.issym()):
-                    raise ValueError(f"Unsafe member in venv cache archive: {member.name}")
-                parts = _normalize_venv_member_parts(member.name)
-                target = Path(os.path.normpath(str(stage_root.joinpath(*parts))))
-                if not target.is_relative_to(stage_root):
-                    raise ValueError(f"Path traversal in venv cache archive: {member.name}")
-                if member.issym():
-                    if not _is_safe_venv_symlink(parts, member.linkname or "", stage_root):
-                        raise ValueError(f"Unsafe symlink in venv cache archive: {member.name}")
-                    if parts in non_symlink_paths:
-                        raise ValueError(f"Symlink collision in venv cache archive: {member.name}")
-                    symlink_paths.add(parts)
-                else:
-                    if parts in symlink_paths:
-                        raise ValueError(f"Symlink collision in venv cache archive: {member.name}")
-                    non_symlink_paths.add(parts)
-                validated.append((member, parts))
-
-            # Reject any member whose parent directory traverses a symlink entry.
-            for member, parts in validated:
-                for depth in range(1, len(parts)):
-                    if parts[:depth] in symlink_paths:
-                        raise ValueError(
-                            f"Path traverses symlink in venv cache archive: {member.name}"
-                        )
-
-            # Extract directories and regular files first; materialize validated symlinks last.
-            for member, parts in validated:
-                if member.issym():
-                    continue
-                dest = stage_root.joinpath(*parts)
-                if member.isdir():
-                    dest.mkdir(parents=True, exist_ok=True)
-                    continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if not dest.parent.resolve().is_relative_to(stage_root):
-                    raise ValueError(f"Path traversal in venv cache archive: {member.name}")
-                src_fp = tf.extractfile(member)
-                if src_fp is None:
-                    raise ValueError(f"Unreadable member in venv cache archive: {member.name}")
-                with src_fp, dest.open("wb") as out_fp:
-                    shutil.copyfileobj(src_fp, out_fp, length=1024 * 1024)
-                mode = 0o755 if (member.mode & 0o111) else 0o644
-                os.chmod(dest, mode)
-
-            for member, parts in validated:
-                if not member.issym():
-                    continue
-                dest = stage_root.joinpath(*parts)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if not dest.parent.resolve().is_relative_to(stage_root):
-                    raise ValueError(f"Path traversal in venv cache archive: {member.name}")
-                if os.path.lexists(dest):
-                    dest.unlink()
-                os.symlink(member.linkname, dest)
+            validated = _validate_tar_members(
+                tf.getmembers(),
+                stage_root,
+                archive_label="venv cache archive",
+                allowed_top=frozenset({"rvc-venv", "sep-venv"}),
+                is_safe_symlink=lambda parts, link, root: _is_safe_archive_symlink(
+                    parts, link, root, allow_abs_venv_python=True
+                ),
+                symlink_error_prefix="Unsafe symlink",
+            )
+            _extract_validated_tar_members(
+                tf,
+                validated,
+                stage_root,
+                archive_label="venv cache archive",
+                preserve_exec_mode=True,
+            )
 
         staged_rvc = stage_root / "rvc-venv"
         staged_sep = stage_root / "sep-venv"
@@ -1400,165 +1401,203 @@ def restore_venv_cache(
     return {"fingerprint": actual_fingerprint, "sha256": actual_sha}
 
 
-def _try_restore_weight_cache_from_drive(
+def _resolve_drive_cache_entry(
     *,
     drive_token: str,
     cache_folder_id: str,
-    weight_cache_key: str,
-    applio_dir: Path,
-    sep_models_dir: Path,
-    work_dir: Path,
-    svc_hf_cache: Path = DEFAULT_SVC_HF_CACHE,
+    cache_key: str,
+    expected_kind: str,
     explicit_file_id: str = "",
     explicit_sha256: str = "",
-    only_prefixes: tuple[str, ...] | None = None,
-) -> tuple[bool, str | None, dict[str, Any]]:
-    """Attempt direct Drive restore of version-keyed weights cache; returns (hit, reason, info)."""
+    expected_fingerprint: str = "",
+    actual_fingerprint: str = "",
+) -> tuple[str, str, str, str | None]:
+    """Resolve `(archive_id, expected_sha, expected_fp, fail_reason)` from explicit ID or Drive."""
     archive_id = explicit_file_id.strip()
     expected_sha = explicit_sha256.strip().lower()
-    manifest_info: dict[str, Any] = {}
-    try:
-        if not archive_id:
-            if not cache_folder_id:
-                return False, "cache_folder_unconfigured", {}
-            entry = _drive_find_file_in_folder(
-                drive_token, cache_folder_id, f"{weight_cache_key}.manifest.json"
+    expected_fp = expected_fingerprint.strip()
+    if archive_id:
+        if expected_kind == "venv" and expected_fp != actual_fingerprint:
+            log(
+                f"Venv cache fingerprint mismatch: expected={expected_fp}, "
+                f"actual={actual_fingerprint}; falling back to clean install."
             )
-            if entry is None:
-                return False, "cache_miss", {}
-            manifest_info = _drive_download_json(drive_token, entry["id"])
-            if str(manifest_info.get("version_key") or "") != weight_cache_key:
-                return False, "version_mismatch", {}
-            if str(manifest_info.get("kind") or "") != "weights":
-                return False, "kind_mismatch", {}
-            archive_id = str(manifest_info.get("archive_file_id") or "").strip()
-            expected_sha = str(manifest_info.get("sha256") or "").strip().lower()
-        if not archive_id or not _SHA256_RE.fullmatch(expected_sha):
-            return False, "manifest_invalid", {}
+            return "", "", "", "fingerprint_mismatch"
+    else:
+        if not cache_folder_id:
+            return "", "", "", "cache_folder_unconfigured"
+        entry = _drive_find_file_in_folder(
+            drive_token, cache_folder_id, f"{cache_key}.manifest.json"
+        )
+        if entry is None:
+            return "", "", "", "cache_miss"
+        manifest = _drive_download_json(drive_token, entry["id"])
+        if str(manifest.get("version_key") or "") != cache_key:
+            return "", "", "", "version_mismatch"
+        if str(manifest.get("kind") or "") != expected_kind:
+            return "", "", "", "kind_mismatch"
+        if expected_kind == "venv":
+            expected_fp = str(manifest.get("fingerprint") or "").strip()
+            if expected_fp != actual_fingerprint:
+                return "", "", "", "fingerprint_mismatch"
+        archive_id = str(manifest.get("archive_file_id") or "").strip()
+        expected_sha = str(manifest.get("sha256") or "").strip().lower()
+    if not archive_id or not _SHA256_RE.fullmatch(expected_sha):
+        return "", "", "", "manifest_invalid"
+    return archive_id, expected_sha, expected_fp, None
+
+
+def _restore_drive_cache(
+    kind: str,
+    *,
+    drive_token: str,
+    cache_folder_id: str,
+    cache_key: str,
+    work_dir: Path,
+    explicit_file_id: str = "",
+    explicit_sha256: str = "",
+    explicit_fingerprint: str = "",
+    actual_fingerprint: str = "",
+    applio_dir: Path = DEFAULT_APPLIO_DIR,
+    sep_models_dir: Path = DEFAULT_SEP_MODELS_DIR,
+    svc_hf_cache: Path = DEFAULT_SVC_HF_CACHE,
+    only_prefixes: tuple[str, ...] | None = None,
+    rvc_venv: Path = DEFAULT_RVC_VENV,
+    sep_venv: Path = DEFAULT_SEP_VENV,
+) -> tuple[bool, str | None, dict[str, Any]]:
+    """Unified Drive cache restore for `kind in {"weights", "venv"}`."""
+    if kind == "venv" and (not actual_fingerprint or "unknown" in actual_fingerprint):
+        return False, "fingerprint_unknown", {}
+    label = "Venv" if kind == "venv" else "Weight"
+    suffix = (
+        ".tar.gz"
+        if kind == "venv"
+        else (".tar.zst" if cache_key.startswith("svc_weights_") else ".tar")
+    )
+    try:
+        archive_id, expected_sha, expected_fp, fail_reason = _resolve_drive_cache_entry(
+            drive_token=drive_token,
+            cache_folder_id=cache_folder_id,
+            cache_key=cache_key,
+            expected_kind=kind,
+            explicit_file_id=explicit_file_id,
+            explicit_sha256=explicit_sha256,
+            expected_fingerprint=explicit_fingerprint,
+            actual_fingerprint=actual_fingerprint,
+        )
+        if fail_reason is not None:
+            return False, fail_reason, {}
 
         cache_tmp = work_dir / "_cache_dl"
         cache_tmp.mkdir(parents=True, exist_ok=True)
-        suffix = ".tar.zst" if weight_cache_key.startswith("svc_weights_") else ".tar"
-        tar_path = cache_tmp / f"{weight_cache_key}{suffix}"
+        tar_path = cache_tmp / f"{cache_key}{suffix}"
         try:
             _drive_download_to_path(drive_token, archive_id, tar_path)
-            info = restore_weight_cache(
-                tar_path,
-                expected_sha256=expected_sha,
-                applio_dir=applio_dir,
-                sep_models_dir=sep_models_dir,
-                svc_hf_cache=svc_hf_cache,
-                only_prefixes=only_prefixes,
-            )
-            log(
-                f"Weight cache HIT ({weight_cache_key}): restored {info['file_count']} file(s) "
-                f"(sep={info['sep_model_files']}, applio={info['applio_model_files']}, "
-                f"svc={info.get('svc_model_files', 0)})."
-            )
+            if kind == "venv":
+                info = restore_venv_cache(
+                    tar_path,
+                    expected_sha256=expected_sha,
+                    expected_fingerprint=expected_fp,
+                    actual_fingerprint=actual_fingerprint,
+                    rvc_venv=rvc_venv,
+                    sep_venv=sep_venv,
+                )
+                log(f"Venv cache HIT ({cache_key}, fp={actual_fingerprint}).")
+            else:
+                info = restore_weight_cache(
+                    tar_path,
+                    expected_sha256=expected_sha,
+                    applio_dir=applio_dir,
+                    sep_models_dir=sep_models_dir,
+                    svc_hf_cache=svc_hf_cache,
+                    only_prefixes=only_prefixes,
+                )
+                log(
+                    f"Weight cache HIT ({cache_key}): restored {info['file_count']} file(s) "
+                    f"(sep={info['sep_model_files']}, applio={info['applio_model_files']}, "
+                    f"svc={info.get('svc_model_files', 0)})."
+                )
             return True, None, info
         finally:
             tar_path.unlink(missing_ok=True)
     except Exception as exc:
         reason = scrub_secrets(f"{type(exc).__name__}:{exc}")[:120]
-        log(f"Weight cache fallback ({weight_cache_key}): {reason}")
+        log(f"{label} cache fallback ({cache_key}): {reason}")
         return False, reason, {}
 
 
-def _try_restore_venv_cache_from_drive(
+def _writeback_drive_cache(
+    cache_type: str,
     *,
     drive_token: str,
     cache_folder_id: str,
-    venv_cache_key: str,
-    actual_fingerprint: str,
-    rvc_venv: Path,
-    sep_venv: Path,
+    cache_key: str,
     work_dir: Path,
-    explicit_file_id: str = "",
-    explicit_sha256: str = "",
-    explicit_fingerprint: str = "",
-) -> tuple[bool, str | None]:
-    """Attempt direct Drive restore of fingerprint-matched virtualenv cache."""
-    if not actual_fingerprint or "unknown" in actual_fingerprint:
-        return False, "fingerprint_unknown"
-    archive_id = explicit_file_id.strip()
-    expected_sha = explicit_sha256.strip().lower()
-    expected_fp = explicit_fingerprint.strip()
-    try:
-        if archive_id:
-            if expected_fp != actual_fingerprint:
-                log(
-                    f"Venv cache fingerprint mismatch: expected={expected_fp}, "
-                    f"actual={actual_fingerprint}; falling back to clean install."
-                )
-                return False, "fingerprint_mismatch"
-        else:
-            if not cache_folder_id:
-                return False, "cache_folder_unconfigured"
-            entry = _drive_find_file_in_folder(
-                drive_token, cache_folder_id, f"{venv_cache_key}.manifest.json"
-            )
-            if entry is None:
-                return False, "cache_miss"
-            manifest = _drive_download_json(drive_token, entry["id"])
-            if str(manifest.get("version_key") or "") != venv_cache_key:
-                return False, "version_mismatch"
-            if str(manifest.get("kind") or "") != "venv":
-                return False, "kind_mismatch"
-            expected_fp = str(manifest.get("fingerprint") or "").strip()
-            if expected_fp != actual_fingerprint:
-                return False, "fingerprint_mismatch"
-            archive_id = str(manifest.get("archive_file_id") or "").strip()
-            expected_sha = str(manifest.get("sha256") or "").strip().lower()
-
-        if not archive_id or not _SHA256_RE.fullmatch(expected_sha):
-            return False, "manifest_invalid"
-
-        cache_tmp = work_dir / "_cache_dl"
-        cache_tmp.mkdir(parents=True, exist_ok=True)
-        tar_path = cache_tmp / f"{venv_cache_key}.tar.gz"
-        try:
-            _drive_download_to_path(drive_token, archive_id, tar_path)
-            restore_venv_cache(
-                tar_path,
-                expected_sha256=expected_sha,
-                expected_fingerprint=expected_fp,
-                actual_fingerprint=actual_fingerprint,
-                rvc_venv=rvc_venv,
-                sep_venv=sep_venv,
-            )
-            log(f"Venv cache HIT ({venv_cache_key}, fp={actual_fingerprint}).")
-            return True, None
-        finally:
-            tar_path.unlink(missing_ok=True)
-    except Exception as exc:
-        reason = scrub_secrets(f"{type(exc).__name__}:{exc}")[:120]
-        log(f"Venv cache fallback ({venv_cache_key}): {reason}")
-        return False, reason
-
-
-def _writeback_svc_weight_cache_to_drive(
-    *,
-    drive_token: str,
-    cache_folder_id: str,
-    weight_cache_key: str,
-    sep_models_dir: Path,
-    svc_hf_cache: Path,
-    work_dir: Path,
+    applio_dir: Path = DEFAULT_APPLIO_DIR,
+    sep_models_dir: Path = DEFAULT_SEP_MODELS_DIR,
+    svc_hf_cache: Path = DEFAULT_SVC_HF_CACHE,
+    rvc_venv: Path = DEFAULT_RVC_VENV,
+    sep_venv: Path = DEFAULT_SEP_VENV,
+    fingerprint: str = "",
 ) -> bool:
-    """Atomically write `.tar.zst` SVC + BS-RoFormer weights first, then commit manifest JSON."""
+    """Atomically write cache archive first, then commit `.manifest.json` to Drive."""
     if not drive_token or not cache_folder_id:
         return False
+    if cache_type == "venv" and (not fingerprint or "unknown" in fingerprint):
+        return False
+
+    specs: dict[str, tuple[str, str, str, str]] = {
+        "svc_weights": ("SVC weight", "weights", WEIGHT_CACHE_SCHEMA_VERSION, ".tar.zst"),
+        "rvc_weights": ("Weight", "weights", WEIGHT_CACHE_SCHEMA_VERSION, ".tar"),
+        "venv": ("Venv", "venv", VENV_CACHE_SCHEMA_VERSION, ".tar.gz"),
+    }
+    if cache_type not in specs:
+        raise ValueError(f"Unsupported cache_type: {cache_type!r}")
+    label, cache_kind, schema_version, temp_ext = specs[cache_type]
+
     cache_tmp = work_dir / "_cache_wb"
     cache_tmp.mkdir(parents=True, exist_ok=True)
-    archive_name = f"{weight_cache_key}.tar.zst"
-    archive_path = cache_tmp / archive_name
+    archive_path = cache_tmp / f"{cache_key}{temp_ext}"
     try:
-        packed = pack_svc_weight_cache(
-            archive_path,
-            sep_models_dir=sep_models_dir,
-            svc_hf_cache=svc_hf_cache,
-        )
-        mime_type = "application/zstd" if packed["compression"] == "zstd" else "application/gzip"
+        if cache_type == "svc_weights":
+            packed = pack_svc_weight_cache(
+                archive_path, sep_models_dir=sep_models_dir, svc_hf_cache=svc_hf_cache
+            )
+            archive_name = f"{cache_key}.tar.zst"
+            mime_type = (
+                "application/zstd" if packed["compression"] == "zstd" else "application/gzip"
+            )
+            extra_manifest = {
+                "file_count": packed["file_count"],
+                "sep_model_files": packed["sep_model_files"],
+                "svc_model_files": packed["svc_model_files"],
+                "compression": packed["compression"],
+            }
+            detail = (
+                f"{packed['size']} B, sep={packed['sep_model_files']}, "
+                f"svc={packed['svc_model_files']}, codec={packed['compression']}"
+            )
+        elif cache_type == "rvc_weights":
+            packed = pack_weight_cache(
+                archive_path, applio_dir=applio_dir, sep_models_dir=sep_models_dir
+            )
+            archive_name = f"{cache_key}_{packed['sha256'][:8]}.tar"
+            mime_type = "application/x-tar"
+            extra_manifest = {
+                "file_count": packed["file_count"],
+                "sep_model_files": packed["sep_model_files"],
+                "applio_model_files": packed["applio_model_files"],
+            }
+            detail = f"{packed['size']} B, files={packed['file_count']}"
+        else:
+            packed = pack_venv_cache(
+                archive_path, rvc_venv=rvc_venv, sep_venv=sep_venv, fingerprint=fingerprint
+            )
+            archive_name = f"{cache_key}_{packed['sha256'][:8]}.tar.gz"
+            mime_type = "application/gzip"
+            extra_manifest = {"fingerprint": fingerprint}
+            detail = f"{packed['size']} B"
+
         up = _drive_upload_from_path(
             drive_token,
             cache_folder_id,
@@ -1568,176 +1607,36 @@ def _writeback_svc_weight_cache_to_drive(
             replace_existing=True,
             app_properties={
                 "hakimi_songs_role": "cache",
-                "cache_kind": "weights",
-                "cache_key": weight_cache_key[:100],
+                "cache_kind": cache_kind,
+                "cache_key": cache_key[:100],
             },
         )
         manifest = {
-            "schema": WEIGHT_CACHE_SCHEMA_VERSION,
-            "kind": "weights",
-            "version_key": weight_cache_key,
+            "schema": schema_version,
+            "kind": cache_kind,
+            "version_key": cache_key,
             "archive_file_id": up["file_id"],
             "archive_name": up["name"],
             "sha256": packed["sha256"],
             "size": packed["size"],
-            "file_count": packed["file_count"],
-            "sep_model_files": packed["sep_model_files"],
-            "svc_model_files": packed["svc_model_files"],
-            "compression": packed["compression"],
             "created_at": int(time.time()),
+            **extra_manifest,
         }
         _drive_upload_json(
             drive_token,
             cache_folder_id,
-            f"{weight_cache_key}.manifest.json",
+            f"{cache_key}.manifest.json",
             manifest,
             replace_existing=True,
-            app_properties={"hakimi_songs_role": "cache", "cache_key": weight_cache_key[:100]},
+            app_properties={"hakimi_songs_role": "cache", "cache_key": cache_key[:100]},
         )
-        log(
-            f"SVC weight cache atomic writeback committed: {weight_cache_key} "
-            f"({packed['size']} B, sep={packed['sep_model_files']}, "
-            f"svc={packed['svc_model_files']}, codec={packed['compression']})"
-        )
+        log(f"{label} cache atomic writeback committed: {cache_key} ({detail})")
         return True
     except Exception as exc:
-        log(f"Warning: SVC weight cache writeback skipped ({type(exc).__name__}: {exc})")
+        log(f"Warning: {label.lower()} cache writeback skipped ({type(exc).__name__}: {exc})")
         return False
     finally:
         archive_path.unlink(missing_ok=True)
-
-
-def _writeback_weight_cache_to_drive(
-    *,
-    drive_token: str,
-    cache_folder_id: str,
-    weight_cache_key: str,
-    applio_dir: Path,
-    sep_models_dir: Path,
-    work_dir: Path,
-) -> bool:
-    """Atomically write weight tarball first, then commit manifest JSON to Hakimi_Songs/cache/."""
-    if not drive_token or not cache_folder_id:
-        return False
-    cache_tmp = work_dir / "_cache_wb"
-    cache_tmp.mkdir(parents=True, exist_ok=True)
-    tar_path = cache_tmp / f"{weight_cache_key}.tar"
-    try:
-        packed = pack_weight_cache(
-            tar_path,
-            applio_dir=applio_dir,
-            sep_models_dir=sep_models_dir,
-        )
-        archive_name = f"{weight_cache_key}_{packed['sha256'][:8]}.tar"
-        up = _drive_upload_from_path(
-            drive_token,
-            cache_folder_id,
-            tar_path,
-            archive_name,
-            "application/x-tar",
-            replace_existing=True,
-            app_properties={
-                "hakimi_songs_role": "cache",
-                "cache_kind": "weights",
-                "cache_key": weight_cache_key[:100],
-            },
-        )
-        manifest = {
-            "schema": WEIGHT_CACHE_SCHEMA_VERSION,
-            "kind": "weights",
-            "version_key": weight_cache_key,
-            "archive_file_id": up["file_id"],
-            "archive_name": up["name"],
-            "sha256": packed["sha256"],
-            "size": packed["size"],
-            "file_count": packed["file_count"],
-            "sep_model_files": packed["sep_model_files"],
-            "applio_model_files": packed["applio_model_files"],
-            "created_at": int(time.time()),
-        }
-        _drive_upload_json(
-            drive_token,
-            cache_folder_id,
-            f"{weight_cache_key}.manifest.json",
-            manifest,
-            replace_existing=True,
-            app_properties={"hakimi_songs_role": "cache", "cache_key": weight_cache_key[:100]},
-        )
-        log(
-            f"Weight cache atomic writeback committed: {weight_cache_key} "
-            f"({packed['size']} B, files={packed['file_count']})"
-        )
-        return True
-    except Exception as exc:
-        log(f"Warning: weight cache writeback skipped ({type(exc).__name__}: {exc})")
-        return False
-    finally:
-        tar_path.unlink(missing_ok=True)
-
-
-def _writeback_venv_cache_to_drive(
-    *,
-    drive_token: str,
-    cache_folder_id: str,
-    venv_cache_key: str,
-    fingerprint: str,
-    rvc_venv: Path,
-    sep_venv: Path,
-    work_dir: Path,
-) -> bool:
-    """Atomically write fingerprint-bound venv tarball first, then commit manifest JSON."""
-    if not drive_token or not cache_folder_id or not fingerprint or "unknown" in fingerprint:
-        return False
-    cache_tmp = work_dir / "_cache_wb"
-    cache_tmp.mkdir(parents=True, exist_ok=True)
-    tar_path = cache_tmp / f"{venv_cache_key}.tar.gz"
-    try:
-        packed = pack_venv_cache(
-            tar_path,
-            rvc_venv=rvc_venv,
-            sep_venv=sep_venv,
-            fingerprint=fingerprint,
-        )
-        archive_name = f"{venv_cache_key}_{packed['sha256'][:8]}.tar.gz"
-        up = _drive_upload_from_path(
-            drive_token,
-            cache_folder_id,
-            tar_path,
-            archive_name,
-            "application/gzip",
-            replace_existing=True,
-            app_properties={
-                "hakimi_songs_role": "cache",
-                "cache_kind": "venv",
-                "cache_key": venv_cache_key[:100],
-            },
-        )
-        manifest = {
-            "schema": VENV_CACHE_SCHEMA_VERSION,
-            "kind": "venv",
-            "version_key": venv_cache_key,
-            "fingerprint": fingerprint,
-            "archive_file_id": up["file_id"],
-            "archive_name": up["name"],
-            "sha256": packed["sha256"],
-            "size": packed["size"],
-            "created_at": int(time.time()),
-        }
-        _drive_upload_json(
-            drive_token,
-            cache_folder_id,
-            f"{venv_cache_key}.manifest.json",
-            manifest,
-            replace_existing=True,
-            app_properties={"hakimi_songs_role": "cache", "cache_key": venv_cache_key[:100]},
-        )
-        log(f"Venv cache atomic writeback committed: {venv_cache_key} ({packed['size']} B)")
-        return True
-    except Exception as exc:
-        log(f"Warning: venv cache writeback skipped ({type(exc).__name__}: {exc})")
-        return False
-    finally:
-        tar_path.unlink(missing_ok=True)
 
 
 def _effective_marker(marker: Path, default_path: Path) -> Path:
@@ -1921,10 +1820,11 @@ def action_setup(
 
     if is_svc_only:
         if drive_token and (cache_folder_id or cache_weights_file_id):
-            weight_hit, weight_reason, weight_info = _try_restore_weight_cache_from_drive(
+            weight_hit, weight_reason, weight_info = _restore_drive_cache(
+                "weights",
                 drive_token=drive_token,
                 cache_folder_id=cache_folder_id,
-                weight_cache_key=weight_cache_key,
+                cache_key=weight_cache_key,
                 applio_dir=applio_dir,
                 sep_models_dir=sep_models_dir,
                 svc_hf_cache=svc_hf_cache,
@@ -1981,10 +1881,11 @@ def action_setup(
     )
     venv_hit = False
     if cache_venv_enabled and drive_token and (cache_folder_id or cache_venv_file_id):
-        venv_hit, venv_reason = _try_restore_venv_cache_from_drive(
+        venv_hit, venv_reason, _ = _restore_drive_cache(
+            "venv",
             drive_token=drive_token,
             cache_folder_id=cache_folder_id,
-            venv_cache_key=venv_cache_key,
+            cache_key=venv_cache_key,
             actual_fingerprint=actual_fp,
             rvc_venv=rvc_venv,
             sep_venv=sep_venv,
@@ -1999,10 +1900,11 @@ def action_setup(
     weight_hit = False
     weight_info: dict[str, Any] = {}
     if drive_token and (cache_folder_id or cache_weights_file_id):
-        weight_hit, weight_reason, weight_info = _try_restore_weight_cache_from_drive(
+        weight_hit, weight_reason, weight_info = _restore_drive_cache(
+            "weights",
             drive_token=drive_token,
             cache_folder_id=cache_folder_id,
-            weight_cache_key=weight_cache_key,
+            cache_key=weight_cache_key,
             applio_dir=applio_dir,
             sep_models_dir=sep_models_dir,
             work_dir=DEFAULT_WORK_DIR,
@@ -2065,20 +1967,22 @@ def action_setup(
 
     if cache_writeback and drive_token and cache_folder_id:
         if cache_venv_enabled and not venv_hit:
-            cache_status["venv_cache_written"] = _writeback_venv_cache_to_drive(
+            cache_status["venv_cache_written"] = _writeback_drive_cache(
+                "venv",
                 drive_token=drive_token,
                 cache_folder_id=cache_folder_id,
-                venv_cache_key=venv_cache_key,
+                cache_key=venv_cache_key,
                 fingerprint=actual_fp,
                 rvc_venv=rvc_venv,
                 sep_venv=sep_venv,
                 work_dir=DEFAULT_WORK_DIR,
             )
         if not weight_hit and _has_applio_pretrained_weights(applio_dir, mode=cache_key_mode):
-            cache_status["weight_cache_written"] = _writeback_weight_cache_to_drive(
+            cache_status["weight_cache_written"] = _writeback_drive_cache(
+                "rvc_weights",
                 drive_token=drive_token,
                 cache_folder_id=cache_folder_id,
-                weight_cache_key=weight_cache_key,
+                cache_key=weight_cache_key,
                 applio_dir=applio_dir,
                 sep_models_dir=sep_models_dir,
                 work_dir=DEFAULT_WORK_DIR,
@@ -3756,405 +3660,511 @@ def _dispatch_env(action: str, drive_token: str | None = None) -> None:
             _ACTIVE_SECRETS.discard(token)
 
 
-def _dispatch_env_inner(action: str, drive_token: str) -> None:
-    if action == "reassemble":
-        reassemble_chunks(
-            Path(os.environ["HAKIMI_CHUNK_DIR"]),
-            Path(os.environ["HAKIMI_OUTPUT_PATH"]),
-            os.environ.get("HAKIMI_EXPECTED_SHA256", ""),
+def _handle_env_reassemble(_drive_token: str) -> None:
+    reassemble_chunks(
+        Path(os.environ["HAKIMI_CHUNK_DIR"]),
+        Path(os.environ["HAKIMI_OUTPUT_PATH"]),
+        os.environ.get("HAKIMI_EXPECTED_SHA256", ""),
+    )
+
+
+def _handle_env_split(_drive_token: str) -> None:
+    split_file(
+        Path(os.environ["HAKIMI_INPUT_PATH"]),
+        Path(os.environ["HAKIMI_CHUNK_DIR"]),
+        _env_int("HAKIMI_CHUNK_MB", 6),
+    )
+
+
+def _handle_env_setup(drive_token: str) -> None:
+    cache_status = action_setup(
+        force=_env_bool("HAKIMI_FORCE", False),
+        mode=os.environ.get("HAKIMI_SETUP_MODE", "all").strip().lower() or "all",
+        drive_token=drive_token,
+        cache_folder_id=os.environ.get("HAKIMI_CACHE_FOLDER_ID", "").strip(),
+        cache_weights_file_id=os.environ.get("HAKIMI_CACHE_WEIGHTS_FILE_ID", "").strip(),
+        cache_weights_sha256=os.environ.get("HAKIMI_CACHE_WEIGHTS_SHA256", "").strip(),
+        cache_venv_enabled=_env_bool("HAKIMI_CACHE_VENV_ENABLED", False),
+        cache_venv_file_id=os.environ.get("HAKIMI_CACHE_VENV_FILE_ID", "").strip(),
+        cache_venv_sha256=os.environ.get("HAKIMI_CACHE_VENV_SHA256", "").strip(),
+        cache_venv_fingerprint=os.environ.get("HAKIMI_CACHE_VENV_FINGERPRINT", "").strip(),
+        cache_writeback=_env_bool("HAKIMI_CACHE_WRITEBACK", False),
+    )
+    print(CACHE_STATUS_PREFIX + json.dumps(cache_status, ensure_ascii=False), flush=True)
+
+
+def _upload_train_outputs_to_drive(
+    drive_token: str,
+    models_folder: str,
+    final_pth: Path,
+    final_idx: Path,
+) -> None:
+    try:
+        pth_sha = sha256_file(final_pth)
+        idx_sha = sha256_file(final_idx)
+        pth_up = _drive_upload_from_path(
+            drive_token,
+            models_folder,
+            final_pth,
+            final_pth.name,
+            "application/octet-stream",
+            replace_existing=True,
+            app_properties={"hakimi_songs_role": "models"},
         )
-    elif action == "split":
-        split_file(
-            Path(os.environ["HAKIMI_INPUT_PATH"]),
-            Path(os.environ["HAKIMI_CHUNK_DIR"]),
-            _env_int("HAKIMI_CHUNK_MB", 6),
+        idx_up = _drive_upload_from_path(
+            drive_token,
+            models_folder,
+            final_idx,
+            final_idx.name,
+            "application/octet-stream",
+            replace_existing=True,
+            app_properties={"hakimi_songs_role": "models"},
         )
-    elif action == "setup":
-        cache_status = action_setup(
-            force=_env_bool("HAKIMI_FORCE", False),
-            mode=os.environ.get("HAKIMI_SETUP_MODE", "all").strip().lower() or "all",
-            drive_token=drive_token,
-            cache_folder_id=os.environ.get("HAKIMI_CACHE_FOLDER_ID", "").strip(),
-            cache_weights_file_id=os.environ.get("HAKIMI_CACHE_WEIGHTS_FILE_ID", "").strip(),
-            cache_weights_sha256=os.environ.get("HAKIMI_CACHE_WEIGHTS_SHA256", "").strip(),
-            cache_venv_enabled=_env_bool("HAKIMI_CACHE_VENV_ENABLED", False),
-            cache_venv_file_id=os.environ.get("HAKIMI_CACHE_VENV_FILE_ID", "").strip(),
-            cache_venv_sha256=os.environ.get("HAKIMI_CACHE_VENV_SHA256", "").strip(),
-            cache_venv_fingerprint=os.environ.get("HAKIMI_CACHE_VENV_FINGERPRINT", "").strip(),
-            cache_writeback=_env_bool("HAKIMI_CACHE_WRITEBACK", False),
-        )
+        pth_up["sha256"] = pth_sha
+        idx_up["sha256"] = idx_sha
         print(
-            CACHE_STATUS_PREFIX + json.dumps(cache_status, ensure_ascii=False),
+            DRIVE_OUTPUTS_PREFIX + json.dumps({"pth": pth_up, "index": idx_up}, ensure_ascii=False),
             flush=True,
         )
-    elif action == "train":
-        model_name = os.environ.get("HAKIMI_MODEL_NAME", "hakimi")
-        final_pth, final_idx = action_train(
-            model_name=model_name,
-            dataset_tar=Path(os.environ.get("HAKIMI_DATASET_TAR", "/content/work/dataset.tar.gz")),
-            epochs=_env_int("HAKIMI_EPOCHS", 150),
-            save_every=_env_int("HAKIMI_SAVE_EVERY", 30),
-            batch_size=_env_int("HAKIMI_BATCH_SIZE", 12),
-            sample_rate=_env_int("HAKIMI_SAMPLE_RATE", 48000),
-            chunk_mb=_env_int("HAKIMI_CHUNK_MB", 6),
+    except Exception as exc:
+        log(
+            "Warning: direct Drive train upload failed "
+            f"({type(exc).__name__}: {exc}); host will fall back to chunk download."
         )
-        models_folder = os.environ.get("HAKIMI_DRIVE_MODELS_FOLDER_ID", "").strip()
-        if drive_token and models_folder:
-            try:
-                pth_sha = sha256_file(final_pth)
-                idx_sha = sha256_file(final_idx)
-                pth_up = _drive_upload_from_path(
-                    drive_token,
-                    models_folder,
-                    final_pth,
-                    final_pth.name,
-                    "application/octet-stream",
-                    replace_existing=True,
-                    app_properties={"hakimi_songs_role": "models"},
-                )
-                idx_up = _drive_upload_from_path(
-                    drive_token,
-                    models_folder,
-                    final_idx,
-                    final_idx.name,
-                    "application/octet-stream",
-                    replace_existing=True,
-                    app_properties={"hakimi_songs_role": "models"},
-                )
-                pth_up["sha256"] = pth_sha
-                idx_up["sha256"] = idx_sha
-                print(
-                    DRIVE_OUTPUTS_PREFIX
-                    + json.dumps({"pth": pth_up, "index": idx_up}, ensure_ascii=False),
-                    flush=True,
-                )
-            except Exception as exc:
-                log(
-                    "Warning: direct Drive train upload failed "
-                    f"({type(exc).__name__}: {exc}); host will fall back to chunk download."
-                )
-    elif action == "cover":
-        source_path = Path(os.environ.get("HAKIMI_SOURCE_AUDIO", "/content/work/source_song"))
-        raw_engine = os.environ.get("HAKIMI_COVER_ENGINE", "").strip().lower()
-        pth_env = os.environ.get("HAKIMI_PTH_PATH", "").strip()
-        index_env = os.environ.get("HAKIMI_INDEX_PATH", "").strip()
-        ref_env = os.environ.get("HAKIMI_REF_AUDIO", "").strip()
-        drive_ref_fid = os.environ.get("HAKIMI_DRIVE_REF_VOICE_FILE_ID", "").strip()
-        pth_path = Path(pth_env) if pth_env else Path("/content/out/hakimi.pth")
-        index_path = Path(index_env) if index_env else Path("/content/out/hakimi.index")
-        ref_audio: Path | None = (
-            Path(ref_env)
-            if ref_env
-            else (Path("/content/out/hakimi_ref.wav") if drive_ref_fid else None)
+
+
+def _handle_env_train(drive_token: str) -> None:
+    final_pth, final_idx = action_train(
+        model_name=os.environ.get("HAKIMI_MODEL_NAME", "hakimi"),
+        dataset_tar=Path(os.environ.get("HAKIMI_DATASET_TAR", "/content/work/dataset.tar.gz")),
+        epochs=_env_int("HAKIMI_EPOCHS", 150),
+        save_every=_env_int("HAKIMI_SAVE_EVERY", 30),
+        batch_size=_env_int("HAKIMI_BATCH_SIZE", 12),
+        sample_rate=_env_int("HAKIMI_SAMPLE_RATE", 48000),
+        chunk_mb=_env_int("HAKIMI_CHUNK_MB", 6),
+    )
+    models_folder = os.environ.get("HAKIMI_DRIVE_MODELS_FOLDER_ID", "").strip()
+    if drive_token and models_folder:
+        _upload_train_outputs_to_drive(drive_token, models_folder, final_pth, final_idx)
+
+
+def _download_cover_direct_inputs(
+    drive_token: str,
+    *,
+    source_path: Path,
+    pth_path: Path,
+    index_path: Path,
+    ref_audio: Path | None,
+) -> list[str]:
+    direct_inputs: list[str] = []
+    if not drive_token:
+        return direct_inputs
+    dl_targets: list[tuple[str, str, Path, bool]] = [
+        ("HAKIMI_DRIVE_SOURCE_FILE_ID", "source", source_path, False),
+        ("HAKIMI_DRIVE_PTH_FILE_ID", "pth", pth_path, True),
+        ("HAKIMI_DRIVE_INDEX_FILE_ID", "index", index_path, True),
+    ]
+    if ref_audio is not None:
+        dl_targets.append(("HAKIMI_DRIVE_REF_VOICE_FILE_ID", "ref_audio", ref_audio, True))
+    for env_key, target_name, dest, is_model in dl_targets:
+        fid = os.environ.get(env_key, "").strip()
+        if not fid:
+            continue
+        try:
+            if is_model:
+                _download_drive_model_if_needed(drive_token, fid, dest)
+            else:
+                _drive_download_to_path(drive_token, fid, dest)
+            direct_inputs.append(target_name)
+        except Exception as exc:
+            err_payload = {
+                "stage": "input_download",
+                "target": target_name,
+                "error": scrub_secrets(f"{type(exc).__name__}: {exc}")[:160],
+            }
+            print(
+                DRIVE_DIRECT_ERROR_PREFIX + json.dumps(err_payload, ensure_ascii=False),
+                flush=True,
+            )
+            raise RuntimeError(
+                f"drive_direct_input_failed:{target_name}:{type(exc).__name__}"
+            ) from None
+    return direct_inputs
+
+
+def _resolve_cover_duration_ms(
+    chorus_path: Path,
+    *,
+    known_duration_ms: Any = None,
+    fallback_dur_sec: float = 50.0,
+) -> int:
+    if (
+        isinstance(known_duration_ms, (int, float))
+        and not isinstance(known_duration_ms, bool)
+        and int(known_duration_ms) > 0
+    ):
+        return int(known_duration_ms)
+    try:
+        return int(round(_probe_duration_sec(chorus_path) * 1000.0))
+    except Exception:
+        return int(round(fallback_dur_sec * 1000.0))
+
+
+def _upload_single_cover_pair(
+    drive_token: str,
+    songs_folder: str,
+    *,
+    chorus_path: Path,
+    full_path: Path,
+    prefix: str,
+    song_title: str,
+    engine: str,
+    include_engine_in_name: bool,
+    known_sha: str = "",
+    known_dur_ms: Any = None,
+    fallback_dur_sec: float = 50.0,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    chorus_sha = known_sha or sha256_file(chorus_path)
+    chorus_size = chorus_path.stat().st_size
+    full_size = full_path.stat().st_size
+    chorus_dur_ms = _resolve_cover_duration_ms(
+        chorus_path,
+        known_duration_ms=known_dur_ms,
+        fallback_dur_sec=fallback_dur_sec,
+    )
+    name_base = (
+        f"{prefix}_{engine}_{chorus_sha[:8]}"
+        if (include_engine_in_name and engine)
+        else f"{prefix}_{chorus_sha[:8]}"
+    )
+    chorus_name = f"{name_base}_chorus.mp3"
+    full_name = f"{name_base}_full.mp3"
+    base_props: dict[str, str] = {"hakimi_songs_role": "songs", "song_title": song_title}
+    if engine:
+        base_props["engine"] = engine
+
+    chorus_up = _drive_upload_from_path(
+        drive_token,
+        songs_folder,
+        chorus_path,
+        chorus_name,
+        "audio/mpeg",
+        replace_existing=True,
+        app_properties={**base_props, "kind": "chorus"},
+    )
+    chorus_up["sha256"] = chorus_sha
+    chorus_up["size"] = chorus_size
+    chorus_up["duration_ms"] = chorus_dur_ms
+    full_up = _drive_upload_from_path(
+        drive_token,
+        songs_folder,
+        full_path,
+        full_name,
+        "audio/mpeg",
+        replace_existing=True,
+        app_properties={**base_props, "kind": "full"},
+    )
+    cand_fields = {
+        "digest": chorus_sha,
+        "byte_size": chorus_size,
+        "full_byte_size": full_size,
+        "duration_ms": chorus_dur_ms,
+        "drive_chorus_id": str(chorus_up["file_id"]),
+        "drive_full_id": str(full_up["file_id"]),
+        "chorus_filename": chorus_name,
+        "full_filename": full_name,
+    }
+    return chorus_up, full_up, cand_fields
+
+
+def _generate_cover_fallback_chunks(meta: dict[str, Any], chunk_mb: int) -> None:
+    """Lazily generate WS chunks only on Drive Direct upload failure."""
+    for filename, chunk_name in (
+        ("cover_full.mp3", "cover_full"),
+        ("cover_chorus.mp3", "cover_chorus"),
+    ):
+        src = DEFAULT_OUT_DIR / filename
+        if src.is_file():
+            split_file(src, DEFAULT_CHUNKS_DIR / chunk_name, chunk_mb=chunk_mb)
+    for cand in meta.get("candidates") or ():
+        if not isinstance(cand, dict) or cand.get("status") != "succeeded":
+            continue
+        eng = str(cand.get("engine") or "").strip()
+        if not eng:
+            continue
+        for kind, field_name in (("full", "local_full_file"), ("chorus", "local_chorus_file")):
+            src = DEFAULT_OUT_DIR / str(cand.get(field_name) or f"cover_{eng}_{kind}.mp3")
+            if src.is_file():
+                split_file(src, DEFAULT_CHUNKS_DIR / f"cover_{eng}_{kind}", chunk_mb=chunk_mb)
+
+
+def _upload_cover_candidate_list(
+    drive_token: str,
+    songs_folder: str,
+    cands_list: list[dict[str, Any]],
+    *,
+    prefix: str,
+    song_title: str,
+    primary_eng: str,
+    fallback_dur: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
+    strip_keys = frozenset(
+        {"local_chorus_file", "local_full_file", "chorus_chunk_dir", "full_chunk_dir"}
+    )
+    single_legacy_rvc = len(cands_list) == 1 and str(cands_list[0].get("engine") or "") == "rvc"
+    uploaded: list[dict[str, Any]] = []
+    primary_chorus_up: dict[str, Any] | None = None
+    primary_full_up: dict[str, Any] | None = None
+
+    for cand in cands_list:
+        cand_copy = {k: v for k, v in cand.items() if k not in strip_keys}
+        if cand.get("status") != "succeeded":
+            uploaded.append(cand_copy)
+            continue
+        eng = str(cand.get("engine") or "rvc")
+        c_chorus_up, c_full_up, fields = _upload_single_cover_pair(
+            drive_token,
+            songs_folder,
+            chorus_path=DEFAULT_OUT_DIR
+            / str(cand.get("local_chorus_file") or f"cover_{eng}_chorus.mp3"),
+            full_path=DEFAULT_OUT_DIR / str(cand.get("local_full_file") or f"cover_{eng}_full.mp3"),
+            prefix=prefix,
+            song_title=song_title,
+            engine=eng,
+            include_engine_in_name=not single_legacy_rvc,
+            known_sha=str(cand.get("digest") or ""),
+            known_dur_ms=cand.get("duration_ms"),
+            fallback_dur_sec=fallback_dur,
         )
-        svc_steps_raw = os.environ.get("HAKIMI_SVC_STEPS", "").strip()
-        svc_steps = int(svc_steps_raw) if svc_steps_raw else None
-        svc_cfg = _env_float("HAKIMI_SVC_CFG", DEFAULT_SVC_CFG)
+        cand_copy.update(fields)
+        uploaded.append(cand_copy)
+        if primary_chorus_up is None or eng == primary_eng:
+            primary_chorus_up = c_chorus_up
+            primary_full_up = c_full_up
+    return uploaded, primary_chorus_up, primary_full_up
 
-        direct_inputs: list[str] = []
-        if drive_token:
-            dl_targets: list[tuple[str, str, Path, bool]] = [
-                ("HAKIMI_DRIVE_SOURCE_FILE_ID", "source", source_path, False),
-                ("HAKIMI_DRIVE_PTH_FILE_ID", "pth", pth_path, True),
-                ("HAKIMI_DRIVE_INDEX_FILE_ID", "index", index_path, True),
-            ]
-            if ref_audio is not None:
-                dl_targets.append(("HAKIMI_DRIVE_REF_VOICE_FILE_ID", "ref_audio", ref_audio, True))
-            for env_key, target_name, dest, is_model in dl_targets:
-                fid = os.environ.get(env_key, "").strip()
-                if not fid:
-                    continue
-                try:
-                    if is_model:
-                        _download_drive_model_if_needed(drive_token, fid, dest)
-                    else:
-                        _drive_download_to_path(drive_token, fid, dest)
-                    direct_inputs.append(target_name)
-                except Exception as exc:
-                    err_payload = {
-                        "stage": "input_download",
-                        "target": target_name,
-                        "error": scrub_secrets(f"{type(exc).__name__}: {exc}")[:160],
-                    }
-                    print(
-                        DRIVE_DIRECT_ERROR_PREFIX + json.dumps(err_payload, ensure_ascii=False),
-                        flush=True,
-                    )
-                    raise RuntimeError(
-                        f"drive_direct_input_failed:{target_name}:{type(exc).__name__}"
-                    ) from None
-        songs_folder = os.environ.get("HAKIMI_DRIVE_SONGS_FOLDER_ID", "").strip()
-        use_direct_outputs = bool(drive_token and songs_folder)
-        chunk_mb = _env_int("HAKIMI_CHUNK_MB", 6)
-        meta = action_cover(
-            source_audio=source_path,
-            pth_path=pth_path if (raw_engine == "rvc" or not raw_engine) else None,
-            index_path=index_path if (raw_engine == "rvc" or not raw_engine) else None,
-            ref_audio=ref_audio,
-            engine=raw_engine or None,
-            svc_steps=svc_steps,
-            svc_cfg=svc_cfg,
-            pitch=_env_int("HAKIMI_PITCH", 0),
-            index_rate=_env_float("HAKIMI_INDEX_RATE", 0.15),
-            protect=_env_float("HAKIMI_PROTECT", 0.42),
-            volume_envelope=_env_float("HAKIMI_VOLUME_ENVELOPE", DEFAULT_VOLUME_ENVELOPE),
-            backing_gain_db=_clamp_backing_gain_db(
-                _env_float("HAKIMI_BACKING_GAIN_DB", DEFAULT_BACKING_GAIN_DB)
-            ),
-            skip_backing=_env_bool("HAKIMI_SKIP_BACKING", True),
-            skip_dereverb=_env_bool("HAKIMI_SKIP_DEREVERB", DEFAULT_SKIP_DEREVERB),
-            start_sec=os.environ.get("HAKIMI_START_SEC", "auto"),
-            duration_sec=_env_float("HAKIMI_DURATION_SEC", 50.0),
-            chorus_anchor=os.environ.get("HAKIMI_CHORUS_ANCHOR", ""),
-            fallback_start_sec=_env_float("HAKIMI_FALLBACK_START_SEC", 60.0),
-            chunk_mb=chunk_mb,
-            skip_chunk_split=use_direct_outputs,
+
+def _upload_cover_outputs_to_drive(
+    drive_token: str,
+    songs_folder: str,
+    meta: dict[str, Any],
+    direct_inputs: list[str],
+    *,
+    chunk_mb: int,
+) -> None:
+    try:
+        raw_prefix = os.environ.get("HAKIMI_COVER_PREFIX", "cover").strip()
+        prefix = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", raw_prefix).strip("_") or "cover"
+        song_title = os.environ.get("HAKIMI_SONG_TITLE", raw_prefix).strip()[:80]
+        fallback_dur = float(meta.get("chorus_duration_sec", 50.0))
+        raw_cands = meta.get("candidates")
+        cands_list = list(raw_cands) if isinstance(raw_cands, list) and raw_cands else []
+
+        if cands_list:
+            uploaded_candidates, primary_chorus_up, primary_full_up = _upload_cover_candidate_list(
+                drive_token,
+                songs_folder,
+                cands_list,
+                prefix=prefix,
+                song_title=song_title,
+                primary_eng=str(meta.get("engine_used") or ""),
+                fallback_dur=fallback_dur,
+            )
+        else:
+            uploaded_candidates = []
+            primary_chorus_up, primary_full_up, _ = _upload_single_cover_pair(
+                drive_token,
+                songs_folder,
+                chorus_path=DEFAULT_OUT_DIR / "cover_chorus.mp3",
+                full_path=DEFAULT_OUT_DIR / "cover_full.mp3",
+                prefix=prefix,
+                song_title=song_title,
+                engine="",
+                include_engine_in_name=False,
+                fallback_dur_sec=fallback_dur,
+            )
+
+        out_meta = dict(meta)
+        if uploaded_candidates:
+            out_meta["candidates"] = uploaded_candidates
+        payload_json = json.dumps(
+            {
+                "full": primary_full_up or {},
+                "chorus": primary_chorus_up or {},
+                "candidates": uploaded_candidates,
+                "meta": out_meta,
+                "drive_direct_inputs": direct_inputs,
+            },
+            ensure_ascii=False,
         )
-        if use_direct_outputs:
-            try:
-                raw_prefix = os.environ.get("HAKIMI_COVER_PREFIX", "cover").strip()
-                prefix = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", raw_prefix).strip("_") or "cover"
-                song_title = os.environ.get("HAKIMI_SONG_TITLE", raw_prefix).strip()[:80]
-                raw_cands = meta.get("candidates")
-                cands_list = list(raw_cands) if isinstance(raw_cands, list) and raw_cands else []
-                primary_eng = str(meta.get("engine_used") or "")
-                uploaded_candidates: list[dict[str, Any]] = []
-                primary_chorus_up: dict[str, Any] | None = None
-                primary_full_up: dict[str, Any] | None = None
+        print(DRIVE_OUTPUTS_PREFIX + payload_json, flush=True)
+    except Exception as exc:
+        log(
+            "Warning: direct Drive cover upload failed "
+            f"({type(exc).__name__}: {exc}); generating WS fallback chunks."
+        )
+        _generate_cover_fallback_chunks(meta, chunk_mb)
 
-                if cands_list:
-                    single_legacy_rvc = (
-                        len(cands_list) == 1 and str(cands_list[0].get("engine") or "") == "rvc"
-                    )
-                    for cand in cands_list:
-                        cand_copy = {
-                            k: v
-                            for k, v in cand.items()
-                            if k
-                            not in {
-                                "local_chorus_file",
-                                "local_full_file",
-                                "chorus_chunk_dir",
-                                "full_chunk_dir",
-                            }
-                        }
-                        if cand.get("status") != "succeeded":
-                            uploaded_candidates.append(cand_copy)
-                            continue
-                        eng = str(cand.get("engine") or "rvc")
-                        c_chorus_path = DEFAULT_OUT_DIR / str(
-                            cand.get("local_chorus_file") or f"cover_{eng}_chorus.mp3"
-                        )
-                        c_full_path = DEFAULT_OUT_DIR / str(
-                            cand.get("local_full_file") or f"cover_{eng}_full.mp3"
-                        )
-                        c_sha = str(cand.get("digest") or sha256_file(c_chorus_path))
-                        c_size = c_chorus_path.stat().st_size
-                        c_full_size = c_full_path.stat().st_size
-                        raw_cand_dur = cand.get("duration_ms")
-                        if (
-                            isinstance(raw_cand_dur, (int, float))
-                            and not isinstance(raw_cand_dur, bool)
-                            and int(raw_cand_dur) > 0
-                        ):
-                            c_dur_ms = int(raw_cand_dur)
-                        else:
-                            try:
-                                c_dur_ms = int(round(_probe_duration_sec(c_chorus_path) * 1000.0))
-                            except Exception:
-                                fallback_dur = float(meta.get("chorus_duration_sec", 50.0))
-                                c_dur_ms = int(round(fallback_dur * 1000.0))
-                        if single_legacy_rvc:
-                            c_chorus_name = f"{prefix}_{c_sha[:8]}_chorus.mp3"
-                            c_full_name = f"{prefix}_{c_sha[:8]}_full.mp3"
-                        else:
-                            c_chorus_name = f"{prefix}_{eng}_{c_sha[:8]}_chorus.mp3"
-                            c_full_name = f"{prefix}_{eng}_{c_sha[:8]}_full.mp3"
-                        c_chorus_up = _drive_upload_from_path(
-                            drive_token,
-                            songs_folder,
-                            c_chorus_path,
-                            c_chorus_name,
-                            "audio/mpeg",
-                            replace_existing=True,
-                            app_properties={
-                                "hakimi_songs_role": "songs",
-                                "song_title": song_title,
-                                "kind": "chorus",
-                                "engine": eng,
-                            },
-                        )
-                        c_chorus_up["sha256"] = c_sha
-                        c_chorus_up["size"] = c_size
-                        c_chorus_up["duration_ms"] = c_dur_ms
-                        c_full_up = _drive_upload_from_path(
-                            drive_token,
-                            songs_folder,
-                            c_full_path,
-                            c_full_name,
-                            "audio/mpeg",
-                            replace_existing=True,
-                            app_properties={
-                                "hakimi_songs_role": "songs",
-                                "song_title": song_title,
-                                "kind": "full",
-                                "engine": eng,
-                            },
-                        )
-                        cand_copy["digest"] = c_sha
-                        cand_copy["byte_size"] = c_size
-                        cand_copy["full_byte_size"] = c_full_size
-                        cand_copy["duration_ms"] = c_dur_ms
-                        cand_copy["drive_chorus_id"] = str(c_chorus_up["file_id"])
-                        cand_copy["drive_full_id"] = str(c_full_up["file_id"])
-                        cand_copy["chorus_filename"] = c_chorus_name
-                        cand_copy["full_filename"] = c_full_name
-                        uploaded_candidates.append(cand_copy)
-                        if primary_chorus_up is None or eng == primary_eng:
-                            primary_chorus_up = c_chorus_up
-                            primary_full_up = c_full_up
-                else:
-                    full_mp3 = DEFAULT_OUT_DIR / "cover_full.mp3"
-                    chorus_mp3 = DEFAULT_OUT_DIR / "cover_chorus.mp3"
-                    chorus_sha = sha256_file(chorus_mp3)
-                    chorus_size = chorus_mp3.stat().st_size
-                    try:
-                        chorus_dur_ms = int(round(_probe_duration_sec(chorus_mp3) * 1000.0))
-                    except Exception:
-                        fallback_dur = float(meta.get("chorus_duration_sec", 50.0))
-                        chorus_dur_ms = int(round(fallback_dur * 1000.0))
-                    primary_chorus_up = _drive_upload_from_path(
-                        drive_token,
-                        songs_folder,
-                        chorus_mp3,
-                        f"{prefix}_{chorus_sha[:8]}_chorus.mp3",
-                        "audio/mpeg",
-                        replace_existing=True,
-                        app_properties={
-                            "hakimi_songs_role": "songs",
-                            "song_title": song_title,
-                            "kind": "chorus",
-                        },
-                    )
-                    primary_chorus_up["sha256"] = chorus_sha
-                    primary_chorus_up["size"] = chorus_size
-                    primary_chorus_up["duration_ms"] = chorus_dur_ms
-                    primary_full_up = _drive_upload_from_path(
-                        drive_token,
-                        songs_folder,
-                        full_mp3,
-                        f"{prefix}_{chorus_sha[:8]}_full.mp3",
-                        "audio/mpeg",
-                        replace_existing=True,
-                        app_properties={
-                            "hakimi_songs_role": "songs",
-                            "song_title": song_title,
-                            "kind": "full",
-                        },
-                    )
 
-                out_meta = dict(meta)
-                if uploaded_candidates:
-                    out_meta["candidates"] = uploaded_candidates
-                payload_json = json.dumps(
-                    {
-                        "full": primary_full_up or {},
-                        "chorus": primary_chorus_up or {},
-                        "candidates": uploaded_candidates,
-                        "meta": out_meta,
-                        "drive_direct_inputs": direct_inputs,
-                    },
-                    ensure_ascii=False,
-                )
-                print(DRIVE_OUTPUTS_PREFIX + payload_json, flush=True)
-            except Exception as exc:
-                log(
-                    "Warning: direct Drive cover upload failed "
-                    f"({type(exc).__name__}: {exc}); generating WS fallback chunks."
-                )
-                # Lazily generate WS chunks only on Drive Direct upload failure.
-                cover_full_mp3 = DEFAULT_OUT_DIR / "cover_full.mp3"
-                cover_chorus_mp3 = DEFAULT_OUT_DIR / "cover_chorus.mp3"
-                if cover_full_mp3.is_file():
-                    split_file(cover_full_mp3, DEFAULT_CHUNKS_DIR / "cover_full", chunk_mb=chunk_mb)
-                if cover_chorus_mp3.is_file():
-                    split_file(
-                        cover_chorus_mp3, DEFAULT_CHUNKS_DIR / "cover_chorus", chunk_mb=chunk_mb
-                    )
-                for cand in meta.get("candidates") or ():
-                    if not isinstance(cand, dict) or cand.get("status") != "succeeded":
-                        continue
-                    eng = str(cand.get("engine") or "").strip()
-                    if not eng:
-                        continue
-                    c_full = DEFAULT_OUT_DIR / str(
-                        cand.get("local_full_file") or f"cover_{eng}_full.mp3"
-                    )
-                    c_chorus = DEFAULT_OUT_DIR / str(
-                        cand.get("local_chorus_file") or f"cover_{eng}_chorus.mp3"
-                    )
-                    if c_full.is_file():
-                        split_file(
-                            c_full, DEFAULT_CHUNKS_DIR / f"cover_{eng}_full", chunk_mb=chunk_mb
-                        )
-                    if c_chorus.is_file():
-                        split_file(
-                            c_chorus, DEFAULT_CHUNKS_DIR / f"cover_{eng}_chorus", chunk_mb=chunk_mb
-                        )
-
-        cache_folder = os.environ.get("HAKIMI_CACHE_FOLDER_ID", "").strip()
-        eff_req_engine = str(meta.get("engine_requested") or raw_engine or "dual").strip().lower()
-        if (
-            drive_token
-            and cache_folder
-            and _env_bool("HAKIMI_CACHE_WRITEBACK", False)
-            and _env_bool("HAKIMI_CACHE_WEIGHTS_WRITEBACK_AFTER_COVER", False)
-        ):
-            if eff_req_engine == "rvc":
-                if _has_applio_pretrained_weights(DEFAULT_APPLIO_DIR, mode="cover"):
-                    w_key = compute_weight_cache_key("cover")
-                    written = _writeback_weight_cache_to_drive(
-                        drive_token=drive_token,
-                        cache_folder_id=cache_folder,
-                        weight_cache_key=w_key,
-                        applio_dir=DEFAULT_APPLIO_DIR,
-                        sep_models_dir=DEFAULT_SEP_MODELS_DIR,
-                        work_dir=DEFAULT_WORK_DIR,
-                    )
-                    print(
-                        CACHE_STATUS_PREFIX
-                        + json.dumps(
-                            {
-                                "weight_cache_key": w_key,
-                                "weight_cache_written": written,
-                            },
-                            ensure_ascii=False,
-                        ),
-                        flush=True,
-                    )
-            elif _has_svc_cached_weights(DEFAULT_SEP_MODELS_DIR, DEFAULT_SVC_HF_CACHE):
-                w_key = compute_weight_cache_key("svc")
-                written = _writeback_svc_weight_cache_to_drive(
-                    drive_token=drive_token,
-                    cache_folder_id=cache_folder,
-                    weight_cache_key=w_key,
-                    sep_models_dir=DEFAULT_SEP_MODELS_DIR,
-                    svc_hf_cache=DEFAULT_SVC_HF_CACHE,
-                    work_dir=DEFAULT_WORK_DIR,
-                )
-                print(
-                    CACHE_STATUS_PREFIX
-                    + json.dumps(
-                        {
-                            "weight_cache_key": w_key,
-                            "weight_cache_written": written,
-                        },
-                        ensure_ascii=False,
-                    ),
-                    flush=True,
-                )
+def _maybe_writeback_cover_weight_cache(
+    drive_token: str,
+    meta: dict[str, Any],
+    raw_engine: str,
+) -> None:
+    cache_folder = os.environ.get("HAKIMI_CACHE_FOLDER_ID", "").strip()
+    if not (
+        drive_token
+        and cache_folder
+        and _env_bool("HAKIMI_CACHE_WRITEBACK", False)
+        and _env_bool("HAKIMI_CACHE_WEIGHTS_WRITEBACK_AFTER_COVER", False)
+    ):
+        return
+    eff_req_engine = str(meta.get("engine_requested") or raw_engine or "dual").strip().lower()
+    if eff_req_engine == "rvc":
+        if not _has_applio_pretrained_weights(DEFAULT_APPLIO_DIR, mode="cover"):
+            return
+        w_key = compute_weight_cache_key("cover")
+        written = _writeback_drive_cache(
+            "rvc_weights",
+            drive_token=drive_token,
+            cache_folder_id=cache_folder,
+            cache_key=w_key,
+            applio_dir=DEFAULT_APPLIO_DIR,
+            sep_models_dir=DEFAULT_SEP_MODELS_DIR,
+            work_dir=DEFAULT_WORK_DIR,
+        )
     else:
+        if not _has_svc_cached_weights(DEFAULT_SEP_MODELS_DIR, DEFAULT_SVC_HF_CACHE):
+            return
+        w_key = compute_weight_cache_key("svc")
+        written = _writeback_drive_cache(
+            "svc_weights",
+            drive_token=drive_token,
+            cache_folder_id=cache_folder,
+            cache_key=w_key,
+            sep_models_dir=DEFAULT_SEP_MODELS_DIR,
+            svc_hf_cache=DEFAULT_SVC_HF_CACHE,
+            work_dir=DEFAULT_WORK_DIR,
+        )
+    print(
+        CACHE_STATUS_PREFIX
+        + json.dumps(
+            {"weight_cache_key": w_key, "weight_cache_written": written}, ensure_ascii=False
+        ),
+        flush=True,
+    )
+
+
+def _handle_env_cover(drive_token: str) -> None:
+    source_path = Path(os.environ.get("HAKIMI_SOURCE_AUDIO", "/content/work/source_song"))
+    raw_engine = os.environ.get("HAKIMI_COVER_ENGINE", "").strip().lower()
+    pth_env = os.environ.get("HAKIMI_PTH_PATH", "").strip()
+    index_env = os.environ.get("HAKIMI_INDEX_PATH", "").strip()
+    ref_env = os.environ.get("HAKIMI_REF_AUDIO", "").strip()
+    drive_ref_fid = os.environ.get("HAKIMI_DRIVE_REF_VOICE_FILE_ID", "").strip()
+    pth_path = Path(pth_env) if pth_env else Path("/content/out/hakimi.pth")
+    index_path = Path(index_env) if index_env else Path("/content/out/hakimi.index")
+    ref_audio: Path | None = (
+        Path(ref_env)
+        if ref_env
+        else (Path("/content/out/hakimi_ref.wav") if drive_ref_fid else None)
+    )
+    svc_steps_raw = os.environ.get("HAKIMI_SVC_STEPS", "").strip()
+    svc_steps = int(svc_steps_raw) if svc_steps_raw else None
+    svc_cfg = _env_float("HAKIMI_SVC_CFG", DEFAULT_SVC_CFG)
+
+    direct_inputs = _download_cover_direct_inputs(
+        drive_token,
+        source_path=source_path,
+        pth_path=pth_path,
+        index_path=index_path,
+        ref_audio=ref_audio,
+    )
+    songs_folder = os.environ.get("HAKIMI_DRIVE_SONGS_FOLDER_ID", "").strip()
+    use_direct_outputs = bool(drive_token and songs_folder)
+    chunk_mb = _env_int("HAKIMI_CHUNK_MB", 6)
+    meta = action_cover(
+        source_audio=source_path,
+        pth_path=pth_path if (raw_engine == "rvc" or not raw_engine) else None,
+        index_path=index_path if (raw_engine == "rvc" or not raw_engine) else None,
+        ref_audio=ref_audio,
+        engine=raw_engine or None,
+        svc_steps=svc_steps,
+        svc_cfg=svc_cfg,
+        pitch=_env_int("HAKIMI_PITCH", 0),
+        index_rate=_env_float("HAKIMI_INDEX_RATE", 0.15),
+        protect=_env_float("HAKIMI_PROTECT", 0.42),
+        volume_envelope=_env_float("HAKIMI_VOLUME_ENVELOPE", DEFAULT_VOLUME_ENVELOPE),
+        backing_gain_db=_clamp_backing_gain_db(
+            _env_float("HAKIMI_BACKING_GAIN_DB", DEFAULT_BACKING_GAIN_DB)
+        ),
+        skip_backing=_env_bool("HAKIMI_SKIP_BACKING", True),
+        skip_dereverb=_env_bool("HAKIMI_SKIP_DEREVERB", DEFAULT_SKIP_DEREVERB),
+        start_sec=os.environ.get("HAKIMI_START_SEC", "auto"),
+        duration_sec=_env_float("HAKIMI_DURATION_SEC", 50.0),
+        chorus_anchor=os.environ.get("HAKIMI_CHORUS_ANCHOR", ""),
+        fallback_start_sec=_env_float("HAKIMI_FALLBACK_START_SEC", 60.0),
+        chunk_mb=chunk_mb,
+        skip_chunk_split=use_direct_outputs,
+    )
+    if use_direct_outputs:
+        _upload_cover_outputs_to_drive(
+            drive_token, songs_folder, meta, direct_inputs, chunk_mb=chunk_mb
+        )
+    _maybe_writeback_cover_weight_cache(drive_token, meta, raw_engine)
+
+
+_ENV_ACTION_HANDLERS: dict[str, Callable[[str], None]] = {
+    "reassemble": _handle_env_reassemble,
+    "split": _handle_env_split,
+    "setup": _handle_env_setup,
+    "train": _handle_env_train,
+    "cover": _handle_env_cover,
+}
+
+
+def _dispatch_env_inner(action: str, drive_token: str) -> None:
+    handler = _ENV_ACTION_HANDLERS.get(action)
+    if handler is None:
         raise ValueError(f"Unsupported HAKIMI_COLAB_ACTION: {action!r}")
+    handler(drive_token)
+
+
+_CLI_ACTION_HANDLERS: dict[str, Callable[[argparse.Namespace], Any]] = {
+    "split": lambda a: split_file(a.input, a.chunk_dir, chunk_mb=a.chunk_mb),
+    "reassemble": lambda a: reassemble_chunks(
+        a.chunk_dir, a.output, a.expected_sha256, remove_chunks=not a.keep_chunks
+    ),
+    "setup": lambda a: action_setup(force=a.force, mode=a.mode),
+    "train": lambda a: action_train(
+        model_name=a.model_name,
+        dataset_tar=a.dataset_tar,
+        epochs=a.epochs,
+        save_every=a.save_every,
+        batch_size=a.batch_size,
+        sample_rate=a.sample_rate,
+    ),
+    "cover": lambda a: action_cover(
+        source_audio=a.source,
+        pth_path=a.pth,
+        index_path=a.index,
+        ref_audio=a.ref_audio,
+        engine=a.engine,
+        svc_steps=a.svc_steps,
+        svc_cfg=a.svc_cfg,
+        pitch=a.pitch,
+        index_rate=a.index_rate,
+        protect=a.protect,
+        volume_envelope=a.volume_envelope,
+        backing_gain_db=a.backing_gain_db,
+        skip_backing=a.skip_backing,
+        skip_dereverb=a.skip_dereverb,
+        start_sec=a.start,
+        duration_sec=a.duration,
+        chorus_anchor=a.chorus_anchor,
+        fallback_start_sec=a.fallback_start,
+    ),
+}
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -4209,7 +4219,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    actions = {"reassemble", "split", "setup", "train", "cover"}
+    actions = set(_ENV_ACTION_HANDLERS)
     env_action = os.environ.get("HAKIMI_COLAB_ACTION", "").strip()
     effective_argv = sys.argv[1:] if argv is None else argv
     file_token = _consume_remote_secrets_file()
@@ -4225,47 +4235,7 @@ def main(argv: list[str] | None = None) -> int:
             _dispatch_env(env_action, drive_token=drive_token)
         else:
             args = _build_parser().parse_args(effective_argv)
-            if args.action == "split":
-                split_file(args.input, args.chunk_dir, chunk_mb=args.chunk_mb)
-            elif args.action == "reassemble":
-                reassemble_chunks(
-                    args.chunk_dir,
-                    args.output,
-                    args.expected_sha256,
-                    remove_chunks=not args.keep_chunks,
-                )
-            elif args.action == "setup":
-                action_setup(force=args.force, mode=args.mode)
-            elif args.action == "train":
-                action_train(
-                    model_name=args.model_name,
-                    dataset_tar=args.dataset_tar,
-                    epochs=args.epochs,
-                    save_every=args.save_every,
-                    batch_size=args.batch_size,
-                    sample_rate=args.sample_rate,
-                )
-            elif args.action == "cover":
-                action_cover(
-                    source_audio=args.source,
-                    pth_path=args.pth,
-                    index_path=args.index,
-                    ref_audio=args.ref_audio,
-                    engine=args.engine,
-                    svc_steps=args.svc_steps,
-                    svc_cfg=args.svc_cfg,
-                    pitch=args.pitch,
-                    index_rate=args.index_rate,
-                    protect=args.protect,
-                    volume_envelope=args.volume_envelope,
-                    backing_gain_db=args.backing_gain_db,
-                    skip_backing=args.skip_backing,
-                    skip_dereverb=args.skip_dereverb,
-                    start_sec=args.start,
-                    duration_sec=args.duration,
-                    chorus_anchor=args.chorus_anchor,
-                    fallback_start_sec=args.fallback_start,
-                )
+            _CLI_ACTION_HANDLERS[args.action](args)
         print(f"{STATUS_PREFIX}OK", flush=True)
         return 0
     except Exception as exc:

@@ -577,9 +577,6 @@ class Settings(BaseSettings):
     qq_owner_ids: set[str] = Field(default_factory=set)
     qq_allowed_users: set[str] = Field(default_factory=set)
     qq_allowed_groups: set[str] = Field(default_factory=set)
-    qq_allow_proactive: bool = False
-    # Accepted for old .env files only; group admission never uses private member lists.
-    allow_group_members: bool = False
     command_prefix: Literal["/哈基米"] = "/哈基米"
 
     max_body_bytes: int = Field(default=131072, ge=1024, le=262144)
@@ -602,7 +599,6 @@ class Settings(BaseSettings):
     neon_input_usd_per_m: Decimal = Field(default=Decimal("3"), gt=0)
     neon_cached_input_usd_per_m: Decimal = Field(default=Decimal("0.15"), ge=0)
     neon_output_usd_per_m: Decimal = Field(default=Decimal("15"), gt=0)
-    chat_model: Literal["gemini-4-hydrogen"] = "gemini-4-hydrogen"
     vertex_enabled: bool = Field(
         default=False,
         validation_alias=AliasChoices("VERTEX_ENABLED", "HAKIMI_VERTEX_ENABLED"),
@@ -689,15 +685,12 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("GCP_BILLING_TABLE", "HAKIMI_GCP_BILLING_TABLE"),
     )
     carbon_enabled: bool = True
-    carbon_model: Literal["gemini-4-carbon"] = "gemini-4-carbon"
     carbon_input_usd_per_m: Decimal = Field(default=Decimal("2.00"), gt=0)
     carbon_cached_input_usd_per_m: Decimal = Field(default=Decimal("0.10"), ge=0)
     carbon_output_usd_per_m: Decimal = Field(default=Decimal("10.00"), gt=0)
     carbon_regular_input_usd_per_m: Decimal = Field(default=Decimal("4.00"), gt=0)
     carbon_regular_cached_input_usd_per_m: Decimal = Field(default=Decimal("0.20"), ge=0)
     carbon_regular_output_usd_per_m: Decimal = Field(default=Decimal("20.00"), gt=0)
-    # Retain validation of the old env key, but allow only the unified generation model.
-    summary_model: Literal["gemini-4-hydrogen"] = "gemini-4-hydrogen"
     # Only the authenticated control plane may replace this immutable policy snapshot.
     _thinking_override: ThinkingConfig | None = PrivateAttr(default=None)
     _runtime_extra_secrets: tuple[str, ...] = PrivateAttr(default=())
@@ -737,7 +730,6 @@ class Settings(BaseSettings):
     message_owner_injection_threshold: float = Field(default=0.90, ge=0.01, le=0.99)
     message_owner_unsafe_threshold: float = Field(default=0.90, ge=0.01, le=0.99)
     reply_threshold: float = Field(default=0.70, ge=0.01, le=0.99)
-    owner_reply_threshold: float = Field(default=0.55, ge=0.01, le=0.99)
     min_confidence: float = Field(default=0.70, ge=0.01, le=0.99)
     chat_output_tokens: int = Field(default=1536, ge=128, le=4096)
     owner_output_tokens: int = Field(default=4096, ge=128, le=8192)
@@ -820,8 +812,6 @@ class Settings(BaseSettings):
             raise ValueError("bot_reply_thresholds must map valid QQ IDs to 0.01..1.00")
         if set(self.bot_reply_thresholds) & {self.owner_qq_id, self.onebot_self_id}:
             raise ValueError("bot_reply_thresholds must exclude OWNER_QQ_ID and assistant itself")
-        if self.owner_reply_threshold > self.reply_threshold:
-            raise ValueError("owner_reply_threshold must be <= reply_threshold")
         if self.chat_cached_input_usd_per_m > self.chat_input_usd_per_m:
             raise ValueError("cached input price must not exceed standard input price")
         if self.send_delay_max < self.send_delay_min:

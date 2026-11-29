@@ -10,10 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-import numbers
-import operator
 import re
-import struct
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -32,19 +29,27 @@ from .provider_routing import ProviderRoutingManager
 from .security import Rejected, clean_text, configured_secrets
 from .store import Store
 from .usage_accounting import TokenUsage
+from .vector_codec import (
+    LEGACY_HASH_BYTES,
+    LEGACY_HASH_DIM,
+    SEMANTIC_MAGIC,
+    is_semantic_blob,
+    pack_semantic_vector,
+    unpack_semantic_vector,
+)
+from .vector_codec import (
+    _np as _codec_np,
+)
+from .vector_codec import (
+    cosine_similarity_blobs as _codec_cosine_similarity_blobs,
+)
 from .work_usage import model_work
 
-try:
-    import numpy as _np  # type: ignore[import-not-found]
-except ImportError:
-    _np = None
+_np = _codec_np
 
-SEMANTIC_MAGIC = b"E1"
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_EMBEDDING_DIM = 768
 DEFAULT_VERTEX_EMBEDDING_LOCATION = "us-central1"
-LEGACY_HASH_DIM = 192
-LEGACY_HASH_BYTES = LEGACY_HASH_DIM * 4
 
 EmbeddingTaskType = Literal["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY", "SEMANTIC_SIMILARITY"]
 VALID_TASK_TYPES = frozenset({"RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY", "SEMANTIC_SIMILARITY"})
@@ -52,7 +57,6 @@ VALID_TASK_TYPES = frozenset({"RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY", "SEMANTIC
 _NON_BILLABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 409, 413, 422, 429})
 _COOLDOWN_HTTP_STATUSES = frozenset({401, 403, 404, 429})
 _DEFAULT_COOLDOWN_SECONDS = 60.0
-_MAX_SEMANTIC_DIM = 0xFFFF
 _SAFE_PURPOSE_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
 _VERTEX_EMBEDDING_REGION_FALLBACKS = {
     "global": DEFAULT_VERTEX_EMBEDDING_LOCATION,
@@ -76,115 +80,9 @@ __all__ = [
 ]
 
 
-def pack_semantic_vector(values: Sequence[float]) -> bytes:
-    """L2-normalize a non-zero vector and pack as ``b'E1' + <H dim + <{dim}e``."""
-    if isinstance(values, (str, bytes, bytearray, memoryview)) or not isinstance(values, Sequence):
-        raise ValueError("embedding vector must be a numeric sequence")
-    dim = len(values)
-    if dim <= 0:
-        raise ValueError("embedding vector must be non-empty")
-    if dim > _MAX_SEMANTIC_DIM:
-        raise ValueError("embedding dimension exceeds uint16 limit")
-
-    vec: list[float] = []
-    max_abs = 0.0
-    for item in values:
-        if isinstance(item, bool) or not isinstance(item, numbers.Real):
-            raise ValueError("embedding vector must contain finite real numbers")
-        num = float(item)
-        if not math.isfinite(num):
-            raise ValueError("embedding vector contains NaN or Inf")
-        abs_num = abs(num)
-        if abs_num > max_abs:
-            max_abs = abs_num
-        vec.append(num)
-
-    if max_abs == 0.0:
-        normed = [0.0] * dim
-    else:
-        scaled = [x / max_abs for x in vec]
-        norm = math.sqrt(math.fsum(x * x for x in scaled))
-        if not math.isfinite(norm) or norm == 0.0:
-            normed = [0.0] * dim
-        else:
-            normed = [x / norm for x in scaled]
-
-    return SEMANTIC_MAGIC + struct.pack("<H", dim) + struct.pack(f"<{dim}e", *normed)
-
-
-def is_semantic_blob(blob: bytes) -> bool:
-    """Return True iff ``blob`` has a valid ``E1`` semantic vector header and byte length."""
-    if not isinstance(blob, (bytes, bytearray, memoryview)):
-        return False
-    mv = memoryview(blob)
-    if len(mv) < 6 or mv[:2].tobytes() != SEMANTIC_MAGIC:
-        return False
-    (dim,) = struct.unpack_from("<H", mv, 2)
-    return dim > 0 and len(mv) == 4 + dim * 2
-
-
-def unpack_semantic_vector(blob: bytes) -> tuple[str, tuple[float, ...]] | None:
-    """Decode an ``E1`` semantic vector or legacy 192-dim float32 hashed vector."""
-    if not isinstance(blob, (bytes, bytearray, memoryview)):
-        return None
-    mv = memoryview(blob)
-    if len(mv) >= 6 and mv[:2].tobytes() == SEMANTIC_MAGIC:
-        (dim,) = struct.unpack_from("<H", mv, 2)
-        if dim > 0 and len(mv) == 4 + dim * 2:
-            values = struct.unpack_from(f"<{dim}e", mv, 4)
-            if all(math.isfinite(v) for v in values):
-                return ("semantic", values)
-            return None
-    if len(mv) == LEGACY_HASH_BYTES:
-        values = struct.unpack_from(f"<{LEGACY_HASH_DIM}f", mv, 0)
-        if all(math.isfinite(v) for v in values):
-            return ("legacy_hash", values)
-        return None
-    return None
-
-
 def cosine_similarity_blobs(a: bytes, b: bytes) -> float | None:
     """Compute dot-product cosine similarity for two compatible packed vector blobs."""
-    if not isinstance(a, (bytes, bytearray, memoryview)) or not isinstance(
-        b, (bytes, bytearray, memoryview)
-    ):
-        return None
-
-    if _np is not None:
-        a_sem = is_semantic_blob(a)
-        b_sem = is_semantic_blob(b)
-        if a_sem and b_sem:
-            (dim_a,) = struct.unpack_from("<H", a, 2)
-            (dim_b,) = struct.unpack_from("<H", b, 2)
-            if dim_a != dim_b:
-                return None
-            va = _np.frombuffer(a, dtype="<f2", offset=4).astype(_np.float32)
-            vb = _np.frombuffer(b, dtype="<f2", offset=4).astype(_np.float32)
-            if not (bool(_np.all(_np.isfinite(va))) and bool(_np.all(_np.isfinite(vb)))):
-                return None
-            dot = float(_np.dot(va, vb))
-            return max(-1.0, min(1.0, dot)) if math.isfinite(dot) else None
-        if not a_sem and not b_sem and len(a) == LEGACY_HASH_BYTES and len(b) == LEGACY_HASH_BYTES:
-            va = _np.frombuffer(a, dtype="<f4")
-            vb = _np.frombuffer(b, dtype="<f4")
-            if not (bool(_np.all(_np.isfinite(va))) and bool(_np.all(_np.isfinite(vb)))):
-                return None
-            dot = float(_np.dot(va, vb))
-            return max(-1.0, min(1.0, dot)) if math.isfinite(dot) else None
-        return None
-
-    unpacked_a = unpack_semantic_vector(a)
-    unpacked_b = unpack_semantic_vector(b)
-    if unpacked_a is None or unpacked_b is None:
-        return None
-    kind_a, vec_a = unpacked_a
-    kind_b, vec_b = unpacked_b
-    if kind_a != kind_b or len(vec_a) != len(vec_b):
-        return None
-    dot = sum(map(operator.mul, vec_a, vec_b))
-    if not math.isfinite(dot):
-        return None
-    return max(-1.0, min(1.0, float(dot)))
+    return _codec_cosine_similarity_blobs(a, b, np_module=_np)
 
 
 @dataclass

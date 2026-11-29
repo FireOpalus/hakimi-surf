@@ -1215,35 +1215,6 @@ class GatekeeperWorker:
             held += buckets["group_held"]
         return settled, held, cfg.max_proactive_per_day
 
-    async def audience_quota_status(
-        self,
-        scope: str,
-        now: float,
-        cfg: LifeEngineConfig | None = None,
-        *,
-        action: str = "social.speak",
-    ) -> dict[str, int | bool]:
-        """Inspect effective settled/held/limit quota status for a target social scope."""
-        active_cfg = self.config if cfg is None else cfg
-        spec = self.engine.catalog.get(action)
-        if spec is None:
-            return {"allowed": False, "unlimited": False, "used": 0, "held": 0, "limit": 0}
-        rule = self.quota_for(spec, scope)
-        if rule is None or self.is_unlimited(spec, rule, active_cfg):
-            return {"allowed": True, "unlimited": True, "used": 0, "held": 0, "limit": 0}
-        async with self.store.lock:
-            usage, reserved, buckets = await self._usage_breakdown_tx(now, active_cfg)
-        settled, held, limit = self._audience_quota_counts(
-            spec, scope, active_cfg, usage, reserved, buckets
-        )
-        return {
-            "allowed": (settled + held) < limit,
-            "unlimited": False,
-            "used": settled,
-            "held": held,
-            "limit": limit,
-        }
-
     async def daily_limit_allows(
         self, action: str, scope: str, now: float, cfg: LifeEngineConfig, *, settled_only=False
     ) -> bool:

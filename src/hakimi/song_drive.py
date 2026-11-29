@@ -14,9 +14,7 @@ import hashlib
 import json
 import os
 import re
-import stat
 import time
-import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -27,12 +25,21 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .drive_client import TOKEN_URI
+from .drive_oauth import (
+    ALLOWED_DRIVE_SCOPES,
+    read_private_json,
+    request_oauth_token,
+    valid_client,
+)
+from .drive_oauth import (
+    DRIVE_FILE_SCOPE as DRIVE_FILE_SCOPE,
+)
+from .drive_oauth import (
+    DRIVE_FULL_SCOPE as DRIVE_FULL_SCOPE,
+)
 from .security import Rejected, configured_secrets
 
-DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
-DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive"
-ALLOWED_DRIVE_SCOPES = frozenset({DRIVE_FILE_SCOPE, DRIVE_FULL_SCOPE})
-TOKEN_URI = "https://oauth2.googleapis.com/token"
 DRIVE_FILES_API = "https://www.googleapis.com/drive/v3/files"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
 FOLDER_MIME = "application/vnd.google-apps.folder"
@@ -69,16 +76,12 @@ SAFE_FILENAME_RE = re.compile(r"^[^\x00-\x1f/\\]{1,160}\Z")
 CACHE_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{4,128}\Z")
 SHA256_HEX_RE = re.compile(r"^[a-fA-F0-9]{64}\Z")
 MODEL_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}\Z")
-CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}\.apps\.googleusercontent\.com\Z")
 _OAUTH_TOKEN_RE = re.compile(r"(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+)")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
 _RANGE_HEADER_RE = re.compile(r"^bytes=0-(\d+)\Z")
 
-MAX_CREDENTIALS_BYTES = 65_536
-MAX_TOKEN_RESPONSE_BYTES = 32_768
 MAX_JSON_RESPONSE_BYTES = 1_048_576
 MAX_CACHE_MANIFEST_BYTES = 262_144
-MULTIPART_THRESHOLD_BYTES = 4 * 1024 * 1024
 RESUMABLE_CHUNK_GRANULARITY = 256 * 1024
 RESUMABLE_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MiB (8 * 256 KiB); keeps peak RAM <= 4 MiB
 MAX_RESUMABLE_CHUNK_BYTES = 4 * 1024 * 1024
@@ -87,6 +90,14 @@ MAX_REF_VOICE_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_SONG_DOWNLOAD_BYTES = 30 * 1024 * 1024
 MAX_SONG_UPLOAD_BYTES = 30 * 1024 * 1024
 REF_VOICE_EXTENSIONS: frozenset[str] = frozenset({"wav", "flac", "mp3", "m4a", "ogg", "opus"})
+
+_OAUTH_ERROR_MAP: dict[str, str] = {
+    "drive_oauth_scope_mismatch": "song_drive_insufficient_scope",
+    "drive_oauth_reauthorization_required": "song_drive_reauth_required",
+    "drive_oauth_client_invalid": "song_drive_credentials_invalid",
+    "drive_oauth_credentials_invalid": "song_drive_credentials_invalid",
+    "drive_token_failed": "song_drive_token_failed",
+}
 
 _CONFIG_KEY = "song_studio_drive_config"
 _VAULT_CFG_CTX = "admin:song_studio_drive_config"
@@ -274,44 +285,33 @@ def read_song_oauth_credentials(path: Path) -> dict[str, Any]:
     Never reads ADC credentials, never modifies the file, and never inherits `folder_id`
     or `folder_marker` from `roaming-oauth.json`.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or bool(info.st_mode & 0o077)
-                or info.st_size > MAX_CREDENTIALS_BYTES
-            ):
-                raise Rejected("song_drive_credentials_invalid")
-            raw = stream.read(MAX_CREDENTIALS_BYTES + 1)
-            if len(raw) > MAX_CREDENTIALS_BYTES:
-                raise Rejected("song_drive_credentials_invalid")
-            data = json.loads(raw.decode("utf-8"))
+        data = read_private_json(path)
     except Rejected:
-        raise
-    except (OSError, ValueError, TypeError, UnicodeDecodeError):
         raise Rejected("song_drive_credentials_invalid") from None
 
-    if not isinstance(data, dict) or data.get("type") != "authorized_user":
+    if data.get("type") != "authorized_user":
         raise Rejected("song_drive_credentials_invalid")
 
-    token_uri = data.get("token_uri", TOKEN_URI)
-    if not isinstance(token_uri, str) or token_uri.strip() != TOKEN_URI:
-        raise Rejected("song_drive_credentials_invalid")
-
-    client_id = data.get("client_id")
-    client_secret = data.get("client_secret")
-    refresh_token = data.get("refresh_token")
+    raw_token_uri = data.get("token_uri", TOKEN_URI)
+    raw_client_id = data.get("client_id")
+    raw_client_secret = data.get("client_secret")
+    raw_refresh = data.get("refresh_token")
     if (
-        not isinstance(client_id, str)
-        or not CLIENT_ID_RE.fullmatch(client_id.strip())
-        or not isinstance(client_secret, str)
-        or not 1 <= len(client_secret.strip()) <= 4096
-        or not isinstance(refresh_token, str)
-        or not 1 <= len(refresh_token.strip()) <= 8192
+        not isinstance(raw_token_uri, str)
+        or not isinstance(raw_client_id, str)
+        or not isinstance(raw_client_secret, str)
+        or not isinstance(raw_refresh, str)
     ):
+        raise Rejected("song_drive_credentials_invalid")
+
+    candidate = {
+        "client_id": raw_client_id.strip(),
+        "client_secret": raw_client_secret.strip(),
+        "token_uri": raw_token_uri.strip(),
+    }
+    refresh_token = raw_refresh.strip()
+    if not valid_client(candidate) or not 1 <= len(refresh_token) <= 8192:
         raise Rejected("song_drive_credentials_invalid")
 
     raw_scopes = data.get("scopes")
@@ -323,10 +323,8 @@ def read_song_oauth_credentials(path: Path) -> dict[str, Any]:
 
     # Explicitly discard any `folder_id` / `folder_marker` present in roaming-oauth.json.
     return {
-        "client_id": client_id.strip(),
-        "client_secret": client_secret.strip(),
-        "refresh_token": refresh_token.strip(),
-        "token_uri": TOKEN_URI,
+        **candidate,
+        "refresh_token": refresh_token,
         "scopes": _normalize_scopes(raw_scopes),
     }
 
@@ -473,10 +471,6 @@ class SongDriveStore:
             if self.initialized:
                 return
             async with self.store.lock:
-                await self.store.db.execute(
-                    "CREATE TABLE IF NOT EXISTS admin_config "
-                    "(key TEXT PRIMARY KEY, payload BLOB NOT NULL)"
-                )
                 row = await self.store.one(
                     "SELECT payload FROM admin_config WHERE key=?",
                     (_CONFIG_KEY,),
@@ -602,7 +596,7 @@ class SongDriveStore:
     async def _refresh_access_token_locked(self) -> str:
         info = await self._load_credentials()
         client = await self._http()
-        url = _validate_google_url(TOKEN_URI, allow_hosts=frozenset({"oauth2.googleapis.com"}))
+        _validate_google_url(TOKEN_URI, allow_hosts=frozenset({"oauth2.googleapis.com"}))
         form_data = {
             "grant_type": "refresh_token",
             "client_id": info["client_id"],
@@ -610,59 +604,22 @@ class SongDriveStore:
             "refresh_token": info["refresh_token"],
         }
         try:
-            async with client.stream(
-                "POST",
-                url,
-                data=form_data,
-                follow_redirects=False,
-                timeout=httpx.Timeout(min(self._timeout, 20.0), connect=10.0),
-            ) as resp:
-                status = resp.status_code
-                raw = await self._read_bounded_response(
-                    resp,
-                    max_bytes=MAX_TOKEN_RESPONSE_BYTES,
-                    too_large_code="song_drive_token_failed",
-                )
-        except Rejected:
-            raise
+            payload = await request_oauth_token(
+                client,
+                form_data,
+                expected_scopes=ALLOWED_DRIVE_SCOPES,
+                match_any_scope=True,
+                http_timeout=httpx.Timeout(min(self._timeout, 20.0), connect=10.0),
+            )
+        except Rejected as exc:
+            raise Rejected(_OAUTH_ERROR_MAP.get(str(exc), "song_drive_token_failed")) from None
         except httpx.TimeoutException:
             raise Rejected("song_drive_network_timeout") from None
         except (httpx.HTTPError, OSError):
             raise Rejected("song_drive_network_error") from None
 
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            raise Rejected("song_drive_token_failed") from None
-
-        if status != 200 or not isinstance(payload, dict):
-            err_code = str(payload.get("error") or "") if isinstance(payload, dict) else ""
-            if err_code in {"invalid_scope", "unauthorized_client"}:
-                raise Rejected("song_drive_insufficient_scope")
-            if err_code == "invalid_grant":
-                raise Rejected("song_drive_reauth_required")
-            if err_code == "invalid_client":
-                raise Rejected("song_drive_credentials_invalid")
-            raise Rejected("song_drive_token_failed")
-
-        returned_scope = payload.get("scope")
-        if returned_scope is not None and not _has_drive_scope(returned_scope):
-            raise Rejected("song_drive_insufficient_scope")
-
-        token = payload.get("access_token")
-        token_type = str(payload.get("token_type", "Bearer")).lower()
-        expires_in = payload.get("expires_in", 3600)
-        if (
-            not isinstance(token, str)
-            or not 1 <= len(token.strip()) <= 16_384
-            or token_type != "bearer"
-            or isinstance(expires_in, bool)
-            or not isinstance(expires_in, (int, float))
-        ):
-            raise Rejected("song_drive_token_failed")
-
-        ttl = max(60, min(3600, int(expires_in)))
-        self._access_token = token.strip()
+        ttl = int(payload["expires_in"])
+        self._access_token = payload["access_token"].strip()
         self._token_expires_at = time.monotonic() + ttl - 30
         self._token_wall_expires_at = self._clock() + ttl
         return self._access_token
@@ -1381,83 +1338,6 @@ class SongDriveStore:
         bounded = min(max_bytes, MAX_SONG_DOWNLOAD_BYTES)
         return await self._download_role_bytes(file_id, role="songs", max_bytes=bounded)
 
-    async def _upload_media_patch(
-        self,
-        file_id: str,
-        data: bytes,
-        mime_type: str,
-    ) -> dict[str, Any]:
-        status, _, raw = await self._api_request(
-            "PATCH",
-            f"{DRIVE_UPLOAD_API}/{file_id}",
-            params={
-                "uploadType": "media",
-                "supportsAllDrives": "true",
-                "fields": "id,name,mimeType,size",
-            },
-            headers={"Content-Type": mime_type},
-            content=data,
-            timeout_sec=max(self._timeout, 120.0),
-        )
-        if status not in {200, 201}:
-            raise Rejected("song_drive_upload_failed")
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            raise Rejected("song_drive_invalid_response") from None
-        if not isinstance(parsed, dict):
-            raise Rejected("song_drive_invalid_response")
-        return parsed
-
-    async def _upload_multipart_create(
-        self,
-        parent_id: str,
-        filename: str,
-        data: bytes,
-        mime_type: str,
-        *,
-        app_properties: dict[str, str],
-    ) -> dict[str, Any]:
-        boundary = f"hakimi_{uuid.uuid4().hex}"
-        metadata = json.dumps(
-            {
-                "name": filename,
-                "parents": [parent_id],
-                "appProperties": app_properties,
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        body = b"".join(
-            [
-                f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode(),
-                metadata,
-                f"\r\n--{boundary}\r\nContent-Type: {mime_type}\r\n\r\n".encode(),
-                data,
-                f"\r\n--{boundary}--\r\n".encode(),
-            ]
-        )
-        status, _, raw = await self._api_request(
-            "POST",
-            DRIVE_UPLOAD_API,
-            params={
-                "uploadType": "multipart",
-                "supportsAllDrives": "true",
-                "fields": "id,name,mimeType,size",
-            },
-            headers={"Content-Type": f"multipart/related; boundary={boundary}"},
-            content=body,
-            timeout_sec=max(self._timeout, 120.0),
-        )
-        if status not in {200, 201}:
-            raise Rejected("song_drive_upload_failed")
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            raise Rejected("song_drive_invalid_response") from None
-        if not isinstance(parsed, dict):
-            raise Rejected("song_drive_invalid_response")
-        return parsed
-
     async def _start_resumable_session(
         self,
         parent_id: str,
@@ -1595,11 +1475,20 @@ class SongDriveStore:
             return status, resp_headers, raw
         raise Rejected("song_drive_upload_failed")
 
-    async def _upload_role_stream(
+    @staticmethod
+    async def _iter_bytes_chunks(
+        raw: bytes | bytearray | memoryview,
+        chunk_size: int,
+    ) -> AsyncIterator[bytes]:
+        view = memoryview(raw)
+        for pos in range(0, len(view), chunk_size):
+            yield bytes(view[pos : pos + chunk_size])
+
+    async def _upload_role_resumable(
         self,
         role: DriveSubRole,
         filename: str,
-        stream: AsyncIterator[bytes],
+        source: AsyncIterator[bytes] | bytes | bytearray | memoryview,
         *,
         mime_type: str = "application/octet-stream",
         content_length: int | None = None,
@@ -1608,7 +1497,7 @@ class SongDriveStore:
         too_large_code: str,
         app_properties: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Stream an audio file into a scoped Drive subfolder via Resumable Upload."""
+        """Upload bytes or an async stream into a scoped Drive subfolder via Resumable Upload."""
         await self.initialize()
         if not self.configured():
             raise Rejected("song_drive_not_configured")
@@ -1616,6 +1505,16 @@ class SongDriveStore:
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
             raise Rejected("song_drive_invalid_file")
         effective_max = min(max_bytes, hard_limit_bytes)
+
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            if not source:
+                raise Rejected("invalid_song_audio")
+            content_length = len(source)
+            stream: AsyncIterator[bytes] = self._iter_bytes_chunks(source, self._chunk_bytes)
+        elif hasattr(source, "__aiter__"):
+            stream = source
+        else:
+            raise Rejected("invalid_song_audio")
 
         if content_length is not None:
             if isinstance(content_length, bool) or not isinstance(content_length, int):
@@ -1769,7 +1668,7 @@ class SongDriveStore:
         Uses 256 KiB-aligned chunks (default 2 MiB) so uploading up to 100 MiB keeps peak
         in-process memory strictly bounded (<= 4 MiB).
         """
-        return await self._upload_role_stream(
+        return await self._upload_role_resumable(
             "inbox",
             filename,
             stream,
@@ -1796,7 +1695,7 @@ class SongDriveStore:
             raise Rejected("invalid_ref_voice") from None
         if not is_ref_voice_filename(clean_name):
             raise Rejected("invalid_ref_voice")
-        return await self._upload_role_stream(
+        return await self._upload_role_resumable(
             "models",
             clean_name,
             stream,
@@ -1808,125 +1707,6 @@ class SongDriveStore:
             app_properties={"asset_kind": "ref_voice"},
         )
 
-    async def _upload_role_bytes(
-        self,
-        role: DriveSubRole,
-        filename: str,
-        raw: bytes,
-        *,
-        mime_type: str,
-        max_bytes: int,
-        app_properties: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        await self.initialize()
-        if not self.configured():
-            raise Rejected("song_drive_not_configured")
-        clean_name = sanitize_drive_filename(filename)
-        if not isinstance(raw, (bytes, bytearray, memoryview)) or not raw:
-            raise Rejected("invalid_song_audio")
-        total_len = len(raw)
-        if total_len > max_bytes:
-            raise Rejected(
-                "song_inbox_upload_too_large" if role == "inbox" else "song_drive_file_too_large"
-            )
-        resolved_mime = (mime_type or "application/octet-stream").split(";")[0].strip()
-        if not resolved_mime:
-            resolved_mime = "application/octet-stream"
-
-        if total_len > MULTIPART_THRESHOLD_BYTES and role == "inbox":
-
-            async def _slice_iter() -> AsyncIterator[bytes]:
-                view = memoryview(raw)
-                step = self._chunk_bytes
-                for idx in range(0, total_len, step):
-                    yield bytes(view[idx : idx + step])
-
-            return await self.upload_inbox_stream(
-                clean_name,
-                _slice_iter(),
-                mime_type=resolved_mime,
-                content_length=total_len,
-                max_bytes=max_bytes,
-            )
-
-        data = raw if isinstance(raw, bytes) else bytes(raw)
-
-        parent_id = await self._folder_id_for_role(role)
-        existing = await self._resolve_named_file(role, clean_name)
-        props = _build_app_properties(role, app_properties)
-        if len(data) <= MULTIPART_THRESHOLD_BYTES:
-            if existing is not None:
-                resp = await self._upload_media_patch(existing["id"], data, resolved_mime)
-            else:
-                resp = await self._upload_multipart_create(
-                    parent_id, clean_name, data, resolved_mime, app_properties=props
-                )
-        else:
-            upload_url = await self._start_resumable_session(
-                parent_id,
-                clean_name,
-                resolved_mime,
-                total_bytes=len(data),
-                existing_id=existing["id"] if existing else None,
-                app_properties=props,
-            )
-            step = self._chunk_bytes
-            total = len(data)
-            resp = {}
-            completed = False
-            try:
-                for off in range(0, total, step):
-                    end = min(total, off + step)
-                    is_final = end == total
-                    st, _, r_raw = await self._put_resumable_chunk(
-                        upload_url,
-                        data[off:end],
-                        offset=off,
-                        final_total=total if is_final else None,
-                        mime_type=resolved_mime,
-                    )
-                    if not is_final:
-                        if st != 308:
-                            raise Rejected("song_drive_upload_failed")
-                        continue
-                    if st not in {200, 201}:
-                        raise Rejected("song_drive_upload_failed")
-                    try:
-                        parsed = json.loads(r_raw.decode("utf-8"))
-                    except (ValueError, UnicodeDecodeError):
-                        raise Rejected("song_drive_invalid_response") from None
-                    if not isinstance(parsed, dict):
-                        raise Rejected("song_drive_invalid_response")
-                    resp = parsed
-                    completed = True
-            finally:
-                if not completed:
-                    await self._abort_resumable_session(upload_url)
-
-        fid = validate_drive_id(str(resp.get("id") or ""))
-        out_name = str(resp.get("name") or clean_name)
-        out_mime = str(resp.get("mimeType") or resolved_mime)
-        self._cache_verified_meta(
-            fid,
-            parent_id,
-            {
-                "id": fid,
-                "name": out_name,
-                "parents": [parent_id],
-                "size": str(len(data)),
-                "modifiedTime": "",
-                "mimeType": out_mime,
-                "trashed": False,
-                "appProperties": dict(props),
-            },
-        )
-        return {
-            "file_id": fid,
-            "name": out_name,
-            "size": len(data),
-            "mime_type": out_mime,
-        }
-
     async def upload_inbox_bytes(
         self,
         filename: str,
@@ -1934,13 +1714,15 @@ class SongDriveStore:
         *,
         mime_type: str = "application/octet-stream",
     ) -> dict[str, Any]:
-        """Upload bounded audio bytes into `Hakimi_Songs/inbox/`."""
-        return await self._upload_role_bytes(
+        """Upload bounded audio bytes into `Hakimi_Songs/inbox/` via unified Resumable Upload."""
+        return await self._upload_role_resumable(
             "inbox",
             filename,
             raw,
             mime_type=mime_type,
             max_bytes=MAX_INBOX_UPLOAD_BYTES,
+            hard_limit_bytes=MAX_INBOX_UPLOAD_BYTES,
+            too_large_code="song_inbox_upload_too_large",
         )
 
     async def upload_song(
@@ -1950,15 +1732,17 @@ class SongDriveStore:
         title: str = "",
         mime_type: str = "audio/mpeg",
     ) -> dict[str, Any]:
-        """Upload a cover audio file into `Hakimi_Songs/songs/`."""
+        """Upload a cover audio file into `Hakimi_Songs/songs/` via unified Resumable Upload."""
         clean_title = title.strip()[:80] if isinstance(title, str) else ""
         props = {"song_title": clean_title} if clean_title else None
-        return await self._upload_role_bytes(
+        return await self._upload_role_resumable(
             "songs",
             filename,
             raw,
             mime_type=mime_type,
             max_bytes=MAX_SONG_UPLOAD_BYTES,
+            hard_limit_bytes=MAX_SONG_UPLOAD_BYTES,
+            too_large_code="song_drive_file_too_large",
             app_properties=props,
         )
 

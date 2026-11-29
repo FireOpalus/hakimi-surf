@@ -1,5 +1,6 @@
 """Performance & safety invariants for SessionManager, current_epoch, and RuntimeState.register."""
 
+import sqlite3
 from pathlib import Path
 
 import aiosqlite
@@ -112,7 +113,11 @@ async def test_initialized_session_skips_schema_migrations_lock_glob_and_registr
     assert await sessions.remember(message, "hello", "world")
     assert glob_calls == 1
     assert registry_writes == 1
-    assert any(kind == "executescript" for kind, _ in sql_log)
+    assert not any(kind == "executescript" for kind, _ in sql_log)
+    assert any(
+        kind == "execute" and "CREATE TABLE IF NOT EXISTS session_meta" in sql
+        for kind, sql in sql_log
+    )
     assert any("PRAGMA table_info(rolling_state)" in sql for _, sql in sql_log)
 
     # Subsequent opens on the initialized session must take the fast path.
@@ -139,6 +144,7 @@ async def test_initialized_session_skips_schema_migrations_lock_glob_and_registr
 
     # Fast read-only snapshot skips schema, migrations, journal_mode, BEGIN IMMEDIATE, and sweeps.
     assert not any(kind == "executescript" for kind, _ in sql_log)
+    assert not any("CREATE TABLE" in sql for _, sql in sql_log)
     assert not any("PRAGMA table_info" in sql for _, sql in sql_log)
     assert not any("PRAGMA journal_mode=WAL" in sql for _, sql in sql_log)
     assert not any("BEGIN IMMEDIATE" in sql for _, sql in sql_log)
@@ -389,6 +395,7 @@ async def test_current_epoch_fast_path_skips_writes_folds_and_reflects_clear_and
     assert not any("UPDATE" in sql for _, sql in sql_log)
     assert not any("INSERT" in sql for _, sql in sql_log)
     assert not any(kind == "executescript" for kind, _ in sql_log)
+    assert not any("CREATE TABLE" in sql for _, sql in sql_log)
 
     # Verify _fold_history was NOT triggered by current_epoch().
     async with sessions.database(message, preserve_history=True) as (db, _):
@@ -582,3 +589,102 @@ async def test_runtime_register_deduplicates_writes_and_handles_reload_and_error
     assert k2 in store.runtime._registered_sessions
     assert await store.runtime.session(k2)
     assert writes == writes_before_other + 1
+
+
+@pytest.mark.sqlite_durable
+async def test_database_readonly_cold_cache_and_missing_file_never_write(
+    settings, store, message, monkeypatch, tmp_path
+):
+    writer = SessionManager(settings, store)
+    await writer.remember(message, "冷缓存测试", "收到")
+    db_path = writer.path(message)
+    assert db_path.exists()
+
+    # Cold-cache SessionManager (e.g., fresh after restart) with empty _initialized_paths.
+    cold = SessionManager(settings, store)
+    assert cold._initialized_paths == set()
+
+    sql_log: list[tuple[str, str]] = []
+    connect_calls: list[dict] = []
+    monkeypatch.setattr(
+        "hakimi.session_manager.aiosqlite.connect",
+        _SQLSpyConnect(aiosqlite.connect, sql_log, connect_calls),
+    )
+
+    register_calls = 0
+    orig_register = store.runtime.register
+
+    async def spy_register(msg):
+        nonlocal register_calls
+        register_calls += 1
+        return await orig_register(msg)
+
+    monkeypatch.setattr(store.runtime, "register", spy_register)
+
+    # 1. Missing session DB on readonly=True raises FileNotFoundError without creating/writing.
+    missing_msg = message.model_copy(update={"user_id": "30000", "conversation_id": "30000"})
+    missing_path = cold.path(missing_msg)
+    assert not missing_path.exists()
+    with pytest.raises(FileNotFoundError):
+        async with cold.database(missing_msg, readonly=True) as (_db, _key):
+            pass
+    assert not missing_path.exists()
+    assert connect_calls == []
+    assert register_calls == 0
+
+    # private_request_window on missing file returns (0, []) and never creates the file.
+    assert await cold.private_request_window(missing_msg) == (0, [])
+    assert not missing_path.exists()
+    assert connect_calls == []
+    assert register_calls == 0
+
+    # 2. Cold-cache readonly=True on existing DB opens via ?mode=ro, PRAGMA query_only=ON,
+    #    never runs executescript/BEGIN IMMEDIATE/register, and blocks SQLite writes.
+    async with cold.database(message, readonly=True) as (db, _key):
+        async with db.execute("SELECT COUNT(*) FROM recent_messages") as cur:
+            assert (await cur.fetchone())[0] == 2
+        with pytest.raises(sqlite3.OperationalError):
+            await db.execute("DELETE FROM recent_messages")
+
+    assert register_calls == 0
+    assert len(connect_calls) == 1
+    assert connect_calls[0]["kwargs"].get("uri") is True
+    assert "mode=ro" in connect_calls[0]["database"]
+    assert any("PRAGMA busy_timeout=5000" in sql for _, sql in sql_log)
+    assert any("PRAGMA query_only=ON" in sql for _, sql in sql_log)
+    assert any(sql == "BEGIN" for _, sql in sql_log)
+    assert not any("BEGIN IMMEDIATE" in sql for _, sql in sql_log)
+    assert not any(kind == "executescript" for kind, _ in sql_log)
+    assert not any("CREATE TABLE" in sql for _, sql in sql_log)
+    assert not any("PRAGMA journal_mode=WAL" in sql for _, sql in sql_log)
+    # Cold-cache readonly open must NOT mark path as write-initialized (migrations must still run).
+    assert db_path not in cold._initialized_paths
+
+    # 3. Cold-cache readonly=True still rejects symlinks and tampered session_meta.identity.
+    decoy = tmp_path / "ro_decoy.sqlite3"
+    decoy.write_bytes(db_path.read_bytes())
+    symlink_msg = message.model_copy(update={"kind": "group", "conversation_id": "50000"})
+    symlink_path = cold.path(symlink_msg)
+    symlink_path.parent.mkdir(parents=True, exist_ok=True)
+    symlink_path.symlink_to(decoy)
+    with pytest.raises(Rejected, match="invalid_session_path"):
+        async with cold.database(symlink_msg, readonly=True) as (_db, _key):
+            pass
+
+    # 4. Subsequent write-mode open on the same cold SessionManager preserves durability PRAGMAs
+    #    and runs initialization/migrations normally.
+    sql_log.clear()
+    connect_calls.clear()
+    async with cold.database(message, preserve_history=True) as (db, _key):
+        async with db.execute("SELECT COUNT(*) FROM recent_messages") as cur:
+            assert (await cur.fetchone())[0] == 2
+    assert db_path in cold._initialized_paths
+    assert not any(kind == "executescript" for kind, _ in sql_log)
+    assert any(
+        kind == "execute" and "CREATE TABLE IF NOT EXISTS session_meta" in sql
+        for kind, sql in sql_log
+    )
+    assert any("PRAGMA journal_mode=WAL" in sql for _, sql in sql_log)
+    assert any("PRAGMA synchronous=FULL" in sql for _, sql in sql_log)
+    assert any("PRAGMA secure_delete=ON" in sql for _, sql in sql_log)
+    assert any("BEGIN IMMEDIATE" in sql for _, sql in sql_log)

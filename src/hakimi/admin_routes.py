@@ -8,6 +8,7 @@ from .admin_common import (
     invalid_input_http_error,
     partial_body,
     read_binary_upload,
+    require_component,
     service,
 )
 from .admin_dashboard_routes import (
@@ -234,6 +235,7 @@ __all__ = [
     "rate_limits_save",
     "rate_limits_status",
     "read_binary_upload",
+    "require_component",
     "reset_admission",
     "reset_compression_config",
     "reset_session",

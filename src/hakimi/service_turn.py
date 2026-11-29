@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import inspect
+import functools
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from typing import Any
 
@@ -37,6 +38,7 @@ from .security import Rejected, authorize, owner
 from .session_manager import apply_audio_memory_tags, session_epoch
 from .social import owner_target_scope
 from .streaming import cancellable
+from .vector_codec import supports_kwarg
 from .voice_reply import explicit_voice_request
 from .web_search import (
     explicit_search,
@@ -45,6 +47,130 @@ from .web_search import (
     sanitize_model_search_query,
     search_query,
 )
+
+_SEARCH_RETHROW_ERRORS = frozenset(
+    {
+        "reply_invalidated",
+        "batch_interrupted",
+        "batch_recalled",
+        "budget_reservation_exceeded",
+    }
+)
+
+
+@functools.lru_cache(maxsize=256)
+def _supports_kwarg_cached(func_obj: Any, name: str) -> bool:
+    """Cached wrapper around canonical `vector_codec.supports_kwarg`."""
+    return supports_kwarg(func_obj, name)
+
+
+def _callable_supports_kwarg(fn: Any, name: str) -> bool:
+    """Check whether `fn` accepts keyword `name`, caching by underlying function."""
+    target = getattr(fn, "__func__", fn)
+    try:
+        return _supports_kwarg_cached(target, name)
+    except TypeError:
+        return supports_kwarg(fn, name)
+
+
+def _build_web_search_audit(
+    status: str,
+    trigger: str,
+    search_trace: dict[str, Any],
+    *,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Assemble whitelist-only web-search metadata for `decision_audit`."""
+    ws_audit: dict[str, Any] = {"status": status, "trigger": trigger}
+    if reason is not None:
+        ws_audit["reason"] = reason
+    for key in ("provider", "fallback", "retried"):
+        if search_trace.get(key):
+            ws_audit[key] = search_trace[key]
+    return ws_audit
+
+
+@dataclasses.dataclass
+class TurnContext:
+    """Mutable per-turn state passed across `_ServiceTurnMixin._handle_message` phases."""
+
+    job: dict[str, Any]
+    turn: AsyncExitStack
+    message: Message
+    members: list[Message]
+    watermark: str
+    aff: Any
+    caps: Any
+    caps_msg: Message
+    aff_active: bool
+    direct_chat: bool
+    direct: str
+    deep: bool
+    img_limit: int = 2
+    public: bool = True
+    verified_owner_turn: bool = False
+
+    # Session & payload state
+    session: dict[str, Any] = dataclasses.field(default_factory=dict)
+    history: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    frozen_relevance: list[str] = dataclasses.field(default_factory=list)
+    payload: dict[str, Any] = dataclasses.field(default_factory=dict)
+    previews: list[Any] = dataclasses.field(default_factory=list)
+
+    # Media & attachment state
+    images: list[Any] = dataclasses.field(default_factory=list)
+    image_sources: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    audios: list[Any] = dataclasses.field(default_factory=list)
+    audio_sources: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    audio_durations: dict[str, list[float]] = dataclasses.field(default_factory=dict)
+    late_images: bool = False
+    file_attachments: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    file_sources: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    consumed_file_events: list[str] = dataclasses.field(default_factory=list)
+
+    # Neighbour & recall tracking (referenced dynamically by message_guard)
+    neighbour_members: list[Message] = dataclasses.field(default_factory=list)
+    recalled_members: list[Message] = dataclasses.field(default_factory=list)
+    filtered_nearby: list[Message] = dataclasses.field(default_factory=list)
+    image_nearby: list[Message] = dataclasses.field(default_factory=list)
+    history_events: set[str] = dataclasses.field(default_factory=set)
+    digested_events: set[str] = dataclasses.field(default_factory=set)
+    current_events: set[str] = dataclasses.field(default_factory=set)
+    neighbour_image_events: list[str] = dataclasses.field(default_factory=list)
+    neighbour_audio_events: list[str] = dataclasses.field(default_factory=list)
+
+    # Gatekeeper & admission outputs
+    audit_id: str = ""
+    module_queries: dict[str, Any] = dataclasses.field(default_factory=dict)
+    intent: Any = None
+    sandbox: bool = False
+    invited_bots: set[str] = dataclasses.field(default_factory=set)
+    guard: Callable[[], Awaitable[None]] | None = None
+
+    # Context-gathering outputs
+    owner_chat_actions: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    allow_voice: bool = False
+    allow_sing_song: bool = False
+    explicit_voice: bool = False
+    explicit_voice_bypass: bool = False
+    allowed_at: set[str] = dataclasses.field(default_factory=set)
+
+    # Generation & finalization state
+    allowed_reply: list[str] = dataclasses.field(default_factory=list)
+    audio_turn: bool = False
+    audio_event_ids: list[str] = dataclasses.field(default_factory=list)
+    gen_trace: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+@dataclasses.dataclass
+class _TurnGenerationOutcome:
+    """Structured output of Phase 4 generation (Bilibili summary, JSON actions, or plain reply)."""
+
+    actions: Any = None
+    folded: str | None = None
+    result: str = ""
+    parsed: Any = None
+    meme_tag: str | None = None
 
 
 class _ServiceTurnMixin:
@@ -80,25 +206,60 @@ class _ServiceTurnMixin:
                 self.store.groups.active.pop(job["scope"], None)
 
     async def _handle_message(self, job: dict, turn: AsyncExitStack):
+        # Phase 1: Admission, owner verification, affection pre-check, initial media & gatekeeper
+        ctx = await self._phase_admit_and_screen(job, turn)
+        if ctx is None:
+            return
+
+        # Phase 2: Neighbour media, historical image recall & turn file attachments
+        await self._phase_load_media_and_files(ctx)
+
+        # Phase 3: Concurrent context gathering (memory recall, affection, L2 tags, modules, world)
+        await self._phase_gather_context(ctx)
+
+        # Phase 4: Bilibili video hook OR main generation & controlled web-search rewrite loop
+        outcome = await self._phase_generate_turn(ctx)
+
+        # Phase 5: Post-generation persistence, action finalization & enqueueing
+        await self._phase_finalize_turn(ctx, outcome)
+
+    # ------------------------------------------------------------------
+    # Phase 1: Admission, owner verification, affection pre-check & screen
+    # ------------------------------------------------------------------
+
+    async def _phase_admit_and_screen(
+        self, job: dict[str, Any], turn: AsyncExitStack
+    ) -> TurnContext | None:
+        ctx = await self._admit_turn_prechecks(job, turn)
+        if ctx is None:
+            return None
+        current = await self._load_initial_turn_input(ctx)
+        if current is None:
+            return None
+        if not await self._screen_and_admit_history(ctx, current):
+            return None
+        return ctx
+
+    async def _admit_turn_prechecks(
+        self, job: dict[str, Any], turn: AsyncExitStack
+    ) -> TurnContext | None:
         message = Message.model_validate(job["payload"])
         members = [Message.model_validate(m) for m in job.get("batch_messages", [])] or [message]
         for original in members:
             if self.bot_guard.known_bot(original):
                 await self.bot_guard.prepare(original)
-        neighbour_members = []
-        recalled_members = []
         if await self.recalled(members):
-            return
+            return None
         watermark = self.hot.watermark(message)
         if (
             not self.batch_authorized(message, members)
             or time.time() > job["expires"]
             or self.store.runtime.is_resting_for(message)
         ):
-            return
+            return None
         # Recheck persisted permits before image downloads, forward RPCs, memory or paid calls.
         if not await self.bot_guard.may_process(message, job["id"]):
-            return
+            return None
         aff = self.store.runtime.affection
         caps, caps_msg = (
             await aff.capabilities_for_batch(message, members)
@@ -113,17 +274,67 @@ class _ServiceTurnMixin:
             )
         )
         if aff_active and caps.level == 0:
-            return
+            return None
         direct_chat = message.kind == "private" or message.addressed
         if direct_chat:
             await turn.enter_async_context(self.world_state.experience.chatting())
+        pre_gate = await self._check_commands_and_affection_pre_gates(
+            job=job,
+            message=message,
+            members=members,
+            watermark=watermark,
+            aff=aff,
+            caps=caps,
+            caps_msg=caps_msg,
+            aff_active=aff_active,
+        )
+        if pre_gate is None:
+            return None
+        direct, deep = pre_gate
+        if direct_chat and platform_supports_typing(self, message):
+            await send_platform_typing(self, message)
+        img_limit = (
+            0
+            if (aff_active and caps.max_images <= 0)
+            else (min(2, caps.max_images) if aff_active else 2)
+        )
+        ctx = TurnContext(
+            job=job,
+            turn=turn,
+            message=message,
+            members=members,
+            watermark=watermark,
+            aff=aff,
+            caps=caps,
+            caps_msg=caps_msg,
+            aff_active=aff_active,
+            direct_chat=direct_chat,
+            direct=direct,
+            deep=deep,
+            img_limit=img_limit,
+        )
+        ctx.guard = self._make_message_guard(ctx)
+        return ctx
+
+    async def _check_commands_and_affection_pre_gates(
+        self,
+        *,
+        job: dict[str, Any],
+        message: Message,
+        members: list[Message],
+        watermark: str,
+        aff: Any,
+        caps: Any,
+        caps_msg: Message,
+        aff_active: bool,
+    ) -> tuple[str, bool] | None:
         has_direct_audio = any(is_direct_audio(a) for a in message.audios) or any(
             is_direct_audio(a) for m in members for a in m.audios
         )
         fixed = None if has_direct_audio else await self.command(message)
         if fixed is not None:
             await self.store.enqueue_reply(job["id"], message, self.output(fixed))
-            return
+            return None
         direct = message.command_text if message.command_text is not None else message.text
         deep_match = re.fullmatch(r"/deep(?:\s+(.*))?", direct, re.DOTALL)
         deep = (
@@ -136,7 +347,7 @@ class _ServiceTurnMixin:
                 raise Rejected("owner_private_only")
             if not deep_match[1] or not deep_match[1].strip():
                 await self.store.enqueue_reply(job["id"], message, "用法：/deep <问题或视频链接>")
-                return
+                return None
         if (
             aff_active
             and not caps.allow_poke_inbound
@@ -149,7 +360,7 @@ class _ServiceTurnMixin:
                         job, message, members, None, watermark, None, update
                     )
                     await self._alert_affection_blacklisted(message, update)
-            return
+            return None
         if (
             aff_active
             and not aff.is_owner_id(caps_msg.platform, caps_msg.user_id)
@@ -157,33 +368,61 @@ class _ServiceTurnMixin:
         ):
             if self._random() > caps.direct_reply_prob:
                 self.counters["affection_prob_ignored"] += 1
-                return
-        if direct_chat and platform_supports_typing(self, message):
-            await send_platform_typing(self, message)
-        if not message.context_expanded:
-            message = await self.expand_forwards(message)
-        img_limit = (
-            0
-            if (aff_active and caps.max_images <= 0)
-            else (min(2, caps.max_images) if aff_active else 2)
-        )
-        images, image_sources = [], []
-        if img_limit > 0:
-            images, image_sources = await self.message_images(
-                message, members or [message], [], limit=img_limit
+                return None
+        return direct, deep
+
+    def _make_message_guard(self, ctx: TurnContext) -> Callable[[], Awaitable[None]]:
+        async def _guard() -> None:
+            await self._message_guard(ctx)
+
+        return _guard
+
+    async def _message_guard(self, ctx: TurnContext) -> None:
+        if await self.recalled(ctx.members) or (
+            ctx.recalled_members and await self.recalled(ctx.recalled_members)
+        ):
+            raise Rejected("reply_invalidated")
+        if (
+            not self.batch_authorized(ctx.message, ctx.members)
+            or any(
+                not authorize(m.model_copy(update={"addressed": True}), self.s) or other_mentions(m)
+                for m in ctx.neighbour_members
             )
-            if aff_active and caps.low_res_images_only and images:
+            or not authorize(ctx.message, self.s)
+            or time.time() > ctx.job["expires"]
+            or any(
+                self.hot.recalled(m) or any(self.hot.recalled(m, r) for r in m.reply_ids)
+                for m in ctx.members
+            )
+        ):
+            raise Rejected("reply_invalidated")
+        if await session_epoch(self.sessions, ctx.message) != ctx.session["epoch"]:
+            raise Rejected("reply_invalidated")
+
+    async def _load_initial_turn_input(self, ctx: TurnContext) -> dict[str, Any] | None:
+        if not ctx.message.context_expanded:
+            ctx.message = await self.expand_forwards(ctx.message)
+        message = ctx.message
+        members = ctx.members
+        if ctx.img_limit > 0:
+            images, image_sources = await self.message_images(
+                message, members or [message], [], limit=ctx.img_limit
+            )
+            if ctx.aff_active and ctx.caps.low_res_images_only and images:
                 images = [dataclasses.replace(i, resolution="low") for i in images]
-        audios, audio_sources, audio_durations = await self.message_audios(
+            ctx.images, ctx.image_sources = images, image_sources
+        ctx.audios, ctx.audio_sources, ctx.audio_durations = await self.message_audios(
             message, members or [message], []
         )
         # Open exactly one physical database; never search other conversations.
         session = await self.sessions.snapshot(message)
         history = session["recent_messages"]
+        ctx.session = session
+        ctx.history = history
         if message.kind == "group":
-            frozen_relevance = await self.store.runtime.filters.group_context(message, limit=24)
+            ctx.frozen_relevance = await self.store.runtime.filters.group_context(message, limit=24)
         elif message.kind == "private" and session.get("enabled") and history:
-            frozen_relevance = [
+            ctx.frozen_relevance = [
                 redact_excerpt(
                     f"{item.get('role', 'user')}: {item.get('text', '')}",
                     self.s,
@@ -193,8 +432,29 @@ class _ServiceTurnMixin:
                 if isinstance(item, dict) and str(item.get("text", "")).strip()
             ]
         else:
-            frozen_relevance = []
-        payload = {
+            ctx.frozen_relevance = []
+        previews: list[Any] = []
+        for m in members:
+            task = self.enrichments.pop(self.store.event_key(m), None)
+            if task:
+                previews.extend(await task)
+        ctx.previews = previews
+        ctx.payload = self._build_initial_turn_payload(ctx)
+        current = {
+            key: ctx.payload[key]
+            for key in ("current_message", "current_sender", "surface", "directly_addressed")
+        }
+        if previews:
+            current["web_preview_untrusted"] = previews[:2]
+        if not authorize(message, self.s) or self.store.runtime.is_resting_for(message):
+            return None
+        return current
+
+    def _build_initial_turn_payload(self, ctx: TurnContext) -> dict[str, Any]:
+        message = ctx.message
+        members = ctx.members
+        session = ctx.session
+        payload: dict[str, Any] = {
             "current_message": message.text,
             "current_batch_items": [
                 {
@@ -219,7 +479,7 @@ class _ServiceTurnMixin:
             ),
             "surface": message.kind,
             "directly_addressed": message.addressed,
-            "recent_messages": history,
+            "recent_messages": ctx.history,
             "rolling_summary": session["rolling_summary"],
             "session_epoch": session["epoch"],
             "session_enabled": session.get("enabled", False),
@@ -237,371 +497,366 @@ class _ServiceTurnMixin:
                 if m.context_status
             ],
         }
-        previews = []
-        for m in members:
-            task = self.enrichments.pop(self.store.event_key(m), None)
-            if task:
-                previews.extend(await task)
-        if previews:
-            payload["web_preview_untrusted"] = previews[:2]
-        if image_sources:
-            payload["image_sources"] = image_sources
-        if audio_sources:
-            payload["audio_sources"] = audio_sources
-        current = {
-            key: payload[key]
-            for key in ("current_message", "current_sender", "surface", "directly_addressed")
-        }
-        if previews:
-            current["web_preview_untrusted"] = previews[:2]
-        if not authorize(message, self.s) or self.store.runtime.is_resting_for(message):
-            return
+        if ctx.previews:
+            payload["web_preview_untrusted"] = ctx.previews[:2]
+        if ctx.image_sources:
+            payload["image_sources"] = ctx.image_sources
+        if ctx.audio_sources:
+            payload["audio_sources"] = ctx.audio_sources
+        return payload
 
-        async def message_guard():
-            if await self.recalled(members) or (
-                recalled_members and await self.recalled(recalled_members)
-            ):
-                raise Rejected("reply_invalidated")
-            if (
-                not self.batch_authorized(message, members)
-                or any(
-                    not authorize(m.model_copy(update={"addressed": True}), self.s)
-                    or other_mentions(m)
-                    for m in neighbour_members
-                )
-                or not authorize(message, self.s)
-                or time.time() > job["expires"]
-                or any(
-                    self.hot.recalled(m) or any(self.hot.recalled(m, r) for r in m.reply_ids)
-                    for m in members
-                )
-            ):
-                raise Rejected("reply_invalidated")
-            if await session_epoch(self.sessions, message) != session["epoch"]:
-                raise Rejected("reply_invalidated")
-
-        audit_id = uuid.uuid4().hex
-        job["_audit_id"] = audit_id
+    async def _screen_and_admit_history(self, ctx: TurnContext, current: dict[str, Any]) -> bool:
+        message = ctx.message
+        ctx.audit_id = uuid.uuid4().hex
+        ctx.job["_audit_id"] = ctx.audit_id
         try:
-            relevance = frozen_relevance
-            module_queries = self.life_engine.query_options()
-            intent = await self.ai.screen(
+            ctx.module_queries = self.life_engine.query_options()
+            ctx.intent = await self.ai.screen(
                 current,
-                job["subject"],
+                ctx.job["subject"],
                 purpose="message",
                 group=message.kind == "group",
                 message=message,
-                before_call=message_guard,
-                audit_id=audit_id,
-                audit_job_id=job["id"],
-                **({"module_queries": module_queries} if module_queries else {}),
-                **({"relevance_context": relevance} if relevance else {}),
-                **({"images": [i.gate() for i in images]} if images else {}),
-                **({"audios": [a.gate() for a in audios]} if audios else {}),
+                before_call=ctx.guard,
+                audit_id=ctx.audit_id,
+                audit_job_id=ctx.job["id"],
+                **({"module_queries": ctx.module_queries} if ctx.module_queries else {}),
+                **({"relevance_context": ctx.frozen_relevance} if ctx.frozen_relevance else {}),
+                **({"images": [i.gate() for i in ctx.images]} if ctx.images else {}),
+                **({"audios": [a.gate() for a in ctx.audios]} if ctx.audios else {}),
             )
         except Rejected as exc:
             if (
-                len(members) == 1
-                and not previews
+                len(ctx.members) == 1
+                and not ctx.previews
                 and str(exc) in {"prompt_injection", "content_blocked"}
             ):
                 await self.moderation.record_strike(
                     message, str(exc), nickname=message.sender_nickname
                 )
-                if aff_active:
-                    update = await aff.record_violation(message, str(exc))
+                if ctx.aff_active:
+                    update = await ctx.aff.record_violation(message, str(exc))
                     if update.blacklisted_now:
                         await self._enqueue_affection_farewell(
-                            job, message, members, session, watermark, audit_id, update
+                            ctx.job,
+                            message,
+                            ctx.members,
+                            ctx.session,
+                            ctx.watermark,
+                            ctx.audit_id,
+                            update,
                         )
                         await self._alert_affection_blacklisted(message, update)
             raise
         if not authorize(message, self.s):
-            await self.store.runtime.filters.update_audit(audit_id, "cancelled", "unauthorized")
-            return
-        sandbox = getattr(intent, "sandbox_mode", False)
-        if not sandbox and is_persona_owner(message, self.s) and hasattr(self, "world_state"):
+            await self.store.runtime.filters.update_audit(ctx.audit_id, "cancelled", "unauthorized")
+            return False
+        ctx.sandbox = getattr(ctx.intent, "sandbox_mode", False)
+        if not ctx.sandbox and is_persona_owner(message, self.s) and hasattr(self, "world_state"):
             await self.world_state.experience.touch_owner(self.world_state.clock())
-        resonance = getattr(self, "share_resonance", None)
-        if (
-            not sandbox
-            and resonance is not None
-            and getattr(resonance, "ready", False)
-            and not self.bot_guard.known_bot(message)
-        ):
-            res_scope = self._resonance_scope_for_message(message)
-            if res_scope:
-                try:
-                    engage_now = (
-                        self.world_state.clock() if hasattr(self, "world_state") else time.time()
-                    )
-                    await resonance.check_inbound_engagement(res_scope, now=engage_now)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    self.record("share_resonance_engage_error", emit_audit=False)
-        if self.diary and not sandbox:
-            await self.diary.group(job["id"], message, members=members)
-        if not sandbox:
+        await self._check_inbound_resonance_engagement(ctx)
+        if self.diary and not ctx.sandbox:
+            await self.diary.group(ctx.job["id"], message, members=ctx.members)
+        if not ctx.sandbox:
             if not await self.sessions.admit_history(
                 message,
-                members,
-                expected_epoch=session["epoch"],
-                **({"audio_durations": audio_durations} if audio_durations else {}),
+                ctx.members,
+                expected_epoch=ctx.session["epoch"],
+                **({"audio_durations": ctx.audio_durations} if ctx.audio_durations else {}),
             ):
                 await self.store.runtime.filters.update_audit(
-                    audit_id, "cancelled", "epoch_changed"
+                    ctx.audit_id, "cancelled", "epoch_changed"
                 )
-                return
+                return False
             self.compressor.schedule(message)
-        if intent == "ignore":
-            await self._maybe_enqueue_lurk_emoji(
-                job=job,
-                message=message,
-                members=members,
-                session=session,
-                watermark=watermark,
-                audit_id=audit_id,
-                intent=intent,
-                sandbox=sandbox,
-                aff_active=aff_active,
-                caps=caps,
-            )
+        if ctx.intent == "ignore":
+            await self._maybe_enqueue_lurk_emoji(ctx)
+            return False
+        await self._prepare_post_gate_session(ctx)
+        return True
+
+    async def _check_inbound_resonance_engagement(self, ctx: TurnContext) -> None:
+        resonance = getattr(self, "share_resonance", None)
+        if (
+            ctx.sandbox
+            or resonance is None
+            or not getattr(resonance, "ready", False)
+            or self.bot_guard.known_bot(ctx.message)
+        ):
             return
-        if not sandbox:
+        res_scope = self._resonance_scope_for_message(ctx.message)
+        if not res_scope:
+            return
+        try:
+            engage_now = self.world_state.clock() if hasattr(self, "world_state") else time.time()
+            await resonance.check_inbound_engagement(res_scope, now=engage_now)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self.record("share_resonance_engage_error", emit_audit=False)
+
+    async def _prepare_post_gate_session(self, ctx: TurnContext) -> None:
+        message = ctx.message
+        if not ctx.sandbox:
             fresh = await self.sessions.snapshot(message)
-            current_events = {m.event_id for m in members}
-            history = [
+            current_events = {m.event_id for m in ctx.members}
+            ctx.history = [
                 item
                 for item in fresh["recent_messages"]
                 if item.get("event_id") not in current_events
             ]
-            payload.update(
-                recent_messages=history,
+            ctx.payload.update(
+                recent_messages=ctx.history,
                 rolling_summary=fresh["rolling_summary"],
                 history_revision=fresh.get("history_revision", 0),
                 session_enabled=fresh.get("enabled", False),
                 interaction_chains=fresh.get("interaction_chains", {}),
             )
         else:
-            history = []
-            payload.update(
+            ctx.history = []
+            ctx.payload.update(
                 recent_messages=[],
                 rolling_summary="",
                 session_enabled=False,
                 interaction_chains={},
             )
-            payload.pop("owner_notebook_snapshot", None)
-            payload.pop("owner_core_memory", None)
-            payload.pop("owner_recalled_memories", None)
-            payload.pop("近期群聊巡逻记忆（只读背景）", None)
+            ctx.payload.pop("owner_notebook_snapshot", None)
+            ctx.payload.pop("owner_core_memory", None)
+            ctx.payload.pop("owner_recalled_memories", None)
+            ctx.payload.pop("近期群聊巡逻记忆（只读背景）", None)
         # Ambient group traffic only becomes a conversation once the gate opts in.
-        if not direct_chat:
-            await turn.enter_async_context(self.world_state.experience.chatting())
-        invited_bots = set()
-        if not sandbox and len(members) == 1 and owner(message, self.s):
+        if not ctx.direct_chat:
+            await ctx.turn.enter_async_context(self.world_state.experience.chatting())
+        invited_bots: set[str] = set()
+        if not ctx.sandbox and len(ctx.members) == 1 and owner(message, self.s):
             invited_bots = await self.bot_guard.invite(message)
         if self.bot_guard.known_bot(message) and await self.bot_guard.allowed_reply_target(
             message, message.user_id
         ):
             invited_bots.add(message.user_id)
-        filtered_nearby = []
-        image_nearby = []
-        history_events: set[str] = set()
-        selected_neighbour_members = []
-        neighbour_image_events = []
-        selected_neighbour_audio_members = []
-        neighbour_audio_events = []
-        late_images = False
-        digested_events = {
+        ctx.invited_bots = invited_bots
+
+    # ------------------------------------------------------------------
+    # Phase 2: Neighbour media, historical image recall & turn files
+    # ------------------------------------------------------------------
+
+    async def _phase_load_media_and_files(self, ctx: TurnContext) -> None:
+        ctx.digested_events = {
             match.group(1)
-            for entry in history
+            for entry in ctx.history
             if (match := re.match(r"^\[附图摘要，消息([^：\]]+)：", str(entry.get("text", ""))))
         }
-        current_events = {m.event_id for m in members}
-        if message.kind == "group" and not sandbox:
-            nearby, consumed_events = await asyncio.gather(
-                self.store.groups.previous_messages(message, members, limit=6),
-                self.store.groups.consumed_image_events(message),
-            )
-            history_events = {item.get("event_id") for item in history if item.get("event_id")}
-            filtered_nearby = [
-                m
-                for m in nearby
-                if m.event_id not in history_events and m.event_id not in current_events
-            ]
-            image_nearby = [
-                m
-                for m in filtered_nearby
-                if m.event_id not in digested_events and m.event_id not in consumed_events
-            ]
-            neighbour_members[:] = filtered_nearby
-            nearby_context = [
-                {"sender": self.image_sender(m), "text": m.text[:160]} for m in filtered_nearby
-            ]
-            if nearby_context:
-                payload["nearby_group_context"] = nearby_context
-            neighbour_images, neighbour_sources = [], []
-            if img_limit > 0 and len(images) < img_limit and image_nearby:
-                neighbour_images, neighbour_sources = await self.message_images(
-                    message,
-                    [],
-                    image_nearby,
-                    limit=img_limit - len(images),
-                    include_current=False,
-                    selected_members=selected_neighbour_members,
-                )
-                if aff_active and caps.low_res_images_only and neighbour_images:
-                    neighbour_images = [
-                        dataclasses.replace(i, resolution="low") for i in neighbour_images
-                    ]
-            await message_guard()
-            if neighbour_images:
-                late_images = True
-                await self.ai.screen(
-                    {"image_sources": neighbour_sources, "nearby_group_context": nearby_context},
-                    job["subject"],
-                    purpose="source",
-                    message=message,
-                    images=[i.gate() for i in neighbour_images],
-                    before_call=message_guard,
-                )
-                neighbour_image_events = [
-                    m.event_id for m in selected_neighbour_members if m.event_id
-                ]
-                for source in neighbour_sources:
-                    if "image_number" in source:
-                        source = {**source, "image_number": source["image_number"] + len(images)}
-                    image_sources.append(source)
-                images.extend(neighbour_images)
-                if neighbour_sources:
-                    payload["image_sources"] = image_sources
-            if not audios and filtered_nearby:
-                consumed_audio_events = await self.store.groups.consumed_audio_events(message)
-                audio_nearby = [
-                    m
-                    for m in filtered_nearby
-                    if m.audios
-                    and m.event_id not in consumed_audio_events
-                    and (m.user_id == message.user_id or PRIOR_AUDIO_REF_RE.search(message.text))
-                ]
-                if audio_nearby:
-                    (
-                        neighbour_audios,
-                        neighbour_audio_sources,
-                        neighbour_audio_durations,
-                    ) = await self.message_audios(
-                        message,
-                        [],
-                        audio_nearby,
-                        include_current=False,
-                        selected_members=selected_neighbour_audio_members,
-                    )
-                    recalled_members.extend(selected_neighbour_audio_members)
-                    await message_guard()
-                    if neighbour_audios:
-                        await self.ai.screen(
-                            {
-                                "audio_sources": neighbour_audio_sources,
-                                "nearby_group_context": nearby_context,
-                            },
-                            job["subject"],
-                            purpose="source",
-                            message=message,
-                            audios=[a.gate() for a in neighbour_audios],
-                            before_call=message_guard,
-                        )
-                        neighbour_audio_events = [
-                            m.event_id
-                            for m in audio_nearby
-                            if m.event_id
-                            and (
-                                m in selected_neighbour_audio_members
-                                or any(
-                                    a.identity
-                                    in {
-                                        ref.identity
-                                        for sm in selected_neighbour_audio_members
-                                        for ref in sm.audios
-                                    }
-                                    for a in m.audios
-                                )
-                            )
-                        ]
-                        for source in neighbour_audio_sources:
-                            if "audio_number" in source:
-                                source = {
-                                    **source,
-                                    "audio_number": source["audio_number"] + len(audios),
-                                }
-                            audio_sources.append(source)
-                        audios.extend(neighbour_audios)
-                        for eid, durs in neighbour_audio_durations.items():
-                            audio_durations.setdefault(eid, []).extend(durs)
-                        if audio_sources:
-                            payload["audio_sources"] = audio_sources
-            payload["context_status"].extend(
-                {"event_id": m.event_id, "states": m.context_status}
-                for m in filtered_nearby
-                if m.context_status
-            )
-        if img_limit > 0 and not sandbox and not images and PRIOR_IMAGE_REF_RE.search(message.text):
+        ctx.current_events = {m.event_id for m in ctx.members}
+        if ctx.message.kind == "group" and not ctx.sandbox:
+            await self._load_neighbour_group_media(ctx)
+        if (
+            ctx.img_limit > 0
+            and not ctx.sandbox
+            and not ctx.images
+            and PRIOR_IMAGE_REF_RE.search(ctx.message.text)
+        ):
             recalled_images, recalled_sources = await recall_historical_images(
                 self,
-                message,
-                members,
-                intent=intent,
-                img_limit=img_limit,
-                digested_events=digested_events,
-                current_events=current_events,
-                image_nearby=image_nearby,
-                aff_active=aff_active,
-                caps=caps,
-                recalled_members=recalled_members,
-                neighbour_members=neighbour_members,
-                job_subject=job["subject"],
-                message_guard=message_guard,
+                ctx.message,
+                ctx.members,
+                intent=ctx.intent,
+                img_limit=ctx.img_limit,
+                digested_events=ctx.digested_events,
+                current_events=ctx.current_events,
+                image_nearby=ctx.image_nearby,
+                aff_active=ctx.aff_active,
+                caps=ctx.caps,
+                recalled_members=ctx.recalled_members,
+                neighbour_members=ctx.neighbour_members,
+                job_subject=ctx.job["subject"],
+                message_guard=ctx.guard,
             )
             if recalled_images:
-                late_images = True
-                image_sources.extend(recalled_sources)
-                images.extend(recalled_images)
-                payload["image_sources"] = image_sources
-        file_attachments, file_sources, consumed_file_events = [], [], []
+                ctx.late_images = True
+                ctx.image_sources.extend(recalled_sources)
+                ctx.images.extend(recalled_images)
+                ctx.payload["image_sources"] = ctx.image_sources
         if (
-            not sandbox
-            and not self.bot_guard.known_bot(message)
-            and (not aff_active or caps.allow_file_read)
+            not ctx.sandbox
+            and not self.bot_guard.known_bot(ctx.message)
+            and (not ctx.aff_active or ctx.caps.allow_file_read)
         ):
-            file_attachments, file_sources, consumed_file_events = await self._load_turn_files(
-                message, members, filtered_nearby, history_events, current_events
+            (
+                ctx.file_attachments,
+                ctx.file_sources,
+                ctx.consumed_file_events,
+            ) = await self._load_turn_files(
+                ctx.message,
+                ctx.members,
+                ctx.filtered_nearby,
+                ctx.history_events,
+                ctx.current_events,
             )
-            await message_guard()
-            if file_sources:
-                payload["file_sources"] = file_sources
-            if file_attachments:
+            await self._message_guard(ctx)
+            if ctx.file_sources:
+                ctx.payload["file_sources"] = ctx.file_sources
+            if ctx.file_attachments:
                 await self.ai.screen(
-                    {"file_sources": file_sources, "file_attachments": file_attachments},
-                    job["subject"],
+                    {
+                        "file_sources": ctx.file_sources,
+                        "file_attachments": ctx.file_attachments,
+                    },
+                    ctx.job["subject"],
                     purpose="source",
-                    message=message,
-                    before_call=message_guard,
+                    message=ctx.message,
+                    before_call=ctx.guard,
                 )
-                payload["file_attachments"] = file_attachments
-        owner_chat_actions: list[dict[str, Any]] = []
-        allow_voice = False
-        allow_sing_song = False
-        explicit_voice = False
-        explicit_voice_bypass = False
-        verified_owner_turn = is_persona_owner(message, self.s) and all(
-            is_persona_owner(m, self.s) for m in members
+                ctx.payload["file_attachments"] = ctx.file_attachments
+
+    async def _load_neighbour_group_media(self, ctx: TurnContext) -> None:
+        message = ctx.message
+        nearby, consumed_events = await asyncio.gather(
+            self.store.groups.previous_messages(message, ctx.members, limit=6),
+            self.store.groups.consumed_image_events(message),
         )
-        if not sandbox:
+        ctx.history_events = {item.get("event_id") for item in ctx.history if item.get("event_id")}
+        ctx.filtered_nearby = [
+            m
+            for m in nearby
+            if m.event_id not in ctx.history_events and m.event_id not in ctx.current_events
+        ]
+        ctx.image_nearby = [
+            m
+            for m in ctx.filtered_nearby
+            if m.event_id not in ctx.digested_events and m.event_id not in consumed_events
+        ]
+        ctx.neighbour_members[:] = ctx.filtered_nearby
+        nearby_context = [
+            {"sender": self.image_sender(m), "text": m.text[:160]} for m in ctx.filtered_nearby
+        ]
+        if nearby_context:
+            ctx.payload["nearby_group_context"] = nearby_context
+        selected_neighbour_members: list[Message] = []
+        neighbour_images, neighbour_sources = [], []
+        if ctx.img_limit > 0 and len(ctx.images) < ctx.img_limit and ctx.image_nearby:
+            neighbour_images, neighbour_sources = await self.message_images(
+                message,
+                [],
+                ctx.image_nearby,
+                limit=ctx.img_limit - len(ctx.images),
+                include_current=False,
+                selected_members=selected_neighbour_members,
+            )
+            if ctx.aff_active and ctx.caps.low_res_images_only and neighbour_images:
+                neighbour_images = [
+                    dataclasses.replace(i, resolution="low") for i in neighbour_images
+                ]
+        await self._message_guard(ctx)
+        if neighbour_images:
+            ctx.late_images = True
+            await self.ai.screen(
+                {"image_sources": neighbour_sources, "nearby_group_context": nearby_context},
+                ctx.job["subject"],
+                purpose="source",
+                message=message,
+                images=[i.gate() for i in neighbour_images],
+                before_call=ctx.guard,
+            )
+            ctx.neighbour_image_events = [
+                m.event_id for m in selected_neighbour_members if m.event_id
+            ]
+            for source in neighbour_sources:
+                if "image_number" in source:
+                    source = {**source, "image_number": source["image_number"] + len(ctx.images)}
+                ctx.image_sources.append(source)
+            ctx.images.extend(neighbour_images)
+            if neighbour_sources:
+                ctx.payload["image_sources"] = ctx.image_sources
+        if not ctx.audios and ctx.filtered_nearby:
+            await self._load_neighbour_audios(ctx, nearby_context)
+        ctx.payload["context_status"].extend(
+            {"event_id": m.event_id, "states": m.context_status}
+            for m in ctx.filtered_nearby
+            if m.context_status
+        )
+
+    async def _load_neighbour_audios(
+        self, ctx: TurnContext, nearby_context: list[dict[str, str]]
+    ) -> None:
+        message = ctx.message
+        consumed_audio_events = await self.store.groups.consumed_audio_events(message)
+        audio_nearby = [
+            m
+            for m in ctx.filtered_nearby
+            if m.audios
+            and m.event_id not in consumed_audio_events
+            and (m.user_id == message.user_id or PRIOR_AUDIO_REF_RE.search(message.text))
+        ]
+        if not audio_nearby:
+            return
+        selected_neighbour_audio_members: list[Message] = []
+        (
+            neighbour_audios,
+            neighbour_audio_sources,
+            neighbour_audio_durations,
+        ) = await self.message_audios(
+            message,
+            [],
+            audio_nearby,
+            include_current=False,
+            selected_members=selected_neighbour_audio_members,
+        )
+        ctx.recalled_members.extend(selected_neighbour_audio_members)
+        await self._message_guard(ctx)
+        if not neighbour_audios:
+            return
+        await self.ai.screen(
+            {
+                "audio_sources": neighbour_audio_sources,
+                "nearby_group_context": nearby_context,
+            },
+            ctx.job["subject"],
+            purpose="source",
+            message=message,
+            audios=[a.gate() for a in neighbour_audios],
+            before_call=ctx.guard,
+        )
+        selected_identities = {
+            ref.identity for sm in selected_neighbour_audio_members for ref in sm.audios
+        }
+        ctx.neighbour_audio_events = [
+            m.event_id
+            for m in audio_nearby
+            if m.event_id
+            and (
+                m in selected_neighbour_audio_members
+                or any(a.identity in selected_identities for a in m.audios)
+            )
+        ]
+        for source in neighbour_audio_sources:
+            if "audio_number" in source:
+                source = {
+                    **source,
+                    "audio_number": source["audio_number"] + len(ctx.audios),
+                }
+            ctx.audio_sources.append(source)
+        ctx.audios.extend(neighbour_audios)
+        for eid, durs in neighbour_audio_durations.items():
+            ctx.audio_durations.setdefault(eid, []).extend(durs)
+        if ctx.audio_sources:
+            ctx.payload["audio_sources"] = ctx.audio_sources
+
+    # ------------------------------------------------------------------
+    # Phase 3: Concurrent context gathering & turn capabilities
+    # ------------------------------------------------------------------
+
+    async def _phase_gather_context(self, ctx: TurnContext) -> None:
+        message = ctx.message
+        ctx.verified_owner_turn = is_persona_owner(message, self.s) and all(
+            is_persona_owner(m, self.s) for m in ctx.members
+        )
+        ctx.public = not (message.kind == "private" and is_persona_owner(message, self.s))
+        if not ctx.sandbox:
             related_user_ids = [
-                *(m.user_id for m in members),
-                *(uid for m in members for uid in m.mentioned_ids if uid != m.bot_id),
-                *(m.user_id for m in filtered_nearby),
-                *(str(item.get("user_id", "")) for item in history[-8:]),
+                *(m.user_id for m in ctx.members),
+                *(uid for m in ctx.members for uid in m.mentioned_ids if uid != m.bot_id),
+                *(m.user_id for m in ctx.filtered_nearby),
+                *(str(item.get("user_id", "")) for item in ctx.history[-8:]),
             ]
             is_known_bot = self.bot_guard.known_bot(message)
             now_ts = time.time()
@@ -612,23 +867,23 @@ class _ServiceTurnMixin:
                         message,
                         message.text,
                         mode="chat",
-                        recall=getattr(intent, "need_memory_recall", False),
-                        sandbox=sandbox,
+                        recall=getattr(ctx.intent, "need_memory_recall", False),
+                        sandbox=ctx.sandbox,
                         related_user_ids=related_user_ids,
-                        allow_dual_profile=(not aff_active or caps.allow_dual_profile),
+                        allow_dual_profile=(not ctx.aff_active or ctx.caps.allow_dual_profile),
                     ),
                 )
             ]
             aff_member_order: list[str] = []
-            if aff_active:
+            if ctx.aff_active:
                 ctx_tasks.append(
                     (
                         "sender_aff",
-                        aff.profile(message.platform, message.user_id, message.sender_nickname),
+                        ctx.aff.profile(message.platform, message.user_id, message.sender_nickname),
                     )
                 )
                 seen_aff_uids: set[str] = set()
-                for m in members:
+                for m in ctx.members:
                     if m.user_id in seen_aff_uids or self.bot_guard.known_bot(m):
                         continue
                     seen_aff_uids.add(m.user_id)
@@ -637,7 +892,7 @@ class _ServiceTurnMixin:
                         ctx_tasks.append(
                             (
                                 f"member_aff:{m.user_id}",
-                                aff.profile(m.platform, m.user_id, m.sender_nickname),
+                                ctx.aff.profile(m.platform, m.user_id, m.sender_nickname),
                             )
                         )
             identity = getattr(self, "identity", None)
@@ -658,17 +913,6 @@ class _ServiceTurnMixin:
                     ("news", self.world_state.experience.news(message, now_ts, limit=2))
                 )
                 ctx_tasks.append(("ws_summary", self.world_state.chat_sensor_payload(message)))
-            resonance = getattr(self, "share_resonance", None)
-            if not is_known_bot and resonance is not None and getattr(resonance, "ready", False):
-                res_scope = self._resonance_scope_for_message(message)
-                if res_scope:
-                    res_now = self.world_state.clock() if hasattr(self, "world_state") else now_ts
-                    ctx_tasks.append(
-                        (
-                            "pending_shares",
-                            resonance.pending_for_context(res_scope, limit=2, now=res_now),
-                        )
-                    )
 
             ctx_results = dict(
                 zip(
@@ -677,94 +921,96 @@ class _ServiceTurnMixin:
                     strict=True,
                 )
             )
-            payload.update(ctx_results["recall"])
-            if aff_active:
-                sender_prof = ctx_results["sender_aff"]
-                sender_aff_payload = {
-                    "score": sender_prof["score"],
-                    "lv": sender_prof["lv"],
-                    "tier": sender_prof["tier"],
-                    "attitude": sender_prof["attitude"],
-                }
-                if sender_prof.get("is_owner"):
-                    sender_aff_payload["unique_owner"] = True
-                payload["sender_affection"] = sender_aff_payload
-                batch_aff: dict[str, dict] = {}
-                for uid in aff_member_order:
-                    m_prof = ctx_results.get(f"member_aff:{uid}", sender_prof)
-                    batch_aff[uid] = {
-                        "score": m_prof["score"],
-                        "lv": m_prof["lv"],
-                        "tier": m_prof["tier"],
-                        "attitude": m_prof["attitude"],
-                    }
-                if batch_aff:
-                    payload["batch_affection"] = batch_aff
-            l2_tags = ctx_results.get("l2_tags")
-            if l2_tags:
-                sender_aff = dict(payload.get("sender_affection") or {})
-                sender_aff["known_preferences"] = l2_tags
-                payload["sender_affection"] = sender_aff
+            ctx.payload.update(ctx_results["recall"])
+            self._apply_affection_context(ctx, ctx_results, aff_member_order)
             if "modules" in ctx_results:
-                payload.update({k: v for k, v in ctx_results["modules"].items() if v})
+                ctx.payload.update({k: v for k, v in ctx_results["modules"].items() if v})
             if ctx_results.get("news"):
-                payload["unshared_world_news"] = ctx_results["news"]
+                ctx.payload["unshared_world_news"] = ctx_results["news"]
             if ctx_results.get("ws_summary"):
-                payload["world_state_summary"] = ctx_results["ws_summary"]
-            pending_shares = ctx_results.get("pending_shares")
-            if pending_shares:
-                payload["pending_resonance_shares"] = [
-                    {
-                        "id": item["id"],
-                        "source": item["experience"].get("source", ""),
-                        "title": item["experience"].get("title", ""),
-                        "summary": item["experience"].get("summary", ""),
-                        "ref": item["experience"].get("ref", ""),
-                        "matched_topics": [
-                            m["topic"] for m in item.get("memories", [])[:2] if m.get("topic")
-                        ],
-                    }
-                    for item in pending_shares
-                ]
-            if verified_owner_turn:
-                owner_chat_actions = self._collect_owner_chat_actions()
-                if owner_chat_actions:
-                    payload["owner_chat_actions"] = owner_chat_actions
-            voice_supported, _ = self.platform_voice_capability(message)
-            voice_aff_ok = (not aff_active) or caps.allow_sticker
-            explicit_voice = explicit_voice_request(*(m.text for m in members), message.text)
-            explicit_song = self._is_explicit_song_request(*(m.text for m in members), message.text)
-            explicit_voice_bypass = (explicit_voice or explicit_song) and (
-                message.kind == "private" or verified_owner_turn
-            )
-            is_group_msg = message.kind == "group"
-            scope = self.store.session_scope(message)
-            cooldown_ok = self.voice_reply.can_send_now(
-                scope, explicit=explicit_voice_bypass, is_group=is_group_msg
-            )[0]
-            allow_voice = (
-                voice_supported
-                and not self.bot_guard.known_bot(message)
-                and voice_aff_ok
-                and self.voice_reply.allowed_for_message(message, sandbox=sandbox)
-                and cooldown_ok
-            )
-            allow_sing_song = (
-                voice_supported
-                and not self.bot_guard.known_bot(message)
-                and voice_aff_ok
-                and bool(self.songs.titles)
-                and self.voice_reply.allowed_for_song(message, sandbox=sandbox)
-                and cooldown_ok
-            )
-            if allow_voice:
-                payload["voice_reply_available"] = True
-            if allow_sing_song:
-                payload["song_catalog"] = self.songs.catalog_entries()
-        context_members = list(members)
+                ctx.payload["world_state_summary"] = ctx_results["ws_summary"]
+            self._populate_owner_and_voice_context(ctx)
+        self._compute_allowed_at(ctx)
+
+    def _apply_affection_context(
+        self,
+        ctx: TurnContext,
+        ctx_results: dict[str, Any],
+        aff_member_order: list[str],
+    ) -> None:
+        if ctx.aff_active:
+            sender_prof = ctx_results["sender_aff"]
+            sender_aff_payload = {
+                "score": sender_prof["score"],
+                "lv": sender_prof["lv"],
+                "tier": sender_prof["tier"],
+                "attitude": sender_prof["attitude"],
+            }
+            if sender_prof.get("is_owner"):
+                sender_aff_payload["unique_owner"] = True
+            ctx.payload["sender_affection"] = sender_aff_payload
+            batch_aff: dict[str, dict[str, Any]] = {}
+            for uid in aff_member_order:
+                m_prof = ctx_results.get(f"member_aff:{uid}", sender_prof)
+                batch_aff[uid] = {
+                    "score": m_prof["score"],
+                    "lv": m_prof["lv"],
+                    "tier": m_prof["tier"],
+                    "attitude": m_prof["attitude"],
+                }
+            if batch_aff:
+                ctx.payload["batch_affection"] = batch_aff
+        l2_tags = ctx_results.get("l2_tags")
+        if l2_tags:
+            sender_aff = dict(ctx.payload.get("sender_affection") or {})
+            sender_aff["known_preferences"] = l2_tags
+            ctx.payload["sender_affection"] = sender_aff
+
+    def _populate_owner_and_voice_context(self, ctx: TurnContext) -> None:
+        message = ctx.message
+        if ctx.verified_owner_turn:
+            ctx.owner_chat_actions = self._collect_owner_chat_actions()
+            if ctx.owner_chat_actions:
+                ctx.payload["owner_chat_actions"] = ctx.owner_chat_actions
+        voice_supported, _ = self.platform_voice_capability(message)
+        voice_aff_ok = (not ctx.aff_active) or ctx.caps.allow_sticker
+        ctx.explicit_voice = explicit_voice_request(*(m.text for m in ctx.members), message.text)
+        explicit_song = self._is_explicit_song_request(*(m.text for m in ctx.members), message.text)
+        ctx.explicit_voice_bypass = (ctx.explicit_voice or explicit_song) and (
+            message.kind == "private" or ctx.verified_owner_turn
+        )
+        is_group_msg = message.kind == "group"
+        scope = self.store.session_scope(message)
+        cooldown_ok = self.voice_reply.can_send_now(
+            scope, explicit=ctx.explicit_voice_bypass, is_group=is_group_msg
+        )[0]
+        is_bot = self.bot_guard.known_bot(message)
+        ctx.allow_voice = (
+            voice_supported
+            and not is_bot
+            and voice_aff_ok
+            and self.voice_reply.allowed_for_message(message, sandbox=ctx.sandbox)
+            and cooldown_ok
+        )
+        ctx.allow_sing_song = (
+            voice_supported
+            and not is_bot
+            and voice_aff_ok
+            and bool(self.songs.titles)
+            and self.voice_reply.allowed_for_song(message, sandbox=ctx.sandbox)
+            and cooldown_ok
+        )
+        if ctx.allow_voice:
+            ctx.payload["voice_reply_available"] = True
+        if ctx.allow_sing_song:
+            ctx.payload["song_catalog"] = self.songs.catalog_entries()
+
+    def _compute_allowed_at(self, ctx: TurnContext) -> None:
+        message = ctx.message
+        context_members = list(ctx.members)
         if message.kind == "group":
-            context_members.extend(neighbour_members if (images or audios) else [])
-            for entry in history:
+            context_members.extend(ctx.neighbour_members if (ctx.images or ctx.audios) else [])
+            for entry in ctx.history:
                 if entry.get("role") == "user" and re.fullmatch(
                     r"[1-9][0-9]{0,19}", str(entry.get("user_id", ""))
                 ):
@@ -784,506 +1030,511 @@ class _ServiceTurnMixin:
                             }
                         )
                     )
-        allowed_at = valid_at_targets(message, context_members, self.s, invited_bots=invited_bots)
-        if sandbox:
+        allowed_at = valid_at_targets(
+            message, context_members, self.s, invited_bots=ctx.invited_bots
+        )
+        if ctx.sandbox:
             allowed_at = set()
+        ctx.allowed_at = allowed_at
         if allowed_at:
-            payload["allowed_at_qqs"] = sorted(allowed_at)
-        parsed = None
-        meme_tag = None
-        public = not (message.kind == "private" and is_persona_owner(message, self.s))
-        is_watch_cmd = bool(re.search(r"(?:^|\s)/watch-video(?:\s|$)", direct))
+            ctx.payload["allowed_at_qqs"] = sorted(allowed_at)
+
+    # ------------------------------------------------------------------
+    # Phase 4: Bilibili video hook OR main generation & web-search loop
+    # ------------------------------------------------------------------
+
+    async def _phase_generate_turn(self, ctx: TurnContext) -> _TurnGenerationOutcome:
+        bvid = await self._resolve_turn_bvid(ctx)
+        if bvid:
+            result = await self._run_bili_video_turn(ctx, bvid)
+            return _TurnGenerationOutcome(result=result)
+        return await self._run_chat_generation(ctx)
+
+    async def _resolve_turn_bvid(self, ctx: TurnContext) -> str | None:
+        message = ctx.message
+        is_watch_cmd = bool(re.search(r"(?:^|\s)/watch-video(?:\s|$)", ctx.direct))
         allow_video = (
-            not sandbox
+            not ctx.sandbox
             and not self.modules.inactive_reason("bilibili_surf")
             and not self.bot_guard.known_bot(message)
-            and can_watch_video(message, members)
+            and can_watch_video(message, ctx.members)
             and (
-                not aff_active
-                or (caps.allow_video_watch if is_watch_cmd else caps.allow_bili_summary)
+                not ctx.aff_active
+                or (ctx.caps.allow_video_watch if is_watch_cmd else ctx.caps.allow_bili_summary)
             )
         )
-        bvid = (
-            (message.video_ids[0] if message.video_ids else extract_bvid(message.text))
-            if allow_video
-            else None
-        )
-        if allow_video and not bvid and message.short_urls:
+        if not allow_video:
+            return None
+        bvid = message.video_ids[0] if message.video_ids else extract_bvid(message.text)
+        if not bvid and message.short_urls:
             bvid = await self.bili.resolve_short(message.short_urls[0])
-        if bvid:
-            result = await self._run_bili_video_turn(
-                bvid=bvid,
-                job=job,
-                message=message,
-                members=members,
-                session=session,
-                direct=direct,
-                deep=deep,
-                public=public,
-                sandbox=sandbox,
-                aff_active=aff_active,
-                caps=caps,
-            )
-        else:
-            allow_lookup = not sandbox and not self.bot_guard.known_bot(message)
-            raw_turn_text = members[-1].command_text or members[-1].text
-            explicit_web = explicit_search(raw_turn_text)
-            natural_web_cue = natural_search_cue(raw_turn_text)
-            controller = self.store.runtime.web_search
-            defer_to_model_search = False
+        return bvid
 
-            async def _execute_web_search(clean_query: str, *, trigger: str) -> None:
-                self.store.groups.phase(message, "generating")
-                active_batch = self.store.groups.active.get(self.store.session_scope(message))
-                payload["web_search_status"] = "unavailable"
-                search_trace: dict[str, Any] = {}
-                try:
-                    if hasattr(controller, "execute_search"):
-                        findings = await controller.execute_search(
-                            clean_query,
-                            job["subject"],
-                            ai=self.ai,
-                            before_call=message_guard,
-                            cancel_event=active_batch.cancel if active_batch else None,
-                            plugin_bus=self.plugin_bus,
-                            search_trace=search_trace,
-                        )
-                    else:
-                        ai_search_kwargs: dict[str, Any] = {
-                            "before_call": message_guard,
-                            "cancel_event": active_batch.cancel if active_batch else None,
-                        }
-                        ai_search_sig = inspect.signature(self.ai.search)
-                        if "search_trace" in ai_search_sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in ai_search_sig.parameters.values()
-                        ):
-                            ai_search_kwargs["search_trace"] = search_trace
-                        findings = await self.ai.search(
-                            clean_query,
-                            job["subject"],
-                            **ai_search_kwargs,
-                        )
-                    if findings and findings.strip() and controller.config.enabled:
-                        payload["web_search_findings"] = findings
-                        payload["web_search_status"] = "grounded"
-                        ws_audit: dict[str, Any] = {"status": "grounded", "trigger": trigger}
-                        for key in ("provider", "fallback", "retried"):
-                            if search_trace.get(key):
-                                ws_audit[key] = search_trace[key]
-                        await self.store.runtime.filters.record_generation(
-                            audit_id,
-                            diagnostics=search_trace.get("provider_diagnostics"),
-                            web_search=ws_audit,
-                        )
-                    else:
-                        if not controller.config.enabled:
-                            payload["web_search_status"] = "disabled"
-                        self.record("web_search_empty")
-                        ws_audit = {
-                            "status": payload["web_search_status"],
-                            "trigger": trigger,
-                            "reason": "web_search_empty",
-                        }
-                        for key in ("provider", "fallback", "retried"):
-                            if search_trace.get(key):
-                                ws_audit[key] = search_trace[key]
-                        await self.store.runtime.filters.record_generation(
-                            audit_id,
-                            diagnostics=search_trace.get("provider_diagnostics"),
-                            web_search=ws_audit,
-                        )
-                except Rejected as exc:
-                    if str(exc) in {
-                        "reply_invalidated",
-                        "batch_interrupted",
-                        "batch_recalled",
-                        "budget_reservation_exceeded",
-                    }:
-                        raise
-                    if str(exc) == "web_search_disabled":
-                        payload["web_search_status"] = "disabled"
-                    diagnostics = exc.provider_diagnostics or search_trace.get(
-                        "provider_diagnostics"
-                    )
-                    self.record("web_search_failed", emit_audit=not diagnostics)
-                    if diagnostics:
-                        await self.store.runtime.event(
-                            "web_search_failed", "production", diagnostics=diagnostics
-                        )
-                    ws_audit = {
-                        "status": payload["web_search_status"],
-                        "trigger": trigger,
-                        "reason": str(exc),
-                    }
-                    for key in ("provider", "fallback", "retried"):
-                        if search_trace.get(key):
-                            ws_audit[key] = search_trace[key]
-                    await self.store.runtime.filters.record_generation(
-                        audit_id,
-                        diagnostics=diagnostics,
-                        web_search=ws_audit,
-                    )
-                await message_guard()
-
-            query_name = getattr(intent, "module_query", None)
-            if allow_lookup and query_name in module_queries and not explicit_web:
-                await message_guard()
-                outcome = await self.life_engine.query(query_name)
-                await message_guard()
-                payload["module_query_result"] = {
-                    "name": query_name,
-                    "description": module_queries[query_name],
-                    "status": outcome.status,
-                    "reason": outcome.reason,
-                    **({"data": outcome.details} if outcome.status == "done" else {}),
+    async def _execute_web_search(
+        self, ctx: TurnContext, clean_query: str, *, trigger: str
+    ) -> None:
+        message = ctx.message
+        controller = self.store.runtime.web_search
+        self.store.groups.phase(message, "generating")
+        active_batch = self.store.groups.active.get(self.store.session_scope(message))
+        ctx.payload["web_search_status"] = "unavailable"
+        search_trace: dict[str, Any] = {}
+        try:
+            if hasattr(controller, "execute_search"):
+                findings = await controller.execute_search(
+                    clean_query,
+                    ctx.job["subject"],
+                    ai=self.ai,
+                    before_call=ctx.guard,
+                    cancel_event=active_batch.cancel if active_batch else None,
+                    plugin_bus=self.plugin_bus,
+                    search_trace=search_trace,
+                )
+            else:
+                ai_search_kwargs: dict[str, Any] = {
+                    "before_call": ctx.guard,
+                    "cancel_event": active_batch.cancel if active_batch else None,
                 }
-            elif (
-                allow_lookup
-                and (not aff_active or caps.allow_search)
-                and (explicit_web or getattr(intent, "need_external_lookup", False))
-            ):
-                pre_trigger = "explicit" if explicit_web else "gate"
+                if _callable_supports_kwarg(self.ai.search, "search_trace"):
+                    ai_search_kwargs["search_trace"] = search_trace
+                findings = await self.ai.search(
+                    clean_query,
+                    ctx.job["subject"],
+                    **ai_search_kwargs,
+                )
+            if findings and findings.strip() and controller.config.enabled:
+                ctx.payload["web_search_findings"] = findings
+                ctx.payload["web_search_status"] = "grounded"
+                await self.store.runtime.filters.record_generation(
+                    ctx.audit_id,
+                    diagnostics=search_trace.get("provider_diagnostics"),
+                    web_search=_build_web_search_audit("grounded", trigger, search_trace),
+                )
+            else:
                 if not controller.config.enabled:
-                    payload["web_search_status"] = "disabled"
-                    self.record("web_search_disabled")
-                    await self.store.runtime.filters.record_generation(
-                        audit_id,
-                        web_search={"status": "disabled", "trigger": pre_trigger},
-                    )
-                elif (
-                    not explicit_web
-                    and (message.kind != "group" or bool(message.addressed))
-                    and not has_concrete_search_subject(raw_turn_text)
-                ):
-                    defer_to_model_search = True
-                else:
-                    try:
-                        query = search_query(
-                            members[-1],
-                            self.s,
-                            batch_messages=members,
-                            link_titles=[
-                                p["title"]
-                                for p in previews
-                                if isinstance(p, dict) and p.get("title")
-                            ],
-                        )
-                    except Rejected as exc:
-                        query = None
-                        payload["web_search_status"] = "skipped_query"
-                        self.record("web_search_skipped_query")
-                        await self.store.runtime.filters.record_generation(
-                            audit_id,
-                            web_search={
-                                "status": "skipped_query",
-                                "trigger": pre_trigger,
-                                "reason": str(exc),
-                            },
-                        )
-                    if query is not None:
-                        await _execute_web_search(query, trigger=pre_trigger)
-            can_model_search = (
-                allow_lookup
-                and (not aff_active or caps.allow_search)
-                and (message.kind != "group" or bool(message.addressed))
-                and "web_search_status" not in payload
-                and "module_query_result" not in payload
-                and controller.config.enabled
-            )
-            if can_model_search:
-                payload["web_search_available"] = True
-                if defer_to_model_search or natural_web_cue:
-                    payload["web_search_requested"] = True
-            self.store.groups.phase(message, "generating")
-            batch = self.store.groups.active.get(self.store.session_scope(message))
-            chat_route = intent
-            tier = getattr(intent, "tier", 2)
-            if (
-                payload.get("web_search_findings")
-                or file_attachments
-                or late_images
-                or any(i.resolution == "high" for i in images)
-            ) and tier < 2:
-                tier = 2
-            if aff_active:
-                tier = min(tier, caps.max_tier)
-                if not caps.allow_carbon and tier >= 4:
-                    tier = 3
-            if isinstance(intent, RouteDecision) and tier != getattr(intent, "tier", 2):
-                chat_route = RouteDecision(
-                    str(intent),
-                    tier=tier,
-                    sandbox_mode=intent.sandbox_mode,
-                    need_memory_recall=intent.need_memory_recall,
-                    need_external_lookup=intent.need_external_lookup,
-                    module_query=intent.module_query,
-                    reply_score=getattr(intent, "reply_score", None),
-                    reply_threshold=getattr(intent, "reply_threshold", None),
+                    ctx.payload["web_search_status"] = "disabled"
+                self.record("web_search_empty")
+                await self.store.runtime.filters.record_generation(
+                    ctx.audit_id,
+                    diagnostics=search_trace.get("provider_diagnostics"),
+                    web_search=_build_web_search_audit(
+                        ctx.payload["web_search_status"],
+                        trigger,
+                        search_trace,
+                        reason="web_search_empty",
+                    ),
                 )
-            if tier >= 3 and not sandbox and platform_supports_quick_ack(self, message):
-                self.background(self.quick_ack(job, message, message_guard))
-            if not sandbox and platform_supports_typing(self, message):
-                await send_platform_typing(self, message)
-            audio_turn = bool(audios)
-            audio_event_ids = list(
-                dict.fromkeys(
-                    [
-                        *audio_durations.keys(),
-                        *(m.event_id for m in members if m.audios and m.event_id),
-                    ]
+        except Rejected as exc:
+            if str(exc) in _SEARCH_RETHROW_ERRORS:
+                raise
+            if str(exc) == "web_search_disabled":
+                ctx.payload["web_search_status"] = "disabled"
+            diagnostics = exc.provider_diagnostics or search_trace.get("provider_diagnostics")
+            self.record("web_search_failed", emit_audit=not diagnostics)
+            if diagnostics:
+                await self.store.runtime.event(
+                    "web_search_failed", "production", diagnostics=diagnostics
                 )
+            await self.store.runtime.filters.record_generation(
+                ctx.audit_id,
+                diagnostics=diagnostics,
+                web_search=_build_web_search_audit(
+                    ctx.payload["web_search_status"],
+                    trigger,
+                    search_trace,
+                    reason=str(exc),
+                ),
             )
-            gen_scenario = (
-                Scenario.OWNER_PRIVATE
-                if message.kind == "private" and is_persona_owner(message, self.s)
-                else Scenario.FAST_CHAT
-            )
+        await self._message_guard(ctx)
 
-            gen_trace: dict[str, Any] = {}
+    async def _prepare_lookup_and_search(self, ctx: TurnContext) -> bool:
+        message = ctx.message
+        allow_lookup = not ctx.sandbox and not self.bot_guard.known_bot(message)
+        raw_turn_text = ctx.members[-1].command_text or ctx.members[-1].text
+        explicit_web = explicit_search(raw_turn_text)
+        natural_web_cue = natural_search_cue(raw_turn_text)
+        controller = self.store.runtime.web_search
+        defer_to_model_search = False
 
-            async def _generate_chat_once(active_route):
-                gen_trace.clear()
-                try:
-                    return await self.ai.generate(
-                        payload,
-                        job["subject"],
-                        scenario=gen_scenario,
-                        deep=deep,
-                        route=active_route,
-                        message=message,
-                        before_call=message_guard,
-                        cancel_event=batch.cancel if batch else None,
-                        generation_trace=gen_trace,
-                        **({"images": images} if images else {}),
-                        **({"audios": audios} if audios else {}),
-                    )
-                except BaseException:
-                    if gen_trace.get("chain_invalidate"):
-                        await self.sessions.invalidate_chains(message)
-                    raise
-                finally:
-                    if gen_trace.get("thinking_level") or gen_trace.get("provider_diagnostics"):
-                        await self.store.runtime.filters.record_generation(
-                            audit_id,
-                            thinking_level=gen_trace.get("thinking_level"),
-                            model_lane=gen_trace.get("model_lane"),
-                            provider_incident=gen_trace.get("provider_incident"),
-                            diagnostics=gen_trace.get("provider_diagnostics"),
-                        )
-
-            generated = await _generate_chat_once(chat_route)
-            await message_guard()
-            allowed_reply = payload["allowed_reply_ids"]
-            allowed_poke = (
-                set()
-                if sandbox
-                else set(allowed_at)
-                if message.kind == "group"
-                else {message.user_id}
-            )
-            allowed_aff_targets = {
-                m.user_id for m in (members or [message]) if not self.bot_guard.known_bot(m)
+        query_name = getattr(ctx.intent, "module_query", None)
+        if allow_lookup and query_name in ctx.module_queries and not explicit_web:
+            await self._message_guard(ctx)
+            outcome = await self.life_engine.query(query_name)
+            await self._message_guard(ctx)
+            ctx.payload["module_query_result"] = {
+                "name": query_name,
+                "description": ctx.module_queries[query_name],
+                "status": outcome.status,
+                "reason": outcome.reason,
+                **({"data": outcome.details} if outcome.status == "done" else {}),
             }
-            allow_owner_actions = not sandbox and verified_owner_turn
-            allowed_owner_action_names = (
-                {a["action_name"] for a in owner_chat_actions} if allow_owner_actions else ()
+        elif (
+            allow_lookup
+            and (not ctx.aff_active or ctx.caps.allow_search)
+            and (explicit_web or getattr(ctx.intent, "need_external_lookup", False))
+        ):
+            pre_trigger = "explicit" if explicit_web else "gate"
+            if not controller.config.enabled:
+                ctx.payload["web_search_status"] = "disabled"
+                self.record("web_search_disabled")
+                await self.store.runtime.filters.record_generation(
+                    ctx.audit_id,
+                    web_search={"status": "disabled", "trigger": pre_trigger},
+                )
+            elif (
+                not explicit_web
+                and (message.kind != "group" or bool(message.addressed))
+                and not has_concrete_search_subject(raw_turn_text)
+            ):
+                defer_to_model_search = True
+            else:
+                try:
+                    query = search_query(
+                        ctx.members[-1],
+                        self.s,
+                        batch_messages=ctx.members,
+                        link_titles=[
+                            p["title"]
+                            for p in ctx.previews
+                            if isinstance(p, dict) and p.get("title")
+                        ],
+                    )
+                except Rejected as exc:
+                    query = None
+                    ctx.payload["web_search_status"] = "skipped_query"
+                    self.record("web_search_skipped_query")
+                    await self.store.runtime.filters.record_generation(
+                        ctx.audit_id,
+                        web_search={
+                            "status": "skipped_query",
+                            "trigger": pre_trigger,
+                            "reason": str(exc),
+                        },
+                    )
+                if query is not None:
+                    await self._execute_web_search(ctx, query, trigger=pre_trigger)
+        can_model_search = (
+            allow_lookup
+            and (not ctx.aff_active or ctx.caps.allow_search)
+            and (message.kind != "group" or bool(message.addressed))
+            and "web_search_status" not in ctx.payload
+            and "module_query_result" not in ctx.payload
+            and controller.config.enabled
+        )
+        if can_model_search:
+            ctx.payload["web_search_available"] = True
+            if defer_to_model_search or natural_web_cue:
+                ctx.payload["web_search_requested"] = True
+        return can_model_search
+
+    def _clamp_tier_for_affection(self, ctx: TurnContext, tier: int) -> int:
+        if ctx.aff_active:
+            tier = min(tier, ctx.caps.max_tier)
+            if not ctx.caps.allow_carbon and tier >= 4:
+                tier = 3
+        return tier
+
+    async def _resolve_chat_route(self, ctx: TurnContext) -> tuple[Any, int]:
+        message = ctx.message
+        self.store.groups.phase(message, "generating")
+        chat_route = ctx.intent
+        tier = getattr(ctx.intent, "tier", 2)
+        if (
+            ctx.payload.get("web_search_findings")
+            or ctx.file_attachments
+            or ctx.late_images
+            or any(i.resolution == "high" for i in ctx.images)
+        ) and tier < 2:
+            tier = 2
+        tier = self._clamp_tier_for_affection(ctx, tier)
+        if isinstance(ctx.intent, RouteDecision) and tier != getattr(ctx.intent, "tier", 2):
+            chat_route = RouteDecision(
+                str(ctx.intent),
+                tier=tier,
+                sandbox_mode=ctx.intent.sandbox_mode,
+                need_memory_recall=ctx.intent.need_memory_recall,
+                need_external_lookup=ctx.intent.need_external_lookup,
+                module_query=ctx.intent.module_query,
+                reply_score=getattr(ctx.intent, "reply_score", None),
+                reply_threshold=getattr(ctx.intent, "reply_threshold", None),
             )
-            parse_params = inspect.signature(parse_actions).parameters
-            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parse_params.values())
+        if tier >= 3 and not ctx.sandbox and platform_supports_quick_ack(self, message):
+            self.background(self.quick_ack(ctx.job, message, ctx.guard))
+        if not ctx.sandbox and platform_supports_typing(self, message):
+            await send_platform_typing(self, message)
+        return chat_route, tier
 
-            def _parse_chat_actions(raw_output: str, *, allow_search_req: bool):
-                extra_parse_kwargs: dict[str, Any] = {}
-                if has_varkw or "allowed_affection_targets" in parse_params:
-                    extra_parse_kwargs["allowed_affection_targets"] = allowed_aff_targets
-                if has_varkw or "allow_owner_chat_actions" in parse_params:
-                    extra_parse_kwargs["allow_owner_chat_actions"] = allow_owner_actions
-                if has_varkw or "allowed_owner_chat_actions" in parse_params:
-                    extra_parse_kwargs["allowed_owner_chat_actions"] = allowed_owner_action_names
-                if has_varkw or "allow_voice" in parse_params:
-                    extra_parse_kwargs["allow_voice"] = allow_voice
-                if has_varkw or "allow_sing_song" in parse_params:
-                    extra_parse_kwargs["allow_sing_song"] = allow_sing_song
-                if has_varkw or "song_titles" in parse_params:
-                    extra_parse_kwargs["song_titles"] = self.songs.titles
-                if has_varkw or "allow_audio_gist" in parse_params:
-                    extra_parse_kwargs["allow_audio_gist"] = audio_turn
-                if has_varkw or "allow_web_search" in parse_params:
-                    extra_parse_kwargs["allow_web_search"] = allow_search_req
-                return parse_actions(
-                    raw_output,
-                    public=public,
-                    allowed_at=allowed_at,
-                    allowed_reply=allowed_reply,
-                    labels=self.memes.labels,
-                    settings=self.s,
+    async def _generate_chat_once(
+        self,
+        ctx: TurnContext,
+        active_route: Any,
+        *,
+        scenario: Scenario,
+        batch: Any,
+    ) -> str:
+        ctx.gen_trace.clear()
+        try:
+            return await self.ai.generate(
+                ctx.payload,
+                ctx.job["subject"],
+                scenario=scenario,
+                deep=ctx.deep,
+                route=active_route,
+                message=ctx.message,
+                before_call=ctx.guard,
+                cancel_event=batch.cancel if batch else None,
+                generation_trace=ctx.gen_trace,
+                **({"images": ctx.images} if ctx.images else {}),
+                **({"audios": ctx.audios} if ctx.audios else {}),
+            )
+        except BaseException:
+            if ctx.gen_trace.get("chain_invalidate"):
+                await self.sessions.invalidate_chains(ctx.message)
+            raise
+        finally:
+            if ctx.gen_trace.get("thinking_level") or ctx.gen_trace.get("provider_diagnostics"):
+                await self.store.runtime.filters.record_generation(
+                    ctx.audit_id,
+                    thinking_level=ctx.gen_trace.get("thinking_level"),
+                    model_lane=ctx.gen_trace.get("model_lane"),
+                    provider_incident=ctx.gen_trace.get("provider_incident"),
+                    diagnostics=ctx.gen_trace.get("provider_diagnostics"),
+                )
+
+    def _parse_chat_actions(
+        self,
+        ctx: TurnContext,
+        raw_output: str,
+        *,
+        tier: int,
+        allow_search_req: bool,
+    ) -> tuple[Any, str | None]:
+        message = ctx.message
+        allowed_poke = (
+            set()
+            if ctx.sandbox
+            else set(ctx.allowed_at)
+            if message.kind == "group"
+            else {message.user_id}
+        )
+        allowed_aff_targets = {
+            m.user_id for m in (ctx.members or [message]) if not self.bot_guard.known_bot(m)
+        }
+        allow_owner_actions = not ctx.sandbox and ctx.verified_owner_turn
+        allowed_owner_action_names = (
+            {a["action_name"] for a in ctx.owner_chat_actions} if allow_owner_actions else ()
+        )
+        registry = getattr(self, "modules", None)
+        allow_longnick = (
+            not ctx.sandbox
+            and ctx.verified_owner_turn
+            and registry is not None
+            and hasattr(registry, "supports_presence_for")
+            and registry.supports_presence_for(message.platform)
+        )
+        return parse_actions(
+            raw_output,
+            public=ctx.public,
+            allowed_at=ctx.allowed_at,
+            allowed_reply=ctx.allowed_reply,
+            labels=self.memes.labels,
+            settings=self.s,
+            tier=tier,
+            allowed_poke=allowed_poke,
+            allow_longnick=allow_longnick,
+            allow_sticker=(not ctx.aff_active or ctx.caps.allow_sticker),
+            allow_emoji_like=(not ctx.aff_active or ctx.caps.allow_emoji_like),
+            allow_poke_action=(
+                not ctx.aff_active or (ctx.caps.allow_poke and ctx.caps.allow_poke_inbound)
+            ),
+            allowed_affection_targets=allowed_aff_targets,
+            allow_owner_chat_actions=allow_owner_actions,
+            allowed_owner_chat_actions=allowed_owner_action_names,
+            allow_voice=ctx.allow_voice,
+            allow_sing_song=ctx.allow_sing_song,
+            song_titles=self.songs.titles,
+            allow_audio_gist=ctx.audio_turn,
+            allow_web_search=allow_search_req,
+        )
+
+    async def _maybe_rewrite_with_model_search(
+        self,
+        ctx: TurnContext,
+        generated: str,
+        *,
+        chat_route: Any,
+        tier: int,
+        scenario: Scenario,
+        batch: Any,
+    ) -> tuple[str, tuple[Any, str | None] | None, int]:
+        first_actions, first_folded = self._parse_chat_actions(
+            ctx, generated, tier=tier, allow_search_req=True
+        )
+        if not first_actions.search_query:
+            return generated, (first_actions, first_folded), tier
+        ctx.payload.pop("web_search_available", None)
+        ctx.payload.pop("web_search_requested", None)
+        try:
+            clean_model_query = sanitize_model_search_query(
+                first_actions.search_query,
+                ctx.message,
+                self.s,
+                batch_messages=ctx.members,
+            )
+        except Rejected as exc:
+            clean_model_query = None
+            ctx.payload["web_search_status"] = "skipped_query"
+            self.record("web_search_skipped_query")
+            await self.store.runtime.filters.record_generation(
+                ctx.audit_id,
+                web_search={
+                    "status": "skipped_query",
+                    "trigger": "model",
+                    "reason": str(exc),
+                },
+            )
+        if clean_model_query is not None:
+            await self._execute_web_search(ctx, clean_model_query, trigger="model")
+        if ctx.payload.get("web_search_findings") and tier < 2:
+            tier = self._clamp_tier_for_affection(ctx, 2)
+            if isinstance(chat_route, RouteDecision):
+                chat_route = RouteDecision(
+                    str(chat_route),
                     tier=tier,
-                    allowed_poke=allowed_poke,
-                    allow_longnick=(
-                        not sandbox
-                        and verified_owner_turn
-                        and (registry := getattr(self, "modules", None)) is not None
-                        and hasattr(registry, "supports_presence_for")
-                        and registry.supports_presence_for(message.platform)
-                    ),
-                    allow_sticker=(not aff_active or caps.allow_sticker),
-                    allow_emoji_like=(not aff_active or caps.allow_emoji_like),
-                    allow_poke_action=(
-                        not aff_active or (caps.allow_poke and caps.allow_poke_inbound)
-                    ),
-                    **extra_parse_kwargs,
+                    sandbox_mode=chat_route.sandbox_mode,
+                    need_memory_recall=chat_route.need_memory_recall,
+                    need_external_lookup=True,
+                    module_query=chat_route.module_query,
+                    reply_score=getattr(chat_route, "reply_score", None),
+                    reply_threshold=getattr(chat_route, "reply_threshold", None),
                 )
+        await self.sessions.invalidate_chains(ctx.message)
+        generated = await self._generate_chat_once(ctx, chat_route, scenario=scenario, batch=batch)
+        await self._message_guard(ctx)
+        return generated, None, tier
 
-            pre_parsed = None
-            if can_model_search and generated.lstrip().startswith("{"):
-                first_actions, first_folded = _parse_chat_actions(generated, allow_search_req=True)
-                if first_actions.search_query:
-                    payload.pop("web_search_available", None)
-                    payload.pop("web_search_requested", None)
-                    try:
-                        clean_model_query = sanitize_model_search_query(
-                            first_actions.search_query,
-                            message,
-                            self.s,
-                            batch_messages=members,
-                        )
-                    except Rejected as exc:
-                        clean_model_query = None
-                        payload["web_search_status"] = "skipped_query"
-                        self.record("web_search_skipped_query")
-                        await self.store.runtime.filters.record_generation(
-                            audit_id,
-                            web_search={
-                                "status": "skipped_query",
-                                "trigger": "model",
-                                "reason": str(exc),
-                            },
-                        )
-                    if clean_model_query is not None:
-                        await _execute_web_search(clean_model_query, trigger="model")
-                    if payload.get("web_search_findings") and tier < 2:
-                        tier = 2
-                        if aff_active:
-                            tier = min(tier, caps.max_tier)
-                            if not caps.allow_carbon and tier >= 4:
-                                tier = 3
-                        if isinstance(chat_route, RouteDecision):
-                            chat_route = RouteDecision(
-                                str(chat_route),
-                                tier=tier,
-                                sandbox_mode=chat_route.sandbox_mode,
-                                need_memory_recall=chat_route.need_memory_recall,
-                                need_external_lookup=True,
-                                module_query=chat_route.module_query,
-                                reply_score=getattr(chat_route, "reply_score", None),
-                                reply_threshold=getattr(chat_route, "reply_threshold", None),
-                            )
-                    await self.sessions.invalidate_chains(message)
-                    generated = await _generate_chat_once(chat_route)
-                    await message_guard()
-                else:
-                    pre_parsed = (first_actions, first_folded)
-            payload.clear()
-            images.clear()
-            audios.clear()
-            if generated.lstrip().startswith("{"):
-                if pre_parsed is not None:
-                    actions, folded = pre_parsed
-                else:
-                    actions, folded = _parse_chat_actions(generated, allow_search_req=False)
-                await self._finalize_chat_actions_turn(
-                    job=job,
-                    message=message,
-                    members=members,
-                    neighbour_members=neighbour_members,
-                    session=session,
-                    watermark=watermark,
-                    audit_id=audit_id,
-                    actions=actions,
-                    folded=folded,
-                    allowed_at=allowed_at,
-                    allowed_reply=allowed_reply,
-                    public=public,
-                    sandbox=sandbox,
-                    aff=aff,
-                    aff_active=aff_active,
-                    caps=caps,
-                    verified_owner_turn=verified_owner_turn,
-                    explicit_voice_bypass=explicit_voice_bypass,
-                    audio_turn=audio_turn,
-                    audio_event_ids=audio_event_ids,
-                    audio_durations=audio_durations,
-                    image_sources=image_sources,
-                    neighbour_image_events=neighbour_image_events,
-                    neighbour_audio_events=neighbour_audio_events,
-                    consumed_file_events=consumed_file_events,
-                    gen_trace=gen_trace,
+    async def _run_chat_generation(self, ctx: TurnContext) -> _TurnGenerationOutcome:
+        message = ctx.message
+        can_model_search = await self._prepare_lookup_and_search(ctx)
+        batch = self.store.groups.active.get(self.store.session_scope(message))
+        chat_route, tier = await self._resolve_chat_route(ctx)
+        ctx.audio_turn = bool(ctx.audios)
+        ctx.audio_event_ids = list(
+            dict.fromkeys(
+                [
+                    *ctx.audio_durations.keys(),
+                    *(m.event_id for m in ctx.members if m.audios and m.event_id),
+                ]
+            )
+        )
+        gen_scenario = (
+            Scenario.OWNER_PRIVATE
+            if message.kind == "private" and is_persona_owner(message, self.s)
+            else Scenario.FAST_CHAT
+        )
+        generated = await self._generate_chat_once(
+            ctx, chat_route, scenario=gen_scenario, batch=batch
+        )
+        await self._message_guard(ctx)
+        ctx.allowed_reply = ctx.payload["allowed_reply_ids"]
+        pre_parsed: tuple[Any, str | None] | None = None
+        if can_model_search and generated.lstrip().startswith("{"):
+            generated, pre_parsed, tier = await self._maybe_rewrite_with_model_search(
+                ctx,
+                generated,
+                chat_route=chat_route,
+                tier=tier,
+                scenario=gen_scenario,
+                batch=batch,
+            )
+        ctx.payload.clear()
+        ctx.images.clear()
+        ctx.audios.clear()
+        if generated.lstrip().startswith("{"):
+            if pre_parsed is not None:
+                actions, folded = pre_parsed
+            else:
+                actions, folded = self._parse_chat_actions(
+                    ctx, generated, tier=tier, allow_search_req=False
                 )
-                return
-            parsed = parse_reply(generated, message, self.s, allowed_at_qqs=allowed_at)
-            generated, meme_tag = parsed.text, parsed.meme_tag
-            result = self.output(generated) if generated else ""
-        if await session_epoch(self.sessions, message) != session["epoch"]:
-            await self.store.runtime.filters.update_audit(audit_id, "cancelled", "epoch_changed")
+            return _TurnGenerationOutcome(actions=actions, folded=folded)
+        parsed = parse_reply(generated, message, self.s, allowed_at_qqs=ctx.allowed_at)
+        result = self.output(parsed.text) if parsed.text else ""
+        return _TurnGenerationOutcome(result=result, parsed=parsed, meme_tag=parsed.meme_tag)
+
+    # ------------------------------------------------------------------
+    # Phase 5: Post-generation persistence, action finalization & queuing
+    # ------------------------------------------------------------------
+
+    async def _phase_finalize_turn(self, ctx: TurnContext, outcome: _TurnGenerationOutcome) -> None:
+        if outcome.actions is not None:
+            await self._finalize_chat_actions_turn(
+                ctx, actions=outcome.actions, folded=outcome.folded
+            )
             return
+        message = ctx.message
+        if await session_epoch(self.sessions, message) != ctx.session["epoch"]:
+            await self.store.runtime.filters.update_audit(
+                ctx.audit_id, "cancelled", "epoch_changed"
+            )
+            return
+        parsed = outcome.parsed
+        result = outcome.result
+        meme_tag = outcome.meme_tag
         if parsed is None:
-            parsed = parse_reply(result, message, self.s, allowed_at_qqs=allowed_at)
+            parsed = parse_reply(result, message, self.s, allowed_at_qqs=ctx.allowed_at)
             result, meme_tag = parsed.text, parsed.meme_tag
         if not result and not (meme_tag and meme_tag in self.memes.labels):
-            await self.store.runtime.filters.update_audit(audit_id, "cancelled", "empty_reply")
+            await self.store.runtime.filters.update_audit(ctx.audit_id, "cancelled", "empty_reply")
             return
         update = (
-            await aff.apply_turn_delta(message, 0, sandbox_mode=sandbox) if aff_active else None
+            await ctx.aff.apply_turn_delta(message, 0, sandbox_mode=ctx.sandbox)
+            if ctx.aff_active
+            else None
         )
         if update is not None and update.blacklisted_now:
             await self._enqueue_affection_farewell(
-                job, message, members, session, watermark, audit_id, update
+                ctx.job,
+                message,
+                ctx.members,
+                ctx.session,
+                ctx.watermark,
+                ctx.audit_id,
+                update,
             )
             await self._alert_affection_blacklisted(message, update)
             return
         await self.store.enqueue_reply(
-            job["id"],
+            ctx.job["id"],
             message,
             self.output(result) if result else "",
-            session_epoch=session["epoch"],
+            session_epoch=ctx.session["epoch"],
             meme_tag=meme_tag,
-            meme_eligible=public and platform_supports_sticker(self, message),
-            participants=members if len(members) > 1 else None,
+            meme_eligible=ctx.public and platform_supports_sticker(self, message),
+            participants=ctx.members if len(ctx.members) > 1 else None,
             segments=parsed.segments,
-            allowed_at_qqs=allowed_at,
-            audit_id=audit_id,
-            consumed_image_events=neighbour_image_events,
-            consumed_file_events=consumed_file_events,
+            allowed_at_qqs=ctx.allowed_at,
+            audit_id=ctx.audit_id,
+            consumed_image_events=ctx.neighbour_image_events,
+            consumed_file_events=ctx.consumed_file_events,
         )
-        if not sandbox and result:
+        if not ctx.sandbox and result:
             self._record_owner_turn_recap(message, result)
-        await self.store.runtime.filters.update_audit(audit_id, "queued")
+        await self.store.runtime.filters.update_audit(ctx.audit_id, "queued")
 
-    async def _maybe_enqueue_lurk_emoji(
-        self,
-        *,
-        job: dict,
-        message: Message,
-        members: list[Message],
-        session: dict,
-        watermark: str,
-        audit_id: str,
-        intent: Any,
-        sandbox: bool,
-        aff_active: bool,
-        caps: Any,
-    ) -> None:
+    async def _maybe_enqueue_lurk_emoji(self, ctx: TurnContext) -> None:
+        message = ctx.message
         if (
-            sandbox
+            ctx.sandbox
             or not platform_supports_emoji_like(self, message)
             or message.kind != "group"
             or message.invites_group_review
             or self.bot_guard.known_bot(message)
-            or (aff_active and not caps.allow_emoji_like)
+            or (ctx.aff_active and not ctx.caps.allow_emoji_like)
         ):
             return
-        r_score = getattr(intent, "reply_score", None)
-        r_thresh = getattr(intent, "reply_threshold", None)
+        r_score = getattr(ctx.intent, "reply_score", None)
+        r_thresh = getattr(ctx.intent, "reply_threshold", None)
         if not (
             isinstance(r_score, (int, float))
             and isinstance(r_thresh, (int, float))
@@ -1294,9 +1545,13 @@ class _ServiceTurnMixin:
         now_ts = time.time()
         if now_ts - self._lurk_react_at.get(scope_key, 0.0) < 180:
             return
-        emoji_id = self._pick_lurk_emoji(members)
+        emoji_id = self._pick_lurk_emoji(ctx.members)
         target_id = next(
-            (m.event_id for m in reversed(members) if re.fullmatch(r"-?[0-9]{1,30}", m.event_id)),
+            (
+                m.event_id
+                for m in reversed(ctx.members)
+                if re.fullmatch(r"-?[0-9]{1,30}", m.event_id)
+            ),
             None,
         )
         if not (emoji_id and target_id):
@@ -1305,13 +1560,13 @@ class _ServiceTurnMixin:
         if len(self._lurk_react_at) > 1024:
             self._lurk_react_at.pop(next(iter(self._lurk_react_at)))
         await self.store.enqueue_reply(
-            job["id"],
+            ctx.job["id"],
             message,
             "",
-            session_epoch=session["epoch"],
-            participants=members,
+            session_epoch=ctx.session["epoch"],
+            participants=ctx.members,
             allowed_at_qqs=set(),
-            audit_id=audit_id,
+            audit_id=ctx.audit_id,
             actions={
                 "abstain": True,
                 "bubbles": [],
@@ -1323,30 +1578,17 @@ class _ServiceTurnMixin:
                 "save_meme_label": None,
                 "set_longnick": None,
                 "folded": None,
-                "watermark": watermark,
-                "source_ids": [m.event_id for m in members],
+                "watermark": ctx.watermark,
+                "source_ids": [m.event_id for m in ctx.members],
                 "public": True,
             },
             consumed_image_events=[],
             consumed_file_events=[],
         )
-        await self.store.runtime.filters.update_audit(audit_id, "queued")
+        await self.store.runtime.filters.update_audit(ctx.audit_id, "queued")
 
-    async def _run_bili_video_turn(
-        self,
-        *,
-        bvid: str,
-        job: dict,
-        message: Message,
-        members: list[Message],
-        session: dict,
-        direct: str,
-        deep: bool,
-        public: bool,
-        sandbox: bool,
-        aff_active: bool,
-        caps: Any,
-    ) -> str:
+    async def _run_bili_video_turn(self, ctx: TurnContext, bvid: str) -> str:
+        message = ctx.message
         deadline = message.created_at + (
             900 if self.video_watch.config.enabled else self.s.event_ttl_seconds
         )
@@ -1354,44 +1596,44 @@ class _ServiceTurnMixin:
             async with self.store.transaction():
                 await self.store.db.execute(
                     "UPDATE jobs SET expires=? WHERE id=? AND status='working'",
-                    (deadline, job["id"]),
+                    (deadline, ctx.job["id"]),
                 )
 
         async def video_guard():
             if self.modules.inactive_reason("bilibili_surf"):
                 raise Rejected("module_disabled")
-            if not self.batch_authorized(message, members) or time.time() >= deadline:
+            if not self.batch_authorized(message, ctx.members) or time.time() >= deadline:
                 raise Rejected("video_watch_invalidated")
-            if await session_epoch(self.sessions, message) != session["epoch"]:
+            if await session_epoch(self.sessions, message) != ctx.session["epoch"]:
                 raise Rejected("video_watch_invalidated")
 
         await video_guard()
         video = await self.bili.video(bvid)
         material = await self.bili_watcher.public_material(video, guard=video_guard)
         if (
-            not sandbox
+            not ctx.sandbox
             and not self.bot_guard.known_bot(message)
             and hasattr(self.bili_watcher, "lookup_watched")
         ):
             prior = await self.bili_watcher.lookup_watched(bvid, message=message)
             if prior:
                 material = {**material, "patrol_deja_vu": prior}
-        if not aff_active or caps.allow_video_watch:
+        if not ctx.aff_active or ctx.caps.allow_video_watch:
             analysis = await self.video_watch.analyze(
                 bvid,
                 material,
-                job["subject"],
+                ctx.job["subject"],
                 "chat",
-                deep=deep,
+                deep=ctx.deep,
                 message=message,
                 guard=video_guard,
             )
-            text = filter_reply_links(analysis.text, public=public)
+            text = filter_reply_links(analysis.text, public=ctx.public)
         else:
-            mat_payload = self.video_watch.bounded(material, direct, patrol=False)
+            mat_payload = self.video_watch.bounded(material, ctx.direct, patrol=False)
             await self.ai.screen(
                 mat_payload,
-                job["subject"],
+                ctx.job["subject"],
                 purpose="source",
                 budget_lane="chat",
                 message=message,
@@ -1400,65 +1642,43 @@ class _ServiceTurnMixin:
             await video_guard()
             summary_text = await self.ai.generate(
                 mat_payload,
-                job["subject"],
+                ctx.job["subject"],
                 summary=True,
-                deep=deep,
+                deep=ctx.deep,
                 budget_lane="chat",
                 message=message,
                 before_call=video_guard,
             )
-            text = filter_reply_links(summary_text, public=public)
+            text = filter_reply_links(summary_text, public=ctx.public)
         # Sources and generated summaries are deliberately excluded from conversation memory.
         return self.output(text)
 
-    async def _finalize_chat_actions_turn(
+    async def _apply_actions_affection(
         self,
-        *,
-        job: dict,
-        message: Message,
-        members: list[Message],
-        neighbour_members: list[Message],
-        session: dict,
-        watermark: str,
-        audit_id: str,
+        ctx: TurnContext,
         actions: Any,
+        *,
         folded: str | None,
-        allowed_at: set[str],
-        allowed_reply: list[str],
-        public: bool,
-        sandbox: bool,
-        aff: Any,
-        aff_active: bool,
-        caps: Any,
-        verified_owner_turn: bool,
-        explicit_voice_bypass: bool,
-        audio_turn: bool,
-        audio_event_ids: list[str],
-        audio_durations: dict[str, list[float]],
-        image_sources: list[dict[str, Any]],
-        neighbour_image_events: list[str],
-        neighbour_audio_events: list[str],
-        consumed_file_events: list[str],
-        gen_trace: dict[str, Any],
-    ) -> None:
-        aff_targets = self._select_affection_targets(message, members, actions)
+    ) -> tuple[bool, list[str], str | None]:
+        message = ctx.message
+        aff_targets = self._select_affection_targets(message, ctx.members, actions)
         has_social_response = (not actions.abstain) or bool(actions.emoji_like or actions.poke_qq)
         blacklisted_hits: list[tuple[Message, Any]] = []
-        if aff_active:
+        if ctx.aff_active:
             for aff_target, aff_delta, aff_reason in aff_targets:
                 if has_social_response:
-                    upd = await aff.apply_turn_delta(
+                    upd = await ctx.aff.apply_turn_delta(
                         aff_target,
                         aff_delta,
-                        sandbox_mode=sandbox,
+                        sandbox_mode=ctx.sandbox,
                         daily_first_bonus=True,
                         reason=aff_reason,
                     )
                 elif aff_delta < 0:
-                    upd = await aff.apply_turn_delta(
+                    upd = await ctx.aff.apply_turn_delta(
                         aff_target,
                         aff_delta,
-                        sandbox_mode=sandbox,
+                        sandbox_mode=ctx.sandbox,
                         daily_first_bonus=False,
                         reason=aff_reason,
                     )
@@ -1474,87 +1694,105 @@ class _ServiceTurnMixin:
         farewell_bypass_user_ids = sorted({t.user_id for t, _ in blacklisted_hits})
         if blacklisted_hits:
             first_bl_target, first_bl_upd = blacklisted_hits[0]
-            if not actions.anchor.reply_id and first_bl_target.event_id in allowed_reply:
+            if not actions.anchor.reply_id and first_bl_target.event_id in ctx.allowed_reply:
                 actions.anchor.reply_id = first_bl_target.event_id
             if actions.abstain or not any(b.strip() for b in actions.bubbles):
                 actions.abstain = False
-                actions.bubbles = [first_bl_upd.farewell_message or aff.config.farewell_message]
+                actions.bubbles = [first_bl_upd.farewell_message or ctx.aff.config.farewell_message]
                 actions.sticker.label = None
                 actions.emoji_like = None
                 actions.poke_qq = None
                 actions.voice_text = None
                 actions.sing_song = None
                 folded = None
-        if not sandbox and not actions.abstain and not farewell_bypass:
-            if (
-                platform_supports_sticker(self, message)
-                and actions.save_meme_label
-                and not self.bot_guard.known_bot(message)
-            ):
-                await self._auto_save_meme(
-                    message, [*neighbour_members, *members], actions.save_meme_label
+        return farewell_bypass, farewell_bypass_user_ids, folded
+
+    async def _run_post_action_side_effects(self, ctx: TurnContext, actions: Any) -> None:
+        message = ctx.message
+        if (
+            platform_supports_sticker(self, message)
+            and actions.save_meme_label
+            and not self.bot_guard.known_bot(message)
+        ):
+            await self._auto_save_meme(
+                message, [*ctx.neighbour_members, *ctx.members], actions.save_meme_label
+            )
+        if (
+            actions.set_longnick
+            and ctx.verified_owner_turn
+            and (registry := getattr(self, "modules", None)) is not None
+            and hasattr(registry, "supports_presence_for")
+            and registry.supports_presence_for(message.platform)
+            and hasattr(registry, "apply_presence")
+        ):
+            try:
+                await registry.apply_presence(
+                    actions.set_longnick,
+                    kind="chat",
+                    platform=message.platform,
                 )
-            if (
-                actions.set_longnick
-                and verified_owner_turn
-                and (registry := getattr(self, "modules", None)) is not None
-                and hasattr(registry, "supports_presence_for")
-                and registry.supports_presence_for(message.platform)
-                and hasattr(registry, "apply_presence")
-            ):
-                try:
-                    await registry.apply_presence(
-                        actions.set_longnick,
-                        kind="chat",
-                        platform=message.platform,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    pass
-            if actions.trigger_action and verified_owner_turn:
-                self._spawn_owner_chat_action(actions.trigger_action, context_message=message)
-        allow_text_card = not aff_active or caps.allow_text_card
-        if actions.abstain:
-            if not sandbox and (
-                (actions.emoji_like and platform_supports_emoji_like(self, message))
-                or (actions.poke_qq and message.platform == "onebot")
-            ):
-                await self.store.enqueue_reply(
-                    job["id"],
-                    message,
-                    "",
-                    session_epoch=session["epoch"],
-                    participants=members,
-                    allowed_at_qqs=allowed_at,
-                    audit_id=audit_id,
-                    actions={
-                        **actions.model_dump(),
-                        "bubbles": [],
-                        "folded": None,
-                        "watermark": watermark,
-                        "source_ids": [m.event_id for m in members],
-                        "public": public,
-                        "allow_text_card": allow_text_card,
-                        **({"farewell_bypass_mute": True} if farewell_bypass else {}),
-                        **(
-                            {"farewell_bypass_user_ids": farewell_bypass_user_ids}
-                            if farewell_bypass_user_ids
-                            else {}
-                        ),
-                    },
-                    consumed_image_events=neighbour_image_events,
-                    consumed_file_events=consumed_file_events,
-                )
-                await self.store.runtime.filters.update_audit(audit_id, "queued")
-                return
-            if gen_trace.get("chain_invalidate"):
-                await self.sessions.invalidate_chains(message)
-            await self.store.runtime.filters.update_audit(audit_id, "abstained", "model_abstain")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        if actions.trigger_action and ctx.verified_owner_turn:
+            self._spawn_owner_chat_action(actions.trigger_action, context_message=message)
+
+    async def _enqueue_abstain_or_audit(
+        self,
+        ctx: TurnContext,
+        actions: Any,
+        *,
+        allow_text_card: bool,
+        farewell_bypass: bool,
+        farewell_bypass_user_ids: list[str],
+    ) -> None:
+        message = ctx.message
+        if not ctx.sandbox and (
+            (actions.emoji_like and platform_supports_emoji_like(self, message))
+            or (actions.poke_qq and message.platform == "onebot")
+        ):
+            await self.store.enqueue_reply(
+                ctx.job["id"],
+                message,
+                "",
+                session_epoch=ctx.session["epoch"],
+                participants=ctx.members,
+                allowed_at_qqs=ctx.allowed_at,
+                audit_id=ctx.audit_id,
+                actions={
+                    **actions.model_dump(),
+                    "bubbles": [],
+                    "folded": None,
+                    "watermark": ctx.watermark,
+                    "source_ids": [m.event_id for m in ctx.members],
+                    "public": ctx.public,
+                    "allow_text_card": allow_text_card,
+                    **({"farewell_bypass_mute": True} if farewell_bypass else {}),
+                    **(
+                        {"farewell_bypass_user_ids": farewell_bypass_user_ids}
+                        if farewell_bypass_user_ids
+                        else {}
+                    ),
+                },
+                consumed_image_events=ctx.neighbour_image_events,
+                consumed_file_events=ctx.consumed_file_events,
+            )
+            await self.store.runtime.filters.update_audit(ctx.audit_id, "queued")
             return
+        if ctx.gen_trace.get("chain_invalidate"):
+            await self.sessions.invalidate_chains(message)
+        await self.store.runtime.filters.update_audit(ctx.audit_id, "abstained", "model_abstain")
+
+    async def _sanitize_and_annotate_media_digests(self, ctx: TurnContext, actions: Any) -> None:
+        message = ctx.message
         if not actions.image_digest:
             actions.image_digest = next(
-                (v["local_sticker_label"] for v in image_sources if v.get("local_sticker_label")),
+                (
+                    v["local_sticker_label"]
+                    for v in ctx.image_sources
+                    if v.get("local_sticker_label")
+                ),
                 None,
             )
         if actions.image_digest:
@@ -1565,36 +1803,84 @@ class _ServiceTurnMixin:
             except Rejected:
                 actions.audio_gist = None
         if (
-            not sandbox
+            not ctx.sandbox
             and actions.audio_gist
-            and (audio_event_ids or (audio_turn and message.event_id))
+            and (ctx.audio_event_ids or (ctx.audio_turn and message.event_id))
         ):
             await self.sessions.annotate_audio_gist(
                 message,
-                audio_event_ids,
+                ctx.audio_event_ids,
                 actions.audio_gist,
                 fallback_event_id=message.event_id or None,
-                durations=audio_durations,
-                expected_epoch=session["epoch"],
+                durations=ctx.audio_durations,
+                expected_epoch=ctx.session["epoch"],
             )
-        chain_commit = gen_trace.get("chain_commit")
+
+    def _record_actions_owner_recap(
+        self, ctx: TurnContext, actions: Any, folded: str | None
+    ) -> None:
+        recap_message = ctx.message
+        if ctx.audio_turn:
+            msg_durs = ctx.audio_durations.get(ctx.message.event_id) or [
+                d for ds in ctx.audio_durations.values() for d in ds
+            ]
+            recap_message = ctx.message.model_copy(
+                update={
+                    "text": apply_audio_memory_tags(
+                        ctx.message.text, msg_durs, gist=actions.audio_gist
+                    )
+                }
+            )
+        reply_text = (
+            " ".join(b.strip() for b in actions.bubbles if b.strip())
+            or (folded or "")
+            or (actions.voice_text or "")
+            or (f"[唱歌] {actions.sing_song}" if actions.sing_song else "")
+        )
+        self._record_owner_turn_recap(recap_message, reply_text)
+
+    async def _finalize_chat_actions_turn(
+        self,
+        ctx: TurnContext,
+        *,
+        actions: Any,
+        folded: str | None,
+    ) -> None:
+        message = ctx.message
+        farewell_bypass, farewell_bypass_user_ids, folded = await self._apply_actions_affection(
+            ctx, actions, folded=folded
+        )
+        if not ctx.sandbox and not actions.abstain and not farewell_bypass:
+            await self._run_post_action_side_effects(ctx, actions)
+        allow_text_card = not ctx.aff_active or ctx.caps.allow_text_card
+        if actions.abstain:
+            await self._enqueue_abstain_or_audit(
+                ctx,
+                actions,
+                allow_text_card=allow_text_card,
+                farewell_bypass=farewell_bypass,
+                farewell_bypass_user_ids=farewell_bypass_user_ids,
+            )
+            return
+        await self._sanitize_and_annotate_media_digests(ctx, actions)
+        chain_commit = ctx.gen_trace.get("chain_commit")
         await self.store.enqueue_reply(
-            job["id"],
+            ctx.job["id"],
             message,
             "\n".join(actions.bubbles),
-            session_epoch=session["epoch"],
-            participants=members,
-            allowed_at_qqs=allowed_at,
-            audit_id=audit_id,
+            session_epoch=ctx.session["epoch"],
+            participants=ctx.members,
+            allowed_at_qqs=ctx.allowed_at,
+            audit_id=ctx.audit_id,
             actions={
                 **actions.model_dump(),
                 "folded": folded,
-                "watermark": watermark,
-                "source_ids": [m.event_id for m in members],
-                "public": public,
+                "watermark": ctx.watermark,
+                "source_ids": [m.event_id for m in ctx.members],
+                "public": ctx.public,
                 "allow_text_card": allow_text_card,
                 **(
-                    {"explicit_voice": explicit_voice_bypass}
+                    {"explicit_voice": ctx.explicit_voice_bypass}
                     if (actions.voice_text or actions.sing_song)
                     else {}
                 ),
@@ -1608,39 +1894,21 @@ class _ServiceTurnMixin:
                     {
                         "chain_commit": {
                             **chain_commit,
-                            "source_ids": [m.event_id for m in members],
+                            "source_ids": [m.event_id for m in ctx.members],
                         }
                     }
                     if chain_commit
                     else {}
                 ),
             },
-            consumed_image_events=neighbour_image_events,
-            consumed_file_events=consumed_file_events,
+            consumed_image_events=ctx.neighbour_image_events,
+            consumed_file_events=ctx.consumed_file_events,
         )
-        if neighbour_audio_events:
-            await self.store.groups.mark_audios_consumed(message, neighbour_audio_events)
-        if not sandbox and not actions.abstain and not farewell_bypass:
-            recap_message = message
-            if audio_turn:
-                msg_durs = audio_durations.get(message.event_id) or [
-                    d for ds in audio_durations.values() for d in ds
-                ]
-                recap_message = message.model_copy(
-                    update={
-                        "text": apply_audio_memory_tags(
-                            message.text, msg_durs, gist=actions.audio_gist
-                        )
-                    }
-                )
-            self._record_owner_turn_recap(
-                recap_message,
-                " ".join(b.strip() for b in actions.bubbles if b.strip())
-                or (folded or "")
-                or (actions.voice_text or "")
-                or (f"[唱歌] {actions.sing_song}" if actions.sing_song else ""),
-            )
-        await self.store.runtime.filters.update_audit(audit_id, "queued")
+        if ctx.neighbour_audio_events:
+            await self.store.groups.mark_audios_consumed(message, ctx.neighbour_audio_events)
+        if not ctx.sandbox and not actions.abstain and not farewell_bypass:
+            self._record_actions_owner_recap(ctx, actions, folded)
+        await self.store.runtime.filters.update_audit(ctx.audit_id, "queued")
 
     def _record_owner_turn_recap(self, message: Message, reply_text: str) -> None:
         memory_hub = getattr(self, "memory_hub", None)

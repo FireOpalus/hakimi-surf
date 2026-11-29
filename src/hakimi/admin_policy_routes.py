@@ -616,12 +616,7 @@ async def bots(request: Request):
     svc = service(request)
     result = []
     now = time.time()
-    async with svc.store.lock:
-        rows = await svc.store.all(
-            "SELECT scope,target,used,expires,permit_until FROM bot_dialogue_windows "
-            "WHERE expires>? AND authorized_by=?",
-            (now, svc.bot_guard.owner_key()),
-        )
+    rows = await svc.store.active_bot_dialogue_windows(now, svc.bot_guard.owner_key())
     for uid in sorted(svc.s.bot_qq_ids):
         item = {
             "user_id": uid,

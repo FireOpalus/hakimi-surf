@@ -15,7 +15,7 @@ from pydantic import (
     model_validator,
 )
 
-from .admin_common import body, domain_lock, service
+from .admin_common import body, domain_lock, require_component, service
 from .identity import IdentityService, validate_platform_user
 from .models import PlatformId
 from .security import Rejected
@@ -98,8 +98,7 @@ async def _identity(request: Request) -> tuple[IdentityService, Any, Any]:
     ident = getattr(sys_mod, "identity", None) if sys_mod is not None else None
     if ident is None:
         ident = getattr(svc.store.runtime, "identity", None)
-    if ident is None:
-        raise HTTPException(503, "identity_unavailable")
+    ident = require_component(ident, "identity_unavailable")
     await ident.initialize()
     aff = getattr(svc.store.runtime, "affection", None)
     if aff is not None and hasattr(aff, "initialize"):

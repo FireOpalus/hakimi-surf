@@ -207,15 +207,7 @@ def parse_plugin_media_ref(raw: Any) -> tuple[str, str] | None:
     return plugin_id, media_id
 
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS plugin_credentials (
-  plugin_id TEXT PRIMARY KEY,
-  token_salt TEXT NOT NULL,
-  token_hash TEXT NOT NULL,
-  enabled INTEGER NOT NULL DEFAULT 1,
-  payload BLOB NOT NULL,
-  updated REAL NOT NULL
-);
+PLUGIN_KV_STATE_DDL = """
 CREATE TABLE IF NOT EXISTS plugin_kv_state (
   plugin_id TEXT NOT NULL,
   state_key TEXT NOT NULL,
@@ -224,7 +216,27 @@ CREATE TABLE IF NOT EXISTS plugin_kv_state (
   PRIMARY KEY(plugin_id, state_key)
 );
 """
+
+_SCHEMA = (
+    """
+CREATE TABLE IF NOT EXISTS plugin_credentials (
+  plugin_id TEXT PRIMARY KEY,
+  token_salt TEXT NOT NULL,
+  token_hash TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  payload BLOB NOT NULL,
+  updated REAL NOT NULL
+);
+"""
+    + PLUGIN_KV_STATE_DDL
+)
 SCHEMA = _SCHEMA
+
+
+async def ensure_plugin_kv_state_table(db: Any) -> None:
+    """Ensure the canonical `plugin_kv_state` table exists inside the caller's transaction."""
+    await db.execute(PLUGIN_KV_STATE_DDL.strip())
+
 
 _VAULT_CRED_PREFIX = "plugin-cred:"
 _VAULT_KV_PREFIX = "plugin-kv:"

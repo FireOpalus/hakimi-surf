@@ -738,11 +738,6 @@ class ShareResonanceEngine:
             "updated_at": float(row["updated_at"] or 0.0),
         }
 
-    async def engagement_state(self, target_scope: str) -> dict[str, Any]:
-        await self._ensure_ready()
-        async with self.store.lock:
-            return await self._load_engagement_tx(target_scope)
-
     async def _apply_lazy_ignore_tx(self, target_scope: str, now: float) -> dict[str, Any]:
         """Lazily apply one ignore penalty if the latest proactive share went unanswered."""
         state = await self._load_engagement_tx(target_scope)
@@ -775,14 +770,6 @@ class ShareResonanceEngine:
             state["updated_at"] = now
         return state
 
-    async def check_lazy_ignore(self, target_scope: str, *, now: float | None = None) -> bool:
-        await self._ensure_ready()
-        ts = self.clock() if now is None else float(now)
-        async with self.store.transaction():
-            before = await self._load_engagement_tx(target_scope)
-            after = await self._apply_lazy_ignore_tx(target_scope, ts)
-        return after["ignore_streak"] > before["ignore_streak"]
-
     async def record_shared(self, target_scope: str, *, now: float | None = None) -> None:
         """Record confirmed proactive delivery timestamp for cooldown & engagement tracking."""
         await self._ensure_ready()
@@ -801,88 +788,6 @@ class ShareResonanceEngine:
                 "updated_at=MAX(share_engagement.updated_at, excluded.updated_at)",
                 (scope, ts, ts),
             )
-
-    async def record_engagement(
-        self,
-        target_scope: str,
-        *,
-        engaged: bool,
-        now: float | None = None,
-        receipt_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Update engagement boost/streaks and recover mild social battery on warm replies."""
-        await self._ensure_ready()
-        scope = str(target_scope or "").strip()
-        if not scope:
-            return {}
-        ts = self.clock() if now is None else float(now)
-        cfg = self.config
-        battery_recovered = 0.0
-
-        async with self.store.transaction():
-            state = await self._load_engagement_tx(scope)
-            if engaged:
-                next_streak = state["streak"] + 1
-                next_ignore = 0
-                next_boost = min(cfg.boost_max, round(state["boost"] + cfg.boost_positive_step, 4))
-                next_engaged_at = max(state["last_engaged_at"], ts)
-            else:
-                next_streak = 0
-                next_ignore = state["ignore_streak"] + 1
-                next_boost = max(cfg.boost_min, round(state["boost"] - cfg.boost_negative_step, 4))
-                next_engaged_at = state["last_engaged_at"]
-
-            await self.store.db.execute(
-                "INSERT INTO share_engagement("
-                "target_scope, last_shared_at, last_engaged_at, "
-                "streak, ignore_streak, boost, updated_at"
-                ") VALUES (?,?,?,?,?,?,?) "
-                "ON CONFLICT(target_scope) DO UPDATE SET "
-                "last_engaged_at=excluded.last_engaged_at, "
-                "streak=excluded.streak, "
-                "ignore_streak=excluded.ignore_streak, "
-                "boost=excluded.boost, "
-                "updated_at=excluded.updated_at",
-                (
-                    scope,
-                    state["last_shared_at"],
-                    next_engaged_at,
-                    next_streak,
-                    next_ignore,
-                    next_boost,
-                    ts,
-                ),
-            )
-
-        if engaged:
-            ws = getattr(self.service, "world_state", None)
-            exp = getattr(ws, "experience", None) if ws is not None else None
-            if exp is not None and hasattr(exp, "boost_from_engagement"):
-                key = str(receipt_id or "").strip() or self.store.vault.digest(
-                    "share-engage-battery", scope, round(ts, 3)
-                )
-                is_owner = is_verified_owner_scope(scope, self.s, include_inactive=True)
-                label = "owner" if is_owner else "group"
-                battery_recovered = float(
-                    await exp.boost_from_engagement(
-                        key,
-                        now=ts,
-                        amount=cfg.engagement_battery_recovery,
-                        audience_label=label,
-                    )
-                )
-
-        return {
-            "target_scope": scope,
-            "engaged": engaged,
-            "last_shared_at": state["last_shared_at"],
-            "last_engaged_at": next_engaged_at,
-            "streak": next_streak,
-            "ignore_streak": next_ignore,
-            "boost": next_boost,
-            "battery_recovered": battery_recovered,
-            "updated_at": ts,
-        }
 
     async def check_inbound_engagement(
         self,

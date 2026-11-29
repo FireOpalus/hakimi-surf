@@ -1,7 +1,6 @@
 """Background, bounded compression with persisted attempts and optimistic commits."""
 
 import asyncio
-import inspect
 import json
 import re
 import time
@@ -13,28 +12,14 @@ from zoneinfo import ZoneInfo
 from .bot_server import is_persona_owner, untrusted_input
 from .dual_memory import EXTRACTION_INSTRUCTION, FLEX_CAPACITY_DELAYS, parse_extraction
 from .generation_policy import Scenario
-from .owner_memory import embed_texts_safe
 from .security import Rejected, configured_secrets
+from .vector_codec import embed_texts_safe, supports_kwarg
 from .work_usage import model_work
 
 MAX_RATE_LIMIT_RETRIES = 2
 RATE_LIMIT_BACKOFF_SECONDS = 60.0
 
-
-def _supports_kwarg(fn, name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    return any(
-        param.kind == inspect.Parameter.VAR_KEYWORD
-        or (
-            param.name == name
-            and param.kind
-            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        )
-        for param in sig.parameters.values()
-    )
+_supports_kwarg = supports_kwarg
 
 
 def check_memory_text(text, settings):

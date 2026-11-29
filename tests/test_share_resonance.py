@@ -683,6 +683,18 @@ async def test_decoupled_owner_and_group_proactive_quotas(settings, store):
 # ---------------------------------------------------------------------------
 
 
+async def _read_engagement(resonance: ShareResonanceEngine, scope: str) -> dict:
+    async with resonance.store.lock:
+        return await resonance._load_engagement_tx(scope)
+
+
+async def _apply_lazy_ignore(resonance: ShareResonanceEngine, scope: str, now: float) -> bool:
+    async with resonance.store.transaction():
+        before = await resonance._load_engagement_tx(scope)
+        after = await resonance._apply_lazy_ignore_tx(scope, now)
+    return after["ignore_streak"] > before["ignore_streak"]
+
+
 async def test_engagement_positive_negative_feedback_loop_and_battery(settings, store):
     now = [_ts(15, 0)]
     svc, _engine = await _make_service(settings, store, now_ref=now, groups={"40000"})
@@ -705,11 +717,18 @@ async def test_engagement_positive_negative_feedback_loop_and_battery(settings, 
 
     base_cd = resonance.effective_cooldown_seconds(scope, is_owner=False)
 
-    # Positive engagement loop: streak rises, boost caps at +0.15, cooldown shrinks, battery heals
+    # Positive engagement loop via real record_shared + check_inbound_engagement path:
+    # streak rises, boost caps at +0.15, cooldown shrinks, battery heals
     for i in range(4):
-        st = await resonance.record_engagement(
-            scope, engaged=True, now=now[0] + i * 10, receipt_id=f"eng-{i}"
+        share_ts = now[0] + i * 20
+        await resonance.record_shared(scope, now=share_ts)
+        assert (
+            await resonance.check_inbound_engagement(
+                scope, now=share_ts + 10, receipt_id=f"eng-{i}"
+            )
+            is True
         )
+    st = await _read_engagement(resonance, scope)
     assert st["streak"] == 4
     assert st["ignore_streak"] == 0
     assert st["boost"] == pytest.approx(0.15)  # capped at +0.15
@@ -717,26 +736,29 @@ async def test_engagement_positive_negative_feedback_loop_and_battery(settings, 
         scope, is_owner=False, streak=st["streak"], ignore_streak=st["ignore_streak"]
     )
     assert short_cd < base_cd
-    assert await exp.battery(None, now[0] + 30) > 56.0
+    assert await exp.battery(None, now[0] + 80) > 56.0
 
     # Negative engagement (lazy ignore after 20 min without reply)
-    share_t = now[0] + 100
+    share_t = now[0] + 200
     await resonance.record_shared(scope, now=share_t)
     # 10 minutes later: within 20-min grace window -> no ignore penalty yet
-    assert await resonance.check_lazy_ignore(scope, now=share_t + 600) is False
+    assert await _apply_lazy_ignore(resonance, scope, share_t + 600) is False
     # 25 minutes later: lazy ignore triggers ONCE
-    assert await resonance.check_lazy_ignore(scope, now=share_t + 1500) is True
+    assert await _apply_lazy_ignore(resonance, scope, share_t + 1500) is True
     # Repeated check at 30 minutes does NOT double-penalize the same share
-    assert await resonance.check_lazy_ignore(scope, now=share_t + 1800) is False
+    assert await _apply_lazy_ignore(resonance, scope, share_t + 1800) is False
 
-    after_ignore = await resonance.engagement_state(scope)
+    after_ignore = await _read_engagement(resonance, scope)
     assert after_ignore["streak"] == 0
     assert after_ignore["ignore_streak"] == 1
     assert after_ignore["boost"] < 0.15
 
     # Repeated ignores clamp boost at -0.20 and extend cooldown
     for i in range(6):
-        neg = await resonance.record_engagement(scope, engaged=False, now=share_t + 2000 + i * 60)
+        s_i = share_t + 2000 + i * 2000
+        await resonance.record_shared(scope, now=s_i)
+        assert await _apply_lazy_ignore(resonance, scope, s_i + 1500) is True
+    neg = await _read_engagement(resonance, scope)
     assert neg["boost"] == pytest.approx(-0.20)
     long_cd = resonance.effective_cooldown_seconds(
         scope, is_owner=False, streak=neg["streak"], ignore_streak=neg["ignore_streak"]
@@ -744,13 +766,13 @@ async def test_engagement_positive_negative_feedback_loop_and_battery(settings, 
     assert long_cd > base_cd
 
     # Inbound reply within 15 min of a share auto-credits engagement via check_inbound_engagement
-    share_t2 = share_t + 5000
+    share_t2 = share_t + 20000
     await resonance.record_shared(scope, now=share_t2)
     credited = await resonance.check_inbound_engagement(scope, now=share_t2 + 300)
     assert credited is True
     # Duplicate inbound reply for the same share does NOT double-credit
     assert await resonance.check_inbound_engagement(scope, now=share_t2 + 360) is False
-    final_st = await resonance.engagement_state(scope)
+    final_st = await _read_engagement(resonance, scope)
     assert final_st["streak"] == 1
     assert final_st["ignore_streak"] == 0
 
@@ -885,7 +907,7 @@ async def test_social_speak_resonance_injection_and_mark_delivered(settings, sto
         group_hit["share_id"], "onebot:40000", include_delivered=True
     )
     assert delivered_row is not None and delivered_row["status"] == "delivered"
-    eng = await resonance.engagement_state("onebot:40000")
+    eng = await _read_engagement(resonance, "onebot:40000")
     assert eng["last_shared_at"] >= now[0]
 
     # Extended cooldown (45m * 1.35 = 60.75m after lazy ignore) blocks at +3600s;
@@ -1604,7 +1626,7 @@ async def test_mark_delivered_cascade_and_dismiss_group_shares_for_event(setting
     assert delivered_g40 is not None
     assert delivered_g40["status"] == "delivered"
     assert delivered_g40["delivered_at"] == pytest.approx(now[0] + 22)
-    eng_40 = await resonance.engagement_state("onebot:40000")
+    eng_40 = await _read_engagement(resonance, "onebot:40000")
     assert eng_40["last_shared_at"] == pytest.approx(now[0] + 22)
     # Idempotent: second mark_delivered returns False; unloaded Group 50000 stays dismissed
     assert await resonance.mark_delivered(p_race["onebot:40000"], now=now[0] + 23) is False
@@ -1696,7 +1718,7 @@ async def test_pop_due_shares_preflight_blocks_inactive_and_dedupes_legacy_rows(
     t_act = now[0] + 600
     grp40_msg = _seed_active_group(svc, "40000", t_act)
     svc.store.runtime.filters.note_proactive_spoke(grp40_msg, now=t_act - 300)
-    eng40 = await resonance.engagement_state("onebot:40000")
+    eng40 = await _read_engagement(resonance, "onebot:40000")
     can_now, reason = await resonance._can_receive_now(
         "onebot:40000", grp40_msg, is_owner=False, engagement=eng40, now=t_act
     )

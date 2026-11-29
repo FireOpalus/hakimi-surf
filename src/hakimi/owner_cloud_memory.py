@@ -8,7 +8,6 @@ live in a Vault-sealed local SQLite cache under ``settings.data_dir`` (never ins
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import os
@@ -22,14 +21,19 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .owner_memory import (
-    cosine_similarity_blobs,
-    embed_texts_safe,
-    is_semantic_blob,
-)
 from .reply_style import trim_complete_text
 from .security import CREDENTIAL_RE, ROLE_TAG_RE, Rejected, Vault, clean_text, redact_secrets
 from .social import bound_owner
+from .vector_codec import (
+    BackfillItem,
+    cosine_similarity_blobs,
+    hybrid_score,
+    is_semantic_blob,
+    resolve_vector_similarity,
+    run_vector_backfill,
+    seal_vector_blob,
+    try_open_vector_blob,
+)
 
 MAX_FILE_BYTES = 262_144
 MAX_PINNED_CHARS = 1800
@@ -300,11 +304,8 @@ class OwnerCloudMemory:
         for chunk_hash, blob in rows:
             if chunk_hash not in wanted:
                 continue
-            try:
-                raw_vec = base64.b64decode(vault.open(f"owner-cloud-embed:{chunk_hash}", blob))
-            except Exception:
-                continue
-            if is_semantic_blob(raw_vec):
+            raw_vec = try_open_vector_blob(vault, f"owner-cloud-embed:{chunk_hash}", blob)
+            if raw_vec is not None and is_semantic_blob(raw_vec):
                 loaded[str(chunk_hash)] = raw_vec
         self._chunk_vectors = loaded
         self._cache_fp = fp
@@ -340,10 +341,7 @@ class OwnerCloudMemory:
                 for stmt in _CLOUD_CACHE_SCHEMA:
                     conn.execute(stmt)
                 for chunk_hash, raw_vec in clean_items:
-                    sealed = vault.seal(
-                        f"owner-cloud-embed:{chunk_hash}",
-                        base64.b64encode(raw_vec).decode("ascii"),
-                    )
+                    sealed = seal_vector_blob(vault, f"owner-cloud-embed:{chunk_hash}", raw_vec)
                     conn.execute(
                         "INSERT INTO cloud_chunk_embeddings(chunk_sha256, vector_blob, updated_at) "
                         "VALUES (?,?,?) ON CONFLICT(chunk_sha256) DO UPDATE SET "
@@ -372,31 +370,28 @@ class OwnerCloudMemory:
         active = embedder if embedder is not None else self.embedder
         if active is None or not self.s.enable_antigravity_memory or limit <= 0:
             return 0
+        bounded = max(1, min(int(limit), 100))
         with self._lock:
             self._rebuild_if_needed()
             missing = [
-                (chunk["chunk_hash"], f"{chunk['title']} {chunk['text']}".strip())
+                BackfillItem(
+                    item_id=chunk["chunk_hash"],
+                    text=f"{chunk['title']} {chunk['text']}".strip(),
+                )
                 for chunk in self._chunks
                 if chunk.get("chunk_hash") and chunk["chunk_hash"] not in self._chunk_vectors
-            ][: max(1, min(int(limit), 100))]
-        if not missing:
-            return 0
-        blobs = await embed_texts_safe(
+            ][:bounded]
+        return await run_vector_backfill(
             active,
-            [txt for _, txt in missing],
-            task_type="RETRIEVAL_DOCUMENT",
-            budget_lane="memory",
+            missing,
+            lambda updates: asyncio.to_thread(
+                self.cache_embeddings,
+                {u.item_id: u.vector for u in updates},
+            ),
+            limit=bounded,
             subject="owner_cloud_memory",
             purpose="owner_cloud_embed",
         )
-        mapping = {
-            chunk_hash: bytes(blob)
-            for (chunk_hash, _), blob in zip(missing, blobs, strict=True)
-            if is_semantic_blob(blob)
-        }
-        if not mapping:
-            return 0
-        return await asyncio.to_thread(self.cache_embeddings, mapping)
 
     def _collect_files(self) -> list[tuple[str, Path]]:
         root = Path(self.s.antigravity_memory_dir)
@@ -708,23 +703,18 @@ class OwnerCloudMemory:
                 raw_lex += 0.5
             lex_norm = min(1.0, raw_lex / 5.0) if raw_lex > 0 else 0.0
 
-            sem_sim: float | None = None
-            if sem_qvec is not None:
-                cvec = chunk_vectors.get(chunk.get("chunk_hash", ""))
-                if cvec is not None:
-                    val = cosine_similarity_blobs(sem_qvec, cvec)
-                    if val is not None:
-                        sem_sim = max(0.0, val)
+            cvec = chunk_vectors.get(chunk.get("chunk_hash", "")) if sem_qvec is not None else None
+            vec_sim, used_sem = resolve_vector_similarity(cvec, semantic_query_vec=sem_qvec)
 
-            if sem_sim is not None:
-                if sem_sim < 0.35 and raw_lex < 2.0:
+            if used_sem:
+                if vec_sim < 0.35 and raw_lex < 2.0:
                     continue
-                score = max(sem_sim, 0.78 * sem_sim + 0.22 * lex_norm)
+                score = hybrid_score(vec_sim, lex_norm, used_semantic=True)
             else:
                 if raw_lex < 2.0:
                     continue
-                score = lex_norm
-            scored.append((min(1.0, score), idx, chunk))
+                score = hybrid_score(0.0, lex_norm, lexical_only=True)
+            scored.append((score, idx, chunk))
 
         scored.sort(key=lambda item: (-item[0], -item[1]))
         bounded_limit = max(1, min(int(limit), 10))

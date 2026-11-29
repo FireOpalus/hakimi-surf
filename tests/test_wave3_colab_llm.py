@@ -46,7 +46,6 @@ from tests.test_colab_compute import (
     _build_test_worker,
     _fake_mp3_bytes,
     _make_drive_dispatch_context,
-    _write_fake_oauth,
 )
 from tests.test_proactive_dm import dm as dm  # noqa: F401
 from tests.test_sdk_contract import decision_response, interaction_response
@@ -69,7 +68,6 @@ def _load_script(name: str, rel_path: str):
     return mod
 
 
-colab_drive = _load_script("colab_drive", "scripts/colab_drive.py")
 colab_remote = _load_script("colab_remote_rvc", "scripts/colab_remote_rvc.py")
 colab_rvc = _load_script("colab_rvc", "scripts/colab_rvc.py")
 colab_worker = _load_script("colab_worker", "scripts/colab_worker.py")
@@ -735,13 +733,11 @@ async def test_song_drive_retries_429_and_503_with_retry_after_and_dedups_verify
 
 
 def test_ephemeral_drive_client_retries_and_caches_verified_meta(tmp_path: Path) -> None:
-    cred = tmp_path / "drive.json"
-    _write_fake_oauth(cred)
+    del tmp_path
     backend = FakeDriveBackend()
 
-    seed = colab_drive.ColabDriveClient(cred, transport=backend.transport)
-    tree = seed.ensure_folder_tree()
-    item = seed.upload_bytes("inbox", "t.mp3", b"AUDIO-BYTES", mime_type="audio/mpeg")
+    tree = backend.ensure_folder_tree()
+    item = backend.upload_bytes("inbox", "t.mp3", b"AUDIO-BYTES", mime_type="audio/mpeg")
     fid = item["file_id"]
 
     meta_get_count = 0

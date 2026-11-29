@@ -36,10 +36,11 @@ from ..plugin_kernel import PluginContext, PluginKernel
 from ..screen_watch import decode_ws_json_frame
 from ..security import Rejected, clean_text, configured_secrets
 from ..social_chat_config import RemoteChatConfig, load_remote_chat_config
+from ..sqlite_ddl import exec_ddl_statements
 from ..thinking_policy import ThinkingScene
 from .ai_gateway import PluginBusAIGatewayMixin
 from .blob import PluginBusBlobMixin
-from .domain_bridge import PluginBusDomainBridgeMixin
+from .domain_bridge import DomainHook, PluginBusDomainBridgeMixin, StateFallbackProvider
 from .protocol import (
     _ACTION_NAME_RE,
     _ALIAS_VERB_RE,
@@ -112,6 +113,7 @@ class PluginBus(
         rpc_timeout: float | None = None,
         notify_cooldown: float = _NOTIFY_WINDOW_SECONDS,
         notify_limit: int = _NOTIFY_MAX_PER_WINDOW,
+        use_default_hooks: bool = True,
     ) -> None:
         self.s = settings
         self.store = store
@@ -146,6 +148,11 @@ class PluginBus(
         self.uncertain_deliveries: deque[str] = deque(maxlen=128)
         self._loop: asyncio.AbstractEventLoop | None = None
         self._blob_transfer_sem = asyncio.Semaphore(4)
+        self._use_default_hooks = bool(use_default_hooks)
+        self._domain_hooks: dict[str, DomainHook] = {}
+        self._state_fallbacks: dict[str, StateFallbackProvider] = {}
+        self._suppressed_default_hooks: set[str] = set()
+        self._suppressed_default_fallbacks: set[str] = set()
 
     @property
     def event_loop(self) -> asyncio.AbstractEventLoop | None:
@@ -204,10 +211,7 @@ class PluginBus(
             if self.initialized:
                 return
             async with self.store.transaction():
-                for stmt in _SCHEMA.split(";"):
-                    sql = stmt.strip()
-                    if sql:
-                        await self.store.db.execute(sql)
+                await exec_ddl_statements(self.store.db, _SCHEMA)
             self.initialized = True
 
     def _open_cred_row(self, row: Any) -> dict[str, Any]:
@@ -916,7 +920,9 @@ class PluginBus(
                 required_owner is not None and session.plugin_id != required_owner
             ):
                 raise Rejected("plugin_scope_rejected")
-            if decl.budget_lane == PATROL_LANE and session.plugin_id != "bilibili_surf":
+            if decl.budget_lane == PATROL_LANE and not self._plugin_allows_budget_lane(
+                session.plugin_id, PATROL_LANE
+            ):
                 raise Rejected("plugin_scope_rejected")
             if decl.name in seen_names or decl.name in existing_actions:
                 raise Rejected("plugin_duplicate_action")
@@ -1357,7 +1363,10 @@ class PluginBus(
                 if was_current:
                     self._sessions.pop(sess.plugin_id, None)
                 was_ready = became_ready or sess.ready
-                sess._bili_private_handles.clear()
+                hook = self._get_domain_hook(sess.plugin_id)
+                if hook is not None and hook.on_session_close is not None:
+                    hook.on_session_close(self, sess)
+                sess.domain_state.clear()
                 sess.ready = False
                 if not sess.closed:
                     sess.closed = True
@@ -1557,8 +1566,6 @@ class PluginBus(
             "plugin.status": self._handle_plugin_status,
             "world.activity": self._handle_world_activity,
             "world.reaction": self._handle_world_reaction,
-            "bili.memory_preferences": self._handle_bili_memory_preferences,
-            "bili.private_topic_commit": self._handle_bili_private_topic_commit,
         }
         state_handlers: dict[str, Callable[[_PluginSession, dict[str, Any]], Awaitable[None]]] = {
             "state.get": self._handle_state_get,
@@ -1646,13 +1653,37 @@ class PluginBus(
                             )
                         else:
                             raise Rejected("plugin_backpressure") from None
-                elif isinstance(ftype, str) and ftype in domain_handlers:
+                elif isinstance(ftype, str) and (
+                    ftype in domain_handlers
+                    or (ext_spec := self._resolve_domain_frame_spec(ftype)) is not None
+                ):
+                    if ftype in domain_handlers:
+                        queued_handler = domain_handlers[ftype]
+                        reply_on_bp = False
+                    else:
+                        if (
+                            ext_spec.owner_plugin_id is not None
+                            and session.plugin_id != ext_spec.owner_plugin_id
+                        ):
+                            raise Rejected("plugin_scope_rejected")
+
+                        async def _invoke_hook(
+                            sess: _PluginSession,
+                            payload: dict[str, Any],
+                            _handler: Callable[
+                                [Any, _PluginSession, dict[str, Any]], Awaitable[None]
+                            ] = ext_spec.handler,
+                        ) -> None:
+                            await _handler(self, sess, payload)
+
+                        queued_handler = _invoke_hook
+                        reply_on_bp = ext_spec.reply_on_backpressure
                     next_seq = session.domain_enqueued_seq + 1
                     try:
-                        domain_queue.put_nowait((domain_handlers[ftype], frame, next_seq))
+                        domain_queue.put_nowait((queued_handler, frame, next_seq))
                     except asyncio.QueueFull:
                         req_id = frame.get("id")
-                        if ftype.startswith("bili.") and isinstance(req_id, str) and req_id.strip():
+                        if reply_on_bp and isinstance(req_id, str) and req_id.strip():
                             await self._send_frame(
                                 session,
                                 {

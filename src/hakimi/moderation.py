@@ -11,6 +11,7 @@ from .identity import PLATFORM_ID_RE, validate_platform_user
 from .platform_hooks import get_platform_hooks
 from .security import Rejected, clean_text, configured_secrets, owner
 from .social import chat_module, chat_registry
+from .sqlite_ddl import exec_ddl_statements
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS muted_users (
@@ -152,9 +153,8 @@ class Moderation:
                 self.initialized = True
 
     async def _initialize(self):
-        async with self.store.lock:
-            await self.store.db.executescript(SCHEMA)
         async with self.store.transaction():
+            await exec_ddl_statements(self.store.db, SCHEMA)
             for uid in {self.s.owner_qq_id, self.s.onebot_self_id} - {""}:
                 key = self.key(uid)
                 for table in ("muted_users", "user_strikes", "pending_mute_proposals"):

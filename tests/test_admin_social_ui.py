@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 import sys
@@ -18,7 +17,7 @@ from hakimi.app import create_app
 from hakimi.life_engine import LifeEngine
 from hakimi.social import OwnerBinding
 from tests.fakes import FakeGateway
-from tests.js_runtime import find_js_engine, run_js_harness
+from tests.js_runtime import find_js_engine, load_admin_dom_harness, run_js_harness
 from tests.test_admin import TOKEN
 from tests.test_plugin_telegram import (
     BOT_ID,
@@ -175,115 +174,16 @@ def test_admin_social_ui_js_runtime() -> None:
     html = build_html()
     collector = _IdCollector()
     collector.feed(html)
-    all_ids_json = json.dumps(sorted(set(collector.ids)))
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     life_js = (ADMIN_DIR / "src" / "js" / "05-life-companion.js").read_text(encoding="utf-8")
 
     harness = f"""
-    const ALL_IDS = {all_ids_json};
-    class MockNode {{
-      constructor(tag) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.children = [];
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.open = false;
-        this.value = '';
-        this.className = '';
-        this.options = [];
-        this.selectedOptions = [];
-        this.classList = {{ add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }} }};
-      }}
-      get textContent() {{
-        return this.children.length
-          ? this._text + this.children.map(c => c.textContent).join('')
-          : this._text;
-      }}
-      set textContent(v) {{ this._text = String(v ?? ''); this.children = []; }}
-      setAttribute(k, v) {{
-        if (k === 'class') this.className = String(v);
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            this.children.push(n);
-            if (n.tagName === 'OPTION') this.options.push(n);
-          }} else {{
-            const t = new MockNode('#text'); t._text = String(n); this.children.push(t);
-          }}
-        }}
-      }}
-      replaceChildren(...nodes) {{
-        this.children = []; this.options = []; this._text = ''; this.append(...nodes);
-      }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt) {{
-        for (const fn of (this.listeners[evt] || [])) fn({{ target: this, preventDefault(){{}} }});
-      }}
-      showModal() {{ this.open = true; }}
-      close() {{ this.open = false; }}
-      focus() {{}}
-      select() {{}}
-      querySelector(sel) {{
-        if (sel === '.dirty-badge[data-dirty-indicator]') {{
-          return this.children.find(
-            c => c.className === 'dirty-badge' && c.dataset.dirtyIndicator === '1'
-          ) || null;
-        }}
-        return null;
-      }}
-      querySelectorAll(sel) {{
-        if (sel === '.row') {{
-          return this.children.filter(c => c.className === 'row');
-        }}
-        return [];
-      }}
-      closest(sel) {{
-        if (sel === 'section.tab') return {{ id: 'life' }};
-        return null;
-      }}
-    }}
-    const Node = MockNode;
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
+    {load_admin_dom_harness(collector.ids)}
+    domHarness.setClosestFallback((_node, sel) => sel === 'section.tab' ? {{ id: 'life' }} : null);
     const socialForm = byId.get('social-schedule-form');
     const rowStub = new MockNode('div');
     rowStub.className = 'row';
     socialForm.append(rowStub);
-
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createTextNode(t) {{ const n = new MockNode('#text'); n._text = String(t); return n; }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function clearInterval(){{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
 
     {core_js}
     token = 'test-token';
@@ -351,8 +251,6 @@ def test_admin_social_ui_js_runtime() -> None:
     }};
 
     {life_js}
-
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
 
     (async () => {{
       // 1. proactive() handles assigned=false
@@ -877,125 +775,18 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     adm_js = (ADMIN_DIR / "src" / "js" / "04-admission-memory.js").read_text(encoding="utf-8")
-    all_ids_json = json.dumps(sorted(id_set))
 
     harness = f"""
-    const ALL_IDS = {all_ids_json};
-    class MockNode {{
-      constructor(tag) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.children = [];
-        this.parentElement = null;
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.open = false;
-        this.value = '';
-        this.className = '';
-        this.options = [];
-        this.classList = {{ add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }} }};
-      }}
-      get firstChild() {{ return this.children[0] || null; }}
-      get textContent() {{
-        return this.children.length
-          ? this._text + this.children.map(c => c.textContent).join('')
-          : this._text;
-      }}
-      set textContent(v) {{ this._text = String(v ?? ''); this.children = []; }}
-      setAttribute(k, v) {{
-        if (k === 'class') this.className = String(v);
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            n.parentElement = this;
-            this.children.push(n);
-            if (n.tagName === 'OPTION') this.options.push(n);
-          }} else {{
-            const t = new MockNode('#text'); t._text = String(n); this.children.push(t);
-          }}
-        }}
-      }}
-      replaceChildren(...nodes) {{
-        this.children = []; this.options = []; this._text = ''; this.append(...nodes);
-      }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt, extra={{}}) {{
-        let stopped = false;
-        const event = {{
-          target: this,
-          preventDefault(){{}},
-          stopPropagation(){{ stopped = true; }},
-          ...extra
-        }};
-        for (const fn of (this.listeners[evt] || [])) fn(event);
-        if (!stopped && this.parentElement) {{
-          this.parentElement.dispatchBubble(evt, event);
-        }}
-      }}
-      dispatchBubble(evt, event) {{
-        let stopped = false;
-        const origStop = event.stopPropagation;
-        event.stopPropagation = () => {{ stopped = true; origStop(); }};
-        for (const fn of (this.listeners[evt] || [])) fn(event);
-        if (!stopped && this.parentElement) {{
-          this.parentElement.dispatchBubble(evt, event);
-        }}
-      }}
-      querySelector() {{ return null; }}
-      querySelectorAll() {{ return []; }}
-      closest(sel) {{
-        if (sel === 'section.tab') {{
-          if (this.id && this.id.startsWith('tg-')) return {{ id: 'telegram' }};
-          if (this.id && this.id.startsWith('admission-')) return {{ id: 'admission' }};
-          return {{ id: 'group-policy' }};
-        }}
-        return null;
-      }}
-      showModal() {{ this.open = true; }}
-      close() {{ this.open = false; }}
-      focus() {{}}
-      select() {{}}
-      remove() {{}}
-    }}
-    const Node = MockNode;
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
+    {load_admin_dom_harness(id_set)}
+    domHarness.setBubbling(true);
+    domHarness.setClosestFallback((node, sel) => {{
+      if (sel !== 'section.tab') return null;
+      if (node.id && node.id.startsWith('tg-')) return {{ id: 'telegram' }};
+      if (node.id && node.id.startsWith('admission-')) return {{ id: 'admission' }};
+      return {{ id: 'group-policy' }};
+    }});
     // Nest tg-groups-list inside tg-config-form to verify bubbling isolation of inline selects.
     byId.get('tg-config-form').append(byId.get('tg-groups-list'));
-
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createTextNode(t) {{ const n = new MockNode('#text'); n._text = String(t); return n; }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function clearInterval(){{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
     function diagnosticCell(v){{ return String(v||''); }}
 
     {core_js}
@@ -1140,13 +931,6 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
     }};
 
     {adm_js}
-
-    function walk(node, acc=[]) {{
-      acc.push(node);
-      for (const c of (node.children || [])) walk(c, acc);
-      return acc;
-    }}
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
 
     (async () => {{
       // 1. groups() renders ONLY QQ groups in #groups and excludes Telegram groups
@@ -1405,7 +1189,6 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
     assert audit_html(html) == []
     collector = _IdCollector()
     collector.feed(html)
-    all_ids_json = json.dumps(sorted(set(collector.ids)))
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     routing_js = (ADMIN_DIR / "src" / "js" / "03-routing-reply.js").read_text(encoding="utf-8")
@@ -1423,241 +1206,7 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
     nav_slice = shell_js[nav_start:nav_end]
 
     harness = f"""
-    const ALL_IDS = {all_ids_json};
-    class DOMException extends Error {{
-      constructor(msg, name='Error') {{ super(msg); this.name = name; }}
-    }}
-    class MockNode {{
-      constructor(tag) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.nodeType = tag === '#text' ? 3 : 1;
-        this.children = [];
-        this.childNodes = this.children;
-        this.parentElement = null;
-        this.parentNode = null;
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.data = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.inert = false;
-        this.open = false;
-        this.value = '';
-        this.className = '';
-        this.tabIndex = 0;
-        this.options = [];
-        this.selectedOptions = [];
-        this.selectedIndex = 0;
-        this.valueAsNumber = 0;
-        this.content = {{ firstElementChild: null }};
-        this._classes = new Set();
-        this.classList = {{
-          add: (...cs) => {{
-            for (const c of cs) this._classes.add(c);
-            this.className = [...this._classes].join(' ');
-          }},
-          remove: (...cs) => {{
-            for (const c of cs) this._classes.delete(c);
-            this.className = [...this._classes].join(' ');
-          }},
-          toggle: (c, f) => {{
-            const on = f === undefined ? !this._classes.has(c) : Boolean(f);
-            if (on) this._classes.add(c); else this._classes.delete(c);
-            this.className = [...this._classes].join(' ');
-            return on;
-          }},
-          contains: c => this._classes.has(c)
-        }};
-      }}
-      get firstChild() {{ return this.children[0] || null; }}
-      get firstElementChild() {{ return this.children.find(c => c.nodeType === 1) || null; }}
-      get lastElementChild() {{
-        for (let i = this.children.length - 1; i >= 0; i--) {{
-          if (this.children[i].nodeType === 1) return this.children[i];
-        }}
-        return null;
-      }}
-      get textContent() {{
-        if (this.nodeType === 3) return this.data;
-        return this.children.length
-          ? this._text + this.children.map(c => c.textContent).join('')
-          : this._text;
-      }}
-      set textContent(v) {{
-        const s = String(v ?? '');
-        if (this.nodeType === 3) {{ this.data = s; this._text = s; return; }}
-        this._text = s;
-        this.children.length = 0;
-      }}
-      setAttribute(k, v) {{
-        if (k === 'class') {{
-          this.className = String(v);
-          this._classes = new Set(String(v).split(/\\s+/).filter(Boolean));
-        }}
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      hasAttribute(k) {{ return k in this.attrs; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            n.parentElement = this;
-            n.parentNode = this;
-            this.children.push(n);
-            if (n.tagName === 'OPTION') this.options.push(n);
-          }} else {{
-            const t = new MockNode('#text');
-            t.data = String(n); t._text = String(n);
-            t.parentElement = this; t.parentNode = this;
-            this.children.push(t);
-          }}
-        }}
-      }}
-      prepend(...nodes) {{
-        const prev = [...this.children];
-        this.children.length = 0;
-        this.append(...nodes);
-        for (const n of prev) this.children.push(n);
-      }}
-      after(...nodes) {{
-        if (!this.parentNode) return;
-        const arr = this.parentNode.children;
-        const idx = arr.indexOf(this);
-        if (idx < 0) return;
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            n.parentElement = this.parentNode;
-            n.parentNode = this.parentNode;
-            if (n.id) byId.set(n.id, n);
-          }}
-        }}
-        arr.splice(idx + 1, 0, ...nodes);
-      }}
-      replaceWith(next) {{
-        if (!this.parentNode) return;
-        const arr = this.parentNode.children;
-        const idx = arr.indexOf(this);
-        if (idx < 0) return;
-        next.parentElement = this.parentNode;
-        next.parentNode = this.parentNode;
-        arr.splice(idx, 1, next);
-        this.parentNode = null;
-        this.parentElement = null;
-      }}
-      replaceChildren(...nodes) {{
-        this.children.length = 0;
-        this.options = [];
-        this._text = '';
-        this.append(...nodes);
-      }}
-      remove() {{
-        if (!this.parentNode) return;
-        const idx = this.parentNode.children.indexOf(this);
-        if (idx >= 0) this.parentNode.children.splice(idx, 1);
-        this.parentNode = null;
-        this.parentElement = null;
-      }}
-      cloneNode(deep=false) {{
-        const c = new MockNode(this.tagName);
-        c.className = this.className;
-        c.attrs = {{ ...this.attrs }};
-        c.dataset = {{ ...this.dataset }};
-        c._text = this._text;
-        if (deep) {{
-          for (const ch of this.children) c.append(ch.cloneNode(true));
-        }}
-        return c;
-      }}
-      compareDocumentPosition(other) {{
-        if (!this.parentNode || this.parentNode !== other.parentNode) return 0;
-        const a = this.parentNode.children.indexOf(this);
-        const b = this.parentNode.children.indexOf(other);
-        return a < b ? 4 : 2;
-      }}
-      reset() {{}}
-      add(opt) {{ this.append(opt); }}
-      matches(sel) {{
-        const hasCls = c => this.className.split(/\\s+/).includes(c);
-        for (const part of sel.split(',').map(s => s.trim())) {{
-          if (part === this.tagName.toLowerCase()) return true;
-          if (part === 'section.tab' && this.tagName === 'SECTION' && hasCls('tab')) return true;
-          if (
-            part === 'section.module-schedule'
-            && this.tagName === 'SECTION'
-            && hasCls('module-schedule')
-          ) return true;
-          if (part === '[data-module]' && 'module' in this.dataset) return true;
-          if (part === '[data-module-tools]' && 'moduleTools' in this.dataset) return true;
-          if (
-            part === 'input[data-module-switch]'
-            && this.tagName === 'INPUT'
-            && 'moduleSwitch' in this.dataset
-          ) return true;
-          if (
-            part === 'p.muted:not([id])'
-            && this.tagName === 'P'
-            && hasCls('muted')
-            && !this.id
-          ) return true;
-          if (part.startsWith('.') && hasCls(part.slice(1))) return true;
-        }}
-        return false;
-      }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt, extra={{}}) {{
-        const ev = {{
-          target: this, currentTarget: this, preventDefault(){{}}, stopPropagation(){{}}, ...extra
-        }};
-        for (const fn of (this.listeners[evt] || [])) fn(ev);
-      }}
-      querySelector(sel) {{ return this.querySelectorAll(sel)[0] || null; }}
-      querySelectorAll(sel) {{
-        const out = [];
-        const walkNode = (node) => {{
-          for (const c of node.children) {{
-            if (c.nodeType !== 1) continue;
-            if (sel === 'section.module-schedule form') {{
-              if (c.tagName === 'FORM' && c.closest('section.module-schedule')) out.push(c);
-            }} else if (sel === 'section.tab p.muted:not([id])') {{
-              if (c.matches('p.muted:not([id])') && c.closest('section.tab')) out.push(c);
-            }} else if (c.matches(sel)) {{
-              out.push(c);
-            }}
-            walkNode(c);
-          }}
-        }};
-        walkNode(this);
-        return out;
-      }}
-      closest(sel) {{
-        let cur = this;
-        while (cur) {{
-          if (cur.nodeType === 1 && cur.matches(sel)) return cur;
-          cur = cur.parentElement;
-        }}
-        return null;
-      }}
-      focus() {{}}
-      select() {{}}
-      scrollIntoView() {{}}
-    }}
-    MockNode.DOCUMENT_POSITION_FOLLOWING = 4;
-    const Node = MockNode;
-    class Option extends MockNode {{
-      constructor(label, value) {{
-        super('option'); this._text = String(label); this.value = String(value);
-      }}
-    }}
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
+    {load_admin_dom_harness(collector.ids)}
     // Build minimal DOM structure needed by shell, thinking, and modules
     const appEl = byId.get('app');
     const modulesSec = new MockNode('section');
@@ -1708,41 +1257,7 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
     thinkingAllSel.append(optMed);
     thinkingAllSel.selectedOptions = [optMed];
 
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{
-        if (byId.has(id)) return byId.get(id);
-        for (const n of walk(appEl)) if (n.id === id) return n;
-        return null;
-      }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createTextNode(t) {{
-        const n = new MockNode('#text'); n.data = String(t); n._text = String(t); return n;
-      }},
-      addEventListener() {{}},
-      querySelectorAll(sel) {{
-        if (sel === '#app section.tab') return [];
-        if (sel === '#app form') return [];
-        return [];
-      }}
-    }};
-    const window = {{
-      addEventListener(){{}}, scrollTo(){{}}, matchMedia: () => ({{ matches: false }})
-    }};
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function setInterval(){{ return 1; }}
-    function clearInterval(){{}}
-    const location = {{ hash: '#plugin-song_finder', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
+    location.hash = '#plugin-song_finder';
     function parseBotThreshold(v){{ return Number(v); }}
     function updateConnection(){{}}
     function renderMinecraft(){{}}
@@ -1879,14 +1394,6 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
     {tools_slice}
     tabLoaders.telegram = telegramTab;
     {nav_slice}
-
-    function walk(node, acc=[]) {{
-      acc.push(node);
-      for (const c of (node.children || [])) walk(c, acc);
-      return acc;
-    }}
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
-    async function flush() {{ for (let i = 0; i < 12; i++) await Promise.resolve(); }}
 
     (async () => {{
       // 1. SECTION_GROUP_LABELS includes #songs secondary tab keys

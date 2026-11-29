@@ -26,6 +26,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from .security import Rejected, clean_text
+from .sqlite_ddl import exec_ddl_statements
 
 log = logging.getLogger("hakimi")
 
@@ -1780,9 +1781,8 @@ class SongLibrary:
                 return
             with self._directory():
                 pass
-            async with self.store.lock:
-                await self.store.db.executescript(SCHEMA)
             async with self.store.transaction():
+                await exec_ddl_statements(self.store.db, SCHEMA)
                 cols = {r["name"] for r in await self.store.all("PRAGMA table_info(song_library)")}
                 for col_name, col_def in _MIGRATION_COLUMNS:
                     if col_name not in cols:

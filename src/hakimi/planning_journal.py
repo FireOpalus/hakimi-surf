@@ -7,6 +7,8 @@ import uuid
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
+from .sqlite_ddl import exec_ddl_statements
+
 RECEIPT_READ_TIMEOUT = 2.0
 
 SCHEMA = """
@@ -46,9 +48,8 @@ class PlannerJournal:
     async def initialize(self, now, *, initial_interval=0):
         async with self.start_lock:
             if not self.ready:
-                async with self.store.lock:
-                    await self.store.db.executescript(SCHEMA)
                 async with self.store.transaction():
+                    await exec_ddl_statements(self.store.db, SCHEMA)
                     columns = {
                         r["name"] for r in await self.store.all("PRAGMA table_info(life_plan_runs)")
                     }

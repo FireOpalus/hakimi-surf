@@ -18,6 +18,18 @@ def service(request: Request):
     return request.app.state.service
 
 
+def require_component[T](
+    component: T | None,
+    detail: str,
+    *,
+    status_code: int = 503,
+) -> T:
+    """Return component when available, otherwise raise HTTPException(status_code, detail)."""
+    if component is None:
+        raise HTTPException(status_code, detail)
+    return component
+
+
 def domain_lock(request: Request, domain: str) -> asyncio.Lock:
     """Return a lazily-created per-domain asyncio.Lock stored on app.state.admin_domain_locks."""
     state = request.app.state

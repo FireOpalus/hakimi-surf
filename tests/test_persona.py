@@ -140,12 +140,43 @@ async def test_owner_bias_never_loads_private_session(settings, store, message, 
         {"bot_qq_ids": {"bad-id"}},
         {"bot_qq_ids": {"10000"}},
         {"owner_qq_id": "20000", "bot_qq_ids": {"20000"}},
-        {"reply_threshold": 0.5, "owner_reply_threshold": 0.6},
     ],
 )
 def test_identity_configuration_fails_closed(settings, updates):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **(settings.model_dump() | updates))
+
+
+def test_removed_legacy_config_keys_are_ignored_for_env_compat(settings, monkeypatch):
+    monkeypatch.setenv("HAKIMI_OWNER_REPLY_THRESHOLD", "0.55")
+    monkeypatch.setenv("HAKIMI_QQ_ALLOW_PROACTIVE", "true")
+    monkeypatch.setenv("HAKIMI_ALLOW_GROUP_MEMBERS", "false")
+    monkeypatch.setenv("HAKIMI_CHAT_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("HAKIMI_CARBON_MODEL", "gemini-4-carbon")
+    monkeypatch.setenv("HAKIMI_SUMMARY_MODEL", "unapproved-model")
+    loaded = Settings(
+        _env_file=None,
+        **(
+            settings.model_dump()
+            | {
+                "owner_reply_threshold": 0.6,
+                "allow_group_members": False,
+                "qq_allow_proactive": True,
+                "chat_model": "gemini-4-hydrogen",
+                "carbon_model": "gemini-4-carbon",
+                "summary_model": "unapproved-model",
+            }
+        ),
+    )
+    for removed in (
+        "owner_reply_threshold",
+        "qq_allow_proactive",
+        "allow_group_members",
+        "chat_model",
+        "carbon_model",
+        "summary_model",
+    ):
+        assert not hasattr(loaded, removed)
 
 
 @pytest.mark.parametrize("key", ["BOT_QQ_IDS", "HAKIMI_BOT_QQ_IDS", "IGNORED_BOT_QQ_IDS"])

@@ -2,15 +2,34 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
 
 _MACOS_JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
+_ADMIN_DOM_HARNESS_PATH = Path(__file__).with_name("admin_dom_harness.js")
+
+
+def load_admin_dom_harness(
+    all_ids: Iterable[str],
+    *,
+    include_globals: bool = True,
+) -> str:
+    """Return the shared Fake DOM JS harness pre-populated with static HTML element IDs."""
+    ids_json = json.dumps(sorted(set(all_ids)))
+    harness_src = _ADMIN_DOM_HARNESS_PATH.read_text(encoding="utf-8")
+    flag_line = (
+        "globalThis.__HAKIMI_DOM_NO_GLOBALS__ = false;\n"
+        if include_globals
+        else "globalThis.__HAKIMI_DOM_NO_GLOBALS__ = true;\n"
+    )
+    return f"const ALL_IDS = {ids_json};\n{flag_line}{harness_src}\n"
 
 
 def find_js_engine(skip_reason: str = "No local JS engine (node/jsc) available") -> str:

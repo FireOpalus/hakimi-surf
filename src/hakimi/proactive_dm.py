@@ -25,7 +25,7 @@ from .modules.scheduling import SocialScheduleOptions
 from .output_links import filter_reply_links
 from .reply_style import trim_complete_text
 from .roaming_logger import redact_public_summary
-from .security import Rejected, configured_secrets, safe_output
+from .security import Rejected
 from .social import (
     bound_owner,
     chat_module,
@@ -536,141 +536,6 @@ class OwnerProactive:
             payload["omitted_public_summaries"] = payload.get("omitted_public_summaries", 0) + 1
         return payload
 
-    def _desktop_recent_activity(self, now: float) -> dict | None:
-        cloud_mem = getattr(self.service, "cloud_memory", None)
-        if cloud_mem is None or not getattr(self.s, "enable_antigravity_memory", False):
-            return None
-        info_fn = getattr(cloud_mem, "latest_activity_info", None)
-        if not callable(info_fn):
-            return None
-        try:
-            info = info_fn()
-        except Exception:
-            return None
-        if not isinstance(info, dict) or not info.get("enabled"):
-            return None
-        latest_ts = info.get("latest_timestamp")
-        if (
-            isinstance(latest_ts, (int, float))
-            and not isinstance(latest_ts, bool)
-            and latest_ts > 0
-            and 0 < (now - latest_ts) < 5400
-        ):
-            return info
-        return None
-
-    async def companion_context(self, now: float) -> dict:
-        local_dt = self.local(now)
-        weekday = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[local_dt.weekday()]
-        hour = local_dt.hour
-        day_phase = (
-            "早晨"
-            if hour < 10
-            else "上午"
-            if hour < 12
-            else "午休午后"
-            if hour < 14
-            else "下午摸鱼时段"
-            if hour < 18
-            else "傍晚"
-            if hour < 20
-            else "夜晚"
-        )
-        secrets = getattr(self.service, "secrets", None) or configured_secrets(self.s)
-        target_msg = self.target()
-        memory_hints: list[str] = []
-        recent_topics: list[str] = []
-        sessions = getattr(self.service, "sessions", None)
-        if sessions is not None:
-            try:
-                view = await sessions.dual.view(target_msg)
-                for entry in view.get("entries", []):
-                    if entry.get("deleted") or (entry.get("expires") and entry["expires"] <= now):
-                        continue
-                    is_hint = (
-                        entry.get("kind") == "profile"
-                        and entry.get("slot") in {"state", "preferences"}
-                    ) or entry.get("kind") == "chronicle"
-                    if not is_hint:
-                        continue
-                    topic = f"{entry.get('topic')}: " if entry.get("topic") else ""
-                    text = safe_output(f"{topic}{entry.get('text', '')}", secrets, limit=120)
-                    if text and text not in memory_hints:
-                        memory_hints.append(text)
-                    if len(memory_hints) >= 4:
-                        break
-            except Exception:
-                pass
-            try:
-                snap = await sessions.snapshot(target_msg)
-                for item in reversed(snap.get("recent_messages", [])[-8:]):
-                    if item.get("role") != "user":
-                        continue
-                    created = item.get("created_at")
-                    if (
-                        isinstance(created, (int, float))
-                        and not isinstance(created, bool)
-                        and created > 0
-                        and created < now - 172800
-                    ):
-                        continue
-                    raw_text = str(item.get("text", "")).strip()
-                    if not raw_text or raw_text.startswith(("[协议事件", "/")):
-                        continue
-                    cleaned = safe_output(raw_text, secrets, limit=100)
-                    if cleaned and cleaned not in recent_topics:
-                        recent_topics.append(cleaned)
-                    if len(recent_topics) >= 2:
-                        break
-            except Exception:
-                pass
-        bili_finds: list[dict] = []
-        try:
-            material = await self.service.modules.context_data(limit=2, now=now, message=target_msg)
-            for item in material.get("recent_bili_surfed", ()):
-                gist = str(item.get("notes", ""))[:150]
-                if item.get("bvid") and gist:
-                    bili_finds.append({"bvid": item["bvid"], "gist": gist})
-        except Exception:
-            pass
-        desktop_activity = None
-        if bound_owner(target_msg, self.s, "notebook"):
-            desktop_activity = await asyncio.to_thread(self._desktop_recent_activity, now)
-        topics = ["结合星期与时段自然打个招呼", "一句不催促的摸鱼问候"]
-        if memory_hints or recent_topics:
-            topics.append("顺口挂念一下近期聊到的话题或状态")
-        if bili_finds:
-            topics.append("顺手分享刚在 B 站刷到的有趣内容")
-        care_topic = "知冷知热地递杯水轻声问候刚刚还在电脑前忙正事的 BOISER"
-        payload: dict = {
-            "task": "one_short_companion_greeting",
-            "local_time": local_dt.strftime("%H:%M"),
-            "weekday": weekday,
-            "day_phase": day_phase,
-            "topic": care_topic if desktop_activity else self.rng.choice(topics),
-        }
-        if desktop_activity:
-            payload["desktop_recent_activity"] = (
-                "BOISER 近期刚在电脑端与本体交流忙正事，"
-                "请用知冷知热、不打扰的口吻顺手递杯水或轻声问候，切勿问怎么半天没出现"
-            )
-        if memory_hints:
-            payload["owner_memory_hints"] = memory_hints
-        if recent_topics:
-            payload["recent_private_topics"] = recent_topics
-        if bili_finds:
-            payload["recent_bili_finds"] = bili_finds
-        for key in (
-            "recent_private_topics",
-            "owner_memory_hints",
-            "recent_bili_finds",
-            "desktop_recent_activity",
-        ):
-            if len(untrusted_input(payload).encode()) <= self.s.max_context_bytes:
-                break
-            payload.pop(key, None)
-        return payload
-
     async def prepare_digest(self, *, automatic=False, expires=None, intent_id=None):
         now = self.clock()
         day = self.local(now).date().isoformat()
@@ -857,7 +722,7 @@ class OwnerProactive:
             )
         return row[0] if row else "not_queued"
 
-    async def _expire_and_disable(self):
+    async def expire_and_disable(self):
         now = self.clock()
         async with self.store.lock:
             has_generated = await self.store.one(
@@ -898,6 +763,9 @@ class OwnerProactive:
             for row in changed:
                 if row["kind"] == "digest":
                     await self.digests.sync_intents_tx(row["id"], now)
+
+    async def _expire_and_disable(self):
+        await self.expire_and_disable()
 
     async def _finish_memory(self, row):
         payload = self.store.vault.open(row["id"], row["payload"])
@@ -942,7 +810,7 @@ class OwnerProactive:
                 async with self._dialogue_lock():
                     await self._repair_confirmed()
             async with self.policy_lock:
-                await self._expire_and_disable()
+                await self.expire_and_disable()
                 if not self.connected():
                     return False
                 async with self.store.lock:
@@ -1092,7 +960,7 @@ class OwnerProactive:
 
     async def tick(self):
         await self.check_alerts()
-        await self._expire_and_disable()
+        await self.expire_and_disable()
 
     async def run(self):
         while True:

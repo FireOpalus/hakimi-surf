@@ -28,8 +28,7 @@ async def admin_api(settings):
 
 
 async def test_admin_group_admission_reports_effective_decoupled_policy(admin_api):
-    app, client, gateway = admin_api
-    app.state.settings.allow_group_members = False  # Legacy .env cannot restrict group members.
+    _app, client, gateway = admin_api
     result = await client.get("/admin/api/admission")
     assert result.status_code == 200
     assert result.json()["allow_group_members"] is True

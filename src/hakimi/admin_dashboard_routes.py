@@ -123,14 +123,9 @@ async def _dashboard(request: Request, view: ProviderView, *, overview: bool = F
     svc = service(request)
     await svc.store.runtime.flush()
     usage = await (svc.store.usage_overview() if overview else svc.store.usage())
-    async with svc.store.lock:
-        metrics = await svc.store.all(
-            "SELECT code,source,n FROM daily_metrics WHERE day=?", (usage["day_utc"],)
-        )
-        count = await svc.store.one(
-            "SELECT n FROM counters WHERE key=?", (f"global:{int(time.time() // 60)}",)
-        )
-        circuit = bool(await svc.store.one("SELECT 1 FROM meta WHERE key='budget_overrun'"))
+    metrics, minute_requests, circuit = await svc.store.dashboard_snapshot(
+        usage["day_utc"], f"global:{int(time.time() // 60)}"
+    )
     notebook = svc.notebook.status() if svc.notebook else {"enabled": False}
     notebook.pop("text", None)
     routing = svc.store.runtime.provider_routing
@@ -152,10 +147,10 @@ async def _dashboard(request: Request, view: ProviderView, *, overview: bool = F
         "memory_limit_usd": str(svc.s.memory_daily_usd),
         "proactive_limit_usd": str(svc.s.proactive_daily_usd),
         "admin_limit_usd": str(svc.s.admin_daily_usd),
-        "minute_requests": count[0] if count else 0,
+        "minute_requests": minute_requests,
         "minute_limit": svc.s.global_requests_per_minute,
         "budget_circuit_open": circuit,
-        "metrics": [dict(row) for row in metrics],
+        "metrics": metrics,
         "notebook": notebook,
         "rest_hours": svc.store.runtime.rest_hours_status(),
         "provider_routing": routing.config.for_admin(view),
@@ -166,10 +161,7 @@ async def _dashboard(request: Request, view: ProviderView, *, overview: bool = F
 async def logs(request: Request):
     store = service(request).store
     await store.runtime.flush()
-    async with store.lock:
-        rows = await store.all(
-            "SELECT at,code,source,diagnostics FROM audit_events ORDER BY id DESC LIMIT 50"
-        )
+    rows = await store.recent_audit_events(limit=50)
     return [
         {
             "at": row["at"],
@@ -282,8 +274,7 @@ async def subscriptions(request: Request):
         {"id": row["id"], "kind": "up", "uid": row["mid"], "next_poll": row["next_poll"]}
         for row in await store.subscriptions()
     ]
-    async with store.lock:
-        rows = await store.all("SELECT room_id,last_status,next_poll FROM live_watches")
+    rows = await store.live_watches()
     return result + [
         {
             "id": row["room_id"],
@@ -308,11 +299,7 @@ async def add_subscription(request: Request):
         if data.kind == "up":
             await svc.store.add_subscription(target, data.uid)
         else:
-            async with svc.store.transaction():
-                await svc.store.db.execute(
-                    "INSERT OR IGNORE INTO live_watches(room_id,target) VALUES (?,?)",
-                    (data.uid, svc.store.vault.seal("live:" + data.uid, target.model_dump())),
-                )
+            await svc.store.add_live_watch(data.uid, target)
     return {"status": "saved"}
 
 
@@ -326,8 +313,7 @@ async def delete_subscription(request: Request, kind: str, key: str):
                 raise HTTPException(404)
             await store.remove_subscription(row["subject"], row["mid"])
         elif kind == "live":
-            async with store.transaction():
-                await store.db.execute("DELETE FROM live_watches WHERE room_id=?", (key,))
+            await store.remove_live_watch(key)
         else:
             raise HTTPException(404)
     return {"status": "deleted"}
@@ -356,17 +342,7 @@ async def drive_sync(request: Request):
 
 @router.get("/api/diaries")
 async def diaries(request: Request):
-    svc = service(request)
-    async with svc.store.lock:
-        return [
-            dict(row)
-            for row in await svc.store.all(
-                "SELECT d.day,s.slot,COALESCE(s.next_attempt,0) AS next_attempt,"
-                "COALESCE(s.failures,0) AS failures,s.last_error,s.last_success "
-                "FROM roaming_days d LEFT JOIN roaming_sync s ON d.day=s.day "
-                "ORDER BY d.day DESC LIMIT 8"
-            )
-        ]
+    return await service(request).store.recent_diary_sync_rows(limit=8)
 
 
 @router.get("/api/diaries/status")

@@ -8,16 +8,11 @@ with Fernet via ``Vault``; no plaintext text or plaintext vectors are ever writt
 from __future__ import annotations
 
 import asyncio
-import base64
-import hashlib
-import inspect
 import logging
 import math
 import os
-import re
 import sqlite3
 import stat
-import struct
 import sys
 import threading
 import time
@@ -30,12 +25,51 @@ from typing import Any
 from .config import Settings
 from .modules.base import sanitize_sensor_text
 from .security import Rejected, Vault, clean_text, configured_secrets, redact_secrets, safe_output
+from .vector_codec import (
+    LEGACY_HASH_BYTES as LEGACY_HASH_BYTES,
+)
+from .vector_codec import (
+    LEGACY_HASH_DIM as LEGACY_HASH_DIM,
+)
+from .vector_codec import (
+    SEMANTIC_MAGIC as SEMANTIC_MAGIC,
+)
+from .vector_codec import (
+    BackfillItem,
+    hash_vector_192,
+    hybrid_score,
+    lexical_overlap_norm,
+    resolve_vector_similarity,
+    run_vector_backfill,
+    seal_vector_blob,
+    supports_kwarg,
+    tokenize_legacy_terms,
+    try_open_vector_blob,
+)
+from .vector_codec import (
+    cosine_similarity_blobs as cosine_similarity_blobs,
+)
+from .vector_codec import (
+    embed_one_safe as embed_one_safe,
+)
+from .vector_codec import (
+    embed_texts_safe as embed_texts_safe,
+)
+from .vector_codec import (
+    is_semantic_blob as is_semantic_blob,
+)
+from .vector_codec import (
+    pack_semantic_vector as pack_semantic_vector,
+)
+from .vector_codec import (
+    unpack_semantic_vector as unpack_semantic_vector,
+)
 
 log = logging.getLogger("hakimi")
 
-SEMANTIC_MAGIC = b"E1"
-LEGACY_HASH_DIM = 192
-LEGACY_HASH_BYTES = LEGACY_HASH_DIM * 4
+_legacy_terms = tokenize_legacy_terms
+_legacy_vector = hash_vector_192
+_supports_kwarg = supports_kwarg
 
 MAX_SOURCE_CHARS = 64
 MAX_CATEGORY_CHARS = 32
@@ -123,220 +157,6 @@ _MIGRATION_COLUMNS: dict[str, str] = {
     "valid_until": "REAL",
     "superseded_by": "TEXT",
 }
-
-
-# ---------------------------------------------------------------------------
-# Shared vector codec (uses .embeddings when available, exact fallback otherwise)
-# ---------------------------------------------------------------------------
-
-
-def _fallback_pack_semantic_vector(values: Sequence[float]) -> bytes:
-    if not values:
-        raise ValueError("empty_embedding_vector")
-    dim = len(values)
-    if dim > 65535:
-        raise ValueError("embedding_dim_too_large")
-    floats: list[float] = []
-    sq_sum = 0.0
-    for raw in values:
-        if isinstance(raw, bool):
-            raise ValueError("invalid_embedding_value")
-        val = float(raw)
-        if not math.isfinite(val):
-            raise ValueError("non_finite_embedding_value")
-        floats.append(val)
-        sq_sum += val * val
-    norm = math.sqrt(sq_sum)
-    normed = [v / norm for v in floats] if norm > 0.0 else floats
-    return SEMANTIC_MAGIC + struct.pack("<H", dim) + struct.pack(f"<{dim}e", *normed)
-
-
-def _fallback_is_semantic_blob(blob: bytes | bytearray | memoryview | None) -> bool:
-    if not isinstance(blob, bytes | bytearray | memoryview):
-        return False
-    raw = bytes(blob)
-    if len(raw) < 6 or raw[:2] != SEMANTIC_MAGIC:
-        return False
-    dim = struct.unpack_from("<H", raw, 2)[0]
-    return dim > 0 and len(raw) == 4 + dim * 2
-
-
-def _fallback_unpack_semantic_vector(
-    blob: bytes | bytearray | memoryview | None,
-) -> tuple[str, tuple[float, ...]] | None:
-    if not isinstance(blob, bytes | bytearray | memoryview):
-        return None
-    raw = bytes(blob)
-    if len(raw) >= 6 and raw[:2] == SEMANTIC_MAGIC:
-        dim = struct.unpack_from("<H", raw, 2)[0]
-        if dim <= 0 or len(raw) != 4 + dim * 2:
-            return None
-        vals = struct.unpack_from(f"<{dim}e", raw, 4)
-        if not all(math.isfinite(v) for v in vals):
-            return None
-        return ("semantic", vals)
-    if len(raw) == LEGACY_HASH_BYTES:
-        vals = struct.unpack("<192f", raw)
-        if not all(math.isfinite(v) for v in vals):
-            return None
-        return ("legacy_hash", vals)
-    return None
-
-
-def _fallback_cosine_similarity_blobs(a: bytes | None, b: bytes | None) -> float | None:
-    ua = _fallback_unpack_semantic_vector(a)
-    ub = _fallback_unpack_semantic_vector(b)
-    if ua is None or ub is None:
-        return None
-    kind_a, va = ua
-    kind_b, vb = ub
-    if kind_a != kind_b or len(va) != len(vb):
-        return None
-    dot = float(sum(x * y for x, y in zip(va, vb, strict=True)))
-    return max(-1.0, min(1.0, dot))
-
-
-try:
-    from .embeddings import (
-        cosine_similarity_blobs as cosine_similarity_blobs,
-    )
-    from .embeddings import (
-        is_semantic_blob as is_semantic_blob,
-    )
-    from .embeddings import (
-        pack_semantic_vector as pack_semantic_vector,
-    )
-    from .embeddings import (
-        unpack_semantic_vector as unpack_semantic_vector,
-    )
-except ImportError:
-    pack_semantic_vector = _fallback_pack_semantic_vector
-    unpack_semantic_vector = _fallback_unpack_semantic_vector
-    cosine_similarity_blobs = _fallback_cosine_similarity_blobs
-    is_semantic_blob = _fallback_is_semantic_blob
-
-
-def _legacy_terms(text: str) -> set[str]:
-    words = re.findall(r"[a-z0-9_]{2,}|[\u3400-\u9fff]", text.lower())
-    han = re.findall(r"[\u3400-\u9fff]{2,}", text)
-    return set(words + [s[i : i + 2] for s in han for i in range(len(s) - 1)])
-
-
-def _legacy_vector(text: str) -> bytes:
-    values = [0.0] * LEGACY_HASH_DIM
-    for word in _legacy_terms(text):
-        digest = hashlib.blake2s(word.encode(), digest_size=4).digest()
-        values[int.from_bytes(digest[:2], "little") % LEGACY_HASH_DIM] += 1 if digest[2] & 1 else -1
-    norm = math.sqrt(sum(x * x for x in values)) or 1.0
-    return struct.pack("<192f", *(x / norm for x in values))
-
-
-def _supports_kwarg(fn: Any, name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    return any(
-        p.kind == inspect.Parameter.VAR_KEYWORD
-        or (
-            p.name == name
-            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        )
-        for p in sig.parameters.values()
-    )
-
-
-async def embed_one_safe(
-    embedder: Any,
-    text: str,
-    *,
-    task_type: str = "RETRIEVAL_DOCUMENT",
-    budget_lane: str = "memory",
-    subject: str = "embeddings",
-    purpose: str = "memory_embed",
-) -> bytes | None:
-    """Invoke an optional EmbeddingClient safely, returning a valid semantic blob or None."""
-    if embedder is None or not str(text or "").strip():
-        return None
-    fn = getattr(embedder, "embed_one", None)
-    if callable(fn):
-        kwargs: dict[str, Any] = {}
-        for k, v in (
-            ("task_type", task_type),
-            ("budget_lane", budget_lane),
-            ("subject", subject),
-            ("purpose", purpose),
-        ):
-            if _supports_kwarg(fn, k):
-                kwargs[k] = v
-        try:
-            res = fn(text, **kwargs)
-            blob = await res if inspect.isawaitable(res) else res
-        except Exception as exc:
-            log.debug("event=embed_one_failed purpose=%s exc=%s", purpose, type(exc).__name__)
-            return None
-        return bytes(blob) if is_semantic_blob(blob) else None
-    batch = await embed_texts_safe(
-        embedder,
-        [text],
-        task_type=task_type,
-        budget_lane=budget_lane,
-        subject=subject,
-        purpose=purpose,
-    )
-    return batch[0] if batch else None
-
-
-async def embed_texts_safe(
-    embedder: Any,
-    texts: Sequence[str],
-    *,
-    task_type: str = "RETRIEVAL_DOCUMENT",
-    budget_lane: str = "memory",
-    subject: str = "embeddings",
-    purpose: str = "memory_embed",
-) -> list[bytes | None]:
-    """Batch-embed texts via an optional EmbeddingClient, returning None entries on fallback."""
-    items = list(texts)
-    if not items or embedder is None:
-        return [None] * len(items)
-    fn = getattr(embedder, "embed_texts", None)
-    if callable(fn):
-        kwargs: dict[str, Any] = {}
-        for k, v in (
-            ("task_type", task_type),
-            ("budget_lane", budget_lane),
-            ("subject", subject),
-            ("purpose", purpose),
-        ):
-            if _supports_kwarg(fn, k):
-                kwargs[k] = v
-        try:
-            res = fn(items, **kwargs)
-            blobs = await res if inspect.isawaitable(res) else res
-        except Exception as exc:
-            log.debug("event=embed_texts_failed purpose=%s exc=%s", purpose, type(exc).__name__)
-            return [None] * len(items)
-        if not isinstance(blobs, Sequence) or isinstance(blobs, str | bytes):
-            return [None] * len(items)
-        out: list[bytes | None] = []
-        for idx in range(len(items)):
-            raw = blobs[idx] if idx < len(blobs) else None
-            out.append(bytes(raw) if is_semantic_blob(raw) else None)
-        return out
-    out_single: list[bytes | None] = []
-    for item in items:
-        out_single.append(
-            await embed_one_safe(
-                embedder,
-                item,
-                task_type=task_type,
-                budget_lane=budget_lane,
-                subject=subject,
-                purpose=purpose,
-            )
-        )
-    return out_single
 
 
 # ---------------------------------------------------------------------------
@@ -728,17 +548,10 @@ class OwnerMemoryStore:
         }
 
     def _seal_vector(self, entry_id: str, raw_vec: bytes) -> bytes:
-        return self.vault.seal(
-            f"owner-memory:v:{entry_id}",
-            base64.b64encode(raw_vec).decode("ascii"),
-        )
+        return seal_vector_blob(self.vault, f"owner-memory:v:{entry_id}", raw_vec)
 
     def _open_vector(self, entry_id: str, blob: bytes) -> bytes | None:
-        try:
-            encoded = self.vault.open(f"owner-memory:v:{entry_id}", blob)
-            return base64.b64decode(encoded)
-        except Exception:
-            return None
+        return try_open_vector_blob(self.vault, f"owner-memory:v:{entry_id}", blob)
 
     def _write_record_sync(self, prepared: dict[str, Any], embedding: bytes | None) -> str:
         self._initialize_sync()
@@ -1199,9 +1012,7 @@ class OwnerMemoryStore:
         seed_ids: list[str] = []
         for eid, entry in eligible.items():
             overlap = len(q_terms & entry["terms"]) if q_terms else 0
-            lex_norm = (
-                min(1.0, overlap / max(1, min(len(q_terms), 6))) if q_terms and overlap > 0 else 0.0
-            )
+            lex_norm = lexical_overlap_norm(overlap, len(q_terms))
             topic_hit = bool(
                 q_lower
                 and entry["topic"]
@@ -1216,32 +1027,33 @@ class OwnerMemoryStore:
             if entity_hit:
                 lex_norm = max(lex_norm, 0.78)
 
-            vec_sim = 0.0
-            used_semantic = False
-            if entry["vector_kind"] == "semantic" and sem_qvec is not None:
-                sim = cosine_similarity_blobs(sem_qvec, entry["vector"])
-                if sim is not None:
-                    vec_sim = max(0.0, sim)
-                    used_semantic = True
-            elif entry["vector_kind"] != "semantic" and leg_qvec is not None:
-                sim = cosine_similarity_blobs(leg_qvec, entry["vector"])
-                if sim is not None:
-                    vec_sim = max(0.0, sim)
+            vec_sim, used_semantic = resolve_vector_similarity(
+                entry["vector"],
+                semantic_query_vec=sem_qvec,
+                legacy_query_vec=leg_qvec,
+            )
 
             if used_semantic:
-                base = max(vec_sim, 0.78 * vec_sim + 0.22 * lex_norm)
                 is_hit = vec_sim >= 0.35 or overlap > 0 or topic_hit or entity_hit
             else:
-                base = max(vec_sim, 0.55 * vec_sim + 0.45 * lex_norm) if overlap or vec_sim else 0.0
-                is_hit = overlap > 0 or vec_sim >= 0.35 or topic_hit or entity_hit
+                is_hit = (overlap > 0 or vec_sim >= 0.35 or topic_hit or entity_hit) and bool(
+                    overlap or vec_sim
+                )
 
-            if not is_hit or base <= 0.0:
+            if not is_hit:
                 continue
 
-            age_sec = max(0.0, ts - entry["updated_at"])
-            recency_bonus = 0.06 * math.exp(-age_sec / 2_592_000.0)
-            heat_bonus = min(entry["heat"], 10) * 0.005
-            score = min(1.0, base + recency_bonus + heat_bonus)
+            score = hybrid_score(
+                vec_sim,
+                lex_norm,
+                used_semantic=used_semantic,
+                age_seconds=ts - entry["updated_at"],
+                recency_weight=0.06,
+                heat=entry["heat"],
+                heat_step=0.005,
+            )
+            if score <= 0.0:
+                continue
             direct_scores[eid] = score
 
         ranked_direct = sorted(
@@ -1329,7 +1141,7 @@ class OwnerMemoryStore:
             for item in hits
         ]
 
-    def _select_backfill_candidates_sync(self, limit: int) -> list[tuple[str, str, float]]:
+    def _select_backfill_candidates_sync(self, limit: int) -> list[BackfillItem]:
         with self._thread_lock:
             self._check_not_symlink()
             if not self.db_path.exists():
@@ -1346,7 +1158,7 @@ class OwnerMemoryStore:
                 return []
             finally:
                 conn.close()
-        candidates: list[tuple[str, str, float]] = []
+        candidates: list[BackfillItem] = []
         for row in rows:
             eid = str(row["id"])
             try:
@@ -1366,7 +1178,9 @@ class OwnerMemoryStore:
                 if part
             ).strip()
             if doc_text:
-                candidates.append((eid, doc_text, float(row["updated_at"])))
+                candidates.append(
+                    BackfillItem(item_id=eid, text=doc_text, meta=float(row["updated_at"]))
+                )
         return candidates
 
     def _apply_backfill_sync(self, updates: list[tuple[str, bytes, float]]) -> int:
@@ -1400,26 +1214,17 @@ class OwnerMemoryStore:
 
     async def backfill_embeddings(self, embedder: Any, *, limit: int = 20) -> int:
         """Backfill legacy hashed vectors to Vault-sealed semantic embeddings in bounded batches."""
-        if embedder is None or limit <= 0:
-            return 0
-        candidates = await asyncio.to_thread(self._select_backfill_candidates_sync, limit)
-        if not candidates:
-            return 0
-        blobs = await embed_texts_safe(
+        return await run_vector_backfill(
             embedder,
-            [doc for _, doc, _ in candidates],
-            task_type="RETRIEVAL_DOCUMENT",
-            budget_lane="memory",
+            lambda: asyncio.to_thread(self._select_backfill_candidates_sync, limit),
+            lambda updates: asyncio.to_thread(
+                self._apply_backfill_sync,
+                [(u.item_id, u.vector, float(u.meta)) for u in updates],
+            ),
+            limit=limit,
             subject="owner_memory",
             purpose="owner_memory_backfill",
         )
-        updates: list[tuple[str, bytes, float]] = []
-        for (eid, _doc, old_updated), blob in zip(candidates, blobs, strict=True):
-            if is_semantic_blob(blob):
-                updates.append((eid, bytes(blob), old_updated))  # type: ignore[arg-type]
-        if not updates:
-            return 0
-        return await asyncio.to_thread(self._apply_backfill_sync, updates)
 
     def _stats_sync(self, *, now: float | None = None) -> dict[str, Any]:
         with self._thread_lock:

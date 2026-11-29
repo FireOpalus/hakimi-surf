@@ -394,6 +394,17 @@ async def test_service_turn_inbound_engagement_pending_context_and_maintenance(s
             now=quiet_ts,
         )
 
+        # Spy pending_for_context to prove chat turns no longer run the dead per-turn query.
+        pending_ctx_calls = 0
+        orig_pending_for_context = svc.share_resonance.pending_for_context
+
+        async def spy_pending_for_context(*args, **kwargs):
+            nonlocal pending_ctx_calls
+            pending_ctx_calls += 1
+            return await orig_pending_for_context(*args, **kwargs)
+
+        svc.share_resonance.pending_for_context = spy_pending_for_context  # type: ignore[method-assign]
+
         # Inbound Group A chat turn at 15:00
         grp_in = Message(
             platform="onebot",
@@ -418,21 +429,22 @@ async def test_service_turn_inbound_engagement_pending_context_and_maintenance(s
         )
 
         # Engagement credited + battery recovered!
-        eng_a = await svc.share_resonance.engagement_state("onebot:40000")
+        async with store.lock:
+            eng_a = await svc.share_resonance._load_engagement_tx("onebot:40000")
         assert eng_a["streak"] == 1
         assert eng_a["boost"] > 0.0
         assert await svc.world_state.experience.battery(grp_in, now_ref[0]) > 60.0
 
-        # Group A generation payload includes ONLY Group A warm pending share (NEVER Owner's!)
+        # Chat turn payloads no longer query/inject dead `pending_resonance_shares` (P0-1 ①),
+        # and Owner's private memory never leaks into Group A's payload.
         gen_calls = [c for c in gw.calls if c[0] == "generate"]
         assert len(gen_calls) == 1
         grp_payload = gen_calls[0][1]
-        assert "pending_resonance_shares" in grp_payload
-        assert any(p["ref"] == "BV1RED00001" for p in grp_payload["pending_resonance_shares"])
+        assert "pending_resonance_shares" not in grp_payload
         assert "BV1FILM0001" not in json.dumps(grp_payload, ensure_ascii=False)
         assert "500CM" not in json.dumps(grp_payload, ensure_ascii=False)
 
-        # Inbound Owner DM turn at 15:01 receives Owner's warm pending share
+        # Inbound Owner DM turn at 15:01 also skips the dead `pending_for_context` query
         owner_in = Message(
             platform="onebot",
             bot_id="10000",
@@ -455,7 +467,16 @@ async def test_service_turn_inbound_engagement_pending_context_and_maintenance(s
             }
         )
         owner_gen = [c for c in gw.calls if c[0] == "generate"][-1][1]
-        assert any(p["ref"] == "BV1FILM0001" for p in owner_gen["pending_resonance_shares"])
+        assert "pending_resonance_shares" not in owner_gen
+        assert pending_ctx_calls == 0
+
+        # Restore original method and verify pending_for_context API scope isolation directly
+        svc.share_resonance.pending_for_context = orig_pending_for_context  # type: ignore[method-assign]
+        grp_warm = await svc.share_resonance.pending_for_context("onebot:40000", now=now_ref[0])
+        owner_warm = await svc.share_resonance.pending_for_context("owner:20000", now=now_ref[0])
+        assert any(p["experience"]["ref"] == "BV1RED00001" for p in grp_warm)
+        assert "BV1FILM0001" not in json.dumps(grp_warm, ensure_ascii=False)
+        assert any(p["experience"]["ref"] == "BV1FILM0001" for p in owner_warm)
 
         # Rate-limited semantic maintenance promotes due shares & runs bounded embedding backfill
         maint1 = await svc.run_semantic_maintenance(now_ref[0] + 400)
@@ -1292,7 +1313,8 @@ async def test_real_end_to_end_resonance_top1_race_and_reactive_dismiss(settings
         assert winner_after is not None
         assert winner_after["status"] == "delivered"
         assert winner_after["delivered_at"] is not None
-        eng_winner = await svc.share_resonance.engagement_state(winner_scope)
+        async with store.lock:
+            eng_winner = await svc.share_resonance._load_engagement_tx(winner_scope)
         assert eng_winner["last_shared_at"] >= clock_ref[0]
 
         # Public world_news and interest_lingering are cleared

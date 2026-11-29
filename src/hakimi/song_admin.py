@@ -8,7 +8,7 @@ from urllib.parse import unquote
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .admin_common import body, domain_lock, read_binary_upload, service
+from .admin_common import body, domain_lock, read_binary_upload, require_component, service
 from .security import Rejected
 from .songs import (
     ALLOWED_SONG_EXTENSIONS,
@@ -204,9 +204,7 @@ def _map_song_rejected(exc: Rejected) -> HTTPException:
 def library(request: Request):
     svc = service(request)
     lib = getattr(svc, "songs", None) or getattr(svc.store.runtime, "songs", None)
-    if lib is None:
-        raise HTTPException(503, "song_studio_unavailable")
-    return lib
+    return require_component(lib, "song_studio_unavailable")
 
 
 def _decode_header(request: Request, name: str, *, error_code: str) -> str:

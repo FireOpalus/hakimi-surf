@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -9,7 +10,10 @@ from multidict import MultiDict
 from hakimi.config import Settings
 from hakimi.drive_client import API, SCOPE, TOKEN_URI, FolderDrive
 from hakimi.drive_oauth import (
+    ALLOWED_DRIVE_SCOPES,
     AUTH_URI,
+    DRIVE_FILE_SCOPE,
+    DRIVE_FULL_SCOPE,
     FOLDER_MARKER,
     OAuthDriveAuth,
     load_oauth_credentials,
@@ -17,12 +21,16 @@ from hakimi.drive_oauth import (
 )
 from hakimi.notebook_snapshot import SnapshotDrive
 from hakimi.security import Rejected
+from hakimi.song_drive import read_song_oauth_credentials
 from scripts.authorize_drive import (
     allowed_loopback_host,
     authorization_url,
+    build_parser,
     callback_code,
     ensure_folder,
     load_desktop_client,
+    resolve_output_path,
+    resolve_scope,
     run,
     save_credentials,
 )
@@ -426,3 +434,184 @@ async def test_reauthorization_wrong_account_preserves_original_credentials(tmp_
     with pytest.raises(Rejected, match="drive_setup_http_404"):
         await run(Namespace(client=client_path, output=output, reauthorize=True, port=12142))
     assert output.read_bytes() == original
+
+
+def test_authorize_drive_cli_scope_and_out_flags(tmp_path):
+    parser = build_parser()
+    defaults = parser.parse_args([])
+    assert defaults.scope == "drive.file"
+    assert defaults.port == 12142
+    assert resolve_output_path(defaults.output, defaults.scope) == Path(
+        "secrets/roaming-oauth.json"
+    )
+
+    out_alias = parser.parse_args(["--scope", "drive", "--out", str(tmp_path / "songs.json")])
+    assert out_alias.scope == "drive"
+    assert out_alias.output == tmp_path / "songs.json"
+    assert resolve_scope(out_alias.scope) == DRIVE_FULL_SCOPE
+
+    drive_default = parser.parse_args(["--scope", "drive"])
+    assert resolve_output_path(drive_default.output, drive_default.scope) == Path(
+        "secrets/colab-drive-oauth.json"
+    )
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--scope", "drive.readonly"])
+    with pytest.raises(Rejected, match="scope_mismatch"):
+        resolve_scope("invalid")
+
+    full_url = authorization_url(
+        "client-id",
+        "http://127.0.0.1:12144/oauth/callback",
+        "nonce",
+        "v" * 64,
+        scope=DRIVE_FULL_SCOPE,
+    )
+    query = parse_qs(urlsplit(full_url).query)
+    assert query["scope"] == [DRIVE_FULL_SCOPE]
+    assert query["code_challenge_method"] == ["S256"]
+    assert "client_secret" not in query
+
+
+async def test_full_drive_scope_authorization_resume_and_roaming_guard(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    import scripts.authorize_drive as setup
+
+    client_path = tmp_path / "client.json"
+    output = tmp_path / "colab-drive-oauth.json"
+    save_credentials(
+        client_path,
+        {"installed": credentials() | {"auth_uri": "https://accounts.google.com/o/oauth2/auth"}},
+    )
+
+    seen_scopes = []
+
+    async def fake_consent(client_id, port, *, scope=SCOPE):
+        seen_scopes.append((client_id, port, scope))
+        return "full-code", "pkce-verifier", f"http://127.0.0.1:{port}/oauth/callback"
+
+    granted_scope = DRIVE_FULL_SCOPE
+    token_requests = []
+
+    def handler(request):
+        assert str(request.url) == TOKEN_URI
+        token_requests.append(parse_qs(request.content.decode()))
+        return httpx.Response(
+            200,
+            json=token(scope=granted_scope, refresh_token="1//fresh-full-refresh"),
+        )
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(setup, "receive_code", fake_consent)
+    monkeypatch.setattr(
+        setup.httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    # First authorization with --scope drive saves 0600 credentials usable by SongDriveStore.
+    await run(
+        Namespace(
+            client=client_path,
+            output=output,
+            scope="drive",
+            reauthorize=False,
+            port=12144,
+        )
+    )
+    assert seen_scopes == [(credentials()["client_id"], 12144, DRIVE_FULL_SCOPE)]
+    assert output.stat().st_mode & 0o777 == 0o600
+    saved = json.loads(output.read_text(encoding="utf-8"))
+    assert saved["scopes"] == [DRIVE_FULL_SCOPE]
+    assert saved["refresh_token"] == "1//fresh-full-refresh"
+    assert "folder_id" not in saved and "folder_marker" not in saved
+    assert "access_token" not in saved
+    assert read_song_oauth_credentials(output)["scopes"] == (DRIVE_FULL_SCOPE,)
+
+    # Resuming without --reauthorize verifies refresh without triggering browser consent.
+    await run(
+        Namespace(
+            client=client_path,
+            output=output,
+            scope="drive",
+            reauthorize=False,
+            port=12144,
+        )
+    )
+    assert len(seen_scopes) == 1
+    assert token_requests[-1]["grant_type"] == ["refresh_token"]
+
+    # Token response with mismatched scope is rejected and leaves no corrupt file.
+    mismatch_out = tmp_path / "mismatch.json"
+    granted_scope = DRIVE_FILE_SCOPE
+    with pytest.raises(Rejected, match="drive_oauth_scope_mismatch"):
+        await run(
+            Namespace(
+                client=client_path,
+                output=mismatch_out,
+                scope="drive",
+                reauthorize=False,
+                port=12144,
+            )
+        )
+    assert not mismatch_out.exists()
+
+    # Safety wall: --scope drive must NEVER overwrite a folder-bound roaming credential.
+    roaming = tmp_path / "roaming-oauth.json"
+    save_credentials(roaming, credentials())
+    before = roaming.read_bytes()
+    granted_scope = DRIVE_FULL_SCOPE
+    with pytest.raises(Rejected, match="drive_oauth_scope_mismatch"):
+        await run(
+            Namespace(
+                client=client_path,
+                output=roaming,
+                scope="drive",
+                reauthorize=True,
+                port=12144,
+            )
+        )
+    assert roaming.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "status,body,expected_code",
+    [
+        (400, {"error": "invalid_scope"}, "drive_oauth_scope_mismatch"),
+        (400, {"error": "unauthorized_client"}, "drive_oauth_scope_mismatch"),
+        (
+            200,
+            token(scope="https://www.googleapis.com/auth/cloud-platform"),
+            "drive_oauth_scope_mismatch",
+        ),
+    ],
+)
+async def test_request_oauth_token_match_any_scope_and_error_mapping(status, body, expected_code):
+    def handler(request):
+        return httpx.Response(status, json=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        with pytest.raises(Rejected, match=f"^{expected_code}$"):
+            await request_oauth_token(
+                http,
+                {},
+                expected_scopes=ALLOWED_DRIVE_SCOPES,
+                match_any_scope=True,
+            )
+
+
+async def test_request_oauth_token_match_any_scope_accepts_file_or_full_scope():
+    for granted in (DRIVE_FILE_SCOPE, DRIVE_FULL_SCOPE, f"openid {DRIVE_FULL_SCOPE}"):
+
+        def handler(request, scope_str=granted):
+            return httpx.Response(200, json=token(scope=scope_str))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            res = await request_oauth_token(
+                http,
+                {},
+                expected_scopes=ALLOWED_DRIVE_SCOPES,
+                match_any_scope=True,
+            )
+            assert res["access_token"] == "test-access"

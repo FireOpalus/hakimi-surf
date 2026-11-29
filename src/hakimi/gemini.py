@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
@@ -22,10 +21,10 @@ from google.oauth2 import service_account
 from hakimi_plugin_sdk.bili_common import extract_bvid as extract_bvid
 
 from .config import Settings
-from .context_budget import estimate_tokens
 from .embeddings import EmbeddingClient
 from .gateway import FilterManager
-from .gemini_generate import _GeminiGenerateMixin
+from .gemini_generate import GenerateRequest, _GeminiGenerateMixin
+from .gemini_lease import CallSpec, _AttemptRecorder, _BudgetLease, _CallOutcome
 from .gemini_search_screen import _GeminiSearchScreenMixin
 from .gemini_wire import (
     BILI_SELECTION_RESPONSE_SCHEMA,
@@ -58,7 +57,7 @@ from .gemini_wire import (
 )
 from .media import ModelImage
 from .prefix_runtime import MAX_CHAIN_TURNS, PrefixRuntime, StaticPrefixes
-from .provider_diagnostics import MAX_ATTEMPTS, error_facts
+from .provider_diagnostics import error_facts
 from .provider_routing import ProviderRoutingManager
 from .security import Rejected
 from .store import DigestReviewCredit, Store
@@ -66,13 +65,14 @@ from .streaming import StreamProgress, upstream_http_status
 from .thinking_policy import FLEX_MODELS, MODEL_LANES
 from .usage_accounting import VALID_THINKING_LEVELS, TokenUsage
 from .video_files import VideoFiles, run_guard
-from .work_usage import model_work
 
 __all__ = [
     "BILI_SELECTION_RESPONSE_SCHEMA",
     "COMPRESSION_INSTRUCTION",
+    "CallSpec",
     "DIARY_INSTRUCTION",
     "DIGEST_LONGNICK_RESPONSE_SCHEMA",
+    "GenerateRequest",
     "GenerationTimeout",
     "GeminiGateway",
     "LIFE_PLAN_INSTRUCTION",
@@ -855,6 +855,179 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
             kwargs["provider"] = provider
         return kwargs
 
+    @staticmethod
+    def _health_provider_key(model_lane: str) -> str:
+        if model_lane in FLEX_MODELS:
+            return "gemini_memory"
+        if model_lane == "decision":
+            return "gemini_decision"
+        return "gemini_chat"
+
+    async def _run_leased_operation(
+        self,
+        spec: CallSpec,
+        lease: _BudgetLease,
+        recorder: _AttemptRecorder,
+    ) -> _CallOutcome:
+        lease.begin()
+        deadline = asyncio.timeout(spec.deadline_seconds)
+        try:
+            async with deadline:
+                result = await spec.operation()
+        except (TimeoutError, httpx.TimeoutException, APITimeoutError) as exc:
+            elapsed = lease.elapsed()
+            recorder.observe(
+                error_facts(
+                    exc,
+                    expired=deadline.expired(),
+                    http_status=None,
+                    stream_code=spec.stream_progress.error_code if spec.stream_progress else None,
+                ),
+                elapsed,
+            )
+            lease.mark_fallback(elapsed)
+            return _CallOutcome(kind="timeout")
+        except Rejected as exc:
+            elapsed = lease.elapsed()
+            stream_non_billable = False
+            if str(exc) == "stream_provider_error":
+                stream_code = spec.stream_progress.error_code if spec.stream_progress else "unknown"
+                stream_status = upstream_http_status(stream_code)
+                recorder.observe(
+                    error_facts(exc, expired=False, http_status=None, stream_code=stream_code),
+                    elapsed,
+                )
+                exc.provider_diagnostics = recorder.snapshot()
+                if spec.provider == "gemini_paid" and stream_status is not None:
+                    self._record_paid_failure(
+                        spec.model_lane, spec.budget_lane, status=stream_status
+                    )
+                stream_non_billable = (
+                    spec.stream_progress is not None
+                    and not spec.stream_progress.has_emitted_output
+                    and stream_status in _NON_BILLABLE_HTTP_STATUSES
+                )
+            if stream_non_billable:
+                lease.mark_zero()
+            else:
+                lease.mark_fallback(elapsed)
+            raise
+        except Exception as exc:
+            elapsed = lease.elapsed()
+            stream_started = bool(spec.stream_progress and spec.stream_progress.started)
+            has_emitted_output = bool(
+                spec.stream_progress and spec.stream_progress.has_emitted_output
+            )
+            status = self._http_status(exc)
+            recorder.observe(
+                error_facts(exc, expired=False, http_status=status, stream_code=None),
+                elapsed,
+            )
+            if spec.stream_progress is not None and status is not None and 400 <= status <= 599:
+                spec.stream_progress.error_code = str(status)
+            non_billable = self._non_billable_http_error(exc, has_emitted_output) or (
+                spec.model_lane in FLEX_MODELS and not stream_started and status == 503
+            )
+            if non_billable:
+                lease.mark_zero()
+            else:
+                lease.mark_fallback(elapsed)
+            return _CallOutcome(
+                kind="error",
+                http_status=status,
+                non_billable=non_billable,
+                stream_started=stream_started,
+            )
+
+        lease.mark_result(result, lease.elapsed())
+        return _CallOutcome(kind="success", result=result)
+
+    async def _finalize_call_outcome(
+        self,
+        spec: CallSpec,
+        outcome: _CallOutcome,
+        recorder: _AttemptRecorder,
+    ) -> Any:
+        if outcome.kind == "success":
+            await run_guard(spec.before_call)
+            return outcome.result
+
+        if outcome.kind == "timeout":
+            if spec.provider == "gemini_paid":
+                await self.store.runtime.provider_result(
+                    self._health_provider_key(spec.model_lane), True
+                )
+                if spec.stream_retryable:
+                    raise GenerationTimeout() from None
+                self._record_paid_failure(spec.model_lane, spec.budget_lane, status=None)
+            elif spec.provider == "gemini_free":
+                if spec.free_fallback_eligible:
+                    raise _FreeTierFallback() from None
+            elif spec.provider == "vertex_paid":
+                if spec.stream_retryable and (
+                    not spec.vertex_fallback_eligible
+                    or (spec.stream_progress is not None and spec.stream_progress.started)
+                ):
+                    raise GenerationTimeout() from None
+            raise recorder.rejected("gemini_unavailable") from None
+
+        status = outcome.http_status
+        if spec.provider == "gemini_paid":
+            if not self._is_client_no_trip_status(status):
+                await self.store.runtime.provider_result(
+                    self._health_provider_key(spec.model_lane), True
+                )
+            self._record_paid_failure(spec.model_lane, spec.budget_lane, status=status)
+        elif spec.provider == "gemini_free":
+            if (
+                spec.free_fallback_eligible
+                and not outcome.stream_started
+                and (status == 429 or (status is not None and 500 <= status < 600))
+            ):
+                raise _FreeTierFallback() from None
+        if outcome.non_billable and spec.model_lane in FLEX_MODELS and status == 503:
+            raise recorder.rejected("gemini_unavailable", "flex_capacity_busy") from None
+        if outcome.non_billable and status == 429:
+            raise recorder.rejected("gemini_unavailable", "rate_limited") from None
+        raise recorder.rejected("gemini_unavailable") from None
+
+    async def _execute_call(self, spec: CallSpec) -> Any:
+        recorder = _AttemptRecorder(spec)
+        if spec.provider == "gemini_paid":
+            remaining = self._paid_circuit_remaining(spec.model_lane)
+            if remaining > 0:
+                recorder.observe(
+                    {"cause": "circuit_open", "cooldown_ms": max(1, round(remaining * 1000))},
+                    0,
+                )
+                raise recorder.rejected("gemini_circuit_open")
+
+        # Count text bytes and separately reserve bounded image tokens, never base64 as text.
+        serialized = json.dumps(spec.input_payload, ensure_ascii=False)
+        byte_count = len(serialized.encode("utf-8"))
+        if byte_count > (spec.context_limit or self.s.max_context_bytes + 12000):
+            raise Rejected("context_too_large")
+
+        model_slot = (
+            self.carbon_slots
+            if FLEX_MODELS.get(spec.model_lane, spec.model_lane) == "carbon"
+            else nullcontext()
+        )
+        lane_slot = self.memory_slots if spec.model_lane in FLEX_MODELS else self.slots
+        async with model_slot, lane_slot:
+            await run_guard(spec.before_call)
+            async with _BudgetLease(
+                self, spec, serialized=serialized, byte_count=byte_count
+            ) as lease:
+                await run_guard(spec.before_call)
+                outcome = await self._run_leased_operation(spec, lease, recorder)
+                if outcome.kind == "success" and spec.provider == "gemini_paid":
+                    self._record_paid_success(spec.model_lane, spec.budget_lane)
+                    await self.store.runtime.provider_result(
+                        self._health_provider_key(spec.model_lane), False
+                    )
+            return await self._finalize_call_outcome(spec, outcome, recorder)
+
     async def _call(
         self,
         subject: str,
@@ -888,420 +1061,35 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         free_fallback_eligible: bool = False,
         vertex_fallback_eligible: bool = False,
     ) -> Any:
-        attempts = attempts if attempts is not None else []
-
-        def observe(facts, elapsed):
-            entry = {
-                "stage": audit_stage,
-                "provider": provider,
-                "model_lane": model_lane,
-                "timeout_ms": round(deadline_seconds * 1000),
-                "elapsed_ms": round(elapsed * 1000),
-                **facts,
-            }
-            if service_tier in {"standard", "priority"}:
-                entry["service_tier"] = service_tier
-            if stream_progress is not None:
-                entry["stream_phase"] = (
-                    "partial_output"
-                    if stream_progress.output_text
-                    else "started"
-                    if stream_progress.started
-                    else "waiting"
-                )
-            attempts.append(entry)
-            del attempts[:-MAX_ATTEMPTS]
-
-        def rejected(code, detail=""):
-            exc = Rejected(code, detail)
-            exc.provider_diagnostics = list(attempts)
-            return exc
-
-        if provider == "gemini_paid":
-            remaining = self._paid_circuit_remaining(model_lane)
-            if remaining > 0:
-                observe(
-                    {"cause": "circuit_open", "cooldown_ms": max(1, round(remaining * 1000))},
-                    0,
-                )
-                raise rejected("gemini_circuit_open")
-        # Count text bytes and separately reserve bounded image tokens, never base64 as text.
-        serialized = json.dumps(input_payload, ensure_ascii=False)
-        byte_count = len(serialized.encode("utf-8"))
-        if byte_count > (context_limit or self.s.max_context_bytes + 12000):
-            raise Rejected("context_too_large")
-        model_slot = (
-            self.carbon_slots
-            if FLEX_MODELS.get(model_lane, model_lane) == "carbon"
-            else nullcontext()
+        spec = CallSpec(
+            subject=subject,
+            budget_lane=budget_lane,
+            model_lane=model_lane,
+            input_payload=input_payload,
+            output_cap=output_cap,
+            deadline_seconds=deadline_seconds,
+            operation=operation,
+            image_tokens=image_tokens,
+            work_kind=work_kind,
+            digest_review=digest_review,
+            before_call=before_call,
+            context_limit=context_limit,
+            stream_retryable=stream_retryable,
+            additional_reserve=additional_reserve,
+            additional_actual=additional_actual,
+            fallback_media_tokens=fallback_media_tokens,
+            fallback_additional=fallback_additional,
+            cached_prefix_tokens=cached_prefix_tokens,
+            stream_progress=stream_progress,
+            call_state=call_state,
+            thinking_level=thinking_level,
+            price_override=price_override,
+            price_multiplier=price_multiplier,
+            provider=provider,
+            service_tier=service_tier,
+            audit_stage=audit_stage,
+            attempts=attempts,
+            free_fallback_eligible=free_fallback_eligible,
+            vertex_fallback_eligible=vertex_fallback_eligible,
         )
-        async with model_slot, self.memory_slots if model_lane in FLEX_MODELS else self.slots:
-            await run_guard(before_call)
-            priced_at = datetime.now(UTC)
-            base_rates = (
-                price_override
-                if price_override is not None
-                else self._price(model_lane, at=priced_at)
-            )
-            effective_multiplier = price_multiplier if price_multiplier > 0 else Decimal(1)
-            rates = (
-                base_rates[0] * effective_multiplier,
-                base_rates[1] * effective_multiplier,
-            )
-            reserve_usd = (
-                (byte_count + 2048 + image_tokens) * rates[0] + output_cap * rates[1]
-            ) / 1_000_000 + additional_reserve
-
-            def fallback_cost(
-                elapsed: float,
-                *,
-                result: Any = None,
-                usage: TokenUsage | None = None,
-                token_actual: Decimal | None = None,
-                settle_rates: tuple[Decimal, Decimal] | None = None,
-                settle_multiplier: Decimal | None = None,
-            ) -> Decimal:
-                active_rates = settle_rates or rates
-                active_mult = (
-                    settle_multiplier if settle_multiplier is not None else effective_multiplier
-                )
-                extra = additional_reserve if fallback_additional is None else fallback_additional
-                if result is not None and token_actual is not None:
-                    disc = self._discounted(
-                        token_actual,
-                        usage,
-                        active_rates,
-                        priced_at=priced_at,
-                        price_multiplier=active_mult,
-                    )
-                    est = (disc if disc is not None else token_actual) + extra
-                elif result is not None and usage is not None:
-                    est_out = usage.output_tokens + min(output_cap, 256)
-                    gross = (
-                        usage.input_tokens * active_rates[0] + est_out * active_rates[1]
-                    ) / 1_000_000
-                    disc = self._discounted(
-                        gross,
-                        usage,
-                        active_rates,
-                        priced_at=priced_at,
-                        price_multiplier=active_mult,
-                    )
-                    est = (disc if disc is not None else gross) + extra
-                else:
-                    media = image_tokens if fallback_media_tokens is None else fallback_media_tokens
-                    in_tokens = estimate_tokens(serialized) + 256 + media
-                    cached_rate = self._cached_input_rate(model_lane, priced_at=priced_at)
-                    effective_cached_rate = (
-                        cached_rate * active_mult if cached_rate is not None else None
-                    )
-                    cached_in = (
-                        min(in_tokens, max(0, cached_prefix_tokens))
-                        if (
-                            effective_cached_rate is not None
-                            and Decimal(0) <= effective_cached_rate <= active_rates[0]
-                        )
-                        else 0
-                    )
-                    in_cost = (in_tokens - cached_in) * active_rates[0] + cached_in * (
-                        effective_cached_rate or Decimal(0)
-                    )
-                    if output_cap <= 0:
-                        out_tokens = 0
-                    elif stream_progress is not None:
-                        streamed = estimate_tokens(stream_progress.output_text)
-                        out_tokens = min(
-                            output_cap,
-                            streamed + min(512, max(64, math.ceil(elapsed * 90))),
-                        )
-                    else:
-                        out_tokens = min(output_cap, min(768, max(128, math.ceil(elapsed * 90))))
-                    est = (in_cost + out_tokens * active_rates[1]) / 1_000_000 + extra
-                floor = Decimal("0.000001") if reserve_usd > 0 else Decimal(0)
-                return min(reserve_usd, max(floor, est))
-
-            with model_work(work_kind or budget_lane + "." + model_lane):
-                reservation = await self.store.reserve(
-                    subject,
-                    budget_lane,
-                    reserve_usd,
-                    **self._reserve_kwargs(model_lane, thinking_level, provider),
-                    **({"digest_review": digest_review} if digest_review is not None else {}),
-                )
-            try:
-                await run_guard(before_call)
-            except BaseException:
-                await asyncio.shield(
-                    self.store.settle(
-                        reservation,
-                        Decimal(0),
-                        **self._settle_kwargs(
-                            discounted_actual=Decimal(0),
-                            model_lane=model_lane,
-                            thinking_level=thinking_level,
-                            provider=provider,
-                        ),
-                    )
-                )
-                raise
-            started_at = time.monotonic()
-            deadline = asyncio.timeout(deadline_seconds)
-            try:
-                async with deadline:
-                    result = await operation()
-            except asyncio.CancelledError:
-                not_dispatched = (
-                    stream_progress is not None and not stream_progress.dispatched
-                ) or (call_state is not None and not call_state.get("dispatched", True))
-                if not_dispatched:
-                    await asyncio.shield(
-                        self.store.settle(
-                            reservation,
-                            Decimal(0),
-                            **self._settle_kwargs(
-                                discounted_actual=Decimal(0),
-                                model_lane=model_lane,
-                                thinking_level=thinking_level,
-                                provider=provider,
-                            ),
-                        )
-                    )
-                else:
-                    elapsed = max(0.0, time.monotonic() - started_at)
-                    await asyncio.shield(
-                        self.store.settle(
-                            reservation,
-                            None,
-                            **self._settle_kwargs(
-                                fallback_actual=fallback_cost(elapsed),
-                                model_lane=model_lane,
-                                thinking_level=thinking_level,
-                                provider=provider,
-                            ),
-                        )
-                    )
-                raise
-            except (TimeoutError, httpx.TimeoutException, APITimeoutError) as exc:
-                elapsed = max(0.0, time.monotonic() - started_at)
-                observe(
-                    error_facts(
-                        exc,
-                        expired=deadline.expired(),
-                        http_status=None,
-                        stream_code=stream_progress.error_code if stream_progress else None,
-                    ),
-                    elapsed,
-                )
-                await asyncio.shield(
-                    self.store.settle(
-                        reservation,
-                        None,
-                        **self._settle_kwargs(
-                            fallback_actual=fallback_cost(elapsed),
-                            model_lane=model_lane,
-                            thinking_level=thinking_level,
-                            provider=provider,
-                        ),
-                    )
-                )
-                if provider == "gemini_paid":
-                    await self.store.runtime.provider_result(
-                        "gemini_memory"
-                        if model_lane in FLEX_MODELS
-                        else "gemini_chat"
-                        if model_lane != "decision"
-                        else "gemini_decision",
-                        True,
-                    )
-                    if stream_retryable:
-                        raise GenerationTimeout() from None
-                    self._record_paid_failure(model_lane, budget_lane, status=None)
-                elif provider == "gemini_free":
-                    if free_fallback_eligible:
-                        raise _FreeTierFallback() from None
-                elif provider == "vertex_paid":
-                    if stream_retryable and (
-                        not vertex_fallback_eligible
-                        or (stream_progress is not None and stream_progress.started)
-                    ):
-                        raise GenerationTimeout() from None
-                raise rejected("gemini_unavailable") from None
-            except Rejected as exc:
-                elapsed = max(0.0, time.monotonic() - started_at)
-                stream_non_billable = False
-                if str(exc) == "stream_provider_error":
-                    stream_code = stream_progress.error_code if stream_progress else "unknown"
-                    stream_status = upstream_http_status(stream_code)
-                    observe(
-                        error_facts(
-                            exc,
-                            expired=False,
-                            http_status=None,
-                            stream_code=stream_code,
-                        ),
-                        elapsed,
-                    )
-                    exc.provider_diagnostics = list(attempts)
-                    if provider == "gemini_paid" and stream_status is not None:
-                        self._record_paid_failure(model_lane, budget_lane, status=stream_status)
-                    stream_non_billable = (
-                        stream_progress is not None
-                        and not stream_progress.has_emitted_output
-                        and stream_status in _NON_BILLABLE_HTTP_STATUSES
-                    )
-                if stream_non_billable:
-                    await asyncio.shield(
-                        self.store.settle(
-                            reservation,
-                            Decimal(0),
-                            **self._settle_kwargs(
-                                discounted_actual=Decimal(0),
-                                model_lane=model_lane,
-                                thinking_level=thinking_level,
-                                provider=provider,
-                            ),
-                        )
-                    )
-                else:
-                    await asyncio.shield(
-                        self.store.settle(
-                            reservation,
-                            None,
-                            **self._settle_kwargs(
-                                fallback_actual=fallback_cost(elapsed),
-                                model_lane=model_lane,
-                                thinking_level=thinking_level,
-                                provider=provider,
-                            ),
-                        )
-                    )
-                raise
-            except Exception as exc:
-                stream_started = bool(stream_progress and stream_progress.started)
-                has_emitted_output = bool(stream_progress and stream_progress.has_emitted_output)
-                status = self._http_status(exc)
-                observe(
-                    error_facts(exc, expired=False, http_status=status, stream_code=None),
-                    max(0.0, time.monotonic() - started_at),
-                )
-                if stream_progress is not None and status is not None and 400 <= status <= 599:
-                    stream_progress.error_code = str(status)
-                non_billable = self._non_billable_http_error(exc, has_emitted_output) or (
-                    model_lane in FLEX_MODELS and not stream_started and status == 503
-                )
-                if non_billable:
-                    await asyncio.shield(
-                        self.store.settle(
-                            reservation,
-                            Decimal(0),
-                            **self._settle_kwargs(
-                                discounted_actual=Decimal(0),
-                                model_lane=model_lane,
-                                thinking_level=thinking_level,
-                                provider=provider,
-                            ),
-                        )
-                    )
-                else:
-                    elapsed = max(0.0, time.monotonic() - started_at)
-                    await asyncio.shield(
-                        self.store.settle(
-                            reservation,
-                            None,
-                            **self._settle_kwargs(
-                                fallback_actual=fallback_cost(elapsed),
-                                model_lane=model_lane,
-                                thinking_level=thinking_level,
-                                provider=provider,
-                            ),
-                        )
-                    )
-                if provider == "gemini_paid":
-                    if not self._is_client_no_trip_status(status):
-                        await self.store.runtime.provider_result(
-                            "gemini_memory"
-                            if model_lane in FLEX_MODELS
-                            else "gemini_decision"
-                            if model_lane == "decision"
-                            else "gemini_chat",
-                            True,
-                        )
-                    self._record_paid_failure(model_lane, budget_lane, status=status)
-                elif provider == "gemini_free":
-                    if (
-                        free_fallback_eligible
-                        and not stream_started
-                        and (status == 429 or (status is not None and 500 <= status < 600))
-                    ):
-                        raise _FreeTierFallback() from None
-                if non_billable and model_lane in FLEX_MODELS and status == 503:
-                    raise rejected("gemini_unavailable", "flex_capacity_busy") from None
-                if non_billable and status == 429:
-                    raise rejected("gemini_unavailable", "rate_limited") from None
-                raise rejected("gemini_unavailable") from None
-            elapsed = max(0.0, time.monotonic() - started_at)
-            if provider == "gemini_paid":
-                self._record_paid_success(model_lane, budget_lane)
-                await self.store.runtime.provider_result(
-                    "gemini_memory"
-                    if model_lane in FLEX_MODELS
-                    else "gemini_decision"
-                    if model_lane == "decision"
-                    else "gemini_chat",
-                    False,
-                )
-            settle_multiplier = effective_multiplier
-            settle_rates = rates
-            if (
-                provider == "vertex_paid"
-                and service_tier == "priority"
-                and effective_multiplier != Decimal(1)
-                and self._vertex_downgraded_to_standard(result)
-            ):
-                settle_multiplier = Decimal(1)
-                settle_rates = base_rates
-            token_actual = self._actual(result, settle_rates)
-            usage = self._usage(result, model_lane, thinking_level=thinking_level)
-            actual = token_actual
-            if additional_actual is not None:
-                extra = additional_actual(result)
-                actual = (
-                    token_actual + extra if token_actual is not None and extra is not None else None
-                )
-            discounted = self._discounted(
-                actual,
-                usage,
-                settle_rates,
-                priced_at=priced_at,
-                price_multiplier=settle_multiplier,
-            )
-            fallback = (
-                fallback_cost(
-                    elapsed,
-                    result=result,
-                    usage=usage,
-                    token_actual=token_actual,
-                    settle_rates=settle_rates,
-                    settle_multiplier=settle_multiplier,
-                )
-                if actual is None
-                else None
-            )
-            try:
-                await self.store.settle(
-                    reservation,
-                    actual,
-                    **self._settle_kwargs(
-                        usage=usage,
-                        discounted_actual=discounted,
-                        fallback_actual=fallback,
-                        model_lane=model_lane,
-                        thinking_level=thinking_level,
-                        provider=provider,
-                    ),
-                )
-            except Rejected as exc:
-                if digest_review is None or str(exc) != "budget_reservation_exceeded":
-                    raise
-            await run_guard(before_call)
-            return result
+        return await self._execute_call(spec)

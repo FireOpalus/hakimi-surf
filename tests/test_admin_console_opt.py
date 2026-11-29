@@ -39,7 +39,7 @@ from hakimi import (
 from hakimi.app import create_app
 from hakimi.usage_accounting import TokenUsage
 from tests.fakes import FakeGateway
-from tests.js_runtime import find_js_engine, run_js_harness
+from tests.js_runtime import find_js_engine, load_admin_dom_harness, run_js_harness
 from tests.test_admin import TOKEN
 from tests.test_voice_gateway_admin import GW_TOKEN, _gw_cfg
 from voice_gateway.app import create_gateway_app
@@ -538,6 +538,19 @@ async def test_admin_common_domain_lock_partial_body_and_binary_upload(settings)
     assert exc_info.value.status_code == 408
     assert exc_info.value.detail == "upload_timeout"
 
+    # 4. require_component returns truthy/falsy non-None values and raises 503/custom HTTPException.
+    sentinel = object()
+    assert admin_common.require_component(sentinel, "x_unavailable") is sentinel
+    assert admin_common.require_component(0, "zero_is_present") == 0
+    with pytest.raises(HTTPException) as missing_exc:
+        admin_common.require_component(None, "life_engine_unavailable")
+    assert missing_exc.value.status_code == 503
+    assert missing_exc.value.detail == "life_engine_unavailable"
+    with pytest.raises(HTTPException) as not_found_exc:
+        admin_common.require_component(None, "module_not_registered", status_code=404)
+    assert not_found_exc.value.status_code == 404
+    assert not_found_exc.value.detail == "module_not_registered"
+
 
 def test_unified_cloud_resource_view_dom_contract_and_csp():
     """Verify Unified Cloud Resource View DOM IDs, #6 Colab schema hooks, SVG chart, and CSP."""
@@ -626,8 +639,6 @@ def test_unified_cloud_resource_view_dom_contract_and_csp():
 
 def test_unified_cloud_resource_view_js_runtime_and_degradation():
     """Execute assembled JS renderers in a mock DOM (jsc/node) to verify rendering & fallback."""
-    import json
-
     find_js_engine("No local JS engine (node/jsc) available for DOM renderer execution test")
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
@@ -641,96 +652,9 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
     html = build_html()
     collector = _IdCollector()
     collector.feed(html)
-    all_ids_json = json.dumps(sorted(set(collector.ids)))
 
     harness = f"""
-    const ALL_IDS = {all_ids_json};
-    class MockNode {{
-      constructor(tag, ns) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.namespaceURI = ns || null;
-        this.children = [];
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.value = '';
-        this.className = '';
-        this.open = false;
-        this.classList = {{
-          add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }}
-        }};
-      }}
-      get textContent() {{
-        if (this.children.length) {{
-          return this._text + this.children.map(c => c.textContent).join('');
-        }}
-        return this._text;
-      }}
-      set textContent(v) {{ this._text = String(v ?? ''); this.children = []; }}
-      setAttribute(k, v) {{
-        if (k === 'class') this.className = String(v);
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            this.children.push(n);
-          }} else {{
-            const t = new MockNode('#text'); t._text = String(n); this.children.push(t);
-          }}
-        }}
-      }}
-      replaceChildren(...nodes) {{
-        this.children = []; this._text = ''; this.append(...nodes);
-      }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt) {{
-        for (const fn of (this.listeners[evt] || [])) {{
-          fn({{ target: this, preventDefault(){{}} }});
-        }}
-      }}
-      querySelector() {{ return null; }}
-      querySelectorAll() {{ return []; }}
-      closest() {{ return null; }}
-      focus() {{}}
-      select() {{}}
-      remove() {{}}
-    }}
-    const Node = MockNode;
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createElementNS(ns, tag) {{ return new MockNode(tag, ns); }},
-      createTextNode(t) {{ const n = new MockNode('#text'); n._text = String(t); return n; }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function clearInterval(){{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
+    {load_admin_dom_harness(collector.ids)}
     function previewWakeWindow(){{}}
     function lifeFmt(v){{ return String(v||''); }}
     function showNotebookAvailability(){{}}
@@ -740,13 +664,6 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
     {core_js}
     {ledger_js}
     {colab_view_js}
-
-    function walk(node, acc=[]) {{
-      acc.push(node);
-      for (const c of (node.children || [])) walk(c, acc);
-      return acc;
-    }}
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
 
     // 1. Full contract rendering (GCP reconciliation + 30d Colab trend + warm + GPU + accel)
     const trend30 = [];
@@ -1076,8 +993,6 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
 
 def test_colab_and_songs_ui_physical_decoupling():
     """Verify #colab-compute and #songs are physically decoupled in HTML, JS, and runtime."""
-    import json
-
     html = build_html()
     assert audit_html(html) == []
 
@@ -1168,103 +1083,15 @@ def test_colab_and_songs_ui_physical_decoupling():
     song_start = media_js.index("let songGeneration=0")
     song_end = media_js.index("async function songs()")
     song_helpers_js = media_js[song_start:song_end]
-    all_ids_json = json.dumps(sorted(id_set))
 
     harness = f"""
-    const ALL_IDS = {all_ids_json};
+    {load_admin_dom_harness(id_set)}
     const cfgSourceLabels = {{
       admin: 'SQLite 热配置', sqlite: 'SQLite 热配置', env: '.env 默认值', none: '未配置'
     }};
-    class MockNode {{
-      constructor(tag) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.children = [];
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.value = '';
-        this.className = '';
-        this.tabIndex = 0;
-        this.options = [];
-        this.classList = {{ add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }} }};
-      }}
-      get textContent() {{
-        return this.children.length
-          ? this._text + this.children.map(c => c.textContent).join('')
-          : this._text;
-      }}
-      set textContent(v) {{ this._text = String(v ?? ''); this.children = []; }}
-      setAttribute(k, v) {{
-        if (k === 'class') this.className = String(v);
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            this.children.push(n);
-            if (n.tagName === 'OPTION') this.options.push(n);
-          }} else {{
-            const t = new MockNode('#text'); t._text = String(n); this.children.push(t);
-          }}
-        }}
-      }}
-      replaceChildren(...nodes) {{
-        this.children = []; this.options = []; this._text = ''; this.append(...nodes);
-      }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt) {{
-        for (const fn of (this.listeners[evt] || [])) fn({{ target: this, preventDefault(){{}} }});
-      }}
-      querySelector() {{ return null; }}
-      querySelectorAll() {{ return []; }}
-      closest() {{ return null; }}
-      focus() {{ this._focused = true; }}
-      scrollIntoView() {{ this._scrolled = true; }}
-    }}
-    const Node = MockNode;
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createTextNode(t) {{ const n = new MockNode('#text'); n._text = String(t); return n; }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function clearInterval(){{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
 
     {core_js}
     {song_helpers_js}
-
-    function walk(node, acc=[]) {{
-      acc.push(node);
-      for (const c of (node.children || [])) walk(c, acc);
-      return acc;
-    }}
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
 
     // 1. Song storage bar displays Drive & Colab independently (Drive ready while Colab offline)
     renderSongStorageBar({{
@@ -1529,14 +1356,11 @@ def test_colab_and_songs_ui_physical_decoupling():
 
 def test_colab_config_and_song_learn_form_submit_payloads():
     """Verify #colab-config-form and #song-learn-form submit payloads via actual JS listeners."""
-    import json
-
     find_js_engine("No local JS engine (node/jsc) available for form submit payload test")
 
     html = build_html()
     collector = _IdCollector()
     collector.feed(html)
-    all_ids_json = json.dumps(sorted(set(collector.ids)))
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     shell_js = (ADMIN_DIR / "src" / "js" / "08-modules-shell.js").read_text(encoding="utf-8")
@@ -1554,86 +1378,8 @@ def test_colab_config_and_song_learn_form_submit_payloads():
     song_submit_js = media_js[song_submit_start:song_submit_end]
 
     harness = f"""
-    const ALL_IDS = {all_ids_json};
+    {load_admin_dom_harness(collector.ids)}
     const cfgSourceLabels = {{}};
-    class MockNode {{
-      constructor(tag) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.children = [];
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.value = '';
-        this.className = '';
-        this.options = [];
-        this.selectedOptions = [];
-        this.classList = {{ add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }} }};
-      }}
-      get textContent() {{
-        return this.children.length
-          ? this._text + this.children.map(c => c.textContent).join('')
-          : this._text;
-      }}
-      set textContent(v) {{ this._text = String(v ?? ''); this.children = []; }}
-      setAttribute(k, v) {{
-        if (k === 'class') this.className = String(v);
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            this.children.push(n);
-            if (n.tagName === 'OPTION') this.options.push(n);
-          }} else {{
-            const t = new MockNode('#text'); t._text = String(n); this.children.push(t);
-          }}
-        }}
-      }}
-      replaceChildren(...nodes) {{
-        this.children = []; this.options = []; this._text = ''; this.append(...nodes);
-      }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt) {{
-        for (const fn of (this.listeners[evt] || [])) fn({{ target: this, preventDefault(){{}} }});
-      }}
-      querySelector() {{ return null; }}
-      querySelectorAll() {{ return []; }}
-      closest() {{ return null; }}
-    }}
-    const Node = MockNode;
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createTextNode(t) {{ const n = new MockNode('#text'); n._text = String(t); return n; }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function clearInterval(){{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
 
     {core_js}
 
@@ -1660,8 +1406,6 @@ def test_colab_config_and_song_learn_form_submit_payloads():
     {song_helpers_js}
     {colab_cfg_submit_js}
     {song_submit_js}
-
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
 
     (async () => {{
       // 1. #colab-config-form submits only enabled, job_timeout_seconds,
@@ -1842,8 +1586,6 @@ def test_colab_config_and_song_learn_form_submit_payloads():
 
 def test_overview_ledger_non_blocking_colab_and_panel_fold():
     """Verify non-blocking Colab fetch, one-shot refresh retry, and .panel-fold structure."""
-    import json
-
     html = build_html()
     assert audit_html(html) == []
     policy = content_security_policy(html)
@@ -1913,108 +1655,16 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     ledger_js = (ADMIN_DIR / "src" / "js" / "02-overview-ledger.js").read_text(encoding="utf-8")
-    all_ids_json = json.dumps(sorted(id_set))
 
     harness = f"""
-    const ALL_IDS = {all_ids_json};
-    class MockNode {{
-      constructor(tag, ns) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.namespaceURI = ns || null;
-        this.children = [];
-        this.parentElement = null;
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.value = '';
-        this.className = '';
-        this.open = false;
-        this.classList = {{ add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }} }};
-      }}
-      get textContent() {{
-        return this.children.length
-          ? this._text + this.children.map(c => c.textContent).join('')
-          : this._text;
-      }}
-      set textContent(v) {{ this._text = String(v ?? ''); this.children = []; }}
-      setAttribute(k, v) {{
-        if (k === 'class') this.className = String(v);
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            n.parentElement = this;
-            this.children.push(n);
-          }} else {{
-            const t = new MockNode('#text'); t._text = String(n); this.children.push(t);
-          }}
-        }}
-      }}
-      replaceChildren(...nodes) {{
-        this.children = []; this._text = ''; this.append(...nodes);
-      }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt) {{
-        for (const fn of (this.listeners[evt] || [])) fn({{ target: this, preventDefault(){{}} }});
-      }}
-      querySelector() {{ return null; }}
-      querySelectorAll() {{ return []; }}
-      closest() {{ return null; }}
-      focus() {{}}
-      select() {{}}
-      remove() {{}}
-    }}
-    const Node = MockNode;
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
+    {load_admin_dom_harness(id_set)}
     // Wire gcp-bq-form inside a closed <details> ancestor to verify dirty auto-expand.
     const bqFold = byId.get('ledger-fold-bq-config');
     bqFold.tagName = 'DETAILS';
     bqFold.open = false;
     byId.get('gcp-bq-form').parentElement = bqFold;
 
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createElementNS(ns, tag) {{ return new MockNode(tag, ns); }},
-      createTextNode(t) {{ const n = new MockNode('#text'); n._text = String(t); return n; }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    const scheduledTimers = [];
-    let nextTimerId = 1;
-    function setTimeout(fn, ms) {{
-      const id = nextTimerId++;
-      scheduledTimers.push({{ id, fn, ms, cleared: false }});
-      return id;
-    }}
-    function clearTimeout(id) {{
-      const item = scheduledTimers.find(t => t.id === id);
-      if (item) item.cleared = true;
-    }}
-    function clearInterval() {{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
+    const scheduledTimers = domHarness.recordTimeouts();
     function previewWakeWindow(){{}}
     function lifeFmt(v){{ return String(v||''); }}
     function showNotebookAvailability(){{}}
@@ -2115,7 +1765,6 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
 
     {ledger_js}
 
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
     async function flushMicrotasks() {{
       for (let i = 0; i < 6; i++) await Promise.resolve();
     }}
@@ -2240,8 +1889,6 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
 
 def test_song_finder_ui_rendering_and_fetch_prefill_runtime():
     """Verify renderSongFinderResults() builds valid DOM nodes and fetchOne() prefills cleanly."""
-    import json
-
     media_js = (ADMIN_DIR / "src" / "js" / "07-media-bili.js").read_text(encoding="utf-8")
     for stale_fn in ("refreshSongInbox", "guessTitleFromFilename", "setSongLearnInboxValue"):
         assert stale_fn not in media_js, f"Undefined helper {stale_fn!r} still in 07-media-bili.js"
@@ -2252,94 +1899,14 @@ def test_song_finder_ui_rendering_and_fetch_prefill_runtime():
     assert audit_html(html) == []
     collector = _IdCollector()
     collector.feed(html)
-    all_ids_json = json.dumps(sorted(set(collector.ids)))
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     song_start = media_js.index("let songGeneration=0")
     song_end = media_js.index("async function songs()")
     song_helpers_js = media_js[song_start:song_end]
 
     harness = f"""
-    const ALL_IDS = {all_ids_json};
+    {load_admin_dom_harness(collector.ids)}
     const cfgSourceLabels = {{}};
-    class MockNode {{
-      constructor(tag) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.children = [];
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.value = '';
-        this.className = '';
-        this.options = [];
-        this.classList = {{ add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }} }};
-      }}
-      get textContent() {{
-        return this.children.length
-          ? this._text + this.children.map(c => c.textContent).join('')
-          : this._text;
-      }}
-      set textContent(v) {{ this._text = String(v ?? ''); this.children = []; }}
-      setAttribute(k, v) {{
-        if (k === 'class') this.className = String(v);
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            this.children.push(n);
-            if (n.tagName === 'OPTION') this.options.push(n);
-          }} else {{
-            const t = new MockNode('#text'); t._text = String(n); this.children.push(t);
-          }}
-        }}
-      }}
-      replaceChildren(...nodes) {{
-        this.children = []; this.options = []; this._text = ''; this.append(...nodes);
-      }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt) {{
-        for (const fn of (this.listeners[evt] || [])) fn({{ target: this, preventDefault(){{}} }});
-      }}
-      querySelector() {{ return null; }}
-      querySelectorAll() {{ return []; }}
-      closest() {{ return null; }}
-      focus() {{ this._focused = true; }}
-      scrollIntoView() {{ this._scrolled = true; }}
-    }}
-    const Node = MockNode;
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createTextNode(t) {{ const n = new MockNode('#text'); n._text = String(t); return n; }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function clearInterval(){{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
 
     {core_js}
     token = 'test-token';
@@ -2372,13 +1939,6 @@ def test_song_finder_ui_rendering_and_fetch_prefill_runtime():
     }};
 
     {song_helpers_js}
-
-    function walk(node, acc=[]) {{
-      acc.push(node);
-      for (const c of (node.children || [])) walk(c, acc);
-      return acc;
-    }}
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
 
     (async () => {{
       // 1. el() array child support stays XSS-safe
@@ -2566,15 +2126,12 @@ def test_views_polish_markup_and_css_contracts():
 
 def test_views_polish_js_runtime_behaviors():
     """Verify proactive TG fallback, logout cleanup, plugin-bus fold, badges, & song/bili UX."""
-    import json
-
     find_js_engine("No local JS engine (node/jsc) available for views-polish JS runtime test")
 
     html = build_html()
     assert audit_html(html) == []
     collector = _IdCollector()
     collector.feed(html)
-    all_ids_json = json.dumps(sorted(set(collector.ids)))
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     life_js = (ADMIN_DIR / "src" / "js" / "05-life-companion.js").read_text(encoding="utf-8")
@@ -2582,119 +2139,10 @@ def test_views_polish_js_runtime_behaviors():
     media_js = (ADMIN_DIR / "src" / "js" / "07-media-bili.js").read_text(encoding="utf-8")
 
     harness = f"""
-    const ALL_IDS = {all_ids_json};
-    class MockNode {{
-      constructor(tag) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.children = [];
-        this.parentElement = null;
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.open = false;
-        this.value = '';
-        this.className = '';
-        this.tabIndex = 0;
-        this.options = [];
-        this.selectedOptions = [];
-        this.files = [];
-        this.classList = {{ add(){{}}, remove(){{}}, toggle(){{}}, contains(){{ return false; }} }};
-      }}
-      get textContent() {{
-        return this.children.length
-          ? this._text + this.children.map(c => c.textContent).join('')
-          : this._text;
-      }}
-      set textContent(v) {{ this._text = String(v ?? ''); this.children = []; }}
-      setAttribute(k, v) {{
-        if (k === 'class') this.className = String(v);
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            n.parentElement = this;
-            this.children.push(n);
-            if (n.tagName === 'OPTION') this.options.push(n);
-          }} else {{
-            const t = new MockNode('#text'); t._text = String(n); this.children.push(t);
-          }}
-        }}
-      }}
-      replaceChildren(...nodes) {{
-        this.children = []; this.options = []; this._text = ''; this.append(...nodes);
-      }}
-      add(opt) {{ this.append(opt); }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt, extra={{}}) {{
-        const ev = {{ target: this, preventDefault(){{}}, ...extra }};
-        for (const fn of (this.listeners[evt] || [])) fn(ev);
-      }}
-      showModal() {{ this.open = true; }}
-      close() {{ this.open = false; }}
-      focus() {{ this._focused = true; }}
-      select() {{}}
-      scrollIntoView() {{ this._scrolled = true; }}
-      reset() {{}}
-      querySelector(sel) {{
-        if (sel === '.dirty-badge[data-dirty-indicator]') {{
-          return this.children.find(
-            c => c.className === 'dirty-badge' && c.dataset.dirtyIndicator === '1'
-          ) || null;
-        }}
-        return null;
-      }}
-      querySelectorAll(sel) {{
-        if (sel === '.row') return this.children.filter(c => c.className === 'row');
-        return [];
-      }}
-      closest(sel) {{
-        if (sel === 'section.tab') return {{ id: this._tabId || 'bili-account' }};
-        return null;
-      }}
-    }}
-    class Option extends MockNode {{
-      constructor(label, value) {{
-        super('option');
-        this._text = String(label ?? '');
-        this.value = value !== undefined ? String(value) : this._text;
-      }}
-    }}
-    const Node = MockNode;
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createTextNode(t) {{ const n = new MockNode('#text'); n._text = String(t); return n; }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    const window = {{}};
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function clearInterval(){{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
+    {load_admin_dom_harness(collector.ids)}
+    domHarness.setClosestFallback(
+      (node, sel) => sel === 'section.tab' ? {{ id: node._tabId || 'bili-account' }} : null
+    );
     function renderRestHours(){{}}
     function regionName(r){{ return r === 'CN' ? '境内' : '境外'; }}
     const revealedTargets = [];
@@ -2774,13 +2222,6 @@ def test_views_polish_js_runtime_behaviors():
     {life_js}
     {comm_js}
     {media_js}
-
-    function walk(node, acc=[]) {{
-      acc.push(node);
-      for (const c of (node.children || [])) walk(c, acc);
-      return acc;
-    }}
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
 
     (async () => {{
       // 1. proactive() falls back to telegram owner-delivery when proactive returns assigned=false

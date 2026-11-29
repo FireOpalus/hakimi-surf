@@ -1339,165 +1339,6 @@ def stop_session(session: str) -> None:
         log(f"Warning: colab stop failed ({exc})")
 
 
-def _load_colab_drive_module():
-    import importlib.util
-
-    if "colab_drive" in sys.modules:
-        return sys.modules["colab_drive"]
-    mod_path = Path(__file__).with_name("colab_drive.py")
-    spec = importlib.util.spec_from_file_location("colab_drive", mod_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Cannot load colab_drive module from {mod_path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["colab_drive"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-class SourceNotFoundError(RuntimeError):
-    """Raised when auto-search cannot locate a clean official source track."""
-
-    def __init__(self, code: str = "source_not_found", detail: str = "") -> None:
-        self.code = code
-        super().__init__(detail or code)
-
-
-_NOISY_SOURCE_KEYWORDS = (
-    "cover",
-    "翻唱",
-    "remix",
-    "nightcore",
-    "8d",
-    "karaoke",
-    "ktv",
-    "伴奏",
-    "消音",
-    "纯音乐",
-    "instrumental",
-    "acapella",
-    "live",
-    "现场",
-    "演唱会",
-    "concert",
-    "reaction",
-    "反应",
-    "shorts",
-    "#shorts",
-    "slowed",
-    "reverb",
-    "speed up",
-    "sped up",
-    "升调",
-    "降调",
-    "教学",
-    "tutorial",
-    "吉他弹唱",
-    "钢琴版",
-    "piano ver",
-    "翻自",
-    "合唱版",
-)
-
-
-def is_clean_source_candidate(info: dict[str, Any]) -> bool:
-    """Filter yt-dlp metadata entries to exclude covers, live clips, shorts, and remixes."""
-    if not isinstance(info, dict):
-        return False
-    if info.get("is_live") or info.get("was_live"):
-        return False
-    age_limit = info.get("age_limit")
-    if isinstance(age_limit, (int, float)) and age_limit >= 18:
-        return False
-    dur = info.get("duration")
-    if not isinstance(dur, (int, float)) or dur < 60 or dur > 600:
-        return False
-    title = str(info.get("title") or "").strip().lower()
-    if not title:
-        return False
-    webpage_url = str(info.get("webpage_url") or info.get("url") or "").lower()
-    if "/shorts/" in webpage_url:
-        return False
-    for bad in _NOISY_SOURCE_KEYWORDS:
-        if bad in title:
-            return False
-    return True
-
-
-def _yt_dlp_bin() -> str:
-    yt_dlp = REPO_ROOT / ".venv" / "bin" / "yt-dlp"
-    return str(yt_dlp) if yt_dlp.is_file() else shutil.which("yt-dlp") or "yt-dlp"
-
-
-def search_and_download_clean_source(
-    query: str,
-    out_dir: Path,
-    *,
-    artist: str = "",
-    yt_dlp_bin: str = "",
-) -> Path:
-    """Search YouTube via yt-dlp for a clean original track, or raise SourceNotFoundError."""
-    clean_query = " ".join(f"{artist} {query}".split()).strip()
-    if not clean_query:
-        raise SourceNotFoundError("source_not_found", "Empty source search query")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    yt_bin = yt_dlp_bin or _yt_dlp_bin()
-    search_expr = f"ytsearch8:{clean_query}"
-    probe_cmd = [
-        yt_bin,
-        "--dump-json",
-        "--no-playlist",
-        "--skip-download",
-        "--ignore-errors",
-        "--no-warnings",
-        search_expr,
-    ]
-    proc = subprocess.run(probe_cmd, capture_output=True, text=True, errors="replace", check=False)
-    candidates: list[dict[str, Any]] = []
-    for line in (proc.stdout or "").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            continue
-        if is_clean_source_candidate(item):
-            candidates.append(item)
-
-    if not candidates:
-        raise SourceNotFoundError(
-            "source_not_found", f"No clean original audio found for query: {clean_query}"
-        )
-
-    for cand in candidates[:3]:
-        target_url = str(cand.get("webpage_url") or cand.get("url") or "").strip()
-        if not target_url.startswith(("https://", "http://")):
-            continue
-        vid_id = re.sub(r"[^A-Za-z0-9_-]", "", str(cand.get("id") or "src"))[:24] or "src"
-        out_path = out_dir / f"source_{vid_id}.m4a"
-        out_path.unlink(missing_ok=True)
-        dl_cmd = [
-            yt_bin,
-            "-f",
-            "bestaudio[ext=m4a]/bestaudio",
-            "--no-playlist",
-            "--no-warnings",
-            "-o",
-            str(out_path),
-            target_url,
-        ]
-        dl_proc = subprocess.run(
-            dl_cmd, capture_output=True, text=True, errors="replace", check=False
-        )
-        if dl_proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 8192:
-            return out_path
-        out_path.unlink(missing_ok=True)
-
-    raise SourceNotFoundError(
-        "source_not_found", f"All clean candidate downloads failed for: {clean_query}"
-    )
-
-
 def parse_colab_usage() -> dict[str, Any]:
     """Query Colab ADC account CU balance and active sessions safely (never returns tokens)."""
     try:
@@ -1626,6 +1467,614 @@ def _validate_svc_steps(steps: int | None) -> int | None:
     return steps
 
 
+@dataclass
+class _SetupCacheOutcome:
+    weight_cache_hit: bool | None = None
+    weight_cache_written: bool = False
+    weight_cache_has_sep: bool = False
+    weight_cache_has_svc: bool = False
+    venv_cache_hit: bool | None = None
+    venv_cache_written: bool = False
+
+
+@dataclass
+class _CoverLocalResolvers:
+    source_path: Path | None = None
+    pth_path: Path | None = None
+    index_path: Path | None = None
+    ref_audio_path: Path | None = None
+    ensure_local_source_fn: Callable[[], Path] | None = None
+    ensure_local_model_fn: Callable[[], tuple[Path, Path]] | None = None
+    ensure_local_ref_fn: Callable[[], Path] | None = None
+
+    def resolve_source(self) -> Path:
+        if self.source_path is not None and self.source_path.is_file():
+            return self.source_path
+        if self.ensure_local_source_fn is not None:
+            self.source_path = self.ensure_local_source_fn()
+            return self.source_path
+        raise FileNotFoundError("Local source audio unavailable for WS fallback")
+
+    def resolve_model(self) -> tuple[Path, Path]:
+        if (
+            self.pth_path is not None
+            and self.index_path is not None
+            and self.pth_path.is_file()
+            and self.index_path.is_file()
+        ):
+            return self.pth_path, self.index_path
+        if self.ensure_local_model_fn is not None:
+            self.pth_path, self.index_path = self.ensure_local_model_fn()
+            return self.pth_path, self.index_path
+        raise FileNotFoundError("Local RVC model files unavailable for WS fallback")
+
+    def resolve_ref(self) -> Path:
+        if self.ref_audio_path is not None and self.ref_audio_path.is_file():
+            return self.ref_audio_path
+        if self.ensure_local_ref_fn is not None:
+            self.ref_audio_path = self.ensure_local_ref_fn()
+            return self.ref_audio_path
+        raise FileNotFoundError("Local SVC reference voice unavailable for WS fallback")
+
+
+@dataclass
+class _CoverTransferPlan:
+    is_rvc: bool
+    remote_pth: str
+    remote_idx: str
+    remote_ref: str
+    remote_source: str
+    use_direct_model: bool
+    use_direct_ref: bool
+    use_direct_source: bool
+    use_direct_outputs: bool
+
+    @property
+    def has_direct_input(self) -> bool:
+        return self.use_direct_source or self.use_direct_model or self.use_direct_ref
+
+
+def _validate_cover_params(
+    *,
+    skip_backing: bool,
+    skip_dereverb: bool,
+    backing_gain_db: float,
+    svc_steps: int | None,
+    svc_cfg: float,
+) -> tuple[float, int | None, float]:
+    _validate_bool_flag("skip_backing", skip_backing)
+    _validate_bool_flag("skip_dereverb", skip_dereverb)
+    clamped_backing_gain_db = _validate_backing_gain_db(backing_gain_db)
+    validated_steps = _validate_svc_steps(svc_steps)
+    if isinstance(svc_cfg, bool) or not math.isfinite(float(svc_cfg)):
+        raise ValueError("svc_cfg must be a finite float")
+    clamped_svc_cfg = max(0.0, min(1.5, float(svc_cfg)))
+    return clamped_backing_gain_db, validated_steps, clamped_svc_cfg
+
+
+def _resolve_effective_cover_engine(
+    engine: str | None,
+    *,
+    resolvers: _CoverLocalResolvers,
+    drive_ref_audio_file_id: str,
+    drive_pth_file_id: str,
+    drive_index_file_id: str,
+) -> str:
+    if engine is not None and str(engine).strip():
+        return _validate_cover_engine(engine)
+    has_ref_hint = bool(
+        resolvers.ref_audio_path is not None
+        or drive_ref_audio_file_id
+        or resolvers.ensure_local_ref_fn is not None
+    )
+    has_rvc_hint = bool(
+        resolvers.pth_path is not None
+        or resolvers.index_path is not None
+        or drive_pth_file_id
+        or drive_index_file_id
+        or resolvers.ensure_local_model_fn is not None
+    )
+    return "rvc" if (has_rvc_hint and not has_ref_hint) else DEFAULT_COVER_ENGINE
+
+
+def _is_profile_setup_ready(
+    is_rvc: bool,
+    *,
+    reused_setup_ready: bool,
+    reused_sep_ready: bool | None,
+    reused_svc_ready: bool | None,
+    reused_rvc_ready: bool | None,
+) -> bool:
+    if is_rvc:
+        return reused_rvc_ready if reused_rvc_ready is not None else reused_setup_ready
+    eff_sep = reused_sep_ready if reused_sep_ready is not None else reused_setup_ready
+    eff_svc = reused_svc_ready if reused_svc_ready is not None else reused_setup_ready
+    return bool(eff_sep and eff_svc)
+
+
+def _build_setup_env(
+    *,
+    setup_mode: str,
+    drive_access_token: str,
+    cache_folder_id: str,
+    cache_weights_file_id: str,
+    cache_weights_sha256: str,
+    include_venv_cache: bool,
+    cache_venv_enabled: bool,
+    cache_venv_file_id: str = "",
+    cache_venv_sha256: str = "",
+    cache_venv_fingerprint: str = "",
+    cache_writeback: bool = False,
+) -> dict[str, str]:
+    setup_env: dict[str, str] = {"HAKIMI_SETUP_MODE": setup_mode}
+    if not (drive_access_token and (cache_folder_id or cache_weights_file_id)):
+        return setup_env
+    setup_env["HAKIMI_DRIVE_ACCESS_TOKEN"] = drive_access_token
+    optional_pairs = (
+        ("HAKIMI_CACHE_FOLDER_ID", cache_folder_id),
+        ("HAKIMI_CACHE_WEIGHTS_FILE_ID", cache_weights_file_id),
+        ("HAKIMI_CACHE_WEIGHTS_SHA256", cache_weights_sha256),
+        ("HAKIMI_CACHE_VENV_ENABLED", "1" if (include_venv_cache and cache_venv_enabled) else ""),
+        ("HAKIMI_CACHE_VENV_FILE_ID", cache_venv_file_id if include_venv_cache else ""),
+        ("HAKIMI_CACHE_VENV_SHA256", cache_venv_sha256 if include_venv_cache else ""),
+        ("HAKIMI_CACHE_VENV_FINGERPRINT", cache_venv_fingerprint if include_venv_cache else ""),
+        ("HAKIMI_CACHE_WRITEBACK", "1" if cache_writeback else ""),
+    )
+    for key, val in optional_pairs:
+        if val:
+            setup_env[key] = val
+    return setup_env
+
+
+def _parse_setup_cache_status(setup_out: str) -> _SetupCacheOutcome:
+    c_stat = _parse_prefixed_json(setup_out, CACHE_STATUS_PREFIX) or {}
+    return _SetupCacheOutcome(
+        weight_cache_hit=(
+            bool(c_stat.get("weight_cache_hit"))
+            if c_stat.get("weight_cache_hit") is not None
+            else None
+        ),
+        weight_cache_written=bool(c_stat.get("weight_cache_written")),
+        weight_cache_has_sep=bool(c_stat.get("weight_cache_has_sep_models")),
+        weight_cache_has_svc=bool(c_stat.get("weight_cache_has_svc_models")),
+        venv_cache_hit=(
+            bool(c_stat.get("venv_cache_hit")) if c_stat.get("venv_cache_hit") is not None else None
+        ),
+        venv_cache_written=bool(c_stat.get("venv_cache_written")),
+    )
+
+
+def _run_remote_setup_stage(
+    session: str,
+    *,
+    setup_mode: str,
+    drive_access_token: str,
+    cache_folder_id: str,
+    cache_weights_file_id: str,
+    cache_weights_sha256: str,
+    include_venv_cache: bool,
+    cache_venv_enabled: bool,
+    cache_venv_file_id: str = "",
+    cache_venv_sha256: str = "",
+    cache_venv_fingerprint: str = "",
+    cache_writeback: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> _SetupCacheOutcome:
+    setup_env = _build_setup_env(
+        setup_mode=setup_mode,
+        drive_access_token=drive_access_token,
+        cache_folder_id=cache_folder_id,
+        cache_weights_file_id=cache_weights_file_id,
+        cache_weights_sha256=cache_weights_sha256,
+        include_venv_cache=include_venv_cache,
+        cache_venv_enabled=cache_venv_enabled,
+        cache_venv_file_id=cache_venv_file_id,
+        cache_venv_sha256=cache_venv_sha256,
+        cache_venv_fingerprint=cache_venv_fingerprint,
+        cache_writeback=cache_writeback,
+    )
+    setup_out = exec_remote_worker(
+        session, "setup", setup_env, **_cancel_kwargs(exec_remote_worker, cancel_event)
+    )
+    return _parse_setup_cache_status(setup_out)
+
+
+def _make_acceleration_dict(
+    *,
+    drive_direct: bool,
+    drive_direct_fallback: bool,
+    warm_reused: bool,
+    cache: _SetupCacheOutcome,
+) -> dict[str, Any]:
+    return {
+        "drive_direct": drive_direct,
+        "drive_direct_fallback": drive_direct_fallback,
+        "warm_reused": warm_reused,
+        "weight_cache_hit": cache.weight_cache_hit,
+        "weight_cache_written": cache.weight_cache_written,
+        "venv_cache_hit": cache.venv_cache_hit,
+        "venv_cache_written": cache.venv_cache_written,
+    }
+
+
+def _upload_rvc_model_ws(
+    session: str,
+    resolvers: _CoverLocalResolvers,
+    *,
+    model_name: str,
+    remote_pth: str,
+    remote_idx: str,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    loc_pth, loc_idx = resolvers.resolve_model()
+    upload_file_chunked(
+        session,
+        loc_pth,
+        remote_pth,
+        tag=f"{model_name}_pth",
+        **_cancel_kwargs(upload_file_chunked, cancel_event),
+    )
+    upload_file_chunked(
+        session,
+        loc_idx,
+        remote_idx,
+        tag=f"{model_name}_idx",
+        **_cancel_kwargs(upload_file_chunked, cancel_event),
+    )
+
+
+def _upload_ref_voice_ws(
+    session: str,
+    resolvers: _CoverLocalResolvers,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    loc_ref = resolvers.resolve_ref()
+    remote_ref = f"/content/out/hakimi_ref{loc_ref.suffix or '.wav'}"
+    upload_file_chunked(
+        session,
+        loc_ref,
+        remote_ref,
+        tag="svc_ref_audio",
+        **_cancel_kwargs(upload_file_chunked, cancel_event),
+    )
+    return remote_ref
+
+
+def _upload_source_ws(
+    session: str,
+    resolvers: _CoverLocalResolvers,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> str:
+    loc_src = resolvers.resolve_source()
+    remote_source = f"/content/work/source_song{loc_src.suffix or '.m4a'}"
+    upload_file_chunked(
+        session,
+        loc_src,
+        remote_source,
+        tag="source_song",
+        **_cancel_kwargs(upload_file_chunked, cancel_event),
+    )
+    return remote_source
+
+
+def _stage_cover_inputs(
+    session: str,
+    *,
+    is_rvc: bool,
+    model_name: str,
+    resolvers: _CoverLocalResolvers,
+    drive_access_token: str,
+    drive_source_file_id: str,
+    drive_source_ext: str,
+    drive_pth_file_id: str,
+    drive_index_file_id: str,
+    drive_ref_audio_file_id: str,
+    drive_ref_audio_ext: str,
+    drive_songs_folder_id: str,
+    cancel_event: threading.Event | None = None,
+) -> _CoverTransferPlan:
+    remote_pth = f"/content/out/{model_name}.pth"
+    remote_idx = f"/content/out/{model_name}.index"
+    ref_ext = drive_ref_audio_ext if drive_ref_audio_ext.startswith(".") else ".wav"
+    remote_ref = f"/content/out/hakimi_ref{ref_ext}"
+
+    use_direct_model = bool(
+        is_rvc and drive_access_token and drive_pth_file_id and drive_index_file_id
+    )
+    use_direct_ref = bool(not is_rvc and drive_access_token and drive_ref_audio_file_id)
+    use_direct_source = bool(drive_access_token and drive_source_file_id)
+    use_direct_outputs = bool(drive_access_token and drive_songs_folder_id)
+
+    if is_rvc and not use_direct_model:
+        _upload_rvc_model_ws(
+            session,
+            resolvers,
+            model_name=model_name,
+            remote_pth=remote_pth,
+            remote_idx=remote_idx,
+            cancel_event=cancel_event,
+        )
+    if not is_rvc and not use_direct_ref:
+        remote_ref = _upload_ref_voice_ws(session, resolvers, cancel_event=cancel_event)
+
+    if use_direct_source:
+        ext = drive_source_ext if drive_source_ext.startswith(".") else ".m4a"
+        remote_source = f"/content/work/source_song{ext}"
+    else:
+        remote_source = _upload_source_ws(session, resolvers, cancel_event=cancel_event)
+
+    return _CoverTransferPlan(
+        is_rvc=is_rvc,
+        remote_pth=remote_pth,
+        remote_idx=remote_idx,
+        remote_ref=remote_ref,
+        remote_source=remote_source,
+        use_direct_model=use_direct_model,
+        use_direct_ref=use_direct_ref,
+        use_direct_source=use_direct_source,
+        use_direct_outputs=use_direct_outputs,
+    )
+
+
+def _attach_drive_and_cache_cover_env(
+    cover_env: dict[str, str],
+    *,
+    plan: _CoverTransferPlan,
+    drive_access_token: str,
+    drive_source_file_id: str,
+    drive_pth_file_id: str,
+    drive_index_file_id: str,
+    drive_ref_audio_file_id: str,
+    drive_songs_folder_id: str,
+    cover_prefix: str,
+    song_title: str,
+    cache_folder_id: str,
+    cache_writeback: bool,
+    warm_reused: bool,
+    cache: _SetupCacheOutcome,
+) -> None:
+    if drive_access_token and (plan.has_direct_input or plan.use_direct_outputs):
+        cover_env["HAKIMI_DRIVE_ACCESS_TOKEN"] = drive_access_token
+    if plan.use_direct_source:
+        cover_env["HAKIMI_DRIVE_SOURCE_FILE_ID"] = drive_source_file_id
+    if plan.use_direct_model:
+        cover_env["HAKIMI_DRIVE_PTH_FILE_ID"] = drive_pth_file_id
+        cover_env["HAKIMI_DRIVE_INDEX_FILE_ID"] = drive_index_file_id
+    if plan.use_direct_ref:
+        cover_env["HAKIMI_DRIVE_REF_VOICE_FILE_ID"] = drive_ref_audio_file_id
+    if plan.use_direct_outputs:
+        cover_env["HAKIMI_DRIVE_SONGS_FOLDER_ID"] = drive_songs_folder_id
+        cover_env["HAKIMI_COVER_PREFIX"] = cover_prefix or "cover"
+        if song_title:
+            cover_env["HAKIMI_SONG_TITLE"] = song_title[:80]
+
+    cache_complete = (
+        bool(cache.weight_cache_hit and cache.weight_cache_has_sep)
+        if plan.is_rvc
+        else bool(
+            cache.weight_cache_hit and cache.weight_cache_has_sep and cache.weight_cache_has_svc
+        )
+    )
+    if (
+        cache_writeback
+        and drive_access_token
+        and cache_folder_id
+        and not warm_reused
+        and not cache_complete
+    ):
+        cover_env["HAKIMI_DRIVE_ACCESS_TOKEN"] = drive_access_token
+        cover_env["HAKIMI_CACHE_FOLDER_ID"] = cache_folder_id
+        cover_env["HAKIMI_CACHE_WRITEBACK"] = "1"
+        cover_env["HAKIMI_CACHE_WEIGHTS_WRITEBACK_AFTER_COVER"] = "1"
+
+
+def _build_cover_env(
+    *,
+    effective_engine: str,
+    plan: _CoverTransferPlan,
+    pitch: int,
+    index_rate: float,
+    protect: float,
+    volume_envelope: float,
+    clamped_backing_gain_db: float,
+    skip_backing: bool,
+    skip_dereverb: bool,
+    start_sec: str,
+    duration_sec: float,
+    chorus_anchor: str,
+    fallback_start_sec: float,
+    clamped_svc_cfg: float,
+    validated_steps: int | None,
+    drive_access_token: str,
+    drive_source_file_id: str,
+    drive_pth_file_id: str,
+    drive_index_file_id: str,
+    drive_ref_audio_file_id: str,
+    drive_songs_folder_id: str,
+    cover_prefix: str,
+    song_title: str,
+    cache_folder_id: str,
+    cache_writeback: bool,
+    warm_reused: bool,
+    cache: _SetupCacheOutcome,
+) -> dict[str, str]:
+    cover_env: dict[str, str] = {
+        "HAKIMI_COVER_ENGINE": effective_engine,
+        "HAKIMI_SOURCE_AUDIO": plan.remote_source,
+        "HAKIMI_PITCH": str(pitch),
+        "HAKIMI_INDEX_RATE": str(index_rate),
+        "HAKIMI_PROTECT": str(protect),
+        "HAKIMI_VOLUME_ENVELOPE": str(volume_envelope),
+        "HAKIMI_BACKING_GAIN_DB": f"{clamped_backing_gain_db:.1f}",
+        "HAKIMI_SKIP_BACKING": "1" if skip_backing else "0",
+        "HAKIMI_SKIP_DEREVERB": "1" if skip_dereverb else "0",
+        "HAKIMI_START_SEC": str(start_sec),
+        "HAKIMI_DURATION_SEC": str(duration_sec),
+        "HAKIMI_CHORUS_ANCHOR": chorus_anchor,
+        "HAKIMI_FALLBACK_START_SEC": str(fallback_start_sec),
+        "HAKIMI_SVC_CFG": str(clamped_svc_cfg),
+    }
+    if validated_steps is not None:
+        cover_env["HAKIMI_SVC_STEPS"] = str(validated_steps)
+    if plan.is_rvc:
+        cover_env["HAKIMI_PTH_PATH"] = plan.remote_pth
+        cover_env["HAKIMI_INDEX_PATH"] = plan.remote_idx
+    else:
+        cover_env["HAKIMI_REF_AUDIO"] = plan.remote_ref
+    _attach_drive_and_cache_cover_env(
+        cover_env,
+        plan=plan,
+        drive_access_token=drive_access_token,
+        drive_source_file_id=drive_source_file_id,
+        drive_pth_file_id=drive_pth_file_id,
+        drive_index_file_id=drive_index_file_id,
+        drive_ref_audio_file_id=drive_ref_audio_file_id,
+        drive_songs_folder_id=drive_songs_folder_id,
+        cover_prefix=cover_prefix,
+        song_title=song_title,
+        cache_folder_id=cache_folder_id,
+        cache_writeback=cache_writeback,
+        warm_reused=warm_reused,
+        cache=cache,
+    )
+    return cover_env
+
+
+def _exec_cover_with_input_fallback(
+    session: str,
+    cover_env: dict[str, str],
+    plan: _CoverTransferPlan,
+    resolvers: _CoverLocalResolvers,
+    *,
+    model_name: str,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, bool]:
+    """Execute remote `cover`; fall back transparently to WS chunk uploads on Drive input error."""
+    try:
+        cover_out = exec_remote_worker(
+            session, "cover", cover_env, **_cancel_kwargs(exec_remote_worker, cancel_event)
+        )
+        return cover_out, False
+    except RuntimeError as exc:
+        if isinstance(exc, JobCancelledError):
+            raise
+        if not (plan.has_direct_input and "drive_direct_input_failed:" in str(exc)):
+            raise
+
+    log("Direct Drive input transfer failed; safely falling back to WS chunked upload.")
+    if plan.use_direct_model:
+        _upload_rvc_model_ws(
+            session,
+            resolvers,
+            model_name=model_name,
+            remote_pth=plan.remote_pth,
+            remote_idx=plan.remote_idx,
+            cancel_event=cancel_event,
+        )
+        cover_env.pop("HAKIMI_DRIVE_PTH_FILE_ID", None)
+        cover_env.pop("HAKIMI_DRIVE_INDEX_FILE_ID", None)
+    if plan.use_direct_ref:
+        plan.remote_ref = _upload_ref_voice_ws(session, resolvers, cancel_event=cancel_event)
+        cover_env["HAKIMI_REF_AUDIO"] = plan.remote_ref
+        cover_env.pop("HAKIMI_DRIVE_REF_VOICE_FILE_ID", None)
+    if plan.use_direct_source:
+        plan.remote_source = _upload_source_ws(session, resolvers, cancel_event=cancel_event)
+        cover_env["HAKIMI_SOURCE_AUDIO"] = plan.remote_source
+        cover_env.pop("HAKIMI_DRIVE_SOURCE_FILE_ID", None)
+    plan.use_direct_source = False
+    plan.use_direct_model = False
+    plan.use_direct_ref = False
+    cover_out = exec_remote_worker(
+        session, "cover", cover_env, **_cancel_kwargs(exec_remote_worker, cancel_event)
+    )
+    return cover_out, True
+
+
+def _parse_direct_cover_outputs(
+    cover_out: str,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    drive_outputs = _parse_prefixed_json(cover_out, DRIVE_OUTPUTS_PREFIX)
+    if not isinstance(drive_outputs, dict):
+        return None
+    chorus_out = drive_outputs.get("chorus")
+    if not (
+        isinstance(chorus_out, dict)
+        and bool(chorus_out.get("file_id"))
+        and bool(chorus_out.get("sha256"))
+        and int(chorus_out.get("size") or 0) > 0
+    ):
+        return None
+    full_out = drive_outputs.get("full")
+    out_drive_map: dict[str, Any] = {
+        "chorus": chorus_out,
+        "full": full_out if isinstance(full_out, dict) else {},
+    }
+    cands_out = drive_outputs.get("candidates")
+    if isinstance(cands_out, list):
+        out_drive_map["candidates"] = cands_out
+    meta = dict(drive_outputs.get("meta") or {})
+    return out_drive_map, meta
+
+
+def _download_cover_outputs_ws(
+    session: str,
+    cover_dir: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[Path, Path, dict[str, Any], dict[str, dict[str, Path]]]:
+    cover_dir.mkdir(parents=True, exist_ok=True)
+    full_mp3 = cover_dir / "cover_full.mp3"
+    chorus_mp3 = cover_dir / "cover_chorus.mp3"
+    meta_json = cover_dir / "cover_meta.json"
+    download_chunked_dir(
+        session,
+        "/content/out_chunks/cover_full",
+        full_mp3,
+        **_cancel_kwargs(download_chunked_dir, cancel_event),
+    )
+    download_chunked_dir(
+        session,
+        "/content/out_chunks/cover_chorus",
+        chorus_mp3,
+        **_cancel_kwargs(download_chunked_dir, cancel_event),
+    )
+    _run_colab(
+        ["download", "-s", session, "/content/out/cover_meta.json", str(meta_json)],
+        idle_timeout=90.0,
+        **_cancel_kwargs(_run_colab, cancel_event),
+    )
+    meta = json.loads(meta_json.read_text(encoding="utf-8"))
+    candidate_files: dict[str, dict[str, Path]] = {}
+    raw_cands = meta.get("candidates")
+    if isinstance(raw_cands, list):
+        for cand in raw_cands:
+            if not isinstance(cand, dict) or cand.get("status") != "succeeded":
+                continue
+            eng = str(cand.get("engine") or "").strip()
+            c_chorus_dir = str(cand.get("chorus_chunk_dir") or "")
+            c_full_dir = str(cand.get("full_chunk_dir") or "")
+            if not (eng and c_chorus_dir and c_full_dir):
+                continue
+            c_chorus_local = cover_dir / f"cover_{eng}_chorus.mp3"
+            c_full_local = cover_dir / f"cover_{eng}_full.mp3"
+            download_chunked_dir(
+                session,
+                c_full_dir,
+                c_full_local,
+                **_cancel_kwargs(download_chunked_dir, cancel_event),
+            )
+            download_chunked_dir(
+                session,
+                c_chorus_dir,
+                c_chorus_local,
+                **_cancel_kwargs(download_chunked_dir, cancel_event),
+            )
+            candidate_files[eng] = {"full_mp3": c_full_local, "chorus_mp3": c_chorus_local}
+    return full_mp3, chorus_mp3, meta, candidate_files
+
+
 def run_cover_pipeline(
     *,
     session: str,
@@ -1682,28 +2131,29 @@ def run_cover_pipeline(
 ) -> dict[str, Any]:
     """Run Colab SVC/RVC cover with Drive direct transfer, warm session reuse, and weight cache."""
     _check_cancelled(cancel_event)
-    _validate_bool_flag("skip_backing", skip_backing)
-    _validate_bool_flag("skip_dereverb", skip_dereverb)
-    clamped_backing_gain_db = _validate_backing_gain_db(backing_gain_db)
-    validated_steps = _validate_svc_steps(svc_steps)
-    if isinstance(svc_cfg, bool) or not math.isfinite(float(svc_cfg)):
-        raise ValueError("svc_cfg must be a finite float")
-    clamped_svc_cfg = max(0.0, min(1.5, float(svc_cfg)))
-
-    if engine is None or not str(engine).strip():
-        has_ref_hint = bool(
-            ref_audio_path is not None or drive_ref_audio_file_id or ensure_local_ref_fn is not None
-        )
-        has_rvc_hint = bool(
-            pth_path is not None
-            or index_path is not None
-            or drive_pth_file_id
-            or drive_index_file_id
-            or ensure_local_model_fn is not None
-        )
-        effective_engine = "rvc" if (has_rvc_hint and not has_ref_hint) else DEFAULT_COVER_ENGINE
-    else:
-        effective_engine = _validate_cover_engine(engine)
+    clamped_backing_gain_db, validated_steps, clamped_svc_cfg = _validate_cover_params(
+        skip_backing=skip_backing,
+        skip_dereverb=skip_dereverb,
+        backing_gain_db=backing_gain_db,
+        svc_steps=svc_steps,
+        svc_cfg=svc_cfg,
+    )
+    resolvers = _CoverLocalResolvers(
+        source_path=source_path,
+        pth_path=pth_path,
+        index_path=index_path,
+        ref_audio_path=ref_audio_path,
+        ensure_local_source_fn=ensure_local_source_fn,
+        ensure_local_model_fn=ensure_local_model_fn,
+        ensure_local_ref_fn=ensure_local_ref_fn,
+    )
+    effective_engine = _resolve_effective_cover_engine(
+        engine,
+        resolvers=resolvers,
+        drive_ref_audio_file_id=drive_ref_audio_file_id,
+        drive_pth_file_id=drive_pth_file_id,
+        drive_index_file_id=drive_index_file_id,
+    )
     is_rvc = effective_engine == "rvc"
 
     _check_cancelled(cancel_event)
@@ -1715,298 +2165,97 @@ def run_cover_pipeline(
     )
     can_keep_session = bool(keep_session_on_success and assigned_gpu in {"L4", "T4"})
     succeeded = False
-    drive_direct_used = False
-    drive_direct_fallback = False
-    weight_cache_hit: bool | None = None
-    weight_cache_written = False
-    weight_cache_has_sep = False
-    weight_cache_has_svc = False
-    venv_cache_hit: bool | None = None
-    venv_cache_written = False
-
-    def _resolve_local_source() -> Path:
-        nonlocal source_path
-        if source_path is not None and source_path.is_file():
-            return source_path
-        if ensure_local_source_fn is not None:
-            source_path = ensure_local_source_fn()
-            return source_path
-        raise FileNotFoundError("Local source audio unavailable for WS fallback")
-
-    def _resolve_local_model() -> tuple[Path, Path]:
-        nonlocal pth_path, index_path
-        if (
-            pth_path is not None
-            and index_path is not None
-            and pth_path.is_file()
-            and index_path.is_file()
-        ):
-            return pth_path, index_path
-        if ensure_local_model_fn is not None:
-            pth_path, index_path = ensure_local_model_fn()
-            return pth_path, index_path
-        raise FileNotFoundError("Local RVC model files unavailable for WS fallback")
-
-    def _resolve_local_ref() -> Path:
-        nonlocal ref_audio_path
-        if ref_audio_path is not None and ref_audio_path.is_file():
-            return ref_audio_path
-        if ensure_local_ref_fn is not None:
-            ref_audio_path = ensure_local_ref_fn()
-            return ref_audio_path
-        raise FileNotFoundError("Local SVC reference voice unavailable for WS fallback")
-
-    if is_rvc:
-        profile_setup_ready = (
-            reused_rvc_ready if reused_rvc_ready is not None else reused_setup_ready
-        )
-    else:
-        eff_sep = reused_sep_ready if reused_sep_ready is not None else reused_setup_ready
-        eff_svc = reused_svc_ready if reused_svc_ready is not None else reused_setup_ready
-        profile_setup_ready = bool(eff_sep and eff_svc)
+    cache = _SetupCacheOutcome()
+    profile_setup_ready = _is_profile_setup_ready(
+        is_rvc,
+        reused_setup_ready=reused_setup_ready,
+        reused_sep_ready=reused_sep_ready,
+        reused_svc_ready=reused_svc_ready,
+        reused_rvc_ready=reused_rvc_ready,
+    )
 
     try:
         _check_cancelled(cancel_event)
         if not (warm_reused and profile_setup_ready):
-            setup_mode = "cover" if is_rvc else "svc"
-            setup_env: dict[str, str] = {"HAKIMI_SETUP_MODE": setup_mode}
-            if drive_access_token and (cache_folder_id or cache_weights_file_id):
-                setup_env["HAKIMI_DRIVE_ACCESS_TOKEN"] = drive_access_token
-                if cache_folder_id:
-                    setup_env["HAKIMI_CACHE_FOLDER_ID"] = cache_folder_id
-                if cache_weights_file_id:
-                    setup_env["HAKIMI_CACHE_WEIGHTS_FILE_ID"] = cache_weights_file_id
-                if cache_weights_sha256:
-                    setup_env["HAKIMI_CACHE_WEIGHTS_SHA256"] = cache_weights_sha256
-                if is_rvc and cache_venv_enabled:
-                    setup_env["HAKIMI_CACHE_VENV_ENABLED"] = "1"
-                if is_rvc and cache_venv_file_id:
-                    setup_env["HAKIMI_CACHE_VENV_FILE_ID"] = cache_venv_file_id
-                if is_rvc and cache_venv_sha256:
-                    setup_env["HAKIMI_CACHE_VENV_SHA256"] = cache_venv_sha256
-                if is_rvc and cache_venv_fingerprint:
-                    setup_env["HAKIMI_CACHE_VENV_FINGERPRINT"] = cache_venv_fingerprint
-                if cache_writeback:
-                    setup_env["HAKIMI_CACHE_WRITEBACK"] = "1"
-            setup_out = exec_remote_worker(
-                session, "setup", setup_env, **_cancel_kwargs(exec_remote_worker, cancel_event)
+            cache = _run_remote_setup_stage(
+                session,
+                setup_mode="cover" if is_rvc else "svc",
+                drive_access_token=drive_access_token,
+                cache_folder_id=cache_folder_id,
+                cache_weights_file_id=cache_weights_file_id,
+                cache_weights_sha256=cache_weights_sha256,
+                include_venv_cache=is_rvc,
+                cache_venv_enabled=cache_venv_enabled,
+                cache_venv_file_id=cache_venv_file_id,
+                cache_venv_sha256=cache_venv_sha256,
+                cache_venv_fingerprint=cache_venv_fingerprint,
+                cache_writeback=cache_writeback,
+                cancel_event=cancel_event,
             )
-            c_stat = _parse_prefixed_json(setup_out, CACHE_STATUS_PREFIX) or {}
-            if c_stat.get("weight_cache_hit") is not None:
-                weight_cache_hit = bool(c_stat.get("weight_cache_hit"))
-            weight_cache_written = bool(c_stat.get("weight_cache_written"))
-            weight_cache_has_sep = bool(c_stat.get("weight_cache_has_sep_models"))
-            weight_cache_has_svc = bool(c_stat.get("weight_cache_has_svc_models"))
-            if c_stat.get("venv_cache_hit") is not None:
-                venv_cache_hit = bool(c_stat.get("venv_cache_hit"))
-            venv_cache_written = bool(c_stat.get("venv_cache_written"))
 
         _check_cancelled(cancel_event)
-        remote_pth = f"/content/out/{model_name}.pth"
-        remote_idx = f"/content/out/{model_name}.index"
-        ref_ext = drive_ref_audio_ext if drive_ref_audio_ext.startswith(".") else ".wav"
-        remote_ref = f"/content/out/hakimi_ref{ref_ext}"
-
-        use_direct_model = bool(
-            is_rvc and drive_access_token and drive_pth_file_id and drive_index_file_id
+        plan = _stage_cover_inputs(
+            session,
+            is_rvc=is_rvc,
+            model_name=model_name,
+            resolvers=resolvers,
+            drive_access_token=drive_access_token,
+            drive_source_file_id=drive_source_file_id,
+            drive_source_ext=drive_source_ext,
+            drive_pth_file_id=drive_pth_file_id,
+            drive_index_file_id=drive_index_file_id,
+            drive_ref_audio_file_id=drive_ref_audio_file_id,
+            drive_ref_audio_ext=drive_ref_audio_ext,
+            drive_songs_folder_id=drive_songs_folder_id,
+            cancel_event=cancel_event,
         )
-        use_direct_ref = bool(not is_rvc and drive_access_token and drive_ref_audio_file_id)
-        use_direct_source = bool(drive_access_token and drive_source_file_id)
-        use_direct_outputs = bool(drive_access_token and drive_songs_folder_id)
-
-        if is_rvc and not use_direct_model:
-            loc_pth, loc_idx = _resolve_local_model()
-            upload_file_chunked(
-                session,
-                loc_pth,
-                remote_pth,
-                tag=f"{model_name}_pth",
-                **_cancel_kwargs(upload_file_chunked, cancel_event),
-            )
-            upload_file_chunked(
-                session,
-                loc_idx,
-                remote_idx,
-                tag=f"{model_name}_idx",
-                **_cancel_kwargs(upload_file_chunked, cancel_event),
-            )
-
-        if not is_rvc and not use_direct_ref:
-            loc_ref = _resolve_local_ref()
-            ref_ext = loc_ref.suffix or ".wav"
-            remote_ref = f"/content/out/hakimi_ref{ref_ext}"
-            upload_file_chunked(
-                session,
-                loc_ref,
-                remote_ref,
-                tag="svc_ref_audio",
-                **_cancel_kwargs(upload_file_chunked, cancel_event),
-            )
-
-        if use_direct_source:
-            ext = drive_source_ext if drive_source_ext.startswith(".") else ".m4a"
-            remote_source = f"/content/work/source_song{ext}"
-        else:
-            loc_src = _resolve_local_source()
-            ext = loc_src.suffix or ".m4a"
-            remote_source = f"/content/work/source_song{ext}"
-            upload_file_chunked(
-                session,
-                loc_src,
-                remote_source,
-                tag="source_song",
-                **_cancel_kwargs(upload_file_chunked, cancel_event),
-            )
-
-        cover_env: dict[str, str] = {
-            "HAKIMI_COVER_ENGINE": effective_engine,
-            "HAKIMI_SOURCE_AUDIO": remote_source,
-            "HAKIMI_PITCH": str(pitch),
-            "HAKIMI_INDEX_RATE": str(index_rate),
-            "HAKIMI_PROTECT": str(protect),
-            "HAKIMI_VOLUME_ENVELOPE": str(volume_envelope),
-            "HAKIMI_BACKING_GAIN_DB": f"{clamped_backing_gain_db:.1f}",
-            "HAKIMI_SKIP_BACKING": "1" if skip_backing else "0",
-            "HAKIMI_SKIP_DEREVERB": "1" if skip_dereverb else "0",
-            "HAKIMI_START_SEC": str(start_sec),
-            "HAKIMI_DURATION_SEC": str(duration_sec),
-            "HAKIMI_CHORUS_ANCHOR": chorus_anchor,
-            "HAKIMI_FALLBACK_START_SEC": str(fallback_start_sec),
-            "HAKIMI_SVC_CFG": str(clamped_svc_cfg),
-        }
-        if validated_steps is not None:
-            cover_env["HAKIMI_SVC_STEPS"] = str(validated_steps)
-        if is_rvc:
-            cover_env["HAKIMI_PTH_PATH"] = remote_pth
-            cover_env["HAKIMI_INDEX_PATH"] = remote_idx
-        else:
-            cover_env["HAKIMI_REF_AUDIO"] = remote_ref
-
-        if drive_access_token and (
-            use_direct_model or use_direct_ref or use_direct_source or use_direct_outputs
-        ):
-            cover_env["HAKIMI_DRIVE_ACCESS_TOKEN"] = drive_access_token
-        if use_direct_source:
-            cover_env["HAKIMI_DRIVE_SOURCE_FILE_ID"] = drive_source_file_id
-        if use_direct_model:
-            cover_env["HAKIMI_DRIVE_PTH_FILE_ID"] = drive_pth_file_id
-            cover_env["HAKIMI_DRIVE_INDEX_FILE_ID"] = drive_index_file_id
-        if use_direct_ref:
-            cover_env["HAKIMI_DRIVE_REF_VOICE_FILE_ID"] = drive_ref_audio_file_id
-        if use_direct_outputs:
-            cover_env["HAKIMI_DRIVE_SONGS_FOLDER_ID"] = drive_songs_folder_id
-            cover_env["HAKIMI_COVER_PREFIX"] = cover_prefix or "cover"
-            if song_title:
-                cover_env["HAKIMI_SONG_TITLE"] = song_title[:80]
-        needs_weight_writeback = (
-            not (weight_cache_hit and weight_cache_has_sep)
-            if is_rvc
-            else not (weight_cache_hit and weight_cache_has_sep and weight_cache_has_svc)
+        cover_env = _build_cover_env(
+            effective_engine=effective_engine,
+            plan=plan,
+            pitch=pitch,
+            index_rate=index_rate,
+            protect=protect,
+            volume_envelope=volume_envelope,
+            clamped_backing_gain_db=clamped_backing_gain_db,
+            skip_backing=skip_backing,
+            skip_dereverb=skip_dereverb,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            chorus_anchor=chorus_anchor,
+            fallback_start_sec=fallback_start_sec,
+            clamped_svc_cfg=clamped_svc_cfg,
+            validated_steps=validated_steps,
+            drive_access_token=drive_access_token,
+            drive_source_file_id=drive_source_file_id,
+            drive_pth_file_id=drive_pth_file_id,
+            drive_index_file_id=drive_index_file_id,
+            drive_ref_audio_file_id=drive_ref_audio_file_id,
+            drive_songs_folder_id=drive_songs_folder_id,
+            cover_prefix=cover_prefix,
+            song_title=song_title,
+            cache_folder_id=cache_folder_id,
+            cache_writeback=cache_writeback,
+            warm_reused=warm_reused,
+            cache=cache,
         )
-        if (
-            cache_writeback
-            and drive_access_token
-            and cache_folder_id
-            and not warm_reused
-            and needs_weight_writeback
-        ):
-            cover_env["HAKIMI_DRIVE_ACCESS_TOKEN"] = drive_access_token
-            cover_env["HAKIMI_CACHE_FOLDER_ID"] = cache_folder_id
-            cover_env["HAKIMI_CACHE_WRITEBACK"] = "1"
-            cover_env["HAKIMI_CACHE_WEIGHTS_WRITEBACK_AFTER_COVER"] = "1"
 
         _check_cancelled(cancel_event)
-        try:
-            cover_out = exec_remote_worker(
-                session, "cover", cover_env, **_cancel_kwargs(exec_remote_worker, cancel_event)
-            )
-        except RuntimeError as exc:
-            if isinstance(exc, JobCancelledError):
-                raise
-            if (
-                use_direct_source or use_direct_model or use_direct_ref
-            ) and "drive_direct_input_failed:" in str(exc):
-                log("Direct Drive input transfer failed; safely falling back to WS chunked upload.")
-                drive_direct_fallback = True
-                if use_direct_model:
-                    loc_pth, loc_idx = _resolve_local_model()
-                    upload_file_chunked(
-                        session,
-                        loc_pth,
-                        remote_pth,
-                        tag=f"{model_name}_pth",
-                        **_cancel_kwargs(upload_file_chunked, cancel_event),
-                    )
-                    upload_file_chunked(
-                        session,
-                        loc_idx,
-                        remote_idx,
-                        tag=f"{model_name}_idx",
-                        **_cancel_kwargs(upload_file_chunked, cancel_event),
-                    )
-                    cover_env.pop("HAKIMI_DRIVE_PTH_FILE_ID", None)
-                    cover_env.pop("HAKIMI_DRIVE_INDEX_FILE_ID", None)
-                if use_direct_ref:
-                    loc_ref = _resolve_local_ref()
-                    ref_ext = loc_ref.suffix or ".wav"
-                    remote_ref = f"/content/out/hakimi_ref{ref_ext}"
-                    upload_file_chunked(
-                        session,
-                        loc_ref,
-                        remote_ref,
-                        tag="svc_ref_audio",
-                        **_cancel_kwargs(upload_file_chunked, cancel_event),
-                    )
-                    cover_env["HAKIMI_REF_AUDIO"] = remote_ref
-                    cover_env.pop("HAKIMI_DRIVE_REF_VOICE_FILE_ID", None)
-                if use_direct_source:
-                    loc_src = _resolve_local_source()
-                    ext = loc_src.suffix or ".m4a"
-                    remote_source = f"/content/work/source_song{ext}"
-                    upload_file_chunked(
-                        session,
-                        loc_src,
-                        remote_source,
-                        tag="source_song",
-                        **_cancel_kwargs(upload_file_chunked, cancel_event),
-                    )
-                    cover_env["HAKIMI_SOURCE_AUDIO"] = remote_source
-                    cover_env.pop("HAKIMI_DRIVE_SOURCE_FILE_ID", None)
-                use_direct_source = False
-                use_direct_model = False
-                use_direct_ref = False
-                cover_out = exec_remote_worker(
-                    session, "cover", cover_env, **_cancel_kwargs(exec_remote_worker, cancel_event)
-                )
-            else:
-                raise
-
+        cover_out, drive_direct_fallback = _exec_cover_with_input_fallback(
+            session,
+            cover_env,
+            plan,
+            resolvers,
+            model_name=model_name,
+            cancel_event=cancel_event,
+        )
         post_cache = _parse_prefixed_json(cover_out, CACHE_STATUS_PREFIX) or {}
         if post_cache.get("weight_cache_written"):
-            weight_cache_written = True
+            cache.weight_cache_written = True
 
-        drive_outputs = _parse_prefixed_json(cover_out, DRIVE_OUTPUTS_PREFIX)
-        chorus_out = drive_outputs.get("chorus") if isinstance(drive_outputs, dict) else None
-        full_out = drive_outputs.get("full") if isinstance(drive_outputs, dict) else None
-        cands_out = drive_outputs.get("candidates") if isinstance(drive_outputs, dict) else None
-        direct_out_ok = (
-            isinstance(chorus_out, dict)
-            and bool(chorus_out.get("file_id"))
-            and bool(chorus_out.get("sha256"))
-            and int(chorus_out.get("size") or 0) > 0
-        )
-
-        if direct_out_ok:
-            assert isinstance(drive_outputs, dict) and isinstance(chorus_out, dict)
-            drive_direct_used = True
-            meta = dict(drive_outputs.get("meta") or {})
+        direct_parsed = _parse_direct_cover_outputs(cover_out)
+        if direct_parsed is not None:
+            out_drive_map, meta = direct_parsed
             succeeded = True
-            out_drive_map: dict[str, Any] = {
-                "chorus": chorus_out,
-                "full": full_out if isinstance(full_out, dict) else {},
-            }
-            if isinstance(cands_out, list):
-                out_drive_map["candidates"] = cands_out
             return {
                 "assigned_gpu": assigned_gpu,
                 "full_mp3": None,
@@ -2015,75 +2264,20 @@ def run_cover_pipeline(
                 "meta": meta,
                 "drive_outputs": out_drive_map,
                 "session_kept": can_keep_session,
-                "acceleration": {
-                    "drive_direct": True,
-                    "drive_direct_fallback": drive_direct_fallback,
-                    "warm_reused": warm_reused,
-                    "weight_cache_hit": weight_cache_hit,
-                    "weight_cache_written": weight_cache_written,
-                    "venv_cache_hit": venv_cache_hit,
-                    "venv_cache_written": venv_cache_written,
-                },
+                "acceleration": _make_acceleration_dict(
+                    drive_direct=True,
+                    drive_direct_fallback=drive_direct_fallback,
+                    warm_reused=warm_reused,
+                    cache=cache,
+                ),
             }
 
-        if use_direct_outputs:
+        if plan.use_direct_outputs:
             drive_direct_fallback = True
             log("Direct Drive cover upload did not complete; falling back to WS chunk download.")
-        if use_direct_source or use_direct_model or use_direct_ref:
-            drive_direct_used = True
-
-        cover_dir.mkdir(parents=True, exist_ok=True)
-        full_mp3 = cover_dir / "cover_full.mp3"
-        chorus_mp3 = cover_dir / "cover_chorus.mp3"
-        meta_json = cover_dir / "cover_meta.json"
-        download_chunked_dir(
-            session,
-            "/content/out_chunks/cover_full",
-            full_mp3,
-            **_cancel_kwargs(download_chunked_dir, cancel_event),
+        full_mp3, chorus_mp3, meta, candidate_files = _download_cover_outputs_ws(
+            session, cover_dir, cancel_event=cancel_event
         )
-        download_chunked_dir(
-            session,
-            "/content/out_chunks/cover_chorus",
-            chorus_mp3,
-            **_cancel_kwargs(download_chunked_dir, cancel_event),
-        )
-        _run_colab(
-            ["download", "-s", session, "/content/out/cover_meta.json", str(meta_json)],
-            idle_timeout=90.0,
-            **_cancel_kwargs(_run_colab, cancel_event),
-        )
-        meta = json.loads(meta_json.read_text(encoding="utf-8"))
-        candidate_files: dict[str, dict[str, Path]] = {}
-        raw_cands = meta.get("candidates")
-        if isinstance(raw_cands, list):
-            for cand in raw_cands:
-                if not isinstance(cand, dict) or cand.get("status") != "succeeded":
-                    continue
-                eng = str(cand.get("engine") or "").strip()
-                if not eng:
-                    continue
-                c_chorus_dir = str(cand.get("chorus_chunk_dir") or "")
-                c_full_dir = str(cand.get("full_chunk_dir") or "")
-                if c_chorus_dir and c_full_dir:
-                    c_chorus_local = cover_dir / f"cover_{eng}_chorus.mp3"
-                    c_full_local = cover_dir / f"cover_{eng}_full.mp3"
-                    download_chunked_dir(
-                        session,
-                        c_full_dir,
-                        c_full_local,
-                        **_cancel_kwargs(download_chunked_dir, cancel_event),
-                    )
-                    download_chunked_dir(
-                        session,
-                        c_chorus_dir,
-                        c_chorus_local,
-                        **_cancel_kwargs(download_chunked_dir, cancel_event),
-                    )
-                    candidate_files[eng] = {
-                        "full_mp3": c_full_local,
-                        "chorus_mp3": c_chorus_local,
-                    }
         succeeded = True
         return {
             "assigned_gpu": assigned_gpu,
@@ -2093,15 +2287,12 @@ def run_cover_pipeline(
             "meta": meta,
             "drive_outputs": None,
             "session_kept": can_keep_session,
-            "acceleration": {
-                "drive_direct": drive_direct_used,
-                "drive_direct_fallback": drive_direct_fallback,
-                "warm_reused": warm_reused,
-                "weight_cache_hit": weight_cache_hit,
-                "weight_cache_written": weight_cache_written,
-                "venv_cache_hit": venv_cache_hit,
-                "venv_cache_written": venv_cache_written,
-            },
+            "acceleration": _make_acceleration_dict(
+                drive_direct=plan.has_direct_input,
+                drive_direct_fallback=drive_direct_fallback,
+                warm_reused=warm_reused,
+                cache=cache,
+            ),
         }
     finally:
         if not (succeeded and can_keep_session):
@@ -2133,37 +2324,20 @@ def run_train_pipeline(
     assigned_gpu = provision_gpu(
         session, gpu=gpu_spec, **_cancel_kwargs(provision_gpu, cancel_event)
     )
-    weight_cache_hit: bool | None = None
-    weight_cache_written = False
-    venv_cache_hit: bool | None = None
-    venv_cache_written = False
-    drive_direct_used = False
-    drive_direct_fallback = False
     try:
         _check_cancelled(cancel_event)
-        setup_env: dict[str, str] = {"HAKIMI_SETUP_MODE": "all"}
-        if drive_access_token and (cache_folder_id or cache_weights_file_id):
-            setup_env["HAKIMI_DRIVE_ACCESS_TOKEN"] = drive_access_token
-            if cache_folder_id:
-                setup_env["HAKIMI_CACHE_FOLDER_ID"] = cache_folder_id
-            if cache_weights_file_id:
-                setup_env["HAKIMI_CACHE_WEIGHTS_FILE_ID"] = cache_weights_file_id
-            if cache_weights_sha256:
-                setup_env["HAKIMI_CACHE_WEIGHTS_SHA256"] = cache_weights_sha256
-            if cache_venv_enabled:
-                setup_env["HAKIMI_CACHE_VENV_ENABLED"] = "1"
-            if cache_writeback:
-                setup_env["HAKIMI_CACHE_WRITEBACK"] = "1"
-        setup_out = exec_remote_worker(
-            session, "setup", setup_env, **_cancel_kwargs(exec_remote_worker, cancel_event)
+        cache = _run_remote_setup_stage(
+            session,
+            setup_mode="all",
+            drive_access_token=drive_access_token,
+            cache_folder_id=cache_folder_id,
+            cache_weights_file_id=cache_weights_file_id,
+            cache_weights_sha256=cache_weights_sha256,
+            include_venv_cache=True,
+            cache_venv_enabled=cache_venv_enabled,
+            cache_writeback=cache_writeback,
+            cancel_event=cancel_event,
         )
-        c_stat = _parse_prefixed_json(setup_out, CACHE_STATUS_PREFIX) or {}
-        if c_stat.get("weight_cache_hit") is not None:
-            weight_cache_hit = bool(c_stat.get("weight_cache_hit"))
-        weight_cache_written = bool(c_stat.get("weight_cache_written"))
-        if c_stat.get("venv_cache_hit") is not None:
-            venv_cache_hit = bool(c_stat.get("venv_cache_hit"))
-        venv_cache_written = bool(c_stat.get("venv_cache_written"))
 
         _check_cancelled(cancel_event)
         upload_file_chunked(
@@ -2192,32 +2366,25 @@ def run_train_pipeline(
         drive_outputs = _parse_prefixed_json(train_out, DRIVE_OUTPUTS_PREFIX)
         pth_up = (drive_outputs or {}).get("pth") if isinstance(drive_outputs, dict) else None
         idx_up = (drive_outputs or {}).get("index") if isinstance(drive_outputs, dict) else None
-        direct_ok = (
+        if (
             isinstance(pth_up, dict)
             and isinstance(idx_up, dict)
             and bool(pth_up.get("file_id"))
             and bool(idx_up.get("file_id"))
-        )
-        if direct_ok:
-            drive_direct_used = True
+        ):
             return {
                 "assigned_gpu": assigned_gpu,
                 "pth_path": None,
                 "index_path": None,
                 "drive_outputs": {"pth": pth_up, "index": idx_up},
-                "acceleration": {
-                    "drive_direct": True,
-                    "drive_direct_fallback": False,
-                    "warm_reused": False,
-                    "weight_cache_hit": weight_cache_hit,
-                    "weight_cache_written": weight_cache_written,
-                    "venv_cache_hit": venv_cache_hit,
-                    "venv_cache_written": venv_cache_written,
-                },
+                "acceleration": _make_acceleration_dict(
+                    drive_direct=True,
+                    drive_direct_fallback=False,
+                    warm_reused=False,
+                    cache=cache,
+                ),
             }
 
-        if use_direct_out:
-            drive_direct_fallback = True
         model_dir.mkdir(parents=True, exist_ok=True)
         pth_out = model_dir / f"{model_name}.pth"
         idx_out = model_dir / f"{model_name}.index"
@@ -2238,91 +2405,15 @@ def run_train_pipeline(
             "pth_path": pth_out,
             "index_path": idx_out,
             "drive_outputs": None,
-            "acceleration": {
-                "drive_direct": drive_direct_used,
-                "drive_direct_fallback": drive_direct_fallback,
-                "warm_reused": False,
-                "weight_cache_hit": weight_cache_hit,
-                "weight_cache_written": weight_cache_written,
-                "venv_cache_hit": venv_cache_hit,
-                "venv_cache_written": venv_cache_written,
-            },
+            "acceleration": _make_acceleration_dict(
+                drive_direct=False,
+                drive_direct_fallback=use_direct_out,
+                warm_reused=False,
+                cache=cache,
+            ),
         }
     finally:
         stop_session(session)
-
-
-def migrate_drive_assets(
-    *,
-    cred_path: Path | None = None,
-    root_folder_id: str = "",
-    model_dir: Path = MODEL_DIR,
-    covers_dir: Path = COVERS_DIR,
-    sources_dir: Path = SOURCES_DIR,
-    include_sources: bool = False,
-    overwrite: bool = False,
-    dry_run: bool = False,
-    drive_client: Any = None,
-) -> dict[str, Any]:
-    """Idempotently initialize Hakimi_Songs/ on Drive and migrate existing local assets."""
-    drive_mod = _load_colab_drive_module()
-    if drive_client is None:
-        resolved = drive_mod.resolve_drive_credentials_path(cred_path, repo_root=REPO_ROOT)
-        drive_client = drive_mod.ColabDriveClient(resolved, root_folder_id=root_folder_id)
-
-    tree = drive_client.ensure_folder_tree(root_folder_id)
-    summary: dict[str, Any] = {
-        "folders": tree.as_dict(),
-        "uploaded": [],
-        "skipped": [],
-        "dry_run": dry_run,
-    }
-
-    existing_by_role = {
-        role: {item["name"]: item for item in drive_client.list_folder(role)}
-        for role in ("models", "songs", "inbox")
-    }
-
-    def _sync_file(role: str, local_path: Path, drive_name: str) -> None:
-        if not overwrite and drive_name in existing_by_role[role]:
-            summary["skipped"].append({"role": role, "name": drive_name, "reason": "exists"})
-            return
-        if dry_run:
-            summary["uploaded"].append(
-                {
-                    "role": role,
-                    "name": drive_name,
-                    "size": local_path.stat().st_size,
-                    "dry_run": True,
-                }
-            )
-            return
-        res = drive_client.upload_file(
-            role, local_path, drive_name=drive_name, replace_existing=True
-        )
-        summary["uploaded"].append({"role": role, **res})
-
-    if model_dir.is_dir():
-        for ext in (".pth", ".index"):
-            for path in sorted(model_dir.rglob(f"*{ext}")):
-                if path.is_file():
-                    _sync_file("models", path, path.name)
-
-    if covers_dir.is_dir():
-        for cover_sub in sorted(p for p in covers_dir.iterdir() if p.is_dir()):
-            slug = _slugify(cover_sub.name)
-            chorus = cover_sub / "cover_chorus.mp3"
-            full = cover_sub / "cover_full.mp3"
-            if chorus.is_file():
-                _sync_file("songs", chorus, f"{slug}_chorus.mp3")
-            if full.is_file():
-                _sync_file("songs", full, f"{slug}_full.mp3")
-
-    if include_sources and sources_dir.is_dir():
-        for src in sorted(p for p in sources_dir.iterdir() if p.is_file()):
-            _sync_file("inbox", src, src.name)
-
-    return summary
 
 
 def upload_song_to_admin(
@@ -2370,302 +2461,14 @@ def upload_song_to_admin(
         raise RuntimeError(f"Song upload failed (HTTP {exc.code}): {detail}") from None
 
 
-def fetch_song(url: str, out_path: Path) -> Path:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    yt_dlp = REPO_ROOT / ".venv" / "bin" / "yt-dlp"
-    yt_bin = str(yt_dlp) if yt_dlp.is_file() else shutil.which("yt-dlp") or "yt-dlp"
-    cmd = [
-        yt_bin,
-        "-f",
-        "bestaudio[ext=m4a]/bestaudio",
-        "--no-playlist",
-        "-o",
-        str(out_path),
-        url,
-    ]
-    log(f"Downloading source song via yt-dlp -> {out_path}...")
-    proc = subprocess.run(cmd, check=False)
-    if proc.returncode != 0 or not out_path.is_file():
-        raise RuntimeError(f"yt-dlp failed fetching {url} (exit {proc.returncode})")
-    return out_path
-
-
-def _run_remote_train(
-    session: str,
-    *,
-    dataset_tar: Path,
-    model_name: str,
-    epochs: int,
-    save_every: int,
-    batch_size: int,
-    sample_rate: int,
-    model_dir: Path,
-) -> tuple[Path, Path]:
-    upload_file_chunked(session, dataset_tar, "/content/work/dataset.tar.gz", tag="dataset")
-    exec_remote_worker(
-        session,
-        "train",
-        {
-            "HAKIMI_MODEL_NAME": model_name,
-            "HAKIMI_DATASET_TAR": "/content/work/dataset.tar.gz",
-            "HAKIMI_EPOCHS": str(epochs),
-            "HAKIMI_SAVE_EVERY": str(save_every),
-            "HAKIMI_BATCH_SIZE": str(batch_size),
-            "HAKIMI_SAMPLE_RATE": str(sample_rate),
-        },
-    )
-    model_dir.mkdir(parents=True, exist_ok=True)
-    pth_out = model_dir / f"{model_name}.pth"
-    idx_out = model_dir / f"{model_name}.index"
-    download_chunked_dir(session, f"/content/out_chunks/{model_name}_pth", pth_out)
-    download_chunked_dir(session, f"/content/out_chunks/{model_name}_index", idx_out)
-    return pth_out, idx_out
-
-
-def _run_remote_cover(
-    session: str,
-    *,
-    source_path: Path,
-    remote_pth: str = "",
-    remote_idx: str = "",
-    remote_ref: str = "",
-    engine: str = "rvc",
-    svc_steps: int | None = None,
-    cover_dir: Path,
-    pitch: int,
-    index_rate: float,
-    protect: float,
-    volume_envelope: float,
-    start_sec: str,
-    duration_sec: float,
-    chorus_anchor: str,
-    fallback_start_sec: float,
-    backing_gain_db: float = DEFAULT_BACKING_GAIN_DB,
-    skip_backing: bool = True,
-    skip_dereverb: bool = DEFAULT_SKIP_DEREVERB,
-) -> tuple[Path, Path, dict[str, Any]]:
-    _validate_bool_flag("skip_backing", skip_backing)
-    _validate_bool_flag("skip_dereverb", skip_dereverb)
-    clamped_backing_gain_db = _validate_backing_gain_db(backing_gain_db)
-    effective_engine = _validate_cover_engine(engine)
-    validated_steps = _validate_svc_steps(svc_steps)
-    ext = source_path.suffix or ".m4a"
-    remote_source = f"/content/work/source_song{ext}"
-    upload_file_chunked(session, source_path, remote_source, tag="source_song")
-    env_vars: dict[str, str] = {
-        "HAKIMI_COVER_ENGINE": effective_engine,
-        "HAKIMI_SOURCE_AUDIO": remote_source,
-        "HAKIMI_PITCH": str(pitch),
-        "HAKIMI_INDEX_RATE": str(index_rate),
-        "HAKIMI_PROTECT": str(protect),
-        "HAKIMI_VOLUME_ENVELOPE": str(volume_envelope),
-        "HAKIMI_BACKING_GAIN_DB": f"{clamped_backing_gain_db:.1f}",
-        "HAKIMI_SKIP_BACKING": "1" if skip_backing else "0",
-        "HAKIMI_SKIP_DEREVERB": "1" if skip_dereverb else "0",
-        "HAKIMI_START_SEC": str(start_sec),
-        "HAKIMI_DURATION_SEC": str(duration_sec),
-        "HAKIMI_CHORUS_ANCHOR": chorus_anchor,
-        "HAKIMI_FALLBACK_START_SEC": str(fallback_start_sec),
-    }
-    if remote_pth:
-        env_vars["HAKIMI_PTH_PATH"] = remote_pth
-    if remote_idx:
-        env_vars["HAKIMI_INDEX_PATH"] = remote_idx
-    if remote_ref:
-        env_vars["HAKIMI_REF_AUDIO"] = remote_ref
-    if validated_steps is not None:
-        env_vars["HAKIMI_SVC_STEPS"] = str(validated_steps)
-    exec_remote_worker(session, "cover", env_vars)
-    cover_dir.mkdir(parents=True, exist_ok=True)
-    full_mp3 = cover_dir / "cover_full.mp3"
-    chorus_mp3 = cover_dir / "cover_chorus.mp3"
-    meta_json = cover_dir / "cover_meta.json"
-    download_chunked_dir(session, "/content/out_chunks/cover_full", full_mp3)
-    download_chunked_dir(session, "/content/out_chunks/cover_chorus", chorus_mp3)
-    _run_colab(
-        ["download", "-s", session, "/content/out/cover_meta.json", str(meta_json)],
-        idle_timeout=90.0,
-    )
-    meta = json.loads(meta_json.read_text(encoding="utf-8"))
-    return full_mp3, chorus_mp3, meta
-
-
 def _slugify(title: str) -> str:
     slug = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", title.strip()).strip("_")
     return slug or f"song_{int(time.time())}"
 
 
-def cmd_train(args: argparse.Namespace) -> int:
-    if args.dataset_tar is not None:
-        tar_path = args.dataset_tar
-    else:
-        build_dataset(
-            dataset_dir=DATASET_DIR,
-            force=args.force_dataset,
-            min_seconds=args.min_seconds,
-            extra_dry_dir=args.extra_dry_dir,
-            extra_songs_dir=args.extra_songs_dir,
-            include_tts=not args.no_tts,
-        )
-        tar_path = DATASET_DIR / "dataset.tar.gz"
-    if not tar_path.is_file():
-        raise FileNotFoundError(
-            f"Dataset archive not found at {tar_path}; run build-dataset first."
-        )
-    provision_gpu(args.session, gpu=args.gpu, strict_gpu=args.strict_gpu, high_mem=args.high_mem)
-    try:
-        exec_remote_worker(args.session, "setup")
-        _run_remote_train(
-            args.session,
-            dataset_tar=tar_path,
-            model_name=args.model_name,
-            epochs=args.epochs,
-            save_every=args.save_every,
-            batch_size=args.batch_size,
-            sample_rate=args.sample_rate,
-            model_dir=args.model_dir,
-        )
-    finally:
-        if not args.keep_session:
-            stop_session(args.session)
-    return 0
-
-
-def cmd_cover(args: argparse.Namespace) -> int:
-    engine = _validate_cover_engine(args.engine)
-    is_rvc = engine == "rvc"
-    pth_local = args.model_dir / f"{args.model_name}.pth"
-    idx_local = args.model_dir / f"{args.model_name}.index"
-    ref_local: Path | None = args.ref_audio
-    if is_rvc:
-        if not pth_local.is_file() or not idx_local.is_file():
-            raise FileNotFoundError(
-                f"Local model files not found in {args.model_dir}; run train first."
-            )
-    else:
-        if ref_local is None or not ref_local.is_file():
-            raise FileNotFoundError(
-                f"SVC reference audio required via --ref-audio for engine={engine!r}."
-            )
-    cover_dir = COVERS_DIR / _slugify(args.title)
-    provision_gpu(args.session, gpu=args.gpu, strict_gpu=args.strict_gpu, high_mem=args.high_mem)
-    try:
-        setup_mode = "cover" if is_rvc else "svc"
-        exec_remote_worker(args.session, "setup", {"HAKIMI_SETUP_MODE": setup_mode})
-        remote_pth = ""
-        remote_idx = ""
-        remote_ref = ""
-        if is_rvc:
-            remote_pth = f"/content/out/{args.model_name}.pth"
-            remote_idx = f"/content/out/{args.model_name}.index"
-            upload_file_chunked(args.session, pth_local, remote_pth, tag=f"{args.model_name}_pth")
-            upload_file_chunked(args.session, idx_local, remote_idx, tag=f"{args.model_name}_idx")
-        else:
-            assert ref_local is not None
-            remote_ref = f"/content/out/hakimi_ref{ref_local.suffix or '.wav'}"
-            upload_file_chunked(args.session, ref_local, remote_ref, tag="svc_ref_audio")
-        _, chorus_mp3, meta = _run_remote_cover(
-            args.session,
-            source_path=args.source,
-            remote_pth=remote_pth,
-            remote_idx=remote_idx,
-            remote_ref=remote_ref,
-            engine=engine,
-            svc_steps=args.svc_steps,
-            cover_dir=cover_dir,
-            pitch=args.pitch,
-            index_rate=args.index_rate,
-            protect=args.protect,
-            volume_envelope=args.volume_envelope,
-            start_sec=args.start,
-            duration_sec=args.duration,
-            chorus_anchor=args.chorus_anchor,
-            fallback_start_sec=args.fallback_start,
-            backing_gain_db=args.backing_gain_db,
-            skip_backing=args.skip_backing,
-            skip_dereverb=args.skip_dereverb,
-        )
-    finally:
-        if not args.keep_session:
-            stop_session(args.session)
-
-    if args.upload:
-        res = upload_song_to_admin(
-            audio_path=chorus_mp3,
-            title=args.title,
-            artist=args.artist,
-            tags=args.tags,
-            start_sec=0.0,
-            duration_sec=min(58.0, max(5.0, float(meta.get("chorus_duration_sec", 50.0)) + 1.0)),
-            admin_base_url=args.admin_url,
-        )
-        log(f"Uploaded to SongLibrary: {json.dumps(res, ensure_ascii=False)}")
-    return 0
-
-
-def cmd_all(args: argparse.Namespace) -> int:
-    build_dataset(
-        dataset_dir=DATASET_DIR,
-        force=args.force_dataset,
-        min_seconds=args.min_seconds,
-        extra_dry_dir=args.extra_dry_dir,
-        extra_songs_dir=args.extra_songs_dir,
-        include_tts=not args.no_tts,
-    )
-    tar_path = DATASET_DIR / "dataset.tar.gz"
-    cover_dir = COVERS_DIR / _slugify(args.title)
-    provision_gpu(args.session, gpu=args.gpu, strict_gpu=args.strict_gpu, high_mem=args.high_mem)
-    try:
-        exec_remote_worker(args.session, "setup")
-        _run_remote_train(
-            args.session,
-            dataset_tar=tar_path,
-            model_name=args.model_name,
-            epochs=args.epochs,
-            save_every=args.save_every,
-            batch_size=args.batch_size,
-            sample_rate=args.sample_rate,
-            model_dir=args.model_dir,
-        )
-        _, chorus_mp3, meta = _run_remote_cover(
-            args.session,
-            source_path=args.source,
-            remote_pth=f"/content/out/{args.model_name}.pth",
-            remote_idx=f"/content/out/{args.model_name}.index",
-            cover_dir=cover_dir,
-            pitch=args.pitch,
-            index_rate=args.index_rate,
-            protect=args.protect,
-            volume_envelope=args.volume_envelope,
-            start_sec=args.start,
-            duration_sec=args.duration,
-            chorus_anchor=args.chorus_anchor,
-            fallback_start_sec=args.fallback_start,
-            backing_gain_db=args.backing_gain_db,
-            skip_backing=args.skip_backing,
-            skip_dereverb=args.skip_dereverb,
-        )
-    finally:
-        if not args.keep_session:
-            stop_session(args.session)
-
-    if args.upload:
-        res = upload_song_to_admin(
-            audio_path=chorus_mp3,
-            title=args.title,
-            artist=args.artist,
-            tags=args.tags,
-            start_sec=0.0,
-            duration_sec=min(58.0, max(5.0, float(meta.get("chorus_duration_sec", 50.0)) + 1.0)),
-            admin_base_url=args.admin_url,
-        )
-        log(f"Uploaded to SongLibrary: {json.dumps(res, ensure_ascii=False)}")
-    return 0
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Orchestrate Google Colab RVC training and singing cover upload for Hakimi."
+        description="Host utilities for Google Colab ADC setup and RVC dataset synthesis."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2676,110 +2479,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("whoami", help="Verify Colab ADC auth and compute unit balance.")
 
-    def _add_extra_dataset_opts(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--extra-dry-dir", type=Path, default=EXTRA_DRY_DIR)
-        p.add_argument("--extra-songs-dir", type=Path, default=EXTRA_SONGS_DIR)
-        p.add_argument("--no-tts", action="store_true")
-
     p_ds = sub.add_parser(
         "build-dataset", help="Synthesize dry Mandarin WAV dataset via BreezeBlue."
     )
     p_ds.add_argument("--force", action="store_true", help="Regenerate all clips.")
     p_ds.add_argument("--min-seconds", type=float, default=300.0)
-    _add_extra_dataset_opts(p_ds)
-
-    p_fetch = sub.add_parser("fetch-song", help="Download source song audio via yt-dlp.")
-    p_fetch.add_argument("--url", required=True)
-    p_fetch.add_argument("--out", type=Path, required=True)
-
-    def _add_session_opts(p: argparse.ArgumentParser, *, default_gpu: str = "L4") -> None:
-        p.add_argument(
-            "--gpu",
-            default=default_gpu,
-            help="Preferred Colab GPU or comma-separated fallback list (e.g. H100,A100).",
-        )
-        p.add_argument("--strict-gpu", action="store_true")
-        p.add_argument("--high-mem", action="store_true")
-        p.add_argument("--session", default="hakimi-rvc")
-        p.add_argument("--keep-session", action="store_true")
-        p.add_argument("--model-name", default="hakimi")
-        p.add_argument("--model-dir", type=Path, default=MODEL_DIR)
-
-    def _add_train_opts(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--epochs", type=int, default=150)
-        p.add_argument("--save-every", type=int, default=30)
-        p.add_argument("--batch-size", type=int, default=12)
-        p.add_argument("--sample-rate", type=int, default=48000)
-
-    def _add_cover_opts(p: argparse.ArgumentParser, *, default_engine: str = "dual") -> None:
-        p.add_argument("--source", type=Path, required=True)
-        p.add_argument("--title", required=True)
-        p.add_argument("--artist", default="")
-        p.add_argument("--tags", default="")
-        p.add_argument("--engine", choices=VALID_COVER_ENGINES, default=default_engine)
-        p.add_argument("--ref-audio", type=Path, default=None)
-        p.add_argument("--svc-steps", type=int, default=None)
-        p.add_argument("--pitch", type=int, default=0)
-        p.add_argument("--index-rate", type=float, default=0.15)
-        p.add_argument("--protect", type=float, default=0.42)
-        p.add_argument("--volume-envelope", type=float, default=DEFAULT_VOLUME_ENVELOPE)
-        p.add_argument("--backing-gain-db", type=float, default=DEFAULT_BACKING_GAIN_DB)
-        p.add_argument("--skip-backing", action=argparse.BooleanOptionalAction, default=True)
-        p.add_argument(
-            "--skip-dereverb",
-            action=argparse.BooleanOptionalAction,
-            default=DEFAULT_SKIP_DEREVERB,
-        )
-        p.add_argument("--start", default="auto")
-        p.add_argument("--duration", type=float, default=50.0)
-        p.add_argument("--chorus-anchor", default="")
-        p.add_argument("--fallback-start", type=float, default=60.0)
-        p.add_argument("--upload", action=argparse.BooleanOptionalAction, default=True)
-        p.add_argument("--admin-url", default=DEFAULT_ADMIN_BASE_URL)
-
-    p_train = sub.add_parser("train", help="Train RVC v2 model on Colab GPU.")
-    _add_session_opts(p_train, default_gpu="H100,A100,L4")
-    _add_train_opts(p_train)
-    _add_extra_dataset_opts(p_train)
-    p_train.add_argument("--force-dataset", action="store_true")
-    p_train.add_argument("--min-seconds", type=float, default=300.0)
-    p_train.add_argument("--dataset-tar", type=Path, default=None)
-
-    p_cover = sub.add_parser(
-        "cover", help="Generate SVC/RVC cover on Colab GPU and upload to admin."
-    )
-    _add_session_opts(p_cover)
-    _add_cover_opts(p_cover, default_engine=DEFAULT_COVER_ENGINE)
-
-    p_all = sub.add_parser("all", help="Build dataset -> train -> cover -> upload in one GPU VM.")
-    _add_session_opts(p_all)
-    _add_train_opts(p_all)
-    _add_cover_opts(p_all, default_engine="rvc")
-    _add_extra_dataset_opts(p_all)
-    p_all.add_argument("--force-dataset", action="store_true")
-    p_all.add_argument("--min-seconds", type=float, default=300.0)
-
-    p_up = sub.add_parser("upload-song", help="Upload a local audio clip to KR SongLibrary.")
-    p_up.add_argument("--audio", type=Path, required=True)
-    p_up.add_argument("--title", required=True)
-    p_up.add_argument("--artist", default="")
-    p_up.add_argument("--tags", default="")
-    p_up.add_argument("--start", type=float, default=0.0)
-    p_up.add_argument("--duration", type=float, default=58.0)
-    p_up.add_argument("--admin-url", default=DEFAULT_ADMIN_BASE_URL)
-
-    p_mig = sub.add_parser(
-        "migrate-drive",
-        help="Initialize Hakimi_Songs/ on Drive and migrate existing local models/covers.",
-    )
-    p_mig.add_argument("--cred-path", type=Path, default=None)
-    p_mig.add_argument("--root-folder-id", default="")
-    p_mig.add_argument("--model-dir", type=Path, default=MODEL_DIR)
-    p_mig.add_argument("--covers-dir", type=Path, default=COVERS_DIR)
-    p_mig.add_argument("--sources-dir", type=Path, default=SOURCES_DIR)
-    p_mig.add_argument("--include-sources", action="store_true")
-    p_mig.add_argument("--overwrite", action="store_true")
-    p_mig.add_argument("--dry-run", action="store_true")
+    p_ds.add_argument("--extra-dry-dir", type=Path, default=EXTRA_DRY_DIR)
+    p_ds.add_argument("--extra-songs-dir", type=Path, default=EXTRA_SONGS_DIR)
+    p_ds.add_argument("--no-tts", action="store_true")
     return parser
 
 
@@ -2803,40 +2510,6 @@ def main(argv: list[str] | None = None) -> int:
             extra_songs_dir=args.extra_songs_dir,
             include_tts=not args.no_tts,
         )
-        return 0
-    if args.command == "fetch-song":
-        fetch_song(args.url, args.out)
-        return 0
-    if args.command == "train":
-        return cmd_train(args)
-    if args.command == "cover":
-        return cmd_cover(args)
-    if args.command == "all":
-        return cmd_all(args)
-    if args.command == "upload-song":
-        res = upload_song_to_admin(
-            audio_path=args.audio,
-            title=args.title,
-            artist=args.artist,
-            tags=args.tags,
-            start_sec=args.start,
-            duration_sec=args.duration,
-            admin_base_url=args.admin_url,
-        )
-        log(f"Uploaded to SongLibrary: {json.dumps(res, ensure_ascii=False)}")
-        return 0
-    if args.command == "migrate-drive":
-        res = migrate_drive_assets(
-            cred_path=args.cred_path,
-            root_folder_id=args.root_folder_id,
-            model_dir=args.model_dir,
-            covers_dir=args.covers_dir,
-            sources_dir=args.sources_dir,
-            include_sources=args.include_sources,
-            overwrite=args.overwrite,
-            dry_run=args.dry_run,
-        )
-        print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
         return 0
     raise ValueError(f"Unknown command: {args.command}")
 
