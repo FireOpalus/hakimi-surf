@@ -25,15 +25,7 @@ async def _attach_reconciliation(request: Request, payload: dict[str, Any]) -> d
     flush = getattr(getattr(store, "runtime", None), "flush", None)
     if callable(flush):
         await flush()
-    async with store.lock:
-        usage_row = await store.one(
-            "SELECT calls, charged_amount, estimated_amount, estimated_calls "
-            "FROM usage_aggregates WHERE period='lifetime'"
-        )
-        vertex_row = await store.one(
-            "SELECT calls, charged_amount, estimated_amount "
-            "FROM provider_usage_aggregates WHERE period='lifetime' AND provider='vertex_paid'"
-        )
+    usage_row, vertex_row = await store.lifetime_reconciliation_totals()
 
     lifetime_calls = int(usage_row["calls"] or 0) if usage_row else 0
     local_charged_usd = _micro_to_usd(usage_row["charged_amount"]) if usage_row else 0.0

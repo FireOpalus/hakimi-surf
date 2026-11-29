@@ -274,8 +274,10 @@ async def test_public_diary_and_owner_companion_respect_patrol_audience(settings
             )
         visible = await svc.modules.context_data(limit=5, now=now, message=other)
         assert {i["bvid"] for i in visible["recent_bili_surfed"]} == {private, public}
-        dm = await svc.proactive.companion_context(now)
-        assert public in str(dm) and private not in str(dm)
+        owner_visible = await svc.modules.context_data(
+            limit=5, now=now, message=svc.proactive.target()
+        )
+        assert {i["bvid"] for i in owner_visible["recent_bili_surfed"]} == {public}
         observer = svc.modules.systems["patrol_diary"]
         event = MilestoneEvent(
             source_module="bilibili_surf",
@@ -293,7 +295,10 @@ async def test_public_diary_and_owner_companion_respect_patrol_audience(settings
         rows = await store.all("SELECT id,payload FROM roaming_events WHERE event_kind='patrol'")
         assert len(rows) == 1 and store.vault.open(rows[0][0], rows[0][1]) == "天文台观测"
         svc.modules.get("bilibili_surf").enabled = False
-        assert public not in str(await svc.proactive.companion_context(now))
+        disabled_ctx = await svc.modules.context_data(
+            limit=5, now=now, message=svc.proactive.target()
+        )
+        assert public not in str(disabled_ctx)
     finally:
         await svc.stop()
 
@@ -319,11 +324,7 @@ async def test_external_delivery_uncertain_and_rotated_destination(settings, sto
         raise ConnectionError()
 
     monkeypatch.setattr(forum, "send_chat", failed_before_submit)
-    monkeypatch.setattr(
-        svc.proactive, "_desktop_recent_activity", lambda now: {"private": "desktop"}
-    )
     try:
-        assert "desktop" not in str(await svc.proactive.companion_context(now))
         queued = await svc.proactive.manual_digest()
         assert queued["delivery"] == "pending" and queued["receipt"]["submitted_at"] is None
         monkeypatch.setattr(forum, "send_chat", lost_receipt)

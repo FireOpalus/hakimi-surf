@@ -1,4 +1,4 @@
-"""Tests for colab_drive, colab_worker, DSP chorus detection, ColabComputeHub, and colab_admin."""
+"""Tests for colab_worker, DSP chorus detection, ColabComputeHub, and colab_admin."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from pydantic import SecretStr, ValidationError
 from hakimi.app import create_app
 from hakimi.colab_compute import ColabComputeHub, ColabConfig
 from hakimi.security import Rejected
+from hakimi.song_drive import DRIVE_FILE_SCOPE, FOLDER_MIME, TOKEN_URI, SongDriveFolderTree
 from hakimi.songs import (
     RvcCoverJobPayload,
     RvcTrainJobPayload,
@@ -48,7 +49,6 @@ def _load_script(name: str, rel_path: str):
     return mod
 
 
-colab_drive = _load_script("colab_drive", "scripts/colab_drive.py")
 colab_remote = _load_script("colab_remote_rvc", "scripts/colab_remote_rvc.py")
 colab_rvc = _load_script("colab_rvc", "scripts/colab_rvc.py")
 colab_worker = _load_script("colab_worker", "scripts/colab_worker.py")
@@ -59,10 +59,12 @@ colab_jobs_rvc = colab_jobs.rvc
 class FakeDriveBackend:
     """In-memory Google Drive v3 API simulator for scoped Hakimi_Songs/ tests."""
 
-    def __init__(self, *, token_scope: str = colab_drive.DRIVE_FILE_SCOPE) -> None:
+    def __init__(self, *, token_scope: str = DRIVE_FILE_SCOPE) -> None:
         self.token_scope = token_scope
         self.counter = 0
         self.folders: dict[str, dict[str, Any]] = {}
+        self._tree: SongDriveFolderTree | None = None
+        self._cache_folder_id: str = ""
         self.files: dict[str, dict[str, Any]] = {
             "outside_secret_file": {
                 "id": "outside_secret_file",
@@ -81,6 +83,71 @@ class FakeDriveBackend:
         self.counter += 1
         return f"{prefix}_{self.counter:010d}"
 
+    def _make_folder(self, name: str, parent_id: str | None, role: str) -> str:
+        fid = self._next_id("drv_folder")
+        self.folders[fid] = {
+            "id": fid,
+            "name": name,
+            "mimeType": FOLDER_MIME,
+            "parents": [parent_id] if parent_id else [],
+            "trashed": False,
+            "appProperties": {"hakimi_songs_role": role},
+            "capabilities": {"canAddChildren": True},
+        }
+        return fid
+
+    def ensure_folder_tree(self) -> SongDriveFolderTree:
+        if self._tree is None:
+            root = self._make_folder("Hakimi_Songs", None, "root")
+            models = self._make_folder("models", root, "models")
+            songs = self._make_folder("songs", root, "songs")
+            inbox = self._make_folder("inbox", root, "inbox")
+            self._tree = SongDriveFolderTree(root=root, models=models, songs=songs, inbox=inbox)
+        return self._tree
+
+    def ensure_cache_folder(self) -> str:
+        tree = self.ensure_folder_tree()
+        if not self._cache_folder_id:
+            self._cache_folder_id = self._make_folder("cache", tree.root, "cache")
+        return self._cache_folder_id
+
+    def _folder_id_for_role(self, role: str) -> str:
+        if role == "cache":
+            return self.ensure_cache_folder()
+        return self.ensure_folder_tree().folder_for(role)  # type: ignore[arg-type]
+
+    def upload_bytes(
+        self,
+        role: str,
+        filename: str,
+        data: bytes,
+        *,
+        mime_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        parent_id = self._folder_id_for_role(role)
+        fid = self._next_id("drv_file")
+        self.files[fid] = {
+            "id": fid,
+            "name": filename,
+            "parents": [parent_id],
+            "mimeType": mime_type,
+            "size": str(len(data)),
+            "modifiedTime": "2026-11-21T12:00:00Z",
+            "trashed": False,
+            "data": bytes(data),
+        }
+        return {"file_id": fid, "name": filename, "size": len(data), "mime_type": mime_type}
+
+    def download_bytes(self, file_id: str, *, allowed_roles: tuple[str, ...]) -> bytes:
+        allowed_parents = {self._folder_id_for_role(role) for role in allowed_roles}
+        rec = self.files.get(file_id)
+        if rec is None or rec.get("trashed"):
+            raise KeyError(f"Drive file not found: {file_id}")
+        parents = rec.get("parents") or []
+        if len(parents) != 1 or parents[0] not in allowed_parents:
+            raise PermissionError(f"Drive file {file_id} outside allowed roles {allowed_roles}")
+        return bytes(rec.get("data", b""))
+
     def transport(
         self,
         method: str,
@@ -91,7 +158,7 @@ class FakeDriveBackend:
     ) -> tuple[int, dict[str, str], bytes]:
         del timeout
         parsed = urlsplit(url)
-        if url == colab_drive.TOKEN_URI:
+        if url == TOKEN_URI:
             if "invalid" in (body or b"").decode("utf-8", errors="ignore"):
                 return 400, {}, json.dumps({"error": "invalid_scope"}).encode()
             return (
@@ -237,24 +304,6 @@ class FakeDriveBackend:
         return 404, {}, b"{}"
 
 
-def _write_fake_oauth(path: Path, *, refresh_token: str = "1//fake-refresh") -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {
-                "type": "authorized_user",
-                "client_id": "123456.apps.googleusercontent.com",
-                "client_secret": "fake-client-secret",
-                "token_uri": colab_drive.TOKEN_URI,
-                "scopes": [colab_drive.DRIVE_FILE_SCOPE],
-                "refresh_token": refresh_token,
-            }
-        ),
-        encoding="utf-8",
-    )
-    os.chmod(path, 0o600)
-
-
 def _make_modulated_wav(path: Path, *, duration_sec: int = 140, sample_rate: int = 8000) -> Path:
     """Create a synthetic WAV with quiet verse (0..85s) and loud chorus (85..135s)."""
     buf = io.BytesIO()
@@ -292,140 +341,6 @@ def _worker_settings(settings, url: str, token: str, **extra):
     }
     updates.update(extra)
     return settings.model_copy(update=updates)
-
-
-# ---------------------------------------------------------------------------
-# 1. colab_drive tests
-# ---------------------------------------------------------------------------
-
-
-def test_colab_drive_folder_tree_resumable_and_scoping(tmp_path: Path) -> None:
-    cred_path = tmp_path / "secrets" / "colab-drive-oauth.json"
-    _write_fake_oauth(cred_path)
-    backend = FakeDriveBackend()
-    client = colab_drive.ColabDriveClient(cred_path, transport=backend.transport)
-
-    tree1 = client.ensure_folder_tree()
-    tree2 = client.ensure_folder_tree(force_refresh=True)
-    assert tree1 == tree2
-    assert set(tree1.as_dict()) == {"root", "models", "songs", "inbox"}
-    assert len(backend.folders) == 4
-
-    # Multipart upload to inbox + listing
-    in_res = client.upload_bytes("inbox", "yu_ai.m4a", b"M4A_BYTES", mime_type="audio/mp4")
-    assert in_res["name"] == "yu_ai.m4a"
-    inbox_items = client.list_inbox()
-    assert len(inbox_items) == 1 and inbox_items[0]["id"] == in_res["file_id"]
-    resolved = client.resolve_inbox_file(filename="yu_ai.m4a")
-    assert resolved["id"] == in_res["file_id"]
-
-    # Resumable upload (> 4 MiB) to songs
-    big_mp3 = b"ID3" + (b"\xff" * (5 * 1024 * 1024))
-    song_res = client.upload_bytes("songs", "big_cover.mp3", big_mp3, mime_type="audio/mpeg")
-    assert client.download_bytes(song_res["file_id"], allowed_roles=("songs",)) == big_mp3
-
-    # Out-of-scope Drive file ID MUST be rejected
-    with pytest.raises(colab_drive.ColabDriveError, match="outside"):
-        client.download_bytes("outside_secret_file", allowed_roles=("songs",))
-
-    # Insufficient scope credentials raise clean error without leaking refresh_token
-    bad_cred = tmp_path / "secrets" / "bad.json"
-    _write_fake_oauth(bad_cred, refresh_token="1//invalid-secret-never-leak")
-    bad_client = colab_drive.ColabDriveClient(bad_cred, transport=backend.transport)
-    with pytest.raises(colab_drive.ColabDriveError) as exc_info:
-        bad_client.ensure_folder_tree()
-    assert exc_info.value.code == "drive_insufficient_scope"
-    assert "invalid-secret-never-leak" not in str(exc_info.value)
-
-
-def test_colab_drive_upload_file_disk_chunked_resumable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cred_path = tmp_path / "secrets" / "colab-drive-oauth.json"
-    _write_fake_oauth(cred_path)
-    backend = FakeDriveBackend()
-    put_sizes: list[int] = []
-
-    def tracking_transport(
-        method: str,
-        url: str,
-        headers: dict[str, str],
-        body: bytes | None,
-        timeout: float,
-    ) -> tuple[int, dict[str, str], bytes]:
-        if method == "PUT" and "/upload/resumable/" in url:
-            put_sizes.append(len(body or b""))
-        return backend.transport(method, url, headers, body, timeout)
-
-    client = colab_drive.ColabDriveClient(cred_path, transport=tracking_transport)
-    tree = client.ensure_folder_tree()
-
-    # 5 MiB temp file must stream from disk in 2 resumable chunks (4 MiB + 1 MiB).
-    big_path = tmp_path / "big_inbox.flac"
-    big_bytes = b"fLaC" + (b"\x5a" * (5 * 1024 * 1024 - 4))
-    big_path.write_bytes(big_bytes)
-
-    res = client.upload_file("inbox", big_path, mime_type="audio/flac")
-    assert res["name"] == "big_inbox.flac"
-    assert res["size"] == len(big_bytes)
-    assert put_sizes == [4 * 1024 * 1024, 1 * 1024 * 1024]
-    assert client.download_bytes(res["file_id"], allowed_roles=("inbox",)) == big_bytes
-
-    # Direct _upload_resumable_file with existing_id updates in place in 2 chunks as well.
-    put_sizes.clear()
-    updated_bytes = b"fLaC" + (b"\x3c" * (5 * 1024 * 1024 - 4))
-    big_path.write_bytes(updated_bytes)
-    resp2 = client._upload_resumable_file(
-        tree.inbox,
-        "big_inbox.flac",
-        big_path,
-        len(updated_bytes),
-        "audio/flac",
-        existing_id=res["file_id"],
-        app_properties={"hakimi_songs_role": "inbox"},
-    )
-    assert resp2["id"] == res["file_id"]
-    assert put_sizes == [4 * 1024 * 1024, 1 * 1024 * 1024]
-    assert client.download_bytes(res["file_id"], allowed_roles=("inbox",)) == updated_bytes
-
-    # Small file (<= 4 MiB) uses multipart/bytes without resumable chunks.
-    put_sizes.clear()
-    small_path = tmp_path / "small.mp3"
-    small_bytes = _fake_mp3_bytes(b"small-file")
-    small_path.write_bytes(small_bytes)
-    small_res = client.upload_file("inbox", small_path, mime_type="audio/mpeg")
-    assert small_res["size"] == len(small_bytes)
-    assert put_sizes == []
-
-    # Oversized file beyond MAX_INBOX_UPLOAD_BYTES fails before reading.
-    monkeypatch.setattr(colab_drive, "MAX_INBOX_UPLOAD_BYTES", 64)
-    with pytest.raises(colab_drive.ColabDriveError) as size_exc:
-        client.upload_file("inbox", small_path, mime_type="audio/mpeg")
-    assert size_exc.value.code == "drive_file_too_large"
-
-
-def test_resolve_drive_credentials_decoupled_and_symlink_rejected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("COLAB_DRIVE_OAUTH_FILE", raising=False)
-    monkeypatch.delenv("HAKIMI_COLAB_DRIVE_OAUTH_FILE", raising=False)
-    roaming = tmp_path / "secrets" / "roaming-oauth.json"
-    _write_fake_oauth(roaming)
-    before_bytes = roaming.read_bytes()
-
-    resolved = colab_drive.resolve_drive_credentials_path(repo_root=tmp_path)
-    assert resolved == roaming
-
-    dedicated = tmp_path / "secrets" / "colab-drive-oauth.json"
-    _write_fake_oauth(dedicated)
-    assert colab_drive.resolve_drive_credentials_path(repo_root=tmp_path) == dedicated
-    assert roaming.read_bytes() == before_bytes
-
-    link = tmp_path / "secrets" / "symlink.json"
-    link.symlink_to(dedicated)
-    with pytest.raises(colab_drive.ColabDriveError) as sym_exc:
-        colab_drive.ColabDriveClient(link).ensure_folder_tree()
-    assert sym_exc.value.code == "drive_credentials_invalid"
 
 
 # ---------------------------------------------------------------------------
@@ -696,63 +611,6 @@ def test_dsp_vocal_rms_chorus_detection_before_60s_fallback(tmp_path: Path) -> N
     assert fb_start == 60.0
 
 
-def test_clean_source_filter_and_migrate_drive_idempotent(tmp_path: Path) -> None:
-    assert colab_rvc.is_clean_source_candidate(
-        {"title": "杨丞琳 Rainie Yang - 雨爱 (Official Audio)", "duration": 258}
-    )
-    assert not colab_rvc.is_clean_source_candidate(
-        {"title": "雨爱 (素人翻唱 Cover)", "duration": 240}
-    )
-    assert not colab_rvc.is_clean_source_candidate(
-        {"title": "雨爱 演唱会现场 Live", "duration": 260}
-    )
-    assert not colab_rvc.is_clean_source_candidate(
-        {"title": "雨爱", "duration": 30, "webpage_url": "https://youtube.com/shorts/abc"}
-    )
-
-    fake_yt = tmp_path / "yt-dlp"
-    fake_yt.write_text(
-        f"#!{sys.executable}\n"
-        "import json, sys\n"
-        "print(json.dumps({'id': 'v1', 'title': '雨爱 Cover 翻唱', 'duration': 200}))\n"
-        "print(json.dumps({'id': 'v2', 'title': '雨爱 Live 现场', 'duration': 220}))\n",
-        encoding="utf-8",
-    )
-    os.chmod(fake_yt, 0o755)
-    with pytest.raises(colab_rvc.SourceNotFoundError) as exc_info:
-        colab_rvc.search_and_download_clean_source("雨爱", tmp_path / "dl", yt_dlp_bin=str(fake_yt))
-    assert exc_info.value.code == "source_not_found"
-
-    # migrate-drive idempotency
-    cred = tmp_path / "secrets" / "drive.json"
-    _write_fake_oauth(cred)
-    backend = FakeDriveBackend()
-    drive_client = colab_drive.ColabDriveClient(cred, transport=backend.transport)
-
-    model_dir = tmp_path / "models" / "hakimi"
-    model_dir.mkdir(parents=True)
-    (model_dir / "hakimi.pth").write_bytes(b"pth-bytes")
-    (model_dir / "hakimi.index").write_bytes(b"idx-bytes")
-    cover_dir = tmp_path / "covers" / "雨爱"
-    cover_dir.mkdir(parents=True)
-    (cover_dir / "cover_chorus.mp3").write_bytes(_fake_mp3_bytes(b"chorus"))
-    (cover_dir / "cover_full.mp3").write_bytes(_fake_mp3_bytes(b"full"))
-
-    res1 = colab_rvc.migrate_drive_assets(
-        model_dir=tmp_path / "models",
-        covers_dir=tmp_path / "covers",
-        drive_client=drive_client,
-    )
-    assert len(res1["uploaded"]) == 4
-    res2 = colab_rvc.migrate_drive_assets(
-        model_dir=tmp_path / "models",
-        covers_dir=tmp_path / "covers",
-        drive_client=drive_client,
-    )
-    assert len(res2["uploaded"]) == 0
-    assert len(res2["skipped"]) == 4
-
-
 # ---------------------------------------------------------------------------
 # 3. colab_worker & EphemeralDriveClient tests
 # ---------------------------------------------------------------------------
@@ -803,10 +661,8 @@ def _build_test_worker(
     train_runner=None,
     stop_all_fn=None,
 ):
-    cred = tmp_path / "secrets" / "drive.json"
-    _write_fake_oauth(cred)
     backend = FakeDriveBackend()
-    drive_client = colab_drive.ColabDriveClient(cred, transport=backend.transport)
+    drive_client = backend
     tree = drive_client.ensure_folder_tree()
 
     model_dir = tmp_path / "rvc_models"
@@ -869,10 +725,8 @@ def _build_test_worker(
 
 
 def test_ephemeral_drive_client_scoping_resumable_and_token_guards(tmp_path: Path) -> None:
-    cred = tmp_path / "secrets" / "drive.json"
-    _write_fake_oauth(cred)
     backend = FakeDriveBackend()
-    seed = colab_drive.ColabDriveClient(cred, transport=backend.transport)
+    seed = backend
     tree = seed.ensure_folder_tree()
     inbox_up = seed.upload_bytes("inbox", "track.m4a", b"M4A-INBOX", mime_type="audio/mp4")
     pth_up = seed.upload_bytes("models", "hakimi.pth", b"PTH-BIN")
@@ -1921,6 +1775,7 @@ def test_colab_decoupling_static_ast_and_routes() -> None:
         assert "colab-drive-oauth.json" not in src, path
         if path.name != "rvc.py":
             assert "drive_songs_folder_id" not in src, path
+    assert not (REPO_ROOT / "scripts" / "colab_drive.py").exists()
 
     worker_src = (REPO_ROOT / "scripts" / "colab_worker.py").read_text(encoding="utf-8")
     for extracted_symbol in (
@@ -1995,17 +1850,6 @@ def test_rvc_cover_and_train_defaults_across_all_modules() -> None:
     assert sig_cov_rem["skip_backing"].default is True
     assert sig_cov_rem["skip_dereverb"].default is False
 
-    rvc_cover_args = colab_rvc._build_parser().parse_args(
-        ["cover", "--source", "s.mp3", "--title", "t"]
-    )
-    assert (
-        rvc_cover_args.index_rate,
-        rvc_cover_args.protect,
-        rvc_cover_args.volume_envelope,
-        rvc_cover_args.backing_gain_db,
-        rvc_cover_args.skip_backing,
-        rvc_cover_args.skip_dereverb,
-    ) == (0.15, 0.42, 0.25, -14.0, True, False)
     rem_cover_args = colab_remote._build_parser().parse_args(
         ["cover", "--source", "s.mp3", "--pth", "m.pth", "--index", "m.index"]
     )
@@ -2051,15 +1895,6 @@ def test_rvc_cover_and_train_defaults_across_all_modules() -> None:
         sig_tr_rem["sample_rate"].default,
     ) == (150, 30, 12, 48000)
 
-    rvc_train_args = colab_rvc._build_parser().parse_args(["train"])
-    assert (
-        rvc_train_args.epochs,
-        rvc_train_args.save_every,
-        rvc_train_args.batch_size,
-        rvc_train_args.sample_rate,
-        rvc_train_args.gpu,
-    ) == (150, 30, 12, 48000, "H100,A100,L4")
-
     rem_train_args = colab_remote._build_parser().parse_args(["train"])
     assert (
         rem_train_args.epochs,
@@ -2087,85 +1922,6 @@ def test_rvc_cover_and_train_defaults_across_all_modules() -> None:
 # ---------------------------------------------------------------------------
 # 5. P0 Drive direct token, P1 warm session pool, P2 cache, & CU analytics
 # ---------------------------------------------------------------------------
-
-
-def test_colab_drive_short_lived_token_and_cache_folder_isolation(tmp_path: Path) -> None:
-    cred_path = tmp_path / "secrets" / "colab-drive-oauth.json"
-    _write_fake_oauth(cred_path, refresh_token="1//never-expose-refresh-token")
-    token_calls = 0
-    backend = FakeDriveBackend()
-
-    def counting_transport(method, url, headers, body, timeout):
-        nonlocal token_calls
-        if url == colab_drive.TOKEN_URI:
-            token_calls += 1
-        return backend.transport(method, url, headers, body, timeout)
-
-    client = colab_drive.ColabDriveClient(cred_path, transport=counting_transport)
-
-    tok1 = client.get_short_lived_token()
-    assert set(tok1) == {"access_token", "token_type", "expires_in", "expires_at"}
-    assert tok1["access_token"] == "ya29.fake-access-token"
-    assert tok1["token_type"] == "Bearer"
-    assert tok1["expires_in"] > 3000
-    assert "refresh_token" not in tok1
-    assert "client_secret" not in tok1
-    assert "never-expose-refresh-token" not in json.dumps(tok1)
-    assert token_calls == 1
-
-    # Cached in RAM while TTL healthy; force_refresh fetches anew
-    tok2 = client.get_short_lived_token()
-    assert tok2["access_token"] == tok1["access_token"]
-    assert token_calls == 1
-    client.get_short_lived_token(force_refresh=True)
-    assert token_calls == 2
-
-    # ensure_folder_tree keeps 4-key contract; ensure_cache_folder resolves cache/ lazily
-    tree = client.ensure_folder_tree()
-    assert set(tree.as_dict()) == {"root", "models", "songs", "inbox"}
-    cache_fid = client.ensure_cache_folder()
-    assert cache_fid and cache_fid not in tree.as_dict().values()
-    assert client.ensure_cache_folder() == cache_fid
-
-    # Model file ID resolution
-    assert client.resolve_model_files("hakimi") is None
-    client.upload_bytes("models", "hakimi.pth", b"PTH-BYTES")
-    client.upload_bytes("models", "hakimi.index", b"IDX-BYTES")
-    resolved_models = client.resolve_model_files("hakimi")
-    assert resolved_models is not None
-    assert resolved_models["pth"]["name"] == "hakimi.pth"
-    assert resolved_models["index"]["name"] == "hakimi.index"
-
-    # Cache manifest write + validation + out-of-scope rejection
-    w_key = colab_remote.compute_weight_cache_key("cover")
-    arch_up = client.upload_bytes("cache", f"{w_key}_12345678.tar", b"TAR-BYTES")
-    sha_ok = "a" * 64
-    client.write_cache_manifest(
-        w_key,
-        {
-            "version_key": w_key,
-            "kind": "weights",
-            "archive_file_id": arch_up["file_id"],
-            "sha256": sha_ok,
-        },
-    )
-    hit = client.resolve_cache_manifest(w_key, expected_kind="weights")
-    assert hit is not None
-    assert hit["archive_file_id"] == arch_up["file_id"]
-    assert hit["sha256"] == sha_ok
-    assert client.resolve_cache_manifest(w_key, expected_kind="venv") is None
-
-    # Manifest pointing to outside_secret_file MUST be rejected (returns None)
-    client.write_cache_manifest(
-        "weights_evil_1234",
-        {
-            "version_key": "weights_evil_1234",
-            "kind": "weights",
-            "archive_file_id": "outside_secret_file",
-            "sha256": sha_ok,
-        },
-    )
-    assert client.resolve_cache_manifest("weights_evil_1234", expected_kind="weights") is None
 
 
 async def test_worker_warm_pool_limits_reuse_probe_fallback_expiry_and_shutdown(
@@ -2210,10 +1966,8 @@ async def test_worker_warm_pool_limits_reuse_probe_fallback_expiry_and_shutdown(
     assert pool.snapshot(now=1000.0) == []
 
     # 2) End-to-end Worker warm reuse + Drive direct + cache weights + probe fallback + shutdown
-    cred = tmp_path / "secrets" / "drive.json"
-    _write_fake_oauth(cred)
     backend = FakeDriveBackend()
-    drive_client = colab_drive.ColabDriveClient(cred, transport=backend.transport)
+    drive_client = backend
     tree = drive_client.ensure_folder_tree()
     cache_fid = drive_client.ensure_cache_folder()
     pth_up = drive_client.upload_bytes("models", "hakimi.pth", b"DRV-PTH")
@@ -3123,10 +2877,8 @@ async def test_worker_status_error_scrubs_secrets_and_cancel_removes_warm_entry(
     (model_dir / "hakimi" / "hakimi.pth").write_bytes(b"p")
     (model_dir / "hakimi" / "hakimi.index").write_bytes(b"i")
 
-    cred = tmp_path / "secrets" / "drive.json"
-    _write_fake_oauth(cred)
     backend = FakeDriveBackend()
-    drive_client = colab_drive.ColabDriveClient(cred, transport=backend.transport)
+    drive_client = backend
     tree = drive_client.ensure_folder_tree()
     inbox_up = drive_client.upload_bytes("inbox", "src.m4a", b"RAW_M4A", mime_type="audio/mp4")
 

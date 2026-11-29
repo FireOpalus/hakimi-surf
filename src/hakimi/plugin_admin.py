@@ -7,7 +7,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .admin_common import body, domain_lock, service
+from .admin_common import body, domain_lock, require_component, service
 from .plugin_bus import (
     PLUGIN_ID_RE,
     RESERVED_PLUGIN_IDS,
@@ -102,14 +102,12 @@ class PluginUpdateBody(BaseModel):
 def _bus(request: Request) -> PluginBus:
     svc = service(request)
     bus = getattr(svc, "plugin_bus", None)
-    if bus is not None:
-        return bus
-    modules = getattr(svc, "modules", None)
-    systems = getattr(modules, "systems", None) or {}
-    sys_mod = systems.get("plugin_bus")
-    if sys_mod is not None and getattr(sys_mod, "plugin_bus", None) is not None:
-        return sys_mod.plugin_bus
-    raise HTTPException(503, "plugin_bus_unavailable")
+    if bus is None:
+        modules = getattr(svc, "modules", None)
+        systems = getattr(modules, "systems", None) or {}
+        sys_mod = systems.get("plugin_bus")
+        bus = getattr(sys_mod, "plugin_bus", None) if sys_mod is not None else None
+    return require_component(bus, "plugin_bus_unavailable")
 
 
 def _validate_path_plugin_id(plugin_id: str) -> str:

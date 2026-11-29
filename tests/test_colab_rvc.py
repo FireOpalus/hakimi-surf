@@ -851,29 +851,11 @@ def test_build_dataset_extra_corpus_no_tts_and_cache_invalidation(tmp_path: Path
     )
     assert manifest_no_tts_2 == manifest_no_tts
 
-    # CLI flags present on build-dataset, train, and all
+    # CLI flags present on build-dataset (obsolete manual train/all CLI stripped)
     parser = colab_rvc._build_parser()
-    for subcmd in ("build-dataset", "train"):
-        ns = parser.parse_args(
-            [
-                subcmd,
-                "--extra-dry-dir",
-                str(extra_dry),
-                "--extra-songs-dir",
-                str(extra_songs),
-                "--no-tts",
-            ]
-        )
-        assert ns.extra_dry_dir == extra_dry
-        assert ns.extra_songs_dir == extra_songs
-        assert ns.no_tts is True
-    ns_all = parser.parse_args(
+    ns = parser.parse_args(
         [
-            "all",
-            "--source",
-            str(song1),
-            "--title",
-            "t",
+            "build-dataset",
             "--extra-dry-dir",
             str(extra_dry),
             "--extra-songs-dir",
@@ -881,9 +863,9 @@ def test_build_dataset_extra_corpus_no_tts_and_cache_invalidation(tmp_path: Path
             "--no-tts",
         ]
     )
-    assert ns_all.extra_dry_dir == extra_dry
-    assert ns_all.extra_songs_dir == extra_songs
-    assert ns_all.no_tts is True
+    assert ns.extra_dry_dir == extra_dry
+    assert ns.extra_songs_dir == extra_songs
+    assert ns.no_tts is True
 
 
 def test_p0_drive_direct_cover_fallback_and_zero_token_leak(
@@ -1599,9 +1581,9 @@ def test_p0_remote_exception_scrubs_custom_opaque_token_in_stdout_and_traceback(
 def test_backing_mix_params_env_and_cli_passthrough(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1) colab_rvc CLI parser exposes rolled-back defaults & new SVC options
-    parser = colab_rvc._build_parser()
-    ns_default = parser.parse_args(["cover", "--source", "s.mp3", "--title", "枝垂桜"])
+    # 1) colab_remote CLI parser exposes rolled-back defaults & new SVC options
+    parser = colab_remote._build_parser()
+    ns_default = parser.parse_args(["cover", "--source", "s.mp3"])
     assert ns_default.engine == "dual"
     assert ns_default.volume_envelope == 0.25
     assert ns_default.backing_gain_db == -14.0
@@ -1612,8 +1594,6 @@ def test_backing_mix_params_env_and_cli_passthrough(
             "cover",
             "--source",
             "s.mp3",
-            "--title",
-            "枝垂桜",
             "--engine",
             "rvc",
             "--svc-steps",

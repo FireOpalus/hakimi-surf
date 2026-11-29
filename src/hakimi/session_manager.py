@@ -21,6 +21,7 @@ from .models import Message
 from .outbound_actions import MAX_AUDIO_GIST_CHARS, MAX_IMAGE_DIGEST_CHARS
 from .public_memory import PublicMemory
 from .security import Rejected
+from .sqlite_ddl import exec_ddl_statements
 from .store import Store
 
 _AUDIO_TAG_RE = re.compile(r"\[语音(?:\s+(\d+)s)?\]")
@@ -156,9 +157,10 @@ class SessionManager:
         wal_mtime = -1
         try:
             wst = os.lstat(f"{path}-wal")
-            wal_ino = wst.st_ino
-            wal_size = wst.st_size
-            wal_mtime = wst.st_mtime_ns
+            if wst.st_size > 0:
+                wal_ino = wst.st_ino
+                wal_size = wst.st_size
+                wal_mtime = wst.st_mtime_ns
         except OSError:
             pass
         return (
@@ -270,6 +272,51 @@ class SessionManager:
         )
 
     @asynccontextmanager
+    async def _open_readonly(self, message: Message, key: str, path: Path):
+        async with self.locks[int(key[:8], 16) % len(self.locks)]:
+            self._check_not_symlink(path)
+            fp = self._db_fingerprint(path)
+            if fp is None:
+                self._evict_initialized(path, key)
+                raise FileNotFoundError(str(path))
+            uri = self._readonly_uri(path)
+            try:
+                conn_ctx = aiosqlite.connect(uri, uri=True, isolation_level=None)
+                db = await conn_ctx.__aenter__()
+            except sqlite3.OperationalError:
+                if self._db_fingerprint(path) is None:
+                    self._evict_initialized(path, key)
+                    raise FileNotFoundError(str(path)) from None
+                raise
+            exc_info: tuple = (None, None, None)
+            try:
+                await db.execute("PRAGMA busy_timeout=5000")
+                await db.execute("PRAGMA query_only=ON")
+                await db.execute("BEGIN")
+                try:
+                    try:
+                        async with db.execute("SELECT identity FROM session_meta") as cur:
+                            row = await cur.fetchone()
+                    except sqlite3.OperationalError:
+                        self._evict_initialized(path, key)
+                        raise
+                    if not row or self.vault.open(key, row[0]) != message.session_parts(
+                        self.s.namespace
+                    ):
+                        if not row:
+                            self._evict_initialized(path, key)
+                        raise Rejected("session_identity_mismatch")
+                    yield db, key
+                finally:
+                    if db.in_transaction:
+                        await db.rollback()
+            except BaseException as exc:
+                exc_info = (type(exc), exc, exc.__traceback__)
+                raise
+            finally:
+                await conn_ctx.__aexit__(*exc_info)
+
+    @asynccontextmanager
     async def database(
         self,
         message: Message,
@@ -280,32 +327,9 @@ class SessionManager:
     ):
         key, path = self.key(message), self.path(message)
         if readonly:
-            async with self.locks[int(key[:8], 16) % len(self.locks)]:
-                self._check_not_symlink(path)
-                if self._is_initialized_file(path, key) is not None:
-                    async with aiosqlite.connect(path, isolation_level=None) as db:
-                        await db.execute("PRAGMA busy_timeout=5000")
-                        await db.execute("BEGIN")
-                        try:
-                            try:
-                                async with db.execute("SELECT identity FROM session_meta") as cur:
-                                    row = await cur.fetchone()
-                            except sqlite3.OperationalError:
-                                self._evict_initialized(path, key)
-                                raise
-                            if not row or self.vault.open(key, row[0]) != message.session_parts(
-                                self.s.namespace
-                            ):
-                                if not row:
-                                    self._evict_initialized(path, key)
-                                raise Rejected("session_identity_mismatch")
-                            yield db, key
-                            await db.commit()
-                        except BaseException:
-                            await db.rollback()
-                            raise
-                    return
-            preserve_history = True
+            async with self._open_readonly(message, key, path) as ctx:
+                yield ctx
+            return
         await self.store.runtime.register(message)
         async with self.locks[int(key[:8], 16) % len(self.locks)]:
             self._check_not_symlink(path)
@@ -347,17 +371,17 @@ class SessionManager:
                 await db.execute("PRAGMA synchronous=FULL")
                 await db.execute("PRAGMA secure_delete=ON")
                 await db.execute("PRAGMA busy_timeout=5000")
-                if not fast_path:
-                    await db.executescript(SCHEMA + DUAL_SCHEMA)
-                    async with db.execute("PRAGMA table_info(rolling_state)") as cur:
-                        columns = {row[1] for row in await cur.fetchall()}
-                    if "trim_version" not in columns:
-                        await db.execute(
-                            "ALTER TABLE rolling_state ADD COLUMN trim_version INTEGER NOT NULL "
-                            "DEFAULT 0"
-                        )
                 await db.execute("BEGIN IMMEDIATE")
                 try:
+                    if not fast_path:
+                        await exec_ddl_statements(db, SCHEMA + DUAL_SCHEMA)
+                        async with db.execute("PRAGMA table_info(rolling_state)") as cur:
+                            columns = {row[1] for row in await cur.fetchall()}
+                        if "trim_version" not in columns:
+                            await db.execute(
+                                "ALTER TABLE rolling_state ADD COLUMN trim_version INTEGER "
+                                "NOT NULL DEFAULT 0"
+                            )
                     if fast_path:
                         try:
                             async with db.execute("SELECT identity FROM session_meta") as cur:
@@ -600,18 +624,29 @@ class SessionManager:
         """Six recent entries in one consenting private session, without opening summaries."""
         if message.kind != "private":
             raise Rejected("invalid_private_scope")
-        async with self.database(message, preserve_history=True, readonly=True) as (db, key):
-            async with db.execute("SELECT epoch,enabled FROM rolling_state,session_meta") as cur:
-                epoch, enabled = await cur.fetchone()
-            if not enabled:
-                return epoch, []
-            async with db.execute(
-                "SELECT id,payload FROM recent_messages WHERE expires>? ORDER BY id DESC LIMIT 6",
-                (time.time(),),
-            ) as cur:
-                return epoch, [
-                    {**self.vault.open(key, blob), "seq": seq} for seq, blob in await cur.fetchall()
-                ]
+        path = self.path(message)
+        self._check_not_symlink(path)
+        if not path.exists():
+            return 0, []
+        try:
+            async with self.database(message, preserve_history=True, readonly=True) as (db, key):
+                async with db.execute(
+                    "SELECT epoch,enabled FROM rolling_state,session_meta"
+                ) as cur:
+                    epoch, enabled = await cur.fetchone()
+                if not enabled:
+                    return epoch, []
+                async with db.execute(
+                    "SELECT id,payload FROM recent_messages WHERE expires>? "
+                    "ORDER BY id DESC LIMIT 6",
+                    (time.time(),),
+                ) as cur:
+                    return epoch, [
+                        {**self.vault.open(key, blob), "seq": seq}
+                        for seq, blob in await cur.fetchall()
+                    ]
+        except FileNotFoundError:
+            return 0, []
 
     async def snapshot(self, message: Message) -> dict:
         key, path = self.key(message), self.path(message)
@@ -623,43 +658,50 @@ class SessionManager:
             and not self._needs_expiry_sweep(key, current_fp, now)
             and getattr(self.database, "__func__", None) is SessionManager.database
         ):
-            async with self.database(message, readonly=True) as (db, key):
-                async with db.execute("SELECT enabled FROM session_meta") as cur:
-                    enabled = bool((await cur.fetchone())[0])
-                async with db.execute("SELECT id,payload FROM recent_messages ORDER BY id") as cur:
-                    rows = await cur.fetchall()
-                decoded = [{**self.vault.open(key, row[1]), "seq": row[0]} for row in rows]
-                if not self._needs_fold(decoded, message):
+            try:
+                async with self.database(message, readonly=True) as (db, key):
+                    async with db.execute("SELECT enabled FROM session_meta") as cur:
+                        enabled = bool((await cur.fetchone())[0])
                     async with db.execute(
-                        "SELECT summary,epoch,version,retry_after,trim_version FROM rolling_state"
+                        "SELECT id,payload FROM recent_messages ORDER BY id"
                     ) as cur:
-                        state = await cur.fetchone()
-                    async with db.execute("SELECT ready FROM memory_control") as cur:
-                        dual_ready = bool((await cur.fetchone())[0])
-                    chains = {}
-                    if enabled:
+                        rows = await cur.fetchall()
+                    decoded = [{**self.vault.open(key, row[1]), "seq": row[0]} for row in rows]
+                    if not self._needs_fold(decoded, message):
                         async with db.execute(
-                            "SELECT lane,payload,expires FROM interaction_chains WHERE expires>?",
-                            (now,),
+                            "SELECT summary,epoch,version,retry_after,trim_version "
+                            "FROM rolling_state"
                         ) as cur:
-                            for lane, blob, exp in await cur.fetchall():
-                                chains[lane] = {
-                                    **self.vault.open(f"{key}:chain:{lane}", blob),
-                                    "expires": exp,
-                                }
-                    return {
-                        "dual_ready": dual_ready,
-                        "rolling_summary": self.vault.open(key, state[0])
-                        if enabled and state[0] and not dual_ready
-                        else "",
-                        "recent_messages": decoded if enabled else [],
-                        "interaction_chains": chains,
-                        "epoch": state[1],
-                        "version": state[2],
-                        "retry_after": state[3],
-                        "history_revision": state[4],
-                        "enabled": enabled,
-                    }
+                            state = await cur.fetchone()
+                        async with db.execute("SELECT ready FROM memory_control") as cur:
+                            dual_ready = bool((await cur.fetchone())[0])
+                        chains = {}
+                        if enabled:
+                            async with db.execute(
+                                "SELECT lane,payload,expires FROM interaction_chains "
+                                "WHERE expires>?",
+                                (now,),
+                            ) as cur:
+                                for lane, blob, exp in await cur.fetchall():
+                                    chains[lane] = {
+                                        **self.vault.open(f"{key}:chain:{lane}", blob),
+                                        "expires": exp,
+                                    }
+                        return {
+                            "dual_ready": dual_ready,
+                            "rolling_summary": self.vault.open(key, state[0])
+                            if enabled and state[0] and not dual_ready
+                            else "",
+                            "recent_messages": decoded if enabled else [],
+                            "interaction_chains": chains,
+                            "epoch": state[1],
+                            "version": state[2],
+                            "retry_after": state[3],
+                            "history_revision": state[4],
+                            "enabled": enabled,
+                        }
+            except FileNotFoundError:
+                pass
         async with self.database(message) as (db, key):
             async with db.execute("SELECT enabled FROM session_meta") as cur:
                 enabled = bool((await cur.fetchone())[0])
@@ -809,17 +851,20 @@ class SessionManager:
             return None
         reference = message.model_copy(update={"event_id": str(reply_id)})
         event = self.store.event_key(reference)
-        async with self.database(message, preserve_history=True, readonly=True) as (db, key):
-            async with db.execute(
-                "SELECT payload FROM received_messages WHERE event=? AND expires>?",
-                (event, time.time()),
-            ) as cur:
-                row = await cur.fetchone()
-            return (
-                Message.model_validate(self.vault.open(key + ":incoming:" + event, row[0]))
-                if row
-                else None
-            )
+        try:
+            async with self.database(message, preserve_history=True, readonly=True) as (db, key):
+                async with db.execute(
+                    "SELECT payload FROM received_messages WHERE event=? AND expires>?",
+                    (event, time.time()),
+                ) as cur:
+                    row = await cur.fetchone()
+                return (
+                    Message.model_validate(self.vault.open(key + ":incoming:" + event, row[0]))
+                    if row
+                    else None
+                )
+        except FileNotFoundError:
+            return None
 
     async def receive_outgoing(
         self, target, receipt_id, text, *, expected_epoch, on_confirmed=None

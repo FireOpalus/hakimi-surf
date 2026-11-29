@@ -136,3 +136,63 @@ async def test_second_process_store_is_rejected_before_recovery(store, settings)
     with pytest.raises(RuntimeError, match="one service process"):
         await second.open()
     await second.close()
+
+
+@pytest.mark.sqlite_durable
+async def test_admin_store_helpers_durable_roundtrip(settings, message):
+    first = Store(settings)
+    await first.open()
+    try:
+        # Verify production durability PRAGMAs remain intact.
+        assert (await first.one("PRAGMA journal_mode"))[0].lower() == "wal"
+        assert (await first.one("PRAGMA synchronous"))[0] == 2
+        assert (await first.one("PRAGMA secure_delete"))[0] == 1
+
+        # Admin config blob round-trip + overwrite.
+        sealed_v1 = first.vault.seal("admin:test_admin_cfg", {"v": 1})
+        sealed_v2 = first.vault.seal("admin:test_admin_cfg", {"v": 2})
+        assert await first.get_admin_config_blob("test_admin_cfg") is None
+        await first.set_admin_config_blob("test_admin_cfg", sealed_v1)
+        assert await first.get_admin_config_blob("test_admin_cfg") == sealed_v1
+        await first.set_admin_config_blob("test_admin_cfg", sealed_v2)
+
+        # Live watches CRUD (insert ignore + list + remove).
+        await first.add_live_watch("123456", message)
+        await first.add_live_watch("123456", message)
+        watches = await first.live_watches()
+        assert [w["room_id"] for w in watches] == ["123456"]
+
+        # Read-only admin queries work cleanly even on fresh / optional-table databases.
+        metrics, minute_req, circuit = await first.dashboard_snapshot("2026-11-29", "global:0")
+        assert metrics == []
+        assert minute_req == 0
+        assert circuit is False
+        assert await first.recent_audit_events(limit=10) == []
+        assert await first.recent_diary_sync_rows(limit=8) == []
+        assert await first.active_bot_dialogue_windows(time.time(), "owner-key") == []
+        usage_row, vertex_row = await first.lifetime_reconciliation_totals()
+        assert usage_row is None or isinstance(usage_row, dict)
+        assert vertex_row is None or isinstance(vertex_row, dict)
+        assert await first.recent_scheduled_intents(limit=10) == []
+        assert await first.recent_global_events(limit=10) == []
+        assert await first.latest_proactive_activity_at() == 0.0
+        assert await first.recent_life_rule_receipts(limit=10) == []
+        assert await first.scheduled_intent_status("0" * 16) is None
+    finally:
+        await first.close()
+
+    # Reopen and verify writes persisted durably.
+    second = Store(settings)
+    await second.open()
+    try:
+        blob = await second.get_admin_config_blob("test_admin_cfg")
+        assert blob is not None
+        assert second.vault.open("admin:test_admin_cfg", blob) == {"v": 2}
+        assert [w["room_id"] for w in await second.live_watches()] == ["123456"]
+
+        await second.delete_admin_config("test_admin_cfg")
+        assert await second.get_admin_config_blob("test_admin_cfg") is None
+        await second.remove_live_watch("123456")
+        assert await second.live_watches() == []
+    finally:
+        await second.close()

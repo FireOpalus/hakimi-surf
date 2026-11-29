@@ -1,4 +1,4 @@
-"""Plugin-to-kernel domain bridges: world, memory, ledger, chat, KV state, node relay, Bilibili."""
+"""Plugin-to-kernel domain bridges: world, memory, ledger, chat, KV state, node relay, and hooks."""
 
 from __future__ import annotations
 
@@ -7,28 +7,25 @@ import inspect
 import json
 import logging
 import math
-import re
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from ..attention import classify_attention
-from ..bot_server import is_persona_owner
 from ..config import Settings
 from ..models import AudioRef, FileRef, ImageRef, Message
 from ..modules.actions import reject_reason
 from ..modules.base import sanitize_sensor_text
 from ..rich_message_parser import extract_bili_links
-from ..roaming_logger import redact_public_summary
 from ..security import Rejected, clean_text, safe_output
-from ..social import owner_target, permits_chat_export
-from ..world_state import IntentTicketCreate, private_event_audience
+from ..social import owner_target
+from ..world_state import IntentTicketCreate
 from .protocol import (
     _ACTION_NAME_RE,
-    _BVID_RE,
     _CODE_RE,
     _EVENT_TYPE_RE,
     _LEGACY_KV_VALUE_BYTES,
@@ -43,7 +40,6 @@ from .protocol import (
     PLUGIN_MEDIA_PREFIX,
     RESERVED_CHAT_PLATFORMS,
     _sanitize_payload,
-    _scrub_json_secrets,
     _scrub_text_secrets,
     _secret_candidates,
 )
@@ -51,22 +47,182 @@ from .proxy import _PluginSession
 
 log = logging.getLogger("hakimi")
 
-_BILI_PRIVATE_SHARE_PRIORITY_SECONDS = 24 * 3600
-_BILI_PRIVATE_HANDLE_TTL_SECONDS = 1800.0
-_BILI_PRIVATE_HANDLE_MAX_COMMITS = 2
-_MAX_BILI_PRIVATE_HANDLES = 64
+_CORE_FRAME_TYPES = frozenset(
+    {
+        "ping",
+        "pong",
+        "plugin.hello",
+        "rpc.result",
+        "ai.budget_check",
+        "ai.screen",
+        "ai.generate",
+        "ai.video_analyze",
+        "node.call",
+        "state.get",
+        "state.set",
+        "state.delete",
+        "world.event",
+        "chat.inbound",
+        "owner.notify",
+        "plugin.status",
+        "world.activity",
+        "world.reaction",
+    }
+)
+
+
+@dataclass(frozen=True)
+class StateFallbackOutcome:
+    """Result returned by a `StateFallbackProvider.load_fallback` callback."""
+
+    found: bool
+    value: Any = None
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class StateFallbackProvider:
+    """Generic per-plugin state fallback and KV lifecycle hooks for `plugin_bus`."""
+
+    plugin_id: str
+    load_fallback: (
+        Callable[[Any, _PluginSession, str], Awaitable[StateFallbackOutcome | None]] | None
+    ) = None
+    on_state_set: Callable[[Any, _PluginSession, str, Any], Awaitable[None]] | None = None
+    on_state_delete: Callable[[Any, _PluginSession, str], Awaitable[bool]] | None = None
+    max_kv_value_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.plugin_id, str) or not self.plugin_id.strip():
+            raise ValueError("plugin_id must be a non-empty string")
+        for attr in ("load_fallback", "on_state_set", "on_state_delete"):
+            cb = getattr(self, attr)
+            if cb is not None and not callable(cb):
+                raise TypeError(f"StateFallbackProvider.{attr} must be callable or None")
+        if self.max_kv_value_bytes is not None and (
+            isinstance(self.max_kv_value_bytes, bool)
+            or not isinstance(self.max_kv_value_bytes, int)
+            or self.max_kv_value_bytes <= 0
+        ):
+            raise ValueError("max_kv_value_bytes must be a positive integer or None")
+
+
+@dataclass(frozen=True)
+class DomainFrameSpec:
+    """Registration entry for a plugin-specific domain frame routed through `PluginBus`."""
+
+    frame_type: str
+    handler: Callable[[Any, _PluginSession, dict[str, Any]], Awaitable[None]]
+    owner_plugin_id: str | None = None
+    reply_on_backpressure: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.frame_type, str) or not self.frame_type.strip():
+            raise ValueError("frame_type must be a non-empty string")
+        if self.frame_type in _CORE_FRAME_TYPES:
+            raise ValueError(f"frame_type {self.frame_type!r} collides with a core bus frame")
+        if not callable(self.handler):
+            raise TypeError("DomainFrameSpec.handler must be callable")
+        if self.owner_plugin_id is not None and (
+            not isinstance(self.owner_plugin_id, str) or not self.owner_plugin_id.strip()
+        ):
+            raise ValueError("owner_plugin_id must be a non-empty string or None")
+
+
+@dataclass(frozen=True)
+class DomainHook:
+    """Generic per-plugin domain extension bundle registered with `PluginBus`."""
+
+    plugin_id: str
+    frame_handlers: tuple[DomainFrameSpec, ...] = ()
+    state_fallback: StateFallbackProvider | None = None
+    on_world_event: (
+        Callable[[Any, _PluginSession, str, dict[str, Any], dict[str, Any]], Awaitable[None]] | None
+    ) = None
+    activity_handlers: dict[
+        str, Callable[[Any, _PluginSession, dict[str, Any], float], Awaitable[None]]
+    ] = field(default_factory=dict)
+    allowed_budget_lanes: frozenset[str] = frozenset()
+    node_response_sanitizer: Callable[[Any, _PluginSession, str, dict[str, Any]], Any] | None = None
+    on_session_close: Callable[[Any, _PluginSession], None] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.plugin_id, str) or not self.plugin_id.strip():
+            raise ValueError("plugin_id must be a non-empty string")
+        if self.state_fallback is not None:
+            if not isinstance(self.state_fallback, StateFallbackProvider):
+                raise TypeError("state_fallback must be a StateFallbackProvider or None")
+            if self.state_fallback.plugin_id != self.plugin_id:
+                raise ValueError("state_fallback.plugin_id must match DomainHook.plugin_id")
+        for spec in self.frame_handlers:
+            if not isinstance(spec, DomainFrameSpec):
+                raise TypeError("frame_handlers entries must be DomainFrameSpec instances")
+        for kind, cb in self.activity_handlers.items():
+            if not isinstance(kind, str) or not kind.strip():
+                raise ValueError("activity_handlers keys must be non-empty strings")
+            if not callable(cb):
+                raise TypeError(f"activity_handlers[{kind!r}] must be callable")
+        for attr in ("on_world_event", "node_response_sanitizer", "on_session_close"):
+            cb = getattr(self, attr)
+            if cb is not None and not callable(cb):
+                raise TypeError(f"DomainHook.{attr} must be callable or None")
+
+
+_DEFAULT_DOMAIN_HOOKS: dict[str, DomainHook] = {}
+_DEFAULT_STATE_FALLBACKS: dict[str, StateFallbackProvider] = {}
+
+
+def register_default_domain_hook(hook: DomainHook) -> None:
+    """Register or replace a process-default `DomainHook` for `hook.plugin_id`."""
+    if not isinstance(hook, DomainHook):
+        raise TypeError("hook must be a DomainHook instance")
+    _DEFAULT_DOMAIN_HOOKS[hook.plugin_id] = hook
+
+
+def unregister_default_domain_hook(plugin_id: str) -> None:
+    """Remove a process-default `DomainHook` by plugin ID."""
+    _DEFAULT_DOMAIN_HOOKS.pop(str(plugin_id or "").strip(), None)
+
+
+def get_default_domain_hooks() -> dict[str, DomainHook]:
+    """Return a shallow copy of registered process-default `DomainHook` entries."""
+    return dict(_DEFAULT_DOMAIN_HOOKS)
+
+
+def register_default_state_fallback(provider: StateFallbackProvider) -> None:
+    """Register or replace a process-default `StateFallbackProvider`."""
+    if not isinstance(provider, StateFallbackProvider):
+        raise TypeError("provider must be a StateFallbackProvider instance")
+    _DEFAULT_STATE_FALLBACKS[provider.plugin_id] = provider
+
+
+def unregister_default_state_fallback(plugin_id: str) -> None:
+    """Remove a process-default `StateFallbackProvider` by plugin ID."""
+    _DEFAULT_STATE_FALLBACKS.pop(str(plugin_id or "").strip(), None)
+
+
+def get_default_state_fallbacks() -> dict[str, StateFallbackProvider]:
+    """Return a shallow copy of registered process-default `StateFallbackProvider` entries."""
+    return dict(_DEFAULT_STATE_FALLBACKS)
+
 
 __all__ = [
-    "_BILI_PRIVATE_HANDLE_MAX_COMMITS",
-    "_BILI_PRIVATE_HANDLE_TTL_SECONDS",
-    "_BILI_PRIVATE_SHARE_PRIORITY_SECONDS",
-    "_MAX_BILI_PRIVATE_HANDLES",
+    "DomainFrameSpec",
+    "DomainHook",
     "PluginBusDomainBridgeMixin",
+    "StateFallbackOutcome",
+    "StateFallbackProvider",
+    "get_default_domain_hooks",
+    "get_default_state_fallbacks",
+    "register_default_domain_hook",
+    "register_default_state_fallback",
+    "unregister_default_domain_hook",
+    "unregister_default_state_fallback",
 ]
 
 
 class PluginBusDomainBridgeMixin:
-    """Mixin bridging remote plugin frames to kernel world/memory/ledger/state/node/Bili domains."""
+    """Mixin bridging remote plugin frames to kernel world/memory/ledger/state/node domains."""
 
     if TYPE_CHECKING:
         s: Settings
@@ -83,6 +239,117 @@ class PluginBusDomainBridgeMixin:
         def _max_frame_bytes(self) -> int: ...
 
         async def _send_frame(self, session: _PluginSession, payload: dict[str, Any]) -> None: ...
+
+    def _instance_domain_hooks(self) -> dict[str, DomainHook]:
+        return self.__dict__.setdefault("_domain_hooks", {})
+
+    def _instance_state_fallbacks(self) -> dict[str, StateFallbackProvider]:
+        return self.__dict__.setdefault("_state_fallbacks", {})
+
+    def _suppressed_hooks(self) -> set[str]:
+        return self.__dict__.setdefault("_suppressed_default_hooks", set())
+
+    def _suppressed_fallbacks(self) -> set[str]:
+        return self.__dict__.setdefault("_suppressed_default_fallbacks", set())
+
+    def register_domain_hook(self, hook: DomainHook) -> None:
+        """Register or replace a per-bus `DomainHook` for `hook.plugin_id`."""
+        if not isinstance(hook, DomainHook):
+            raise TypeError("hook must be a DomainHook instance")
+        self._suppressed_hooks().discard(hook.plugin_id)
+        self._instance_domain_hooks()[hook.plugin_id] = hook
+
+    def unregister_domain_hook(self, plugin_id: str) -> None:
+        """Remove a per-bus `DomainHook` (and suppress any default hook for `plugin_id`)."""
+        key = str(plugin_id or "").strip()
+        if not key:
+            return
+        self._instance_domain_hooks().pop(key, None)
+        self._suppressed_hooks().add(key)
+
+    def register_state_fallback(self, provider: StateFallbackProvider) -> None:
+        """Register or replace a per-bus `StateFallbackProvider` for `provider.plugin_id`."""
+        if not isinstance(provider, StateFallbackProvider):
+            raise TypeError("provider must be a StateFallbackProvider instance")
+        self._suppressed_fallbacks().discard(provider.plugin_id)
+        self._instance_state_fallbacks()[provider.plugin_id] = provider
+
+    def unregister_state_fallback(self, plugin_id: str) -> None:
+        """Remove a per-bus `StateFallbackProvider` (and suppress defaults for `plugin_id`)."""
+        key = str(plugin_id or "").strip()
+        if not key:
+            return
+        self._instance_state_fallbacks().pop(key, None)
+        self._suppressed_fallbacks().add(key)
+
+    def _effective_domain_hooks(self) -> dict[str, DomainHook]:
+        hooks: dict[str, DomainHook] = {}
+        if getattr(self, "_use_default_hooks", True):
+            suppressed = self._suppressed_hooks()
+            for pid, hook in _DEFAULT_DOMAIN_HOOKS.items():
+                if pid not in suppressed:
+                    hooks[pid] = hook
+        hooks.update(self._instance_domain_hooks())
+        return hooks
+
+    def _get_domain_hook(self, plugin_id: str) -> DomainHook | None:
+        inst = self._instance_domain_hooks().get(plugin_id)
+        if inst is not None:
+            return inst
+        if getattr(self, "_use_default_hooks", True) and plugin_id not in self._suppressed_hooks():
+            return _DEFAULT_DOMAIN_HOOKS.get(plugin_id)
+        return None
+
+    def _get_state_fallback(self, plugin_id: str) -> StateFallbackProvider | None:
+        inst_fb = self._instance_state_fallbacks().get(plugin_id)
+        if inst_fb is not None:
+            return inst_fb
+        inst_hook = self._instance_domain_hooks().get(plugin_id)
+        if inst_hook is not None and inst_hook.state_fallback is not None:
+            return inst_hook.state_fallback
+        if not getattr(self, "_use_default_hooks", True):
+            return None
+        if plugin_id not in self._suppressed_fallbacks():
+            default_fb = _DEFAULT_STATE_FALLBACKS.get(plugin_id)
+            if default_fb is not None:
+                return default_fb
+        if plugin_id not in self._suppressed_hooks():
+            default_hook = _DEFAULT_DOMAIN_HOOKS.get(plugin_id)
+            if default_hook is not None and default_hook.state_fallback is not None:
+                return default_hook.state_fallback
+        return None
+
+    def _resolve_domain_frame_spec(self, frame_type: str) -> DomainFrameSpec | None:
+        for hook in self._effective_domain_hooks().values():
+            for spec in hook.frame_handlers:
+                if spec.frame_type == frame_type:
+                    return spec
+        return None
+
+    def _resolve_activity_handler(
+        self, kind: str
+    ) -> tuple[str, Callable[[Any, _PluginSession, dict[str, Any], float], Awaitable[None]]] | None:
+        for hook in self._effective_domain_hooks().values():
+            cb = hook.activity_handlers.get(kind)
+            if cb is not None:
+                return hook.plugin_id, cb
+        return None
+
+    def _plugin_allows_budget_lane(self, plugin_id: str, lane: str) -> bool:
+        hook = self._get_domain_hook(plugin_id)
+        return hook is not None and lane in hook.allowed_budget_lanes
+
+    def all_secrets(self) -> list[str]:
+        """Return all configured and runtime secret values for redaction inside hooks."""
+        return self._all_secrets()
+
+    async def send_frame(self, session: _PluginSession, payload: dict[str, Any]) -> None:
+        """Send a JSON frame to `session` (public helper for registered `DomainHook`s)."""
+        await self._send_frame(session, payload)
+
+    async def table_exists(self, table_name: str) -> bool:
+        """Check whether a SQLite table exists in the primary store."""
+        return await self._table_exists(table_name)
 
     async def _handle_world_event(self, session: _PluginSession, frame: dict[str, Any]) -> None:
         if "sensors" not in session.scopes:
@@ -262,36 +529,9 @@ class PluginBusDomainBridgeMixin:
                                 except Exception:
                                     pass
 
-        if session.plugin_id == "bilibili_surf" and clean_type == "bili_video_watched":
-            if isinstance(raw_report, str) and raw_report.strip():
-                if not raw_payload.get("private_first") or raw_payload.get("owner_private"):
-                    report_target = owner_target(
-                        self.s,
-                        getattr(self.s, "owner_delivery_platform", "onebot"),
-                        self.clock(),
-                        "patrol-report",
-                    )
-                    if report_target is not None and hasattr(self.store, "save_report"):
-                        try:
-                            redacted_report = redact_public_summary(
-                                safe_output(raw_report, self._all_secrets(), limit=1100)
-                            )
-                        except Rejected:
-                            redacted_report = ""
-                        if redacted_report:
-                            await self.store.save_report(
-                                self.store.subject(report_target),
-                                redacted_report,
-                                public=not bool(raw_payload.get("private_first")),
-                            )
-            if (
-                isinstance(raw_longnick, str)
-                and raw_longnick.strip()
-                and not raw_payload.get("private_first")
-                and (registry := getattr(self.service, "modules", None)) is not None
-                and hasattr(registry, "apply_presence")
-            ):
-                await registry.apply_presence(raw_longnick[:80], kind="patrol")
+        hook = self._get_domain_hook(session.plugin_id)
+        if hook is not None and hook.on_world_event is not None:
+            await hook.on_world_event(self, session, clean_type, raw_payload, frame)
 
         if isinstance(frame.get("id"), str) and frame["id"]:
             await self._send_frame(
@@ -501,390 +741,6 @@ class PluginBusDomainBridgeMixin:
                 },
             )
 
-    async def _ensure_bili_private_tables(self) -> None:
-        async with self.store.transaction():
-            await self.store.db.execute(
-                "CREATE TABLE IF NOT EXISTS bili_served_private_topics ("
-                "receipt TEXT PRIMARY KEY) WITHOUT ROWID"
-            )
-            await self.store.db.execute(
-                "CREATE TABLE IF NOT EXISTS bili_private_share_priority ("
-                "bvid TEXT PRIMARY KEY, session_scope TEXT NOT NULL, expires_at REAL NOT NULL)"
-            )
-
-    async def _next_bili_private_topic(
-        self,
-        sessions: Any,
-        session_list: list[tuple[str, Message]],
-        secrets_list: list[str],
-    ) -> dict[str, Any] | None:
-        best: dict[str, Any] | None = None
-        for _, msg in session_list:
-            if msg.kind != "private" or not permits_chat_export(msg, self.s, "bilibili_surf"):
-                continue
-            try:
-                epoch, turns = await sessions.private_request_window(msg)
-            except Exception:
-                continue
-            candidates: list[dict[str, Any]] = []
-            scope = self.store.session_scope(msg)
-            for item in turns:
-                raw = str(item.get("text", ""))
-                if item.get("role") != "user":
-                    continue
-                video = re.search(r"视频|[Bb]站|哔哩哔哩|bilibili", raw, re.I)
-                interest = re.search(r"想了解|感兴趣", raw)
-                if not video and not interest:
-                    continue
-                requested = video and re.search(r"找|想看|推荐|帮我|给我|有没有|求", raw)
-                specificity = 2 if requested else int(bool(interest))
-                try:
-                    text = redact_public_summary(safe_output(raw, secrets_list, limit=80))
-                except Rejected:
-                    continue
-                if not text:
-                    continue
-                seq = item["seq"]
-                event = item.get("event_id")
-                receipt = self.store.vault.digest(
-                    "bili-private-request-v1",
-                    scope,
-                    epoch,
-                    ("event", event) if event else ("seq", seq),
-                )
-                stamp = item.get("created_at")
-                if (
-                    isinstance(stamp, bool)
-                    or not isinstance(stamp, int | float)
-                    or not math.isfinite(stamp)
-                ):
-                    stamp = 0
-                rank = (specificity, stamp, seq)
-                candidates.append(
-                    {
-                        "source": msg,
-                        "epoch": epoch,
-                        "receipt": receipt,
-                        "text": text,
-                        "priority": rank,
-                        "scope": scope,
-                    }
-                )
-            if not candidates:
-                continue
-            keys = tuple(c["receipt"] for c in candidates)
-            async with self.store.lock:
-                if await self._table_exists("bili_served_private_topics"):
-                    rows = await self.store.all(
-                        "SELECT receipt FROM bili_served_private_topics WHERE receipt IN ("
-                        + ",".join("?" for _ in keys)
-                        + ")",
-                        keys,
-                    )
-                    served = {r[0] for r in rows}
-                else:
-                    served = set()
-            for topic in candidates:
-                if topic["receipt"] not in served and (
-                    best is None or topic["priority"] > best["priority"]
-                ):
-                    best = topic
-        return best
-
-    async def _handle_bili_memory_preferences(
-        self, session: _PluginSession, frame: dict[str, Any]
-    ) -> None:
-        if session.plugin_id != "bilibili_surf" or session.proxy is None:
-            raise Rejected("plugin_scope_rejected")
-        req_id = frame.get("id")
-        if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 128:
-            raise Rejected("plugin_invalid_schema")
-        if not session.proxy.enabled:
-            await self._send_frame(
-                session,
-                {"type": "kernel.result", "id": req_id, "ok": False, "error": "module_disabled"},
-            )
-            return
-
-        await self._ensure_bili_private_tables()
-        sessions = getattr(self.service, "sessions", None)
-        runtime = getattr(self.store, "runtime", None)
-        if sessions is None or runtime is None or not hasattr(runtime, "sessions"):
-            await self._send_frame(
-                session,
-                {
-                    "type": "kernel.result",
-                    "id": req_id,
-                    "ok": True,
-                    "result": {"preferences": {}, "private_topic": None},
-                },
-            )
-            return
-
-        secrets_list = self._all_secrets()
-        try:
-            session_list = await runtime.sessions()
-        except Exception:
-            await self._send_frame(
-                session,
-                {
-                    "type": "kernel.result",
-                    "id": req_id,
-                    "ok": True,
-                    "result": {"preferences": {}, "private_topic": None},
-                },
-            )
-            return
-
-        private = await self._next_bili_private_topic(sessions, session_list, secrets_list)
-        if private is not None:
-            preferred: Message = private["source"]
-            owner_private = bool(is_persona_owner(preferred, self.s))
-            audience = private_event_audience(
-                self.s,
-                preferred.user_id,
-                platform=preferred.platform,
-                bot_id=preferred.bot_id,
-            )
-            handle_id = uuid.uuid4().hex
-            issued_at = self.clock()
-            stale_handles = [
-                key
-                for key, item in session._bili_private_handles.items()
-                if issued_at >= float(item.get("expires_at", 0.0))
-                or int(item.get("commits", 0)) >= _BILI_PRIVATE_HANDLE_MAX_COMMITS
-            ]
-            for key in stale_handles:
-                session._bili_private_handles.pop(key, None)
-            if len(session._bili_private_handles) >= _MAX_BILI_PRIVATE_HANDLES:
-                oldest_key = next(iter(session._bili_private_handles))
-                session._bili_private_handles.pop(oldest_key, None)
-            session._bili_private_handles[handle_id] = {
-                "source": preferred,
-                "epoch": private["epoch"],
-                "receipt": private["receipt"],
-                "scope": private["scope"],
-                "audience": audience,
-                "owner_private": owner_private,
-                "issued_at": issued_at,
-                "expires_at": issued_at + _BILI_PRIVATE_HANDLE_TTL_SECONDS,
-                "commits": 0,
-            }
-            await self._send_frame(
-                session,
-                {
-                    "type": "kernel.result",
-                    "id": req_id,
-                    "ok": True,
-                    "result": {
-                        "preferences": {
-                            "recent_chat_topics": [private["text"]],
-                            "private_topic_refs": ["recent_chat_topics:0"],
-                        },
-                        "private_topic": {
-                            "handle": handle_id,
-                            "owner_private": owner_private,
-                            "audience": audience,
-                            "session_scope": private["scope"],
-                        },
-                    },
-                },
-            )
-            return
-
-        topics: dict[str, list[str]] = {}
-        now = self.clock()
-
-        def add_topic(field_name: str, raw_val: str, *, count: int, length: int) -> None:
-            values = topics.get(field_name, [])
-            if len(values) >= count:
-                return
-            try:
-                text = redact_public_summary(safe_output(raw_val, secrets_list, limit=length))
-            except Rejected:
-                return
-            if text and text not in values:
-                topics.setdefault(field_name, []).append(text)
-
-        for _, msg in session_list[:20]:
-            if msg.kind != "group" or not permits_chat_export(msg, self.s, "bilibili_surf"):
-                continue
-            try:
-                view = await sessions.dual.view(msg)
-                snap = await sessions.snapshot(msg)
-            except Exception:
-                continue
-            for entry in view.get("entries", []):
-                if (
-                    not entry.get("deleted")
-                    and (not entry.get("expires") or entry["expires"] > now)
-                    and (entry.get("slot") == "preferences" or entry.get("kind") == "chronicle")
-                ):
-                    add_topic("community_topics", str(entry.get("text", "")), count=10, length=120)
-            for item in reversed(snap.get("recent_messages", [])[-6:]):
-                if item.get("role") == "user":
-                    add_topic("recent_chat_topics", str(item.get("text", "")), count=5, length=80)
-
-        await self._send_frame(
-            session,
-            {
-                "type": "kernel.result",
-                "id": req_id,
-                "ok": True,
-                "result": {"preferences": topics, "private_topic": None},
-            },
-        )
-
-    async def _handle_bili_private_topic_commit(
-        self, session: _PluginSession, frame: dict[str, Any]
-    ) -> None:
-        if session.plugin_id != "bilibili_surf" or session.proxy is None:
-            raise Rejected("plugin_scope_rejected")
-        req_id = frame.get("id")
-        if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 128:
-            raise Rejected("plugin_invalid_schema")
-        if not session.proxy.enabled:
-            await self._send_frame(
-                session,
-                {"type": "kernel.result", "id": req_id, "ok": False, "error": "module_disabled"},
-            )
-            return
-
-        handle = frame.get("handle")
-        bvid = frame.get("bvid")
-        if not isinstance(handle, str) or not handle.strip() or len(handle) > 128:
-            raise Rejected("plugin_invalid_schema")
-        if not isinstance(bvid, str) or not _BVID_RE.fullmatch(bvid):
-            await self._send_frame(
-                session,
-                {"type": "kernel.result", "id": req_id, "ok": False, "error": "invalid_bvid"},
-            )
-            return
-
-        now = self.clock()
-        entry = session._bili_private_handles.get(handle)
-        if entry is None:
-            await self._send_frame(
-                session,
-                {
-                    "type": "kernel.result",
-                    "id": req_id,
-                    "ok": False,
-                    "error": "bili_private_request_revoked",
-                },
-            )
-            return
-        if (
-            now >= float(entry.get("expires_at", 0.0))
-            or int(entry.get("commits", 0)) >= _BILI_PRIVATE_HANDLE_MAX_COMMITS
-        ):
-            session._bili_private_handles.pop(handle, None)
-            await self._send_frame(
-                session,
-                {
-                    "type": "kernel.result",
-                    "id": req_id,
-                    "ok": False,
-                    "error": "bili_private_request_revoked",
-                },
-            )
-            return
-
-        sessions = getattr(self.service, "sessions", None)
-        preferred: Message = entry["source"]
-        try:
-            current_epoch = (
-                await sessions.current_epoch(preferred)
-                if sessions is not None and hasattr(sessions, "current_epoch")
-                else None
-            )
-        except Exception:
-            current_epoch = None
-        if (
-            not permits_chat_export(preferred, self.s, "bilibili_surf")
-            or current_epoch != entry["epoch"]
-        ):
-            session._bili_private_handles.pop(handle, None)
-            await self._send_frame(
-                session,
-                {
-                    "type": "kernel.result",
-                    "id": req_id,
-                    "ok": False,
-                    "error": "bili_private_request_revoked",
-                },
-            )
-            return
-
-        now = self.clock()
-        if now >= float(entry.get("expires_at", 0.0)):
-            session._bili_private_handles.pop(handle, None)
-            await self._send_frame(
-                session,
-                {
-                    "type": "kernel.result",
-                    "id": req_id,
-                    "ok": False,
-                    "error": "bili_private_request_revoked",
-                },
-            )
-            return
-        expires_at = now + _BILI_PRIVATE_SHARE_PRIORITY_SECONDS
-        try:
-            async with self.store.transaction():
-                await self.store.db.execute(
-                    "CREATE TABLE IF NOT EXISTS bili_served_private_topics ("
-                    "receipt TEXT PRIMARY KEY) WITHOUT ROWID"
-                )
-                await self.store.db.execute(
-                    "CREATE TABLE IF NOT EXISTS bili_private_share_priority ("
-                    "bvid TEXT PRIMARY KEY, session_scope TEXT NOT NULL, expires_at REAL NOT NULL)"
-                )
-                await self.store.db.execute(
-                    "INSERT OR IGNORE INTO bili_served_private_topics(receipt) VALUES (?)",
-                    (entry["receipt"],),
-                )
-                await self.store.db.execute(
-                    "DELETE FROM bili_private_share_priority WHERE expires_at<=?",
-                    (now,),
-                )
-                await self.store.db.execute(
-                    "INSERT OR REPLACE INTO bili_private_share_priority "
-                    "(bvid, session_scope, expires_at) VALUES (?,?,?)",
-                    (bvid, entry["scope"], expires_at),
-                )
-        except Exception:
-            await self._send_frame(
-                session,
-                {
-                    "type": "kernel.result",
-                    "id": req_id,
-                    "ok": False,
-                    "error": "bili_private_commit_failed",
-                },
-            )
-            return
-
-        commits = int(entry.get("commits", 0)) + 1
-        entry["commits"] = commits
-        if commits >= _BILI_PRIVATE_HANDLE_MAX_COMMITS:
-            session._bili_private_handles.pop(handle, None)
-
-        await self._send_frame(
-            session,
-            {
-                "type": "kernel.result",
-                "id": req_id,
-                "ok": True,
-                "result": {
-                    "committed": True,
-                    "owner_private": bool(entry["owner_private"]),
-                    "audience": str(entry["audience"]),
-                    "session_scope": str(entry["scope"]),
-                },
-            },
-        )
-
     async def _handle_state_get(self, session: _PluginSession, frame: dict[str, Any]) -> None:
         req_id = frame.get("id")
         if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 128:
@@ -923,6 +779,32 @@ class PluginBusDomainBridgeMixin:
             )
             return
 
+        provider = self._get_state_fallback(session.plugin_id)
+        if provider is not None and provider.load_fallback is not None:
+            outcome = await provider.load_fallback(self, session, state_key)
+            if outcome is not None:
+                if outcome.error is not None:
+                    await self._send_frame(
+                        session,
+                        {
+                            "type": "kernel.result",
+                            "id": req_id,
+                            "ok": False,
+                            "error": outcome.error,
+                        },
+                    )
+                    return
+                await self._send_frame(
+                    session,
+                    {
+                        "type": "kernel.result",
+                        "id": req_id,
+                        "ok": True,
+                        "result": {"found": outcome.found, "value": outcome.value},
+                    },
+                )
+                return
+
         if session.plugin_id == "weather" and state_key == "location":
             async with self.store.lock:
                 legacy_row = await self.store.one(
@@ -945,22 +827,6 @@ class PluginBusDomainBridgeMixin:
                     )
                     return
 
-        if session.plugin_id == "bilibili_surf":
-            fallback = await self._load_bili_state_fallback(session, req_id, state_key)
-            if fallback is not None:
-                found, val = fallback
-                await self._send_frame(
-                    session,
-                    {
-                        "type": "kernel.result",
-                        "id": req_id,
-                        "ok": True,
-                        "result": {"found": found, "value": val},
-                    },
-                )
-                return
-            return
-
         await self._send_frame(
             session,
             {
@@ -977,237 +843,6 @@ class PluginBusDomainBridgeMixin:
             (table_name,),
         )
         return row is not None
-
-    async def _load_bili_state_fallback(
-        self, session: _PluginSession, req_id: str, state_key: str
-    ) -> tuple[bool, Any] | None:
-        if state_key == "env_defaults":
-            return True, {
-                "enabled": bool(getattr(self.s, "bili_autonomous_enabled", False)),
-                "allow_like": False,
-                "allow_favorite": False,
-                "favorite_folder_id": "",
-                "daily_action_limit": 1,
-                "bot_timezone": str(getattr(self.s, "bot_timezone", "Asia/Shanghai")),
-                "bilibili_enabled": bool(getattr(self.s, "bilibili_enabled", True)),
-                "bilibili_min_interval_seconds": float(
-                    getattr(self.s, "bilibili_min_interval_seconds", 3.0)
-                ),
-                "node_bili_delegate_enabled": bool(
-                    getattr(self.s, "node_bili_delegate_enabled", True)
-                ),
-                "node_bili_fallback_local": bool(getattr(self.s, "node_bili_fallback_local", True)),
-            }
-
-        if state_key == "policy":
-            async with self.store.lock:
-                has_admin = await self._table_exists("admin_config")
-                row = (
-                    await self.store.one(
-                        "SELECT payload FROM admin_config WHERE key='bili_account'"
-                    )
-                    if has_admin
-                    else None
-                )
-            if row is None:
-                return False, None
-            try:
-                saved = self.store.vault.open("admin:bili_account", row[0])
-            except Exception:
-                await self._send_frame(
-                    session,
-                    {"type": "kernel.result", "id": req_id, "ok": False, "error": "state_corrupt"},
-                )
-                return None
-            if not isinstance(saved, dict):
-                return False, None
-            cleaned = {k: v for k, v in saved.items() if k not in {"times", "jitter_minutes"}}
-            return True, cleaned
-
-        if state_key == "credentials":
-            cred_keys = ("sessdata", "bili_jct", "buvid3", "buvid4")
-            async with self.store.lock:
-                has_creds = await self._table_exists("bili_credentials")
-                row = (
-                    await self.store.one("SELECT payload FROM bili_credentials WHERE id=1")
-                    if has_creds
-                    else None
-                )
-            if row is not None:
-                try:
-                    saved = self.store.vault.open("bili-credentials", row[0])
-                except Exception:
-                    await self._send_frame(
-                        session,
-                        {
-                            "type": "kernel.result",
-                            "id": req_id,
-                            "ok": False,
-                            "error": "state_corrupt",
-                        },
-                    )
-                    return None
-                if isinstance(saved, dict):
-                    creds = {k: str(saved.get(k) or "") for k in cred_keys}
-                    return True, {"creds": creds, "source": "sqlite"}
-                return False, None
-
-            def _secret_str(attr: str) -> str:
-                raw = getattr(self.s, attr, "")
-                return (
-                    raw.get_secret_value() if hasattr(raw, "get_secret_value") else str(raw or "")
-                )
-
-            env_creds = {
-                "sessdata": _secret_str("bili_sessdata"),
-                "bili_jct": _secret_str("bili_bili_jct"),
-                "buvid3": _secret_str("bili_buvid3"),
-                "buvid4": _secret_str("bili_buvid4"),
-            }
-            if any(env_creds.values()):
-                return True, {"creds": env_creds, "source": "env"}
-            return False, None
-
-        if state_key == "account_state":
-            async with self.store.lock:
-                has_acc = await self._table_exists("bili_account_state")
-                has_dev = await self._table_exists("bili_device_state")
-                acc_row = (
-                    await self.store.one(
-                        "SELECT blocked_until, last_error, checked_at, account "
-                        "FROM bili_account_state WHERE id=1"
-                    )
-                    if has_acc
-                    else None
-                )
-                dev_row = (
-                    await self.store.one(
-                        "SELECT fingerprint, attempted_at, status FROM bili_device_state WHERE id=1"
-                    )
-                    if has_dev
-                    else None
-                )
-            if acc_row is None and dev_row is None:
-                return False, None
-            opened_account: Any = None
-            if acc_row is not None and acc_row["account"] is not None:
-                try:
-                    opened_account = self.store.vault.open("bili-account", acc_row["account"])
-                except Exception:
-                    opened_account = None
-            return True, {
-                "blocked_until": float(acc_row["blocked_until"]) if acc_row else 0.0,
-                "last_error": acc_row["last_error"] if acc_row else None,
-                "checked_at": (
-                    float(acc_row["checked_at"])
-                    if acc_row and acc_row["checked_at"] is not None
-                    else None
-                ),
-                "account": opened_account,
-                "buvid4_device": (
-                    {
-                        "fingerprint": str(dev_row["fingerprint"]),
-                        "attempted_at": float(dev_row["attempted_at"]),
-                        "status": str(dev_row["status"]),
-                    }
-                    if dev_row is not None
-                    else None
-                ),
-            }
-
-        if state_key == "watched_seed":
-            secrets_list = self._all_secrets()
-            async with self.store.lock:
-                has_watched = await self._table_exists("bili_watched_history")
-                has_actions = await self._table_exists("bili_actions")
-                has_runs = await self._table_exists("bili_patrol_runs")
-                watched_rows = (
-                    await self.store.all(
-                        "SELECT bvid, run_id, status, created, summary "
-                        "FROM bili_watched_history "
-                        "WHERE status='done' AND summary IS NOT NULL "
-                        "ORDER BY created DESC LIMIT 50"
-                    )
-                    if has_watched
-                    else []
-                )
-                action_rows = (
-                    await self.store.all(
-                        "SELECT day, bvid, kind, status, created "
-                        "FROM bili_actions ORDER BY created DESC LIMIT 100"
-                    )
-                    if has_actions
-                    else []
-                )
-                run_rows = (
-                    await self.store.all(
-                        "SELECT id, day, slot, status, created, reason "
-                        "FROM bili_patrol_runs ORDER BY created DESC LIMIT 10"
-                    )
-                    if has_runs
-                    else []
-                )
-                done_actions: dict[str, list[str]] = {}
-                if has_actions and watched_rows:
-                    bvids = [str(r["bvid"]) for r in watched_rows]
-                    slots = ",".join("?" for _ in bvids)
-                    done_rows = await self.store.all(
-                        "SELECT bvid, kind FROM bili_actions "
-                        f"WHERE status='done' AND bvid IN ({slots})",
-                        tuple(bvids),
-                    )
-                    for dr in done_rows:
-                        done_actions.setdefault(str(dr["bvid"]), []).append(str(dr["kind"]))
-            watched_items: list[dict[str, Any]] = []
-            for r in watched_rows:
-                bvid_val = str(r["bvid"])
-                try:
-                    raw_summary = self.store.vault.open("bili-learn:" + bvid_val, r["summary"])
-                    redacted = redact_public_summary(
-                        safe_output(str(raw_summary), secrets_list, limit=1200)
-                    )
-                except Exception:
-                    continue
-                watched_items.append(
-                    {
-                        "bvid": bvid_val,
-                        "run_id": str(r["run_id"]),
-                        "status": str(r["status"]),
-                        "created": float(r["created"]),
-                        "summary": redacted,
-                        "actions": sorted(set(done_actions.get(bvid_val, []))),
-                    }
-                )
-            actions_list = [
-                {
-                    "day": str(r["day"]),
-                    "bvid": str(r["bvid"]),
-                    "kind": str(r["kind"]),
-                    "status": str(r["status"]),
-                    "created": float(r["created"]),
-                }
-                for r in action_rows
-            ]
-            runs_list = [
-                {
-                    "id": str(r["id"]),
-                    "day": str(r["day"]),
-                    "slot": str(r["slot"]),
-                    "status": str(r["status"]),
-                    "created": float(r["created"]),
-                    "reason": r["reason"],
-                }
-                for r in run_rows
-            ]
-            if not watched_items and not actions_list and not runs_list:
-                return False, None
-            return True, {
-                "watched": watched_items,
-                "actions": actions_list,
-                "runs": runs_list,
-            }
-
-        return False, None
 
     async def _handle_state_set(self, session: _PluginSession, frame: dict[str, Any]) -> None:
         req_id = frame.get("id")
@@ -1245,9 +880,10 @@ class PluginBusDomainBridgeMixin:
                 },
             )
             return
-        kv_limit = (
-            _MAX_KV_VALUE_BYTES if session.plugin_id == "bilibili_surf" else _LEGACY_KV_VALUE_BYTES
-        )
+        provider = self._get_state_fallback(session.plugin_id)
+        kv_limit = _LEGACY_KV_VALUE_BYTES
+        if provider is not None and provider.max_kv_value_bytes is not None:
+            kv_limit = max(1, min(int(provider.max_kv_value_bytes), _MAX_KV_VALUE_BYTES))
         if len(encoded) > kv_limit:
             await self._send_frame(
                 session,
@@ -1294,30 +930,8 @@ class PluginBusDomainBridgeMixin:
                 },
             )
             return
-        if (
-            session.plugin_id == "bilibili_surf"
-            and state_key == "credentials"
-            and isinstance(value, dict)
-        ):
-            creds_obj = value.get("creds") if isinstance(value.get("creds"), dict) else value
-            cookie_vals = [
-                str(creds_obj.get(k) or "")
-                for k in ("sessdata", "bili_jct", "buvid3", "buvid4")
-                if isinstance(creds_obj.get(k), str) and creds_obj.get(k)
-            ]
-            if cookie_vals:
-                existing_extra = tuple(getattr(self.s, "_runtime_extra_secrets", ()) or ())
-                self.s._runtime_extra_secrets = tuple(
-                    dict.fromkeys([*existing_extra, *cookie_vals])
-                )
-                svc_secrets = getattr(self.service, "secrets", None)
-                if isinstance(svc_secrets, list):
-                    for val in cookie_vals:
-                        if val not in svc_secrets:
-                            svc_secrets.append(val)
-            bw = getattr(self.service, "bili_watcher", None)
-            if bw is not None and hasattr(bw, "credentials_epoch"):
-                bw.credentials_epoch += 1
+        if provider is not None and provider.on_state_set is not None:
+            await provider.on_state_set(self, session, state_key, value)
         await self._send_frame(
             session,
             {"type": "kernel.result", "id": req_id, "ok": True, "result": {"saved": True}},
@@ -1334,23 +948,21 @@ class PluginBusDomainBridgeMixin:
                 {"type": "kernel.result", "id": req_id, "ok": False, "error": "invalid_state_key"},
             )
             return
+        provider = self._get_state_fallback(session.plugin_id)
         async with self.store.transaction():
             cur = await self.store.db.execute(
                 "DELETE FROM plugin_kv_state WHERE plugin_id=? AND state_key=?",
                 (session.plugin_id, state_key),
             )
             deleted = cur.rowcount > 0
-            if session.plugin_id == "weather" and state_key == "location":
+            if provider is not None and provider.on_state_delete is not None:
+                legacy_deleted = await provider.on_state_delete(self, session, state_key)
+                deleted = deleted or bool(legacy_deleted)
+            elif session.plugin_id == "weather" and state_key == "location":
                 cur_legacy = await self.store.db.execute(
                     "DELETE FROM admin_config WHERE key='weather_location'"
                 )
                 deleted = deleted or (cur_legacy.rowcount > 0)
-            elif session.plugin_id == "bilibili_surf" and state_key == "policy":
-                if await self._table_exists("admin_config"):
-                    cur_legacy = await self.store.db.execute(
-                        "DELETE FROM admin_config WHERE key='bili_account'"
-                    )
-                    deleted = deleted or (cur_legacy.rowcount > 0)
         await self._send_frame(
             session,
             {
@@ -1482,8 +1094,9 @@ class PluginBusDomainBridgeMixin:
                     )
                     return
                 raw_obj = data if isinstance(data, dict) else {"data": data}
-                if session.plugin_id == "bilibili_surf" and action.startswith("bili."):
-                    sanitized = _scrub_json_secrets(raw_obj, self._all_secrets())
+                hook = self._get_domain_hook(session.plugin_id)
+                if hook is not None and hook.node_response_sanitizer is not None:
+                    sanitized = hook.node_response_sanitizer(self, session, action, raw_obj)
                 else:
                     sanitized = _sanitize_payload(raw_obj, self.s)
                 res_frame: dict[str, Any] = {
@@ -1686,18 +1299,14 @@ class PluginBusDomainBridgeMixin:
             raise Rejected("plugin_invalid_schema")
 
         kind = frame.get("kind")
-        if kind == "bili_reading":
-            if session.plugin_id != "bilibili_surf":
+        activity_entry = (
+            self._resolve_activity_handler(kind) if isinstance(kind, str) and kind else None
+        )
+        if activity_entry is not None:
+            owner_id, activity_handler = activity_entry
+            if session.plugin_id != owner_id:
                 raise Rejected("plugin_scope_rejected")
-            active = frame.get("active")
-            if not isinstance(active, bool):
-                raise Rejected("plugin_invalid_schema")
-            ws = getattr(self.service, "world_state", None)
-            if ws is not None and hasattr(ws, "experience"):
-                exp = ws.experience
-                if not getattr(exp, "ready", True) and hasattr(ws, "initialize"):
-                    await ws.initialize()
-                await exp.bili_reading(active, updated_at)
+            await activity_handler(self, session, frame, updated_at)
         else:
             if kind is not None and (not isinstance(kind, str) or not _CODE_RE.fullmatch(kind)):
                 raise Rejected("plugin_invalid_schema")

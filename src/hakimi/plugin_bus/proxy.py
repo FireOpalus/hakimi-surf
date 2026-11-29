@@ -117,7 +117,7 @@ class _PluginSession:
     event_subscriptions: frozenset[str] = frozenset()
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: dict[str, _PendingRpc] = field(default_factory=dict)
-    _bili_private_handles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    domain_state: dict[str, Any] = field(default_factory=dict)
     inflight_node_calls: int = 0
     inflight_ai_calls: int = 0
     ready: bool = False

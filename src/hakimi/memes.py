@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from PIL import Image, ImageOps
 
 from .security import Rejected
+from .sqlite_ddl import exec_ddl_statements
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_LIBRARY_BYTES = 50 * 1024 * 1024
@@ -233,8 +234,8 @@ class MemeLibrary:
                 return
             with self._directory():
                 pass
-            async with self.store.lock:
-                await self.store.db.executescript(SCHEMA)
+            async with self.store.transaction():
+                await exec_ddl_statements(self.store.db, SCHEMA)
                 rows = await self.store.all("SELECT * FROM meme_library ORDER BY label LIMIT 101")
             if len(rows) > MAX_MEMES:
                 raise Rejected("meme_library_full")

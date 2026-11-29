@@ -197,12 +197,6 @@ async def test_proactive_companion_uses_memory_and_bili_finds_while_digest_stays
                     ),
                 )
 
-            p = await dm.companion_context(now)
-            assert p["weekday"] == "周一" and p["day_phase"] == "下午摸鱼时段"
-            assert any("重构异步测试" in h for h in p["owner_memory_hints"])
-            assert any("测试全部跑通" in t for t in p["recent_private_topics"])
-            assert p["recent_bili_finds"][0]["bvid"] == "BV1xx411c7mD"
-
             # Digest must stay strictly public and never touch notebook.
             svc.diary = RoamingLogger(settings, store)
             await svc.diary.initialize()

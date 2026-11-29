@@ -8,7 +8,7 @@ from typing import Any, NoReturn
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .admin_common import body, domain_lock, partial_body, service
+from .admin_common import body, domain_lock, partial_body, require_component, service
 from .modules.actions import HourlyAction
 from .modules.weather_location import (
     LocationLookupUnavailable,
@@ -91,9 +91,7 @@ async def module_directory(request: Request):
 @router.get("/modules/{module_id}")
 async def module_detail(request: Request, module_id: str):
     svc = service(request)
-    module = svc.modules.get(module_id)
-    if module is None:
-        raise HTTPException(404, "module_not_registered")
+    module = require_component(svc.modules.get(module_id), "module_not_registered", status_code=404)
     engine = getattr(svc, "life_engine", None)
     modes = engine.config.action_modes if engine else {}
     actions = svc.modules.catalog.view(modes, module_id=module_id)
@@ -142,9 +140,7 @@ async def module_detail(request: Request, module_id: str):
 @router.put("/modules/{module_id}/enabled")
 async def set_module_switch(request: Request, module_id: str):
     svc = service(request)
-    module = svc.modules.get(module_id)
-    if module is None:
-        raise HTTPException(404, "module_not_registered")
+    module = require_component(svc.modules.get(module_id), "module_not_registered", status_code=404)
     value = await body(request, ModuleSwitch)
     async with domain_lock(request, "life"):
         await svc.life_engine.set_module_enabled(module, value.enabled)
@@ -155,9 +151,7 @@ async def set_module_switch(request: Request, module_id: str):
 @router.delete("/modules/{module_id}/schedule")
 async def module_schedule(request: Request, module_id: str):
     svc = service(request)
-    module = svc.modules.get(module_id)
-    if module is None:
-        raise HTTPException(404, "module_not_registered")
+    module = require_component(svc.modules.get(module_id), "module_not_registered", status_code=404)
     async with domain_lock(request, "life"):
         engine = svc.life_engine
         await engine.initialize()
@@ -181,9 +175,9 @@ async def module_schedule(request: Request, module_id: str):
 
 @router.get("/modules/{module_id}/sensor")
 async def module_sensor(request: Request, module_id: str):
-    module = service(request).modules.get(module_id)
-    if module is None:
-        raise HTTPException(404, "module_not_registered")
+    module = require_component(
+        service(request).modules.get(module_id), "module_not_registered", status_code=404
+    )
     if module.inactive_reason:
         raise HTTPException(409, module.inactive_reason)
     try:
@@ -196,11 +190,8 @@ async def module_sensor(request: Request, module_id: str):
 @router.get("/modules/weather/current")
 async def current_weather(request: Request):
     svc = service(request)
-    if _weather_module(svc) is None:
-        raise HTTPException(503, "weather_module_unavailable")
-    engine = getattr(svc, "life_engine", None)
-    if engine is None:
-        raise HTTPException(503, "life_engine_unavailable")
+    require_component(_weather_module(svc), "weather_module_unavailable")
+    engine = require_component(getattr(svc, "life_engine", None), "life_engine_unavailable")
     result = await engine.query("weather.read")
     if result.status != "done":
         status = (
@@ -217,9 +208,7 @@ async def current_weather(request: Request):
 async def weather_cities(request: Request):
     query = await body(request, WeatherCityQuery)
     svc = service(request)
-    mod = _weather_module(svc)
-    if mod is None:
-        raise HTTPException(503, "weather_module_unavailable")
+    mod = require_component(_weather_module(svc), "weather_module_unavailable")
     if hasattr(mod, "call_custom_rpc"):
         try:
             return await mod.call_custom_rpc("weather.location.cities", {"query": query.query})
@@ -234,9 +223,7 @@ async def weather_cities(request: Request):
 @router.post("/modules/weather/location/detect")
 async def weather_detect_location(request: Request):
     svc = service(request)
-    mod = _weather_module(svc)
-    if mod is None:
-        raise HTTPException(503, "weather_module_unavailable")
+    mod = require_component(_weather_module(svc), "weather_module_unavailable")
     if hasattr(mod, "call_custom_rpc"):
         try:
             return await mod.call_custom_rpc("weather.location.detect", {})
@@ -254,9 +241,7 @@ async def weather_set_location(request: Request):
     svc = service(request)
     place = await body(request, WeatherLocation) if request.method == "PUT" else None
     async with domain_lock(request, "weather"):
-        mod = _weather_module(svc)
-        if mod is None:
-            raise HTTPException(503, "weather_module_unavailable")
+        mod = require_component(_weather_module(svc), "weather_module_unavailable")
         if hasattr(mod, "call_custom_rpc"):
             try:
                 if place is not None:

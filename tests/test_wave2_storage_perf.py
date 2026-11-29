@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 import time
 from datetime import datetime
 from decimal import Decimal
@@ -148,35 +147,6 @@ async def test_non_onebot_plugin_not_dispatched_preserves_pending_and_digest(set
         mod.send_handler = None
         assert await svc.proactive.deliver_once() is True
         assert await svc.proactive.delivery_status(res["id"]) == "sent"
-    finally:
-        await svc.stop()
-
-
-async def test_proactive_companion_context_runs_desktop_activity_off_event_loop(settings, store):
-    settings.owner_qq_id = "20000"
-    settings.enable_antigravity_memory = True
-    now = stamp("2026-11-14T15:00:00")
-    loop_thread_id = threading.get_ident()
-    seen_threads: list[int] = []
-
-    class _FakeCloudMemory:
-        def latest_activity_info(self):
-            seen_threads.append(threading.get_ident())
-            return {
-                "enabled": True,
-                "latest_timestamp": now - 600,
-                "latest_iso": "2026-11-14T14:50:00",
-                "latest_tag": "coding",
-            }
-
-    svc = Service(settings, store, FakeGateway(), FakeBili(), FakeSender())
-    svc.cloud_memory = _FakeCloudMemory()
-    svc.proactive.clock = lambda: now
-    await svc.proactive.initialize()
-    try:
-        payload = await svc.proactive.companion_context(now)
-        assert "desktop_recent_activity" in payload
-        assert seen_threads and seen_threads[0] != loop_thread_id
     finally:
         await svc.stop()
 
@@ -450,6 +420,7 @@ async def test_session_readonly_callers_zero_write_locks_and_missing_files_safe(
     assert not sessions.path(fresh_msg).exists()
     epoch, window = await sessions.private_request_window(fresh_msg)
     assert epoch == 0 and window == []
+    assert not sessions.path(fresh_msg).exists()
 
     # Populate initialized session and spy on SQLite statements.
     await sessions.remember(message, "我喜欢咖啡", "收到啦")

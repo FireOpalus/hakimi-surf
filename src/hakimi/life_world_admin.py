@@ -19,7 +19,14 @@ from pydantic import (
 )
 
 from . import world_observations
-from .admin_common import body, domain_lock, invalid_input_http_error, partial_body, service
+from .admin_common import (
+    body,
+    domain_lock,
+    invalid_input_http_error,
+    partial_body,
+    require_component,
+    service,
+)
 from .life_engine import LifeEngineConfig
 from .life_modules_admin import module_detail
 from .modules.actions import ActionCall, Mode, reject_reason
@@ -166,14 +173,6 @@ def _parse_json_value(raw: Any, default: Any = None) -> Any:
         return fallback
 
 
-async def _table_exists(store: Any, name: str) -> bool:
-    row = await store.one(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-        (name,),
-    )
-    return row is not None
-
-
 def _collect_mc_agent_status(svc: Any) -> dict[str, Any]:
     registry = getattr(svc, "modules", None)
     mc_mod = registry.get("minecraft") if registry is not None else None
@@ -232,16 +231,7 @@ async def _collect_modules_status(svc: Any, *, include_sensors: bool) -> list[di
 
 
 async def _read_intents(store: Any) -> list[dict[str, Any]]:
-    async with store.lock:
-        if not await _table_exists(store, "scheduled_intents"):
-            return []
-        rows = await store.all(
-            "SELECT id, created_at, execute_after, expire_at, target_module, target_scope, "
-            "action_type, mood, gate_condition_json, intent_note_json, status, updated_at, "
-            "action_name,source_module,source_event_id,origin,result_reason,shadow_result "
-            "FROM scheduled_intents ORDER BY created_at DESC LIMIT ?",
-            (LIFE_INTENT_LIMIT,),
-        )
+    rows = await store.recent_scheduled_intents(limit=LIFE_INTENT_LIMIT)
     return [
         {
             "id": row["id"],
@@ -268,14 +258,7 @@ async def _read_intents(store: Any) -> list[dict[str, Any]]:
 
 
 async def _read_events(store: Any) -> list[dict[str, Any]]:
-    async with store.lock:
-        if not await _table_exists(store, "global_events"):
-            return []
-        rows = await store.all(
-            "SELECT id, created_at, source_module, event_type, importance, consumed, payload_json "
-            "FROM global_events ORDER BY created_at DESC LIMIT ?",
-            (LIFE_EVENT_LIMIT,),
-        )
+    rows = await store.recent_global_events(limit=LIFE_EVENT_LIMIT)
     return [
         {
             "id": row["id"],
@@ -321,24 +304,9 @@ async def _build_life_status(svc: Any, *, include_sensors: bool = True) -> dict[
 
     store = getattr(svc, "store", None)
     if last_proactive_at <= 0.0 and store is not None:
-        async with store.lock:
-            candidates: list[float] = []
-            if await _table_exists(store, "pending_owner_dms"):
-                row = await store.one(
-                    "SELECT MAX(COALESCE(sent_at, created)) FROM pending_owner_dms "
-                    "WHERE status IN ('sent','delivered')"
-                )
-                if row and row[0]:
-                    candidates.append(float(row[0]))
-            if await _table_exists(store, "scheduled_intents"):
-                row = await store.one(
-                    "SELECT MAX(updated_at) FROM scheduled_intents "
-                    "WHERE status='done' AND target_scope!=''"
-                )
-                if row and row[0]:
-                    candidates.append(float(row[0]))
-            if candidates:
-                last_proactive_at = max(candidates)
+        latest_ts = await store.latest_proactive_activity_at()
+        if latest_ts > 0.0:
+            last_proactive_at = latest_ts
 
     if snap is not None and ws is not None:
         experience = await ws.experience.view(ws.clock())
@@ -424,15 +392,7 @@ async def _build_life_status(svc: Any, *, include_sensors: bool = True) -> dict[
             canon = catalog.canonical_name(name) or name
             item.update(action_name=name, executor_module=catalog.owners.get(canon))
     events = await _read_events(svc.store)
-    async with svc.store.lock:
-        receipts = (
-            await svc.store.all(
-                "SELECT rule_id,event_id,outcome,intent_id,created_at FROM life_rule_receipts "
-                "ORDER BY created_at DESC,rowid DESC LIMIT 30"
-            )
-            if await _table_exists(svc.store, "life_rule_receipts")
-            else []
-        )
+    receipts = await svc.store.recent_life_rule_receipts(limit=30)
 
     observations = None
     if engine is not None and hasattr(engine, "clock"):
@@ -514,9 +474,7 @@ async def _build_life_status(svc: Any, *, include_sensors: bool = True) -> dict[
 
 
 async def _build_ledger_payload(svc: Any) -> dict[str, Any]:
-    ledger = getattr(svc, "event_ledger", None)
-    if ledger is None:
-        raise HTTPException(503, "event_ledger_unavailable")
+    ledger = require_component(getattr(svc, "event_ledger", None), "event_ledger_unavailable")
     engine = getattr(svc, "life_engine", None)
     now = engine.clock() if engine is not None and hasattr(engine, "clock") else ledger.clock()
     pending, due = await ledger.status_counts(now=now)
@@ -567,8 +525,7 @@ async def life_save_config(request: Request):
         else:
             current = LifeConfigMirror().model_dump(mode="json")
         value = await partial_body(request, current, LifeEngineConfig)
-        if engine is None:
-            raise HTTPException(503, "life_engine_unavailable")
+        engine = require_component(engine, "life_engine_unavailable")
         try:
             await _maybe_await(engine.set_config(value))
         except ValueError:
@@ -601,9 +558,7 @@ async def life_action_mode(request: Request, name: str):
 async def life_reset_config(request: Request):
     svc = service(request)
     async with domain_lock(request, "life"):
-        engine = getattr(svc, "life_engine", None)
-        if engine is None:
-            raise HTTPException(503, "life_engine_unavailable")
+        engine = require_component(getattr(svc, "life_engine", None), "life_engine_unavailable")
         await _maybe_await(engine.set_config(None))
         return await _build_life_status(svc, include_sensors=False)
 
@@ -656,9 +611,7 @@ async def life_update_world(request: Request):
     value = await body(request, WorldStateAdminUpdate)
     svc = service(request)
     async with domain_lock(request, "life"):
-        ws = getattr(svc, "world_state", None)
-        if ws is None:
-            raise HTTPException(503, "world_state_unavailable")
+        ws = require_component(getattr(svc, "world_state", None), "world_state_unavailable")
         try:
             await ws.experience.advance(ws.clock())
             await ws.update_state(
@@ -680,9 +633,7 @@ async def life_update_world(request: Request):
 @router.post("/plan")
 async def life_trigger_plan(request: Request):
     svc = service(request)
-    engine = getattr(svc, "life_engine", None)
-    if engine is None:
-        raise HTTPException(503, "life_engine_unavailable")
+    engine = require_component(getattr(svc, "life_engine", None), "life_engine_unavailable")
     request.app.state.admin_auth.costly()
     lock = request.app.state.admin_action_lock
     if lock.locked():
@@ -695,9 +646,7 @@ async def life_trigger_plan(request: Request):
 @router.post("/gatekeeper")
 async def life_trigger_gatekeeper(request: Request):
     svc = service(request)
-    engine = getattr(svc, "life_engine", None)
-    if engine is None:
-        raise HTTPException(503, "life_engine_unavailable")
+    engine = require_component(getattr(svc, "life_engine", None), "life_engine_unavailable")
     request.app.state.admin_auth.costly()
     lock = request.app.state.admin_action_lock
     if lock.locked():
@@ -717,9 +666,7 @@ async def life_create_ledger_event(request: Request):
     value = await body(request, LedgerEventAdminCreate)
     svc = service(request)
     async with domain_lock(request, "event_ledger"):
-        ledger = getattr(svc, "event_ledger", None)
-        if ledger is None:
-            raise HTTPException(503, "event_ledger_unavailable")
+        ledger = require_component(getattr(svc, "event_ledger", None), "event_ledger_unavailable")
         engine = getattr(svc, "life_engine", None)
         now = engine.clock() if engine is not None and hasattr(engine, "clock") else ledger.clock()
         due_at = now + value.due_in_minutes * 60.0
@@ -746,9 +693,7 @@ async def life_consume_ledger_event(request: Request, item_id: str):
         raise HTTPException(400, "invalid_admin_input")
     svc = service(request)
     async with domain_lock(request, "event_ledger"):
-        ledger = getattr(svc, "event_ledger", None)
-        if ledger is None:
-            raise HTTPException(503, "event_ledger_unavailable")
+        ledger = require_component(getattr(svc, "event_ledger", None), "event_ledger_unavailable")
         engine = getattr(svc, "life_engine", None)
         now = engine.clock() if engine is not None and hasattr(engine, "clock") else ledger.clock()
         consumed = await ledger.consume(
@@ -765,19 +710,11 @@ async def life_cancel_intent(request: Request, intent_id: str):
         raise HTTPException(400, "invalid_admin_input")
     svc = service(request)
     async with domain_lock(request, "life"):
-        ws = getattr(svc, "world_state", None)
-        if ws is None:
-            raise HTTPException(503, "world_state_unavailable")
-        async with svc.store.lock:
-            if not await _table_exists(svc.store, "scheduled_intents"):
-                raise HTTPException(404, "intent_not_found")
-            row = await svc.store.one(
-                "SELECT status FROM scheduled_intents WHERE id=?",
-                (intent_id,),
-            )
-        if row is None:
+        ws = require_component(getattr(svc, "world_state", None), "world_state_unavailable")
+        status = await svc.store.scheduled_intent_status(intent_id)
+        if status is None:
             raise HTTPException(404, "intent_not_found")
-        if row["status"] != "pending":
+        if status != "pending":
             raise HTTPException(409, "intent_not_pending")
         changed = await ws.mark_intent(intent_id, "gated_skip", reason="admin_cancelled")
         if not changed:
@@ -791,8 +728,10 @@ async def life_mc_goal(request: Request):
     svc = service(request)
     registry = getattr(svc, "modules", None)
     mc_mod = registry.get("minecraft") if registry is not None else None
-    if mc_mod is None or not hasattr(mc_mod, "dispatch_goal"):
-        raise HTTPException(503, "minecraft_module_unavailable")
+    require_component(
+        mc_mod if mc_mod is not None and hasattr(mc_mod, "dispatch_goal") else None,
+        "minecraft_module_unavailable",
+    )
     request.app.state.admin_auth.costly()
     lock = request.app.state.admin_action_lock
     if lock.locked():

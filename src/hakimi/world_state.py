@@ -26,6 +26,7 @@ from .modules.base import (
 )
 from .security import Vault
 from .social import resolve_owner_scope
+from .sqlite_ddl import exec_ddl_statements
 from .store import Store
 from .world_experience import SCHEMA as EXPERIENCE_SCHEMA
 from .world_experience import WorldExperience
@@ -318,10 +319,9 @@ class WorldStateManager:
 
     async def initialize(self) -> WorldStateSnapshot:
         """Create plaintext JSON tables, ensure singleton row 1 exists, and load state."""
-        async with self.store.lock:
-            await self.store.db.executescript(SCHEMA + EXPERIENCE_SCHEMA)
         now = self.clock()
         async with self.store.transaction():
+            await exec_ddl_statements(self.store.db, SCHEMA + EXPERIENCE_SCHEMA)
             existing = {
                 row["name"] for row in await self.store.all("PRAGMA table_info(scheduled_intents)")
             }

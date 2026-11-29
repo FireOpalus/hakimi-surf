@@ -273,7 +273,12 @@ assert urllib.request.urlopen(request, timeout=3).status == 200
 request = urllib.request.Request(origin + "/admin/api/memes",headers=auth)
 with urllib.request.urlopen(request, timeout=3) as response:
     assert json.load(response)["items"] == []
-assert importlib.metadata.version("yt-dlp") == "2026.10.26"
+try:
+    importlib.metadata.version("yt-dlp")
+except importlib.metadata.PackageNotFoundError:
+    pass
+else:
+    raise AssertionError("yt-dlp must not be installed in hakimi-bot image")
 assert subprocess.run(["ffprobe", "-version"], capture_output=True).returncode == 0
 assert os.stat("/tmp/bili_video_cache").st_mode & 0o777 == 0o700
 assert not os.listdir("/tmp/bili_video_cache")
@@ -281,7 +286,7 @@ print("PASS: rootless container, reverse WS login/replies, strict bot ignore, "
     "independent group/private admission, verified quoted reply, "
     "Webhook dedup/auth, L0 other-mention ignore, admin meme upload/preview/delete, "
     "admin/filter/budget controls, "
-    "ffprobe/yt-dlp, clean cache, zero model spend")
+    "ffprobe, no yt-dlp, clean cache, zero model spend")
 """
 
 

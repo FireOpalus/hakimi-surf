@@ -28,6 +28,7 @@ from .screen_watch import (
 )
 from .security import Rejected, clean_text, configured_secrets, safe_output
 from .social import owner_target
+from .sqlite_ddl import exec_ddl_statements
 from .work_usage import model_work
 
 log = logging.getLogger("hakimi")
@@ -291,28 +292,24 @@ class VoiceCompanion:
         async with self._init_lock:
             if self.initialized:
                 return
-            async with self.store.lock:
-                await self.store.db.executescript(SCHEMA)
+            async with self.store.transaction():
+                await exec_ddl_statements(self.store.db, SCHEMA)
                 row = await self.store.one(
                     "SELECT payload FROM admin_config WHERE key=?", (_CONFIG_KEY,)
                 )
-                if row and row[0]:
-                    try:
-                        data = self.store.vault.open(_VAULT_CTX_CFG, row[0])
-                        filtered = (
-                            {
-                                k: v
-                                for k, v in data.items()
-                                if k in VoiceCompanionConfig.model_fields
-                            }
-                            if isinstance(data, dict)
-                            else data
-                        )
-                        self.config = VoiceCompanionConfig.model_validate(filtered)
-                        self.overridden = True
-                    except Exception:
-                        self.config = VoiceCompanionConfig()
-                        self.overridden = False
+            if row and row[0]:
+                try:
+                    data = self.store.vault.open(_VAULT_CTX_CFG, row[0])
+                    filtered = (
+                        {k: v for k, v in data.items() if k in VoiceCompanionConfig.model_fields}
+                        if isinstance(data, dict)
+                        else data
+                    )
+                    self.config = VoiceCompanionConfig.model_validate(filtered)
+                    self.overridden = True
+                except Exception:
+                    self.config = VoiceCompanionConfig()
+                    self.overridden = False
             self.initialized = True
 
     def has_active_owner_session(self) -> bool:

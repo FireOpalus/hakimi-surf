@@ -24,7 +24,7 @@ def test_ws_configuration_rejects_example_placeholder_token(settings):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"summary_model": "unapproved-model"},
+        {"decision_model": "unapproved-model"},
         {"owner_thinking_level": "minimal"},
         {"summary_thinking_level": "automatic"},
         {"diary_thinking_level": "ultra"},

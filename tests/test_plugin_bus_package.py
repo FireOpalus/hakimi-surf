@@ -11,12 +11,14 @@ from pathlib import Path
 import pytest
 
 import hakimi.plugin_bus as plugin_bus_pkg
-from hakimi.plugin_bus import (
+from hakimi.bili_bridge import (
     _BILI_PRIVATE_HANDLE_MAX_COMMITS,
     _BILI_PRIVATE_HANDLE_TTL_SECONDS,
     _BILI_PRIVATE_SHARE_PRIORITY_SECONDS,
-    _DEFAULT_MAX_FRAME_BYTES,
     _MAX_BILI_PRIVATE_HANDLES,
+)
+from hakimi.plugin_bus import (
+    _DEFAULT_MAX_FRAME_BYTES,
     _NODE_BRIDGE_ALLOWED_ACTIONS,
     _SCHEMA,
     BLOB_CHUNK_RAW_BYTES,
@@ -25,15 +27,20 @@ from hakimi.plugin_bus import (
     HOTPLUG_PILOT_PLUGIN_IDS,
     PLATFORM_ID_RE,
     PLUGIN_ID_RE,
+    PLUGIN_KV_STATE_DDL,
     RESERVED_CHAT_PLATFORMS,
     RESERVED_PLUGIN_IDS,
     SCHEMA,
     VALID_SCOPES,
+    DomainFrameSpec,
+    DomainHook,
     PluginBus,
     PluginBusAIGatewayMixin,
     PluginBusBlobMixin,
     PluginBusDomainBridgeMixin,
     RemoteModuleProxy,
+    StateFallbackOutcome,
+    StateFallbackProvider,
     ToolCallResult,
     _PendingRpc,
     _PluginActionDecl,
@@ -44,8 +51,13 @@ from hakimi.plugin_bus import (
     blob,
     bus,
     domain_bridge,
+    ensure_plugin_kv_state_table,
     protocol,
     proxy,
+    register_default_domain_hook,
+    register_default_state_fallback,
+    unregister_default_domain_hook,
+    unregister_default_state_fallback,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -116,10 +128,16 @@ def test_plugin_bus_reexports_preserve_identity_and_all_completeness() -> None:
         "_PluginActionDecl": protocol._PluginActionDecl,
         "_PluginThinkingSceneDecl": protocol._PluginThinkingSceneDecl,
         "_PluginHelloFrame": protocol._PluginHelloFrame,
-        "_BILI_PRIVATE_HANDLE_TTL_SECONDS": domain_bridge._BILI_PRIVATE_HANDLE_TTL_SECONDS,
-        "_BILI_PRIVATE_HANDLE_MAX_COMMITS": domain_bridge._BILI_PRIVATE_HANDLE_MAX_COMMITS,
-        "_BILI_PRIVATE_SHARE_PRIORITY_SECONDS": domain_bridge._BILI_PRIVATE_SHARE_PRIORITY_SECONDS,
-        "_MAX_BILI_PRIVATE_HANDLES": domain_bridge._MAX_BILI_PRIVATE_HANDLES,
+        "PLUGIN_KV_STATE_DDL": protocol.PLUGIN_KV_STATE_DDL,
+        "ensure_plugin_kv_state_table": protocol.ensure_plugin_kv_state_table,
+        "DomainFrameSpec": domain_bridge.DomainFrameSpec,
+        "DomainHook": domain_bridge.DomainHook,
+        "StateFallbackOutcome": domain_bridge.StateFallbackOutcome,
+        "StateFallbackProvider": domain_bridge.StateFallbackProvider,
+        "register_default_domain_hook": domain_bridge.register_default_domain_hook,
+        "unregister_default_domain_hook": domain_bridge.unregister_default_domain_hook,
+        "register_default_state_fallback": domain_bridge.register_default_state_fallback,
+        "unregister_default_state_fallback": domain_bridge.unregister_default_state_fallback,
         "ToolCallResult": blob.ToolCallResult,
     }
     for name, target in expected_identity.items():
@@ -141,6 +159,16 @@ def test_plugin_bus_reexports_preserve_identity_and_all_completeness() -> None:
     assert PLUGIN_ID_RE is protocol.PLUGIN_ID_RE
     assert PLATFORM_ID_RE is protocol.PLATFORM_ID_RE
     assert SCHEMA == _SCHEMA and "plugin_credentials" in SCHEMA and "plugin_kv_state" in SCHEMA
+    assert PLUGIN_KV_STATE_DDL is protocol.PLUGIN_KV_STATE_DDL
+    assert ensure_plugin_kv_state_table is protocol.ensure_plugin_kv_state_table
+    assert DomainFrameSpec is domain_bridge.DomainFrameSpec
+    assert DomainHook is domain_bridge.DomainHook
+    assert StateFallbackOutcome is domain_bridge.StateFallbackOutcome
+    assert StateFallbackProvider is domain_bridge.StateFallbackProvider
+    assert register_default_domain_hook is domain_bridge.register_default_domain_hook
+    assert unregister_default_domain_hook is domain_bridge.unregister_default_domain_hook
+    assert register_default_state_fallback is domain_bridge.register_default_state_fallback
+    assert unregister_default_state_fallback is domain_bridge.unregister_default_state_fallback
     assert _NODE_BRIDGE_ALLOWED_ACTIONS is protocol._NODE_BRIDGE_ALLOWED_ACTIONS
     assert ToolCallResult is blob.ToolCallResult
 
@@ -241,8 +269,10 @@ def test_plugin_bus_security_limits_and_model_work_isolation_preserved() -> None
         "_handle_ai_generate",
         "_handle_ai_video_analyze",
         "_handle_world_event",
-        "_handle_bili_memory_preferences",
-        "_handle_bili_private_topic_commit",
+        "register_domain_hook",
+        "unregister_domain_hook",
+        "register_state_fallback",
+        "unregister_state_fallback",
         "_handle_state_get",
         "_handle_node_call",
         "relay_node_event",

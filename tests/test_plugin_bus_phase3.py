@@ -1974,7 +1974,7 @@ async def test_bili_memory_preferences_and_private_topic_commit_isolation(
 async def test_bili_private_handle_ttl_and_max_commits_enforced(phase3_env: Any) -> None:
     import time
 
-    from hakimi.plugin_bus import _BILI_PRIVATE_HANDLE_TTL_SECONDS
+    from hakimi.bili_bridge import _BILI_PRIVATE_HANDLE_TTL_SECONDS
     from hakimi.session_manager import SessionManager
 
     _, svc, bus, _ = phase3_env

@@ -1441,3 +1441,115 @@ async def test_song_drive_ref_voice_priority_and_streaming_upload_limits(
                 assert ok_up.status_code == 200
                 assert ok_up.json()["name"] == "hakimi_http.wav"
                 assert ok_up.json()["size"] == len(b"RIFF_HTTP_VOICE_DATA")
+
+
+async def test_song_drive_oauth_error_mapping_and_unified_resumable_bytes_upload(
+    settings, store, tmp_path: Path
+):
+    oauth = _write_oauth_json(tmp_path / "oauth.json")
+    s = settings.model_copy(update={"song_drive_oauth_file": oauth})
+
+    # 1) OAuth token refresh errors mapped cleanly via shared drive_oauth.request_oauth_token
+    for err_status, err_body, expected in (
+        (400, {"error": "invalid_scope"}, "song_drive_insufficient_scope"),
+        (400, {"error": "unauthorized_client"}, "song_drive_insufficient_scope"),
+        (400, {"error": "invalid_grant"}, "song_drive_reauth_required"),
+        (400, {"error": "invalid_client"}, "song_drive_credentials_invalid"),
+        (500, {"error": "server_error"}, "song_drive_token_failed"),
+    ):
+        err_srv = _FakeGoogleDriveServer()
+        err_srv.token_error = (err_status, err_body)
+        async with err_srv.client() as http:
+            drive = SongDriveStore(s, store, http=http)
+            with pytest.raises(Rejected, match=f"^{expected}$"):
+                await drive.get_short_lived_token()
+
+    bad_scope_srv = _FakeGoogleDriveServer(
+        token_scope="https://www.googleapis.com/auth/cloud-platform"
+    )
+    async with bad_scope_srv.client() as http:
+        drive = SongDriveStore(s, store, http=http)
+        with pytest.raises(Rejected, match="^song_drive_insufficient_scope$"):
+            await drive.get_short_lived_token()
+
+    # 2) Unified Resumable uploader: upload_song & upload_inbox_bytes multi-chunk + overwrite + 429
+    srv = _FakeGoogleDriveServer()
+    chunk_sz = RESUMABLE_CHUNK_GRANULARITY
+    injected_429 = {"remaining": 1}
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    def flaky_handler(request: httpx.Request) -> httpx.Response:
+        if (
+            request.method == "PUT"
+            and "/upload/drive/v3/resumable/" in str(request.url)
+            and injected_429["remaining"] > 0
+        ):
+            injected_429["remaining"] -= 1
+            return httpx.Response(429, headers={"Retry-After": "0.01"})
+        return srv._handle(request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(flaky_handler),
+        follow_redirects=False,
+        trust_env=False,
+    ) as http:
+        drive = SongDriveStore(s, store, http=http, chunk_bytes=chunk_sz, sleep_fn=fake_sleep)
+        await drive.initialize()
+
+        # Multi-chunk upload_song uses unified 256 KiB-aligned resumable path + retries 429
+        song_bytes = os.urandom(chunk_sz * 2 + 4096)
+        up1 = await drive.upload_song("big_cover.mp3", song_bytes, title="雨爱")
+        assert up1["size"] == len(song_bytes)
+        assert srv.file_bytes[up1["file_id"]] == song_bytes
+        assert srv.files[up1["file_id"]]["parents"] == [srv.songs_id]
+        assert injected_429["remaining"] == 0
+        assert sleeps == [0.01]
+        assert srv.resumable_put_ranges == [
+            (f"bytes 0-{chunk_sz - 1}/*", chunk_sz),
+            (f"bytes {chunk_sz}-{chunk_sz * 2 - 1}/*", chunk_sz),
+            (f"bytes {chunk_sz * 2}-{len(song_bytes) - 1}/{len(song_bytes)}", 4096),
+        ]
+
+        # Overwriting the same song updates existing file_id in place
+        updated_song = b"ID3-updated-cover"
+        up2 = await drive.upload_song("big_cover.mp3", updated_song, title="雨爱新版")
+        assert up2["file_id"] == up1["file_id"]
+        assert srv.file_bytes[up2["file_id"]] == updated_song
+
+        # upload_inbox_bytes accepts bytearray/memoryview and enforces empty / max_bytes before HTTP
+        srv.resumable_put_ranges.clear()
+        inbox_payload = bytearray(b"M" * (chunk_sz + 512))
+        up_in = await drive.upload_inbox_bytes(
+            "bytes_inbox.m4a", inbox_payload, mime_type="audio/mp4"
+        )
+        assert up_in["size"] == len(inbox_payload)
+        assert srv.file_bytes[up_in["file_id"]] == bytes(inbox_payload)
+        assert srv.resumable_put_ranges == [
+            (f"bytes 0-{chunk_sz - 1}/*", chunk_sz),
+            (f"bytes {chunk_sz}-{len(inbox_payload) - 1}/{len(inbox_payload)}", 512),
+        ]
+
+        req_before = len(srv.requests)
+        with pytest.raises(Rejected, match="^invalid_song_audio$"):
+            await drive.upload_inbox_bytes("empty.mp3", b"")
+        with pytest.raises(Rejected, match="^song_drive_file_too_large$"):
+            await drive.upload_song("huge.mp3", b"X" * (30 * 1024 * 1024 + 1))
+        assert len(srv.requests) == req_before
+
+
+def test_yt_dlp_stripped_from_main_engine_and_colab_drive_retired():
+    assert not (REPO_ROOT / "scripts" / "colab_drive.py").exists()
+    pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "yt-dlp" not in pyproject
+    requirements = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "yt-dlp" not in requirements
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "yt-dlp==" not in dockerfile
+    # song_finder plugin remains isolated with its own yt-dlp
+    sf_dockerfile = (REPO_ROOT / "plugins" / "song_finder" / "Dockerfile").read_text(
+        encoding="utf-8"
+    )
+    assert "yt-dlp" in sf_dockerfile

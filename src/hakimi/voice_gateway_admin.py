@@ -179,22 +179,16 @@ class VoiceGatewayAdminManager:
         async with self._init_lock:
             if self.initialized:
                 return
-            async with self.store.lock:
-                await self.store.db.execute(
-                    "CREATE TABLE IF NOT EXISTS admin_config (key TEXT PRIMARY KEY, payload BLOB)"
-                )
-                row = await self.store.one(
-                    "SELECT payload FROM admin_config WHERE key=?", (_CONFIG_KEY,)
-                )
-            if row and row[0]:
+            raw_blob = await self.store.get_admin_config_blob(_CONFIG_KEY)
+            if raw_blob:
                 migrated_legacy = False
                 data: Any = None
                 try:
-                    data = self.store.vault.open(_VAULT_CTX, row[0])
+                    data = self.store.vault.open(_VAULT_CTX, raw_blob)
                 except Rejected as exc:
                     if str(exc) == "ciphertext_context_mismatch":
                         try:
-                            data = self.store.vault.open(_LEGACY_VAULT_CTX, row[0])
+                            data = self.store.vault.open(_LEGACY_VAULT_CTX, raw_blob)
                             migrated_legacy = isinstance(data, dict)
                         except Exception:
                             data = None
@@ -206,11 +200,7 @@ class VoiceGatewayAdminManager:
                     self._override = data
                     if migrated_legacy:
                         sealed = self.store.vault.seal(_VAULT_CTX, data)
-                        async with self.store.transaction():
-                            await self.store.db.execute(
-                                "INSERT OR REPLACE INTO admin_config VALUES (?, ?)",
-                                (_CONFIG_KEY, sealed),
-                            )
+                        await self.store.set_admin_config_blob(_CONFIG_KEY, sealed)
                 else:
                     self._override = None
             self._sync_runtime_secrets()
@@ -370,10 +360,7 @@ class VoiceGatewayAdminManager:
                 raise HTTPException(502, "voice_gateway_error") from None
 
             sealed = self.store.vault.seal(_VAULT_CTX, merged)
-            async with self.store.transaction():
-                await self.store.db.execute(
-                    "INSERT OR REPLACE INTO admin_config VALUES (?, ?)", (_CONFIG_KEY, sealed)
-                )
+            await self.store.set_admin_config_blob(_CONFIG_KEY, sealed)
             self._override = merged
             self._sync_runtime_secrets()
             self.invalidate_status_cache()
@@ -388,8 +375,7 @@ class VoiceGatewayAdminManager:
     async def reset(self) -> dict[str, Any]:
         await self.initialize()
         async with self._op_lock:
-            async with self.store.transaction():
-                await self.store.db.execute("DELETE FROM admin_config WHERE key=?", (_CONFIG_KEY,))
+            await self.store.delete_admin_config(_CONFIG_KEY)
             self._override = None
             self._sync_runtime_secrets()
             self.invalidate_status_cache()

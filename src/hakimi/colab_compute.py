@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from .config import Settings
 from .security import Rejected, configured_secrets
+from .sqlite_ddl import exec_ddl_statements
 from .store import Store
 
 log = logging.getLogger("hakimi")
@@ -514,9 +515,8 @@ class ColabComputeHub:
         async with self._init_lock:
             if self.initialized:
                 return
-            async with self.store.lock:
-                await self.store.db.executescript(SCHEMA)
             async with self.store.transaction():
+                await exec_ddl_statements(self.store.db, SCHEMA)
                 cols = {
                     str(r["name"]) for r in await self.store.all("PRAGMA table_info(colab_jobs)")
                 }
@@ -524,10 +524,6 @@ class ColabComputeHub:
                     await self.store.db.execute(
                         "ALTER TABLE colab_jobs ADD COLUMN fallback_gpus TEXT"
                     )
-                await self.store.db.execute(
-                    "CREATE TABLE IF NOT EXISTS admin_config "
-                    "(key TEXT PRIMARY KEY, payload BLOB NOT NULL)"
-                )
                 row = await self.store.one(
                     "SELECT payload FROM admin_config WHERE key=?", (_CONFIG_KEY,)
                 )

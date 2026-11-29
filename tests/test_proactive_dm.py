@@ -105,7 +105,6 @@ async def test_lowest_sender_rejects_non_owner_and_non_numeric_types(dm, target)
 )
 async def test_legacy_proactive_sender_cannot_bypass_target_guard(dm, changes):
     dm.s.onebot_owner_ids.add("30000")  # Even a legacy administrator is not OWNER_QQ_ID.
-    dm.s.qq_allow_proactive = True
     with pytest.raises(Rejected):
         await dm.service.sender._send_once(dm.target().model_copy(update=changes), "x", True)
     assert not dm.service.sender.onebot.calls
@@ -498,3 +497,35 @@ async def test_upgrade_inherits_private_activity_and_migrates_only_owner_outbox(
     assert await dm.delivery_status("old-other") == "not_queued"
     assert (await dm.store.one("SELECT status FROM outbox WHERE id='old-other'"))[0] == "cancelled"
     assert not dm.service.ai.calls
+
+
+async def test_expire_and_disable_public_api_and_qq_on_switch(dm, monkeypatch):
+    dm.service.sender.onebot.ready.clear()
+    expiring_id = await dm.enqueue("test", "soon-expired", expires=dm.clock() + 60)
+    dm.time[0] += 60
+    await dm.expire_and_disable()
+    assert await dm.delivery_status(expiring_id) == "expired"
+
+    # Legacy private alias keeps delegating to the public method.
+    alias_id = await dm.enqueue("test", "alias-expired", expires=dm.clock() + 60)
+    dm.time[0] += 60
+    await dm._expire_and_disable()
+    assert await dm.delivery_status(alias_id) == "expired"
+
+    # QQSocialModule.on_switch uses the public expire_and_disable() method.
+    pending_id = await dm.enqueue("test", "cancel-on-switch", expires=dm.clock() + 3600)
+    dm.wakeup.clear()
+    called: list[str] = []
+    original = dm.expire_and_disable
+
+    async def spy_expire():
+        called.append("public")
+        await original()
+
+    monkeypatch.setattr(dm, "expire_and_disable", spy_expire)
+    qq = dm.service.modules.get("qq_social")
+    qq.enabled = False
+    await qq.on_switch(dm.service)
+    assert called == ["public"]
+    assert dm.wakeup.is_set()
+    assert await dm.delivery_status(pending_id) == "cancelled"

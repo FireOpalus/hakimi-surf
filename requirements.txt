@@ -145,5 +145,3 @@ websockets==17.4
     #   hakimi-surf
 yarl==1.25.1
     # via aiohttp
-yt-dlp==2026.10.26
-    # via hakimi-surf

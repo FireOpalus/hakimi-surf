@@ -22,7 +22,6 @@ async def test_group_member_replies_without_private_admission_or_owner_context(
 ):
     settings.onebot_allowed_users = set(private_users)
     settings.onebot_private_mode = private_mode
-    settings.allow_group_members = False  # Legacy switch no longer restricts approved groups.
     settings.group_policies["onebot:40000"] = policy
     settings.enable_notebook_snapshot = True
     gateway, sender = FakeGateway(), FakeSender()
@@ -77,7 +76,6 @@ async def test_group_bot_uses_public_persona_and_stays_isolated_in_private_under
     settings, store, message
 ):
     settings.onebot_allowed_users = set()
-    settings.allow_group_members = False
     settings.onebot_owner_ids.add("70000")
     settings.group_policies["onebot:40000"] = "smart_reply"
     settings.bot_qq_ids.add("70000")
@@ -128,7 +126,6 @@ async def test_group_exclusions_still_stop_before_jobs_models_and_send(
     settings, store, message, reason, attention
 ):
     settings.onebot_allowed_users = set()
-    settings.allow_group_members = False
     settings.group_policies["onebot:40000"] = "smart_reply"
     gateway, sender = FakeGateway(), FakeSender()
     service = Service(settings, store, gateway, FakeBili(), sender)
@@ -199,7 +196,6 @@ async def test_official_qq_group_members_are_public_and_legacy_openid_has_no_man
     settings, store, message
 ):
     settings.qq_allowed_users = set()
-    settings.allow_group_members = False
     official = message.model_copy(
         update={
             "platform": "qq",

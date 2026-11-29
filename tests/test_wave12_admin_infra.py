@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import subprocess
 import threading
@@ -17,7 +16,7 @@ from admin.build import _IdCollector, audit_html, build_html
 from hakimi.app import create_app
 from hakimi.world_state import IntentTicketCreate
 from tests.fakes import FakeGateway
-from tests.js_runtime import find_js_engine, run_js_harness
+from tests.js_runtime import find_js_engine, load_admin_dom_harness, run_js_harness
 from tests.test_admin import TOKEN
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -219,203 +218,8 @@ async def test_system_modules_endpoint_runs_status_in_parallel(settings, monkeyp
 
 
 def _mock_dom_prelude(all_ids: list[str]) -> str:
-    all_ids_json = json.dumps(all_ids)
-    return f"""
-    const ALL_IDS = {all_ids_json};
-    class DOMException extends Error {{
-      constructor(msg, name='Error') {{ super(msg); this.name = name; }}
-    }}
-    class MockNode {{
-      constructor(tag, ns) {{
-        this.tagName = String(tag || 'div').toUpperCase();
-        this.nodeType = tag === '#text' ? 3 : 1;
-        this.namespaceURI = ns || null;
-        this.children = [];
-        this.childNodes = this.children;
-        this.parentElement = null;
-        this.parentNode = null;
-        this.attrs = {{}};
-        this.dataset = {{}};
-        this.listeners = {{}};
-        this._text = '';
-        this.data = '';
-        this.hidden = false;
-        this.disabled = false;
-        this.checked = false;
-        this.inert = false;
-        this.open = false;
-        this.value = '';
-        this.className = '';
-        this.tabIndex = 0;
-        this.options = [];
-        this.selectedOptions = [];
-        this._classes = new Set();
-        this.classList = {{
-          add: (...cs) => {{
-            for (const c of cs) this._classes.add(c);
-            this.className = [...this._classes].join(' ');
-          }},
-          remove: (...cs) => {{
-            for (const c of cs) this._classes.delete(c);
-            this.className = [...this._classes].join(' ');
-          }},
-          toggle: (c, f) => {{
-            const on = f === undefined ? !this._classes.has(c) : Boolean(f);
-            if (on) this._classes.add(c); else this._classes.delete(c);
-            this.className = [...this._classes].join(' ');
-            return on;
-          }},
-          contains: c => this._classes.has(c)
-        }};
-      }}
-      get firstChild() {{ return this.children[0] || null; }}
-      get firstElementChild() {{ return this.children.find(c => c.nodeType === 1) || null; }}
-      get lastElementChild() {{
-        for (let i = this.children.length - 1; i >= 0; i--) {{
-          if (this.children[i].nodeType === 1) return this.children[i];
-        }}
-        return null;
-      }}
-      get textContent() {{
-        if (this.nodeType === 3) return this.data;
-        return this.children.length
-          ? this._text + this.children.map(c => c.textContent).join('')
-          : this._text;
-      }}
-      set textContent(v) {{
-        const s = String(v ?? '');
-        if (this.nodeType === 3) {{ this.data = s; this._text = s; return; }}
-        this._text = s;
-        this.children.length = 0;
-      }}
-      setAttribute(k, v) {{
-        if (k === 'class') {{
-          this.className = String(v);
-          this._classes = new Set(String(v).split(/\\s+/).filter(Boolean));
-        }}
-        this.attrs[k] = String(v);
-      }}
-      getAttribute(k) {{ return this.attrs[k] ?? null; }}
-      hasAttribute(k) {{ return k in this.attrs; }}
-      removeAttribute(k) {{ delete this.attrs[k]; }}
-      append(...nodes) {{
-        for (const n of nodes) {{
-          if (n instanceof MockNode) {{
-            n.parentElement = this;
-            n.parentNode = this;
-            this.children.push(n);
-            if (n.tagName === 'OPTION') this.options.push(n);
-          }} else {{
-            const t = new MockNode('#text');
-            t.data = String(n);
-            t._text = String(n);
-            t.parentElement = this;
-            t.parentNode = this;
-            this.children.push(t);
-          }}
-        }}
-      }}
-      prepend(...nodes) {{
-        const prev = [...this.children];
-        this.children.length = 0;
-        this.append(...nodes);
-        for (const n of prev) this.children.push(n);
-      }}
-      after(...nodes) {{
-        if (!this.parentNode) return;
-        const arr = this.parentNode.children;
-        const idx = arr.indexOf(this);
-        if (idx < 0) return;
-        const wrapped = nodes.map(n => {{
-          if (n instanceof MockNode) {{
-            n.parentElement = this.parentNode;
-            n.parentNode = this.parentNode;
-            return n;
-          }}
-          const t = new MockNode('#text');
-          t.data = String(n); t._text = String(n);
-          t.parentElement = this.parentNode; t.parentNode = this.parentNode;
-          return t;
-        }});
-        arr.splice(idx + 1, 0, ...wrapped);
-      }}
-      replaceChildren(...nodes) {{
-        this.children.length = 0;
-        this.options = [];
-        this._text = '';
-        this.append(...nodes);
-      }}
-      remove() {{
-        if (!this.parentNode) return;
-        const idx = this.parentNode.children.indexOf(this);
-        if (idx >= 0) this.parentNode.children.splice(idx, 1);
-        this.parentNode = null;
-        this.parentElement = null;
-      }}
-      compareDocumentPosition(other) {{
-        if (!this.parentNode || this.parentNode !== other.parentNode) return 0;
-        const a = this.parentNode.children.indexOf(this);
-        const b = this.parentNode.children.indexOf(other);
-        return a < b ? 4 : 2;
-      }}
-      matches(sel) {{
-        for (const part of sel.split(',').map(s => s.trim())) {{
-          if (part === this.tagName.toLowerCase()) return true;
-          if (part.startsWith('.') && this.className.split(/\\s+/).includes(part.slice(1))) {{
-            return true;
-          }}
-        }}
-        return false;
-      }}
-      addEventListener(evt, fn) {{ (this.listeners[evt] ||= []).push(fn); }}
-      dispatch(evt) {{
-        for (const fn of (this.listeners[evt] || [])) fn({{ target: this, preventDefault(){{}} }});
-      }}
-      querySelector(sel) {{
-        const all = this.querySelectorAll(sel);
-        return all[0] || null;
-      }}
-      querySelectorAll(sel) {{
-        const parts = sel.split(',').map(s => s.trim());
-        const out = [];
-        const walk = (node, directOnly) => {{
-          for (const c of node.children) {{
-            if (c.nodeType !== 1) continue;
-            for (const p of parts) {{
-              const clean = p.replace(/^:scope\\s*>\\s*/, '');
-              if (c.matches(clean)) {{ out.push(c); break; }}
-            }}
-            if (!directOnly) walk(c, false);
-          }}
-        }};
-        walk(this, parts.every(p => p.startsWith(':scope >')));
-        return out;
-      }}
-      closest(sel) {{
-        let cur = this;
-        while (cur) {{
-          if (cur.nodeType === 1 && cur.matches(sel)) return cur;
-          cur = cur.parentElement;
-        }}
-        return null;
-      }}
-      focus() {{}}
-      select() {{}}
-      scrollIntoView() {{}}
-    }}
-    MockNode.DOCUMENT_POSITION_FOLLOWING = 4;
-    const Node = MockNode;
-    const byId = new Map();
-    for (const id of ALL_IDS) {{
-      const n = new MockNode('div');
-      n.id = id;
-      byId.set(id, n);
-    }}
-    class AbortController {{
-      constructor() {{ this.signal = {{ aborted: false }}; }}
-      abort() {{ this.signal.aborted = true; }}
-    }}
-    """
+    """Backward-compatible wrapper loading the shared Fake DOM without overriding globals."""
+    return load_admin_dom_harness(all_ids, include_globals=False)
 
 
 def test_songs_and_voice_companion_non_blocking_js_runtime():
@@ -440,27 +244,8 @@ def test_songs_and_voice_companion_non_blocking_js_runtime():
     vc_slice = life_js[vc_start:vc_end]
 
     harness = f"""
-    {_mock_dom_prelude(all_ids)}
+    {load_admin_dom_harness(all_ids)}
     const cfgSourceLabels = {{ sqlite: 'SQLite', env: '.env', default: '默认' }};
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createTextNode(t) {{
-        const n = new MockNode('#text'); n.data = String(t); n._text = String(t); return n;
-      }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function clearInterval(){{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
     function lifeFmt(v){{ return String(v || ''); }}
     function syncVoiceGatewayFolds(){{}}
     function renderTtsPreview(){{}}
@@ -509,9 +294,6 @@ def test_songs_and_voice_companion_non_blocking_js_runtime():
     {vc_slice}
     trackDirty('vc-gw-form', '语音网关 API 配置');
     trackDirty('song-storage-form', '歌单云盘目录');
-
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
-    async function flush() {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }}
 
     (async () => {{
       // 1. #songs renders song list immediately when api('songs') resolves while Drive is pending.
@@ -708,30 +490,13 @@ def test_ledger_balance_reuse_per_tab_abort_polling_guard_and_hash_login_runtime
     nav_login_js = shell_js[nav_start:nav_end]
 
     harness = f"""
-    {_mock_dom_prelude(all_ids)}
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createElementNS(ns, tag) {{ return new MockNode(tag, ns); }},
-      createTextNode(t) {{
-        const n = new MockNode('#text'); n.data = String(t); n._text = String(t); return n;
-      }},
-      addEventListener() {{}},
-      querySelectorAll() {{ return []; }}
-    }};
-    const window = {{ addEventListener(){{}}, scrollTo(){{}} }};
+    {load_admin_dom_harness(all_ids)}
     let intervalFn = null;
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function setInterval(fn){{ intervalFn = fn; return 77; }}
-    function clearInterval(){{ intervalFn = null; }}
-    const location = {{ hash: '#ledger', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
+    domHarness.setIntervalHandlers(
+      fn => {{ intervalFn = fn; return 77; }},
+      () => {{ intervalFn = null; }}
+    );
+    location.hash = '#ledger';
     function previewWakeWindow(){{}}
     function lifeFmt(v){{ return String(v||''); }}
     function showNotebookAvailability(){{}}
@@ -943,7 +708,7 @@ def test_mutation_observer_scoped_to_forms_not_body_js_runtime():
     assert ".observe(document.body" not in ux_js, "09-ux.js must not observe document.body"
 
     harness = f"""
-    {_mock_dom_prelude(all_ids)}
+    {load_admin_dom_harness(all_ids)}
     const appNode = byId.get('app');
     const formA = new MockNode('form');
     formA.id = 'sample-form-a';
@@ -962,35 +727,15 @@ def test_mutation_observer_scoped_to_forms_not_body_js_runtime():
       observe(target, opts) {{ observedTargets.push({{ target, opts }}); }}
     }}
     const MutationObserver = FakeMutationObserver;
-    const window = {{ MutationObserver, matchMedia: () => ({{ matches: false }}) }};
-    const document = {{
-      body: new MockNode('body'),
-      documentElement: new MockNode('html'),
-      hidden: false,
-      activeElement: null,
-      title: '',
-      getElementById(id) {{ return byId.get(id) || null; }},
-      createElement(tag) {{ return new MockNode(tag); }},
-      createTextNode(t) {{
-        const n = new MockNode('#text'); n.data = String(t); n._text = String(t); return n;
-      }},
-      addEventListener() {{}},
-      querySelectorAll(sel) {{
-        if (sel === '#app form') return [formA];
-        if (sel === '#app section.tab') return [];
-        return [];
-      }}
+    window.MutationObserver = MutationObserver;
+    document.querySelectorAll = (sel) => {{
+      if (sel === '#app form') return [formA];
+      if (sel === '#app section.tab') return [];
+      return [];
     }};
-    function setTimeout(){{ return 0; }}
-    function clearTimeout(){{}}
-    function clearInterval(){{}}
-    const location = {{ hash: '', pathname: '/admin' }};
-    const history = {{ replaceState(){{}}, pushState(){{}} }};
 
     {core_js}
     {ux_js}
-
-    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
 
     // 1. MutationObserver MUST NOT observe document.body; MUST observe #app form only.
     assert(observedTargets.length === 1, 'expected 1 observed form, got ' + observedTargets.length);

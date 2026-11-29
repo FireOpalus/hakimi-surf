@@ -15,21 +15,30 @@ from .security import Rejected
 
 AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 FOLDER_MARKER = "hakimi_roaming_folder"
+DRIVE_FILE_SCOPE = SCOPE
+DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive"
+ALLOWED_DRIVE_SCOPES = frozenset({DRIVE_FILE_SCOPE, DRIVE_FULL_SCOPE})
 
 
 def read_private_json(path: Path) -> dict:
     """Do not follow symlinks, read device files, or accept publicly readable tokens."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, flags)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 65536:
                 raise Rejected("drive_oauth_credentials_invalid")
-            value = json.loads(stream.read(65537))
+            raw = stream.read(65537)
+            if len(raw) > 65536:
+                raise Rejected("drive_oauth_credentials_invalid")
+            value = json.loads(raw.decode("utf-8"))
         if not isinstance(value, dict):
             raise ValueError
         return value
-    except (OSError, ValueError, TypeError):
+    except Rejected:
+        raise
+    except (OSError, ValueError, TypeError, UnicodeDecodeError):
         raise Rejected("drive_oauth_credentials_invalid") from None
 
 
@@ -62,10 +71,19 @@ def load_oauth_credentials(path: Path, folder: str | None = None) -> dict:
 
 
 async def request_oauth_token(
-    client: httpx.AsyncClient, data: dict, *, require_scope: bool = False
+    client: httpx.AsyncClient,
+    data: dict,
+    *,
+    require_scope: bool = False,
+    expected_scopes: frozenset[str] | set[str] | None = None,
+    match_any_scope: bool = False,
+    http_timeout: httpx.Timeout | float | None = None,
 ) -> dict:
     # Only the fixed Google endpoint receives secrets; no redirects or environment proxies.
-    async with client.stream("POST", TOKEN_URI, data=data, follow_redirects=False) as response:
+    stream_kwargs: dict = {"data": data, "follow_redirects": False}
+    if http_timeout is not None:
+        stream_kwargs["timeout"] = http_timeout
+    async with client.stream("POST", TOKEN_URI, **stream_kwargs) as response:
         raw = bytearray()
         async for chunk in response.aiter_bytes():
             raw.extend(chunk)
@@ -82,19 +100,28 @@ async def request_oauth_token(
             reason = {
                 "invalid_grant": "drive_oauth_reauthorization_required",
                 "invalid_client": "drive_oauth_client_invalid",
+                "invalid_scope": "drive_oauth_scope_mismatch",
+                "unauthorized_client": "drive_oauth_scope_mismatch",
             }.get(error if isinstance(error, str) else "", "drive_token_failed")
             raise Rejected(reason)
+    allowed = {SCOPE} if expected_scopes is None else set(expected_scopes)
     scopes = result.get("scope")
-    if (require_scope or scopes is not None) and (
-        not isinstance(scopes, str) or set(scopes.split()) != {SCOPE}
-    ):
-        raise Rejected("drive_oauth_scope_mismatch")
+    if require_scope or scopes is not None:
+        if not isinstance(scopes, str):
+            raise Rejected("drive_oauth_scope_mismatch")
+        granted = set(scopes.split())
+        scope_ok = bool(granted & allowed) if match_any_scope else granted == allowed
+        if not scope_ok:
+            raise Rejected("drive_oauth_scope_mismatch")
+    token = result.get("access_token")
+    expires_in = result.get("expires_in")
     if (
-        not isinstance(result.get("access_token"), str)
-        or not 1 <= len(result["access_token"]) <= 16384
+        not isinstance(token, str)
+        or not 1 <= len(token.strip()) <= 16384
         or str(result.get("token_type", "")).lower() != "bearer"
-        or not isinstance(result.get("expires_in"), int)
-        or not 60 <= result["expires_in"] <= 3600
+        or isinstance(expires_in, bool)
+        or not isinstance(expires_in, int)
+        or not 60 <= expires_in <= 3600
     ):
         raise Rejected("drive_token_failed")
     return result

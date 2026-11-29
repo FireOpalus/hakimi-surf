@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import re
 import time
@@ -18,6 +17,7 @@ from .modules.base import sanitize_sensor_text
 from .owner_memory import OwnerMemoryStore
 from .security import Rejected, clean_text, configured_secrets, safe_output
 from .social import owner_target
+from .vector_codec import supports_kwarg
 
 log = logging.getLogger("hakimi")
 
@@ -28,20 +28,7 @@ _PLANNER_HISTORY_MAX_AGE_SECONDS = 129600.0
 _CAPABILITY_SEAL = object()
 _MAX_BG_WRITES = 64
 
-
-def _supports_kwarg(fn: Any, name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    return any(
-        p.kind == inspect.Parameter.VAR_KEYWORD
-        or (
-            p.name == name
-            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        )
-        for p in sig.parameters.values()
-    )
+_supports_kwarg = supports_kwarg
 
 
 @dataclass(frozen=True, slots=True)
@@ -834,6 +821,421 @@ class MemoryHub:
             return {}
         return {}
 
+    def _recall_owner_notebook(
+        self,
+        audience: Message,
+        *,
+        mode: str,
+        max_chars: int | None = None,
+        swallow_errors: bool = False,
+    ) -> Any | None:
+        notebook = self._notebook()
+        if notebook is None or not hasattr(notebook, "for_message"):
+            return None
+        try:
+            snap = notebook.for_message(audience)
+        except Exception as exc:
+            if not swallow_errors:
+                raise
+            log.debug(
+                "event=memory_hub_notebook_read_failed mode=%s exc=%s",
+                mode,
+                type(exc).__name__,
+            )
+            return None
+        if not snap:
+            return None
+        return str(snap)[:max_chars] if max_chars is not None else snap
+
+    async def _recall_cloud_memory(
+        self,
+        audience: Message,
+        cap: MemoryCapability,
+        query: str,
+        *,
+        mode: str,
+        recall: bool,
+        query_vector: bytes | None,
+        swallow_errors: bool = False,
+    ) -> dict[str, Any]:
+        """Read-only recall from Antigravity_Memory; strictly guarded by capability."""
+        cloud_memory = self._cloud_memory()
+        if (
+            not cap.can_read_cloud_memory
+            or cloud_memory is None
+            or not hasattr(cloud_memory, "for_message")
+        ):
+            return {}
+        cloud_kwargs: dict[str, Any] = {"recall": recall}
+        if query_vector is not None and supports_kwarg(cloud_memory.for_message, "query_vector"):
+            cloud_kwargs["query_vector"] = query_vector
+        try:
+            cloud_mem = await asyncio.to_thread(
+                cloud_memory.for_message, audience, query, **cloud_kwargs
+            )
+        except Exception as exc:
+            if not swallow_errors:
+                raise
+            log.debug(
+                "event=memory_hub_cloud_read_failed mode=%s exc=%s",
+                mode,
+                type(exc).__name__,
+            )
+            return {}
+        if not isinstance(cloud_mem, dict) or not cloud_mem:
+            return {}
+        return {key: val for key in _CHAT_CLOUD_KEYS if (val := cloud_mem.get(key))}
+
+    async def _recall_ledger_events(
+        self,
+        *,
+        mode: str,
+        limit: int,
+        ts: float,
+    ) -> list[dict[str, Any]]:
+        ledger = self._event_ledger()
+        if ledger is None or not hasattr(ledger, "read"):
+            return []
+        try:
+            items = await ledger.read(include_owner_private=True, limit=limit, now=ts)
+        except Exception as exc:
+            log.debug(
+                "event=memory_hub_ledger_read_failed mode=%s exc=%s",
+                mode,
+                type(exc).__name__,
+            )
+            return []
+        if not items:
+            return []
+        return [{"key": it.dedupe_key, "summary": it.summary} for it in items[:limit]]
+
+    async def _recall_owner_memories(
+        self,
+        query: str,
+        *,
+        mode: str,
+        query_vector: bytes | None,
+        limit: int,
+        ts: float,
+        require_query_or_recall: bool = False,
+        recall: bool = False,
+    ) -> list[dict[str, Any]]:
+        owner_mem = self._owner_memory()
+        if owner_mem is None or not hasattr(owner_mem, "recall"):
+            return []
+        if require_query_or_recall and not (
+            recall or bool(str(query or "").strip()) or query_vector is not None
+        ):
+            return []
+        if self._bg_tasks:
+            await self.drain_background_writes(max_wait=1.0)
+        try:
+            hits = await owner_mem.recall(
+                query,
+                query_vector=query_vector,
+                limit=limit,
+                now=ts,
+            )
+        except Exception as exc:
+            log.debug(
+                "event=memory_hub_owner_memory_recall_failed mode=%s exc=%s",
+                mode,
+                type(exc).__name__,
+            )
+            return []
+        return list(hits) if hits else []
+
+    @staticmethod
+    def _format_voice_turns(recent_messages: Sequence[Any], *, limit: int = 6) -> list[str]:
+        turns: list[str] = []
+        for item in recent_messages:
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text") or "").strip()
+            if not txt or txt.startswith(("[协议事件", "/")):
+                continue
+            prefix = "BOISER: " if item.get("role") == "user" else "我: "
+            turns.append(prefix + clean_text(txt)[:140])
+        return turns[-limit:] if turns else []
+
+    async def _collect_planner_session_context(
+        self,
+        targets: list[tuple[str, Message, bool]],
+        *,
+        ts: float,
+    ) -> tuple[bool, list[tuple[float, int, int, str]], list[str]]:
+        turn_records: list[tuple[float, int, int, str]] = []
+        summaries: list[str] = []
+        any_enabled = False
+        for plat_idx, (_plat, target_msg, verified_binding) in enumerate(targets):
+            snap = await self._read_owner_recent_session(
+                target_msg,
+                limit=8,
+                require_enabled=True,
+                include_summary=True,
+                verified_binding=verified_binding,
+            )
+            if not snap or not snap.get("enabled"):
+                continue
+            any_enabled = True
+            for msg_idx, item in enumerate(snap.get("recent_messages", [])[-8:]):
+                if not isinstance(item, dict):
+                    continue
+                created = item.get("created_at")
+                created_ts = (
+                    float(created)
+                    if isinstance(created, int | float)
+                    and not isinstance(created, bool)
+                    and created > 0
+                    else 0.0
+                )
+                if created_ts > 0 and created_ts < ts - _PLANNER_HISTORY_MAX_AGE_SECONDS:
+                    continue
+                raw_text = str(item.get("text") or "").strip()
+                if not raw_text or raw_text.startswith(("[协议事件", "/")):
+                    continue
+                prefix = "BOISER: " if item.get("role") == "user" else "我: "
+                cleaned = sanitize_sensor_text(raw_text, self.s, max_tokens=45)
+                if cleaned:
+                    turn_records.append((created_ts, plat_idx, msg_idx, prefix + cleaned))
+            summary_clean = sanitize_sensor_text(
+                str(snap.get("rolling_summary") or ""),
+                self.s,
+                max_tokens=80,
+            )
+            if summary_clean and summary_clean not in summaries:
+                summaries.append(summary_clean)
+        return any_enabled, turn_records, summaries
+
+    async def _recall_chat_context(
+        self,
+        audience: Message | None,
+        cap: MemoryCapability,
+        query: str,
+        *,
+        recall: bool,
+        related_user_ids: Sequence[str],
+        allow_dual_profile: bool,
+        query_vector: bytes | None,
+        now: float | None,
+        ts: float,
+    ) -> dict[str, Any] | None:
+        if audience is None:
+            return None
+        out: dict[str, Any] = {}
+        sessions = self._sessions()
+        dual_mem = getattr(sessions, "dual", None) if sessions is not None else None
+        if dual_mem is not None and hasattr(dual_mem, "prefetch"):
+            prefetch_kwargs: dict[str, Any] = {
+                "recall": recall,
+                "related_user_ids": related_user_ids,
+            }
+            if query_vector is not None and supports_kwarg(dual_mem.prefetch, "query_vector"):
+                prefetch_kwargs["query_vector"] = query_vector
+            dual_data = await dual_mem.prefetch(audience, query, **prefetch_kwargs)
+            if not allow_dual_profile and isinstance(dual_data, dict):
+                dual_data = {
+                    k: v
+                    for k, v in dual_data.items()
+                    if k not in {"speaker_profile", "member_profiles"}
+                }
+            out["dual_memory_data"] = dual_data
+
+        if not cap.can_read_owner_private:
+            return out
+
+        if snap := self._recall_owner_notebook(audience, mode="chat"):
+            out["owner_notebook_snapshot"] = snap
+
+        public_memory = self._public_memory()
+        if public_memory is not None and hasattr(public_memory, "recent_for"):
+            public_history = list(await public_memory.recent_for(audience) or ())
+            while (
+                public_history
+                and len(untrusted_input({"background": public_history}).encode())
+                > self.s.max_context_bytes // 2
+            ):
+                public_history.pop()
+            if public_history:
+                out["近期群聊巡逻记忆（只读背景）"] = public_history
+
+        out.update(
+            await self._recall_cloud_memory(
+                audience,
+                cap,
+                query,
+                mode="chat",
+                recall=recall,
+                query_vector=query_vector,
+            )
+        )
+
+        identity = self._identity()
+        if identity is not None and hasattr(identity, "owner_other_surface_recent"):
+            other_recent = identity.owner_other_surface_recent(
+                audience.platform,
+                now=now,
+                message=audience,
+            )
+            if other_recent:
+                out["owner_other_surface_recent"] = other_recent
+
+        if om_hits := await self._recall_owner_memories(
+            query,
+            mode="chat",
+            query_vector=query_vector,
+            limit=4,
+            ts=ts,
+            require_query_or_recall=True,
+            recall=recall,
+        ):
+            out["owner_memories"] = om_hits
+        return out
+
+    async def _recall_voice_context(
+        self,
+        audience: Message | None,
+        cap: MemoryCapability,
+        query: str,
+        *,
+        query_vector: bytes | None,
+        ts: float,
+    ) -> dict[str, Any] | None:
+        if not cap.can_read_owner_private or audience is None:
+            return None
+        out: dict[str, Any] = {}
+        if snap := self._recall_owner_notebook(
+            audience, mode="voice", max_chars=800, swallow_errors=True
+        ):
+            out["owner_notebook_snapshot"] = snap
+
+        out.update(
+            await self._recall_cloud_memory(
+                audience,
+                cap,
+                query,
+                mode="voice",
+                recall=False,
+                query_vector=query_vector,
+                swallow_errors=True,
+            )
+        )
+
+        sess = await self._read_owner_recent_session(
+            audience,
+            limit=6,
+            require_enabled=False,
+            include_summary=False,
+        )
+        if turns := self._format_voice_turns(sess.get("recent_messages", []), limit=6):
+            out["recent_qq_turns"] = turns
+
+        sessions = self._sessions()
+        dual_mem = getattr(sessions, "dual", None) if sessions is not None else None
+        if dual_mem is not None and hasattr(dual_mem, "prefetch"):
+            path_fn = getattr(sessions, "path", None)
+            if not callable(path_fn) or path_fn(audience).exists():
+                try:
+                    dual = await dual_mem.prefetch(
+                        audience,
+                        query or "语音伴随",
+                        recall=True,
+                    )
+                    if isinstance(dual, dict) and (
+                        dual.get("speaker_profile") or dual.get("chronicle_recall")
+                    ):
+                        out["owner_dual_memory"] = dual
+                except Exception as exc:
+                    log.debug(
+                        "event=memory_hub_dual_prefetch_failed mode=voice exc=%s",
+                        type(exc).__name__,
+                    )
+
+        if ledger_items := await self._recall_ledger_events(mode="voice", limit=6, ts=ts):
+            out["pending_ledger_events"] = ledger_items
+
+        if om_hits := await self._recall_owner_memories(
+            query or "语音伴随",
+            mode="voice",
+            query_vector=query_vector,
+            limit=3,
+            ts=ts,
+        ):
+            out["owner_memories"] = om_hits
+        return out
+
+    async def _recall_screen_context(
+        self,
+        audience: Message | None,
+        cap: MemoryCapability,
+        query: str,
+        *,
+        query_vector: bytes | None,
+        ts: float,
+    ) -> dict[str, Any] | None:
+        if not cap.can_read_owner_private or audience is None:
+            return None
+        out: dict[str, Any] = {}
+        if snap := self._recall_owner_notebook(
+            audience, mode="screen", max_chars=600, swallow_errors=True
+        ):
+            out["owner_notebook_snapshot"] = snap
+        if ledger_items := await self._recall_ledger_events(mode="screen", limit=4, ts=ts):
+            out["pending_ledger_events"] = ledger_items
+        if om_hits := await self._recall_owner_memories(
+            query,
+            mode="screen",
+            query_vector=query_vector,
+            limit=2,
+            ts=ts,
+        ):
+            out["owner_memories"] = om_hits
+        return out
+
+    async def _recall_planner_context(
+        self,
+        audience: Message | None,
+        cap: MemoryCapability,
+        query: str,
+        *,
+        query_vector: bytes | None,
+        ts: float,
+    ) -> dict[str, Any] | None:
+        if audience is not None:
+            if not cap.can_read_owner_private:
+                return None
+            targets = [(audience.platform, audience, False)]
+        else:
+            targets = self._resolve_owner_targets(ts, "planner-owner-ctx")
+            if not targets:
+                return None
+
+        any_enabled, turn_records, summaries = await self._collect_planner_session_context(
+            targets, ts=ts
+        )
+        if not any_enabled:
+            return None
+        out: dict[str, Any] = {}
+        if turn_records:
+            turn_records.sort(key=lambda rec: (rec[0], rec[1], rec[2]))
+            out["recent_turns"] = [rec[3] for rec in turn_records[-5:]]
+        if summaries:
+            combined_summary = " | ".join(summaries)
+            out["rolling_summary"] = sanitize_sensor_text(
+                combined_summary,
+                self.s,
+                max_tokens=120 if len(summaries) > 1 else 80,
+            )
+        if om_hits := await self._recall_owner_memories(
+            query,
+            mode="planner",
+            query_vector=query_vector,
+            limit=3,
+            ts=ts,
+        ):
+            out["owner_memories"] = om_hits
+        return out
+
     async def recall_context(
         self,
         audience: Message | None,
@@ -854,361 +1256,33 @@ class MemoryHub:
         cap = self.capability_for(audience, sandbox=sandbox)
 
         if mode == "chat":
-            if audience is None:
-                return {}
-            out: dict[str, Any] = {}
-            sessions = self._sessions()
-            dual_mem = getattr(sessions, "dual", None) if sessions is not None else None
-            if dual_mem is not None and hasattr(dual_mem, "prefetch"):
-                prefetch_kwargs: dict[str, Any] = {
-                    "recall": recall,
-                    "related_user_ids": related_user_ids,
-                }
-                if query_vector is not None and _supports_kwarg(dual_mem.prefetch, "query_vector"):
-                    prefetch_kwargs["query_vector"] = query_vector
-                dual_data = await dual_mem.prefetch(audience, query, **prefetch_kwargs)
-                if not allow_dual_profile and isinstance(dual_data, dict):
-                    dual_data = {
-                        k: v
-                        for k, v in dual_data.items()
-                        if k not in {"speaker_profile", "member_profiles"}
-                    }
-                out["dual_memory_data"] = dual_data
-
-            if cap.can_read_owner_private:
-                notebook = self._notebook()
-                if notebook is not None and hasattr(notebook, "for_message"):
-                    snapshot = notebook.for_message(audience)
-                    if snapshot:
-                        out["owner_notebook_snapshot"] = snapshot
-
-                public_memory = self._public_memory()
-                if public_memory is not None and hasattr(public_memory, "recent_for"):
-                    public_history = list(await public_memory.recent_for(audience) or ())
-                    while (
-                        public_history
-                        and len(untrusted_input({"background": public_history}).encode())
-                        > self.s.max_context_bytes // 2
-                    ):
-                        public_history.pop()
-                    if public_history:
-                        out["近期群聊巡逻记忆（只读背景）"] = public_history
-
-                cloud_memory = self._cloud_memory()
-                if (
-                    cap.can_read_cloud_memory
-                    and cloud_memory is not None
-                    and hasattr(cloud_memory, "for_message")
-                ):
-                    cloud_kwargs: dict[str, Any] = {"recall": recall}
-                    if query_vector is not None and _supports_kwarg(
-                        cloud_memory.for_message, "query_vector"
-                    ):
-                        cloud_kwargs["query_vector"] = query_vector
-                    cloud_mem = await asyncio.to_thread(
-                        cloud_memory.for_message,
-                        audience,
-                        query,
-                        **cloud_kwargs,
-                    )
-                    if isinstance(cloud_mem, dict) and cloud_mem:
-                        for key in _CHAT_CLOUD_KEYS:
-                            if val := cloud_mem.get(key):
-                                out[key] = val
-
-                identity = self._identity()
-                if identity is not None and hasattr(identity, "owner_other_surface_recent"):
-                    other_recent = identity.owner_other_surface_recent(
-                        audience.platform,
-                        now=now,
-                        message=audience,
-                    )
-                    if other_recent:
-                        out["owner_other_surface_recent"] = other_recent
-
-                owner_mem = self._owner_memory()
-                if (
-                    owner_mem is not None
-                    and hasattr(owner_mem, "recall")
-                    and (recall or bool(str(query or "").strip()) or query_vector is not None)
-                ):
-                    if self._bg_tasks:
-                        await self.drain_background_writes(max_wait=1.0)
-                    try:
-                        om_hits = await owner_mem.recall(
-                            query,
-                            query_vector=query_vector,
-                            limit=4,
-                            now=ts,
-                        )
-                        if om_hits:
-                            out["owner_memories"] = om_hits
-                    except Exception as exc:
-                        log.debug(
-                            "event=memory_hub_owner_memory_recall_failed mode=chat exc=%s",
-                            type(exc).__name__,
-                        )
-
-            self._recalls += 1
-            return out
-
-        if mode == "voice":
-            if not cap.can_read_owner_private:
-                return {}
-            assert audience is not None
-            out = {}
-            notebook = self._notebook()
-            if notebook is not None and hasattr(notebook, "for_message"):
-                try:
-                    snap = notebook.for_message(audience)
-                    if snap:
-                        out["owner_notebook_snapshot"] = str(snap)[:800]
-                except Exception as exc:
-                    log.debug(
-                        "event=memory_hub_notebook_read_failed mode=voice exc=%s",
-                        type(exc).__name__,
-                    )
-
-            cloud_memory = self._cloud_memory()
-            if (
-                cap.can_read_cloud_memory
-                and cloud_memory is not None
-                and hasattr(cloud_memory, "for_message")
-            ):
-                try:
-                    cloud_kwargs = {"recall": False}
-                    if query_vector is not None and _supports_kwarg(
-                        cloud_memory.for_message, "query_vector"
-                    ):
-                        cloud_kwargs["query_vector"] = query_vector
-                    mem = await asyncio.to_thread(
-                        cloud_memory.for_message,
-                        audience,
-                        query,
-                        **cloud_kwargs,
-                    )
-                    if isinstance(mem, dict) and mem:
-                        for key in _CHAT_CLOUD_KEYS:
-                            if val := mem.get(key):
-                                out[key] = val
-                except Exception as exc:
-                    log.debug(
-                        "event=memory_hub_cloud_read_failed mode=voice exc=%s",
-                        type(exc).__name__,
-                    )
-
-            sess = await self._read_owner_recent_session(
+            result = await self._recall_chat_context(
                 audience,
-                limit=6,
-                require_enabled=False,
-                include_summary=False,
+                cap,
+                query,
+                recall=recall,
+                related_user_ids=related_user_ids,
+                allow_dual_profile=allow_dual_profile,
+                query_vector=query_vector,
+                now=now,
+                ts=ts,
             )
-            turns: list[str] = []
-            for item in sess.get("recent_messages", []):
-                if not isinstance(item, dict):
-                    continue
-                txt = str(item.get("text") or "").strip()
-                if not txt or txt.startswith(("[协议事件", "/")):
-                    continue
-                prefix = "BOISER: " if item.get("role") == "user" else "我: "
-                turns.append(prefix + clean_text(txt)[:140])
-            if turns:
-                out["recent_qq_turns"] = turns[-6:]
+        elif mode == "voice":
+            result = await self._recall_voice_context(
+                audience, cap, query, query_vector=query_vector, ts=ts
+            )
+        elif mode == "screen":
+            result = await self._recall_screen_context(
+                audience, cap, query, query_vector=query_vector, ts=ts
+            )
+        elif mode == "planner":
+            result = await self._recall_planner_context(
+                audience, cap, query, query_vector=query_vector, ts=ts
+            )
+        else:
+            return {}
 
-            sessions = self._sessions()
-            dual_mem = getattr(sessions, "dual", None) if sessions is not None else None
-            if dual_mem is not None and hasattr(dual_mem, "prefetch"):
-                path_fn = getattr(sessions, "path", None)
-                if not callable(path_fn) or path_fn(audience).exists():
-                    try:
-                        dual = await dual_mem.prefetch(
-                            audience,
-                            query or "语音伴随",
-                            recall=True,
-                        )
-                        if isinstance(dual, dict) and (
-                            dual.get("speaker_profile") or dual.get("chronicle_recall")
-                        ):
-                            out["owner_dual_memory"] = dual
-                    except Exception as exc:
-                        log.debug(
-                            "event=memory_hub_dual_prefetch_failed mode=voice exc=%s",
-                            type(exc).__name__,
-                        )
-
-            ledger = self._event_ledger()
-            if ledger is not None and hasattr(ledger, "read"):
-                try:
-                    items = await ledger.read(include_owner_private=True, limit=6, now=ts)
-                    if items:
-                        out["pending_ledger_events"] = [
-                            {"key": it.dedupe_key, "summary": it.summary} for it in items[:6]
-                        ]
-                except Exception as exc:
-                    log.debug(
-                        "event=memory_hub_ledger_read_failed mode=voice exc=%s",
-                        type(exc).__name__,
-                    )
-
-            owner_mem = self._owner_memory()
-            if owner_mem is not None and hasattr(owner_mem, "recall"):
-                if self._bg_tasks:
-                    await self.drain_background_writes(max_wait=1.0)
-                try:
-                    om_hits = await owner_mem.recall(
-                        query or "语音伴随",
-                        query_vector=query_vector,
-                        limit=3,
-                        now=ts,
-                    )
-                    if om_hits:
-                        out["owner_memories"] = om_hits
-                except Exception as exc:
-                    log.debug(
-                        "event=memory_hub_owner_memory_recall_failed mode=voice exc=%s",
-                        type(exc).__name__,
-                    )
-
-            self._recalls += 1
-            return out
-
-        if mode == "screen":
-            if not cap.can_read_owner_private:
-                return {}
-            assert audience is not None
-            out = {}
-            notebook = self._notebook()
-            if notebook is not None and hasattr(notebook, "for_message"):
-                try:
-                    snap = notebook.for_message(audience)
-                    if snap:
-                        out["owner_notebook_snapshot"] = str(snap)[:600]
-                except Exception as exc:
-                    log.debug(
-                        "event=memory_hub_notebook_read_failed mode=screen exc=%s",
-                        type(exc).__name__,
-                    )
-
-            ledger = self._event_ledger()
-            if ledger is not None and hasattr(ledger, "read"):
-                try:
-                    items = await ledger.read(include_owner_private=True, limit=4, now=ts)
-                    if items:
-                        out["pending_ledger_events"] = [
-                            {"key": it.dedupe_key, "summary": it.summary} for it in items[:4]
-                        ]
-                except Exception as exc:
-                    log.debug(
-                        "event=memory_hub_ledger_read_failed mode=screen exc=%s",
-                        type(exc).__name__,
-                    )
-
-            owner_mem = self._owner_memory()
-            if owner_mem is not None and hasattr(owner_mem, "recall"):
-                if self._bg_tasks:
-                    await self.drain_background_writes(max_wait=1.0)
-                try:
-                    om_hits = await owner_mem.recall(
-                        query,
-                        query_vector=query_vector,
-                        limit=2,
-                        now=ts,
-                    )
-                    if om_hits:
-                        out["owner_memories"] = om_hits
-                except Exception as exc:
-                    log.debug(
-                        "event=memory_hub_owner_memory_recall_failed mode=screen exc=%s",
-                        type(exc).__name__,
-                    )
-
-            self._recalls += 1
-            return out
-
-        if mode == "planner":
-            if audience is not None:
-                if not cap.can_read_owner_private:
-                    return {}
-                targets = [(audience.platform, audience, False)]
-            else:
-                targets = self._resolve_owner_targets(ts, "planner-owner-ctx")
-                if not targets:
-                    return {}
-
-            turn_records: list[tuple[float, int, int, str]] = []
-            summaries: list[str] = []
-            any_enabled = False
-            for plat_idx, (_plat, target_msg, verified_binding) in enumerate(targets):
-                snap = await self._read_owner_recent_session(
-                    target_msg,
-                    limit=8,
-                    require_enabled=True,
-                    include_summary=True,
-                    verified_binding=verified_binding,
-                )
-                if not snap or not snap.get("enabled"):
-                    continue
-                any_enabled = True
-                for msg_idx, item in enumerate(snap.get("recent_messages", [])[-8:]):
-                    if not isinstance(item, dict):
-                        continue
-                    created = item.get("created_at")
-                    created_ts = (
-                        float(created)
-                        if isinstance(created, int | float)
-                        and not isinstance(created, bool)
-                        and created > 0
-                        else 0.0
-                    )
-                    if created_ts > 0 and created_ts < ts - _PLANNER_HISTORY_MAX_AGE_SECONDS:
-                        continue
-                    raw_text = str(item.get("text") or "").strip()
-                    if not raw_text or raw_text.startswith(("[协议事件", "/")):
-                        continue
-                    prefix = "BOISER: " if item.get("role") == "user" else "我: "
-                    cleaned = sanitize_sensor_text(raw_text, self.s, max_tokens=45)
-                    if cleaned:
-                        turn_records.append((created_ts, plat_idx, msg_idx, prefix + cleaned))
-                summary_clean = sanitize_sensor_text(
-                    str(snap.get("rolling_summary") or ""),
-                    self.s,
-                    max_tokens=80,
-                )
-                if summary_clean and summary_clean not in summaries:
-                    summaries.append(summary_clean)
-
-            if not any_enabled:
-                return {}
-            out = {}
-            if turn_records:
-                turn_records.sort(key=lambda rec: (rec[0], rec[1], rec[2]))
-                out["recent_turns"] = [rec[3] for rec in turn_records[-5:]]
-            if summaries:
-                combined_summary = " | ".join(summaries)
-                out["rolling_summary"] = sanitize_sensor_text(
-                    combined_summary,
-                    self.s,
-                    max_tokens=120 if len(summaries) > 1 else 80,
-                )
-            owner_mem = self._owner_memory()
-            if owner_mem is not None and hasattr(owner_mem, "recall"):
-                if self._bg_tasks:
-                    await self.drain_background_writes(max_wait=1.0)
-                try:
-                    om_hits = await owner_mem.recall(
-                        query,
-                        query_vector=query_vector,
-                        limit=3,
-                        now=ts,
-                    )
-                    if om_hits:
-                        out["owner_memories"] = om_hits
-                except Exception as exc:
-                    log.debug(
-                        "event=memory_hub_owner_memory_recall_failed mode=planner exc=%s",
-                        type(exc).__name__,
-                    )
-            self._recalls += 1
-            return out
-
-        return {}
+        if result is None:
+            return {}
+        self._recalls += 1
+        return result

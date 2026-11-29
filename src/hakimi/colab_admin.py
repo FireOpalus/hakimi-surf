@@ -7,7 +7,7 @@ from typing import Any, NoReturn
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .admin_common import body, domain_lock, partial_body, service
+from .admin_common import body, domain_lock, partial_body, require_component, service
 from .colab_compute import ColabComputeHub, ColabConfig, GpuType
 from .security import Rejected
 
@@ -43,9 +43,7 @@ def _compute(request: Request) -> ColabComputeHub:
     if comp is None:
         mod = svc.modules.systems.get("colab_compute")
         comp = getattr(mod, "compute", None) if mod is not None else None
-    if comp is None:
-        raise HTTPException(503, "colab_unconfigured")
-    return comp
+    return require_component(comp, "colab_unconfigured")
 
 
 def _raise_http(exc: Rejected) -> NoReturn:

@@ -26,7 +26,6 @@ files = [
         "architecture.html",
         "Dockerfile",
         "compose.yaml",
-        "docker-compose.yml",
         "compose.roaming.yaml",
         "compose.roaming-oauth.yaml",
         "pyproject.toml",

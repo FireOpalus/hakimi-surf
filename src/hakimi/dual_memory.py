@@ -4,12 +4,10 @@ Supports both legacy 192-dim hashed feature vectors and Vault-sealed E1 semantic
 embeddings seamlessly, with strict per-session physical SQLite isolation.
 """
 
-import base64
-import hashlib
 import json
 import math
 import re
-import struct
+import sqlite3
 import sys
 import time
 from collections import OrderedDict
@@ -19,15 +17,26 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .outbound_actions import require_all_schema_fields
-from .owner_memory import (
-    cosine_similarity_blobs,
-    embed_one_safe,
-    embed_texts_safe,
-    is_semantic_blob,
-)
 from .security import Rejected
 from .social import bound_owner, chat_module
 from .social_chat_config import cached_remote_chat_config, load_remote_chat_config
+from .vector_codec import (
+    BackfillItem,
+    BackfillUpdate,
+    cosine_similarity_blobs,
+    embed_one_safe,
+    embed_texts_safe,
+    hash_vector_192,
+    hybrid_score,
+    is_semantic_blob,
+    lexical_overlap_norm,
+    open_vector_blob,
+    resolve_vector_similarity,
+    run_vector_backfill,
+    seal_vector_blob,
+    tokenize_legacy_terms,
+    try_open_vector_blob,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS member_profiles (
@@ -167,18 +176,11 @@ state 槽位，valid_days 为1至14天；长期 alias/preferences/boundaries 槽
 
 
 def terms(text):
-    words = re.findall(r"[a-z0-9_]{2,}|[\u3400-\u9fff]", text.lower())
-    han = re.findall(r"[\u3400-\u9fff]{2,}", text)
-    return set(words + [s[i : i + 2] for s in han for i in range(len(s) - 1)])
+    return tokenize_legacy_terms(text)
 
 
 def vector(text):
-    values = [0.0] * 192
-    for word in terms(text):
-        digest = hashlib.blake2s(word.encode(), digest_size=4).digest()
-        values[int.from_bytes(digest[:2], "little") % len(values)] += 1 if digest[2] & 1 else -1
-    norm = math.sqrt(sum(x * x for x in values)) or 1
-    return struct.pack("<192f", *(x / norm for x in values))
+    return hash_vector_192(text, tokens=terms(text))
 
 
 def similarity(a, b):
@@ -374,14 +376,19 @@ class DualMemory:
             return await self.append_slice(db, key, rows, epoch, "manual" if force else "nightly")
 
     async def _capacity_retry(self, db, epoch):
-        async with db.execute(
-            "SELECT j.batch_id,j.flex_failures,j.retry_at,COUNT(*) FROM memory_slice_jobs j "
-            "JOIN cold_history_slices c ON c.id=j.id WHERE c.epoch=? AND j.status='pending' "
-            "AND j.flex_failures>0 GROUP BY j.batch_id,j.flex_failures,j.retry_at "
-            "ORDER BY j.retry_at,MIN(c.created),j.batch_id LIMIT 1",
-            (epoch,),
-        ) as cur:
-            row = await cur.fetchone()
+        try:
+            async with db.execute(
+                "SELECT j.batch_id,j.flex_failures,j.retry_at,COUNT(*) FROM memory_slice_jobs j "
+                "JOIN cold_history_slices c ON c.id=j.id WHERE c.epoch=? AND j.status='pending' "
+                "AND j.flex_failures>0 GROUP BY j.batch_id,j.flex_failures,j.retry_at "
+                "ORDER BY j.retry_at,MIN(c.created),j.batch_id LIMIT 1",
+                (epoch,),
+            ) as cur:
+                row = await cur.fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such column" in str(exc).lower():
+                return None
+            raise
         if row:
             return dict(
                 zip(("batch_id", "retry_number", "next_retry_at", "slices"), row, strict=True)
@@ -398,14 +405,26 @@ class DualMemory:
                 "retry_number": retry["retry_number"],
             }
         # Keep the original slices together. New arrivals get their own attempts and delay.
-        async with db.execute(
-            "SELECT c.id,c.payload,c.created,c.kind,j.screened FROM cold_history_slices c JOIN "
-            "memory_slice_jobs j ON j.id=c.id WHERE j.status='pending' AND c.epoch=? "
-            + ("AND j.batch_id=? " if retry else "")
-            + "ORDER BY c.created,c.id LIMIT 64",
-            (epoch, retry["batch_id"]) if retry else (epoch,),
-        ) as cur:
-            pending = await cur.fetchall()
+        where_tail = ("AND j.batch_id=? " if retry else "") + "ORDER BY c.created,c.id LIMIT 64"
+        params = (epoch, retry["batch_id"]) if retry else (epoch,)
+        try:
+            async with db.execute(
+                "SELECT c.id,c.payload,c.created,c.kind,j.screened FROM cold_history_slices c JOIN "
+                "memory_slice_jobs j ON j.id=c.id WHERE j.status='pending' AND c.epoch=? "
+                + where_tail,
+                params,
+            ) as cur:
+                pending = await cur.fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such column" not in str(exc).lower():
+                raise
+            async with db.execute(
+                "SELECT c.id,c.payload,c.created,c.kind,0 FROM cold_history_slices c JOIN "
+                "memory_slice_jobs j ON j.id=c.id WHERE j.status='pending' AND c.epoch=? "
+                + where_tail,
+                params,
+            ) as cur:
+                pending = await cur.fetchall()
         if not pending:
             self.deferred_until.pop(key, None)
             return None
@@ -1091,9 +1110,7 @@ class DualMemory:
                     if cached_tombstone is None:
                         old = self.vault.open(key + ":e:" + old_id, blob)
                         old_seqs = set(old.get("evidence_seqs", []))
-                        old_vec = base64.b64decode(
-                            self.vault.open(key + ":v:" + old_id, old_vector)
-                        )
+                        old_vec = open_vector_blob(self.vault, key + ":v:" + old_id, old_vector)
                         cached_tombstone = (old_seqs, old_vec)
                         tombstone_cache[old_id] = cached_tombstone
                     old_seqs, old_vec = cached_tombstone
@@ -1127,7 +1144,7 @@ class DualMemory:
                     (
                         ident,
                         self.vault.seal(key + ":e:" + ident, data),
-                        self.vault.seal(key + ":v:" + ident, base64.b64encode(packed).decode()),
+                        seal_vector_blob(self.vault, key + ":v:" + ident, packed),
                         snapshot["created"],
                         snapshot["created"],
                         snapshot["id"],
@@ -1242,7 +1259,7 @@ class DualMemory:
                 if old_id == ident:
                     return False
                 if deleted:
-                    old_raw = base64.b64decode(self.vault.open(key + ":v:" + old_id, old_vector))
+                    old_raw = open_vector_blob(self.vault, key + ":v:" + old_id, old_vector)
                     if is_semantic_blob(old_raw):
                         if sem_vec is not None and similarity(old_raw, sem_vec) >= 0.78:
                             return False
@@ -1269,7 +1286,7 @@ class DualMemory:
                 (
                     ident,
                     self.vault.seal(key + ":e:" + ident, data),
-                    self.vault.seal(key + ":v:" + ident, base64.b64encode(packed).decode()),
+                    seal_vector_blob(self.vault, key + ":v:" + ident, packed),
                     ts,
                     ts,
                     clean_source,
@@ -1364,7 +1381,7 @@ class DualMemory:
                     eid = ident[2:]
                     if action == "edit":
                         packed = sem_edit_vecs.get(ident) or vector(data["text"])
-                        vec = self.vault.seal(key + ":v:" + eid, base64.b64encode(packed).decode())
+                        vec = seal_vector_blob(self.vault, key + ":v:" + eid, packed)
                     else:
                         async with db.execute(
                             "SELECT vector FROM chronicle_events WHERE id=?", (eid,)
@@ -1399,7 +1416,7 @@ class DualMemory:
                         ident,
                         data["text"],
                         tag_str,
-                        base64.b64decode(self.vault.open(key + ":v:" + ident, vec)),
+                        open_vector_blob(self.vault, key + ":v:" + ident, vec),
                         heat,
                         updated,
                         card_terms,
@@ -1585,29 +1602,28 @@ class DualMemory:
             card_terms = card[6] if len(card) > 6 else frozenset(terms(text + " " + tag_str))
             topic = str(card[7]) if len(card) > 7 else ""
             overlap = len(q_terms & card_terms) if q_terms else 0
-            lex_norm = (
-                min(1.0, overlap / max(1, min(len(q_terms), 6))) if q_terms and overlap > 0 else 0.0
+            lex_norm = lexical_overlap_norm(overlap, len(q_terms))
+            vec_sim, used_sem = resolve_vector_similarity(
+                raw_vec,
+                semantic_query_vec=sem_qvec,
+                legacy_query_vec=leg_qvec,
             )
-            vec_sim = 0.0
-            used_sem = False
-            if is_semantic_blob(raw_vec) and sem_qvec is not None:
-                vec_sim = max(0.0, similarity(sem_qvec, raw_vec))
-                used_sem = True
-            elif not is_semantic_blob(raw_vec) and leg_qvec is not None:
-                vec_sim = max(0.0, similarity(leg_qvec, raw_vec))
 
             if used_sem:
                 if vec_sim < 0.32 and overlap == 0:
                     continue
-                base = max(vec_sim, 0.78 * vec_sim + 0.22 * lex_norm)
-            else:
-                if overlap == 0 and vec_sim < 0.35:
-                    continue
-                base = max(vec_sim, 0.55 * vec_sim + 0.45 * lex_norm)
+            elif overlap == 0 and vec_sim < 0.35:
+                continue
 
-            recency = 0.05 * math.exp(-max(0.0, now_ts - float(updated)) / 2_592_000.0)
-            heat_bonus = min(int(heat), 10) * 0.004
-            final_score = min(1.0, base + recency + heat_bonus)
+            final_score = hybrid_score(
+                vec_sim,
+                lex_norm,
+                used_semantic=used_sem,
+                age_seconds=now_ts - float(updated),
+                recency_weight=0.05,
+                heat=int(heat),
+                heat_step=0.004,
+            )
             hits.append(
                 (
                     final_score,
@@ -1626,16 +1642,14 @@ class DualMemory:
         bounded_limit = max(1, min(int(limit), 10))
         return [item[2] for item in hits[:bounded_limit]]
 
-    async def backfill_embeddings(self, message, embedder, *, limit: int = 10) -> int:
-        """Backfill legacy hashed vectors in a session DB to Vault-sealed semantic embeddings."""
-        if embedder is None or limit <= 0:
-            return 0
+    async def _select_backfill_candidates(
+        self, message, limit: int
+    ) -> tuple[str, list[BackfillItem]] | None:
         path = self.sessions.path(message)
         self.sessions._check_not_symlink(path)
         if not path.exists():
-            return 0
-
-        targets: list[tuple[str, str, float]] = []
+            return None
+        targets: list[BackfillItem] = []
         session_key = ""
         async with self.sessions.database(message, preserve_history=True, readonly=True) as (
             db,
@@ -1645,18 +1659,15 @@ class DualMemory:
             async with db.execute("SELECT enabled FROM session_meta") as cur:
                 row = await cur.fetchone()
                 if not row or not row[0]:
-                    return 0
+                    return None
             async with db.execute(
                 "SELECT id,payload,vector,updated FROM chronicle_events "
                 "WHERE deleted=0 ORDER BY updated DESC LIMIT ?",
                 (MAX_ENTRIES,),
             ) as cur:
                 for ident, blob, vec_blob, updated in await cur.fetchall():
-                    try:
-                        raw_vec = base64.b64decode(self.vault.open(key + ":v:" + ident, vec_blob))
-                    except Exception:
-                        continue
-                    if is_semantic_blob(raw_vec):
+                    raw_vec = try_open_vector_blob(self.vault, key + ":v:" + ident, vec_blob)
+                    if raw_vec is None or is_semantic_blob(raw_vec):
                         continue
                     try:
                         data = self.vault.open(key + ":e:" + ident, blob)
@@ -1664,37 +1675,25 @@ class DualMemory:
                         continue
                     doc_text = f"{data.get('text', '')} {' '.join(data.get('tags', []))}".strip()
                     if doc_text:
-                        targets.append((ident, doc_text, float(updated)))
+                        targets.append(
+                            BackfillItem(item_id=ident, text=doc_text, meta=float(updated))
+                        )
                         if len(targets) >= int(limit):
                             break
-        if not targets:
-            return 0
+        return (session_key, targets)
 
-        blobs = await embed_texts_safe(
-            embedder,
-            [doc for _, doc, _ in targets],
-            task_type="RETRIEVAL_DOCUMENT",
-            budget_lane="memory",
-            subject=session_key[:16] or "dual",
-            purpose="dual_backfill",
-        )
-        updates = [
-            (ident, bytes(blob), old_updated)
-            for (ident, _doc, old_updated), blob in zip(targets, blobs, strict=True)
-            if is_semantic_blob(blob)
-        ]
-        if not updates:
-            return 0
-
+    async def _apply_backfill_updates(
+        self, message, session_key: str, updates: list[BackfillUpdate]
+    ) -> int:
         updated_count = 0
         async with self.sessions.database(message, preserve_history=True) as (db, key):
-            for ident, sem_vec, old_updated in updates:
+            for upd in updates:
                 cur = await db.execute(
                     "UPDATE chronicle_events SET vector=? WHERE id=? AND deleted=0 AND updated=?",
                     (
-                        self.vault.seal(key + ":v:" + ident, base64.b64encode(sem_vec).decode()),
-                        ident,
-                        old_updated,
+                        seal_vector_blob(self.vault, key + ":v:" + upd.item_id, upd.vector),
+                        upd.item_id,
+                        float(upd.meta),
                     ),
                 )
                 updated_count += max(0, int(cur.rowcount or 0))
@@ -1704,3 +1703,20 @@ class DualMemory:
             self.index.discard(session_key)
             self._stats_cache.pop(session_key, None)
         return updated_count
+
+    async def backfill_embeddings(self, message, embedder, *, limit: int = 10) -> int:
+        """Backfill legacy hashed vectors in a session DB to Vault-sealed semantic embeddings."""
+        if embedder is None or limit <= 0:
+            return 0
+        selected = await self._select_backfill_candidates(message, limit)
+        if selected is None:
+            return 0
+        session_key, targets = selected
+        return await run_vector_backfill(
+            embedder,
+            targets,
+            lambda updates: self._apply_backfill_updates(message, session_key, updates),
+            limit=limit,
+            subject=session_key[:16] or "dual",
+            purpose="dual_backfill",
+        )

@@ -1,21 +1,15 @@
 import json
-import random
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
-import httpx
 import pytest
 
-from hakimi.adapters import Sender
 from hakimi.hot_ring import HotRing
 from hakimi.longnick import Longnick, LongnickConfig
 from hakimi.owner_cloud_memory import OwnerCloudMemory
-from hakimi.proactive_dm import OwnerProactive
 from hakimi.roaming_logger import RoamingLogger
-from hakimi.service import Service
-from tests.fakes import FakeBili, FakeGateway
 
 
 def _stamp(value: str) -> float:
@@ -231,31 +225,6 @@ async def test_owner_cloud_memory_activity_and_proactive_synergy(settings, store
     assert info["latest_iso"].startswith("2026-11-17T20:15:30")
     assert secret not in info["latest_tag"]
     assert "正事开发" in info["latest_tag"]
-
-    # OwnerProactive integration
-    now_recent = expected_ts + 1800  # 30 minutes after desktop activity (< 90m)
-    wire = SimpleNamespace(ready=AsyncMock(), call=AsyncMock(return_value={"message_id": 1}))
-    wire.ready.is_set = lambda: True
-    async with httpx.AsyncClient() as http:
-        svc = Service(settings, store, FakeGateway(), FakeBili(), Sender(settings, http, wire))
-        svc.cloud_memory = loader
-        dm = OwnerProactive(svc, clock=lambda: now_recent, rng=random.Random(42))
-        svc.proactive = dm
-        await dm.initialize()
-        try:
-            assert dm._desktop_recent_activity(now_recent) is not None
-            assert dm._desktop_recent_activity(expected_ts + 5400) is None
-            assert dm._desktop_recent_activity(expected_ts - 10) is None
-
-            recent_payload = await dm.companion_context(now_recent)
-            assert "desktop_recent_activity" in recent_payload
-            assert "切勿问怎么半天没出现" in recent_payload["desktop_recent_activity"]
-            assert "电脑前忙正事" in recent_payload["topic"]
-
-            stale_payload = await dm.companion_context(expected_ts + 5500)
-            assert "desktop_recent_activity" not in stale_payload
-        finally:
-            await svc.stop()
 
 
 async def test_longnick_apply_life_block_enforces_20h_cooldown(settings, store):

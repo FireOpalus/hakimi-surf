@@ -26,6 +26,7 @@ from .public_memory import SCHEMA as PUBLIC_MEMORY_SCHEMA
 from .runtime_state import SCHEMA as RUNTIME_SCHEMA
 from .runtime_state import RuntimeState
 from .security import Rejected, Vault
+from .sqlite_ddl import exec_ddl_statements
 from .thinking_policy import INTERACTION_LANES, PRIMARY_MODELS
 from .usage_accounting import TokenUsage
 from .work_usage import reservation_work
@@ -213,14 +214,16 @@ class Store:
         await self.db.execute("PRAGMA synchronous=FULL")
         await self.db.execute("PRAGMA secure_delete=ON")
         await self.db.execute("PRAGMA busy_timeout=5000")
-        await self.db.executescript(
-            SCHEMA
-            + BOT_SCHEMA
-            + RUNTIME_SCHEMA
-            + PROACTIVE_SCHEMA
-            + PUBLIC_MEMORY_SCHEMA
-            + CALENDAR_SCHEMA
-        )
+        async with self.transaction():
+            await exec_ddl_statements(
+                self.db,
+                SCHEMA
+                + BOT_SCHEMA
+                + RUNTIME_SCHEMA
+                + PROACTIVE_SCHEMA
+                + PUBLIC_MEMORY_SCHEMA
+                + CALENDAR_SCHEMA,
+            )
         (self.s.data_dir / "hakimi.sqlite3").chmod(0o600)
         async with self.transaction():
             await self.db.execute(
@@ -2020,3 +2023,188 @@ class Store:
         if row is None:
             return None
         return (int(row[0]), int(row[1]), int(row[2]))
+
+    async def _table_exists_unlocked(self, name: str) -> bool:
+        row = await self.one(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,),
+        )
+        return row is not None
+
+    async def dashboard_snapshot(
+        self, day_utc: str, minute_key: str
+    ) -> tuple[list[dict[str, Any]], int, bool]:
+        """Return (daily_metrics, minute_requests, budget_circuit_open) atomically."""
+        async with self.lock:
+            metrics = await self.all(
+                "SELECT code,source,n FROM daily_metrics WHERE day=?", (day_utc,)
+            )
+            count = await self.one("SELECT n FROM counters WHERE key=?", (minute_key,))
+            circuit = bool(await self.one("SELECT 1 FROM meta WHERE key='budget_overrun'"))
+        return [dict(row) for row in metrics], int(count[0]) if count else 0, circuit
+
+    async def recent_audit_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return recent audit events ordered newest-first."""
+        async with self.lock:
+            rows = await self.all(
+                "SELECT at,code,source,diagnostics FROM audit_events ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            )
+        return [dict(row) for row in rows]
+
+    async def live_watches(self) -> list[dict[str, Any]]:
+        """List configured Bilibili live room watches."""
+        async with self.lock:
+            rows = await self.all("SELECT room_id,last_status,next_poll FROM live_watches")
+        return [dict(row) for row in rows]
+
+    async def add_live_watch(self, room_id: str, target: Message) -> None:
+        """Insert a live room watch if it does not already exist."""
+        async with self.transaction():
+            await self.db.execute(
+                "INSERT OR IGNORE INTO live_watches(room_id,target) VALUES (?,?)",
+                (room_id, self.vault.seal("live:" + room_id, target.model_dump())),
+            )
+
+    async def remove_live_watch(self, room_id: str) -> None:
+        """Delete a live room watch by room_id."""
+        async with self.transaction():
+            await self.db.execute("DELETE FROM live_watches WHERE room_id=?", (room_id,))
+
+    async def recent_diary_sync_rows(self, limit: int = 8) -> list[dict[str, Any]]:
+        """Return recent roaming diary days joined with Drive sync metadata."""
+        async with self.lock:
+            if not (
+                await self._table_exists_unlocked("roaming_days")
+                and await self._table_exists_unlocked("roaming_sync")
+            ):
+                return []
+            rows = await self.all(
+                "SELECT d.day,s.slot,COALESCE(s.next_attempt,0) AS next_attempt,"
+                "COALESCE(s.failures,0) AS failures,s.last_error,s.last_success "
+                "FROM roaming_days d LEFT JOIN roaming_sync s ON d.day=s.day "
+                "ORDER BY d.day DESC LIMIT ?",
+                (int(limit),),
+            )
+        return [dict(row) for row in rows]
+
+    async def active_bot_dialogue_windows(
+        self, now: float, authorized_by: str
+    ) -> list[dict[str, Any]]:
+        """Return unexpired bot dialogue windows authorized by the given owner key."""
+        async with self.lock:
+            rows = await self.all(
+                "SELECT scope,target,used,expires,permit_until FROM bot_dialogue_windows "
+                "WHERE expires>? AND authorized_by=?",
+                (now, authorized_by),
+            )
+        return [dict(row) for row in rows]
+
+    async def lifetime_reconciliation_totals(
+        self,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Return (lifetime_usage_row, vertex_paid_usage_row) for billing reconciliation."""
+        async with self.lock:
+            usage_row = await self.one(
+                "SELECT calls, charged_amount, estimated_amount, estimated_calls "
+                "FROM usage_aggregates WHERE period='lifetime'"
+            )
+            vertex_row = await self.one(
+                "SELECT calls, charged_amount, estimated_amount "
+                "FROM provider_usage_aggregates WHERE period='lifetime' AND provider='vertex_paid'"
+            )
+        return (
+            dict(usage_row) if usage_row is not None else None,
+            dict(vertex_row) if vertex_row is not None else None,
+        )
+
+    async def recent_scheduled_intents(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Return recent scheduled_intents rows, or [] when table is absent."""
+        async with self.lock:
+            if not await self._table_exists_unlocked("scheduled_intents"):
+                return []
+            rows = await self.all(
+                "SELECT id, created_at, execute_after, expire_at, target_module, target_scope, "
+                "action_type, mood, gate_condition_json, intent_note_json, status, updated_at, "
+                "action_name,source_module,source_event_id,origin,result_reason,shadow_result "
+                "FROM scheduled_intents ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            )
+        return [dict(row) for row in rows]
+
+    async def recent_global_events(self, limit: int = 40) -> list[dict[str, Any]]:
+        """Return recent global_events rows, or [] when table is absent."""
+        async with self.lock:
+            if not await self._table_exists_unlocked("global_events"):
+                return []
+            rows = await self.all(
+                "SELECT id, created_at, source_module, event_type, importance, consumed, "
+                "payload_json FROM global_events ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            )
+        return [dict(row) for row in rows]
+
+    async def latest_proactive_activity_at(self) -> float:
+        """Return latest sent/delivered owner DM or completed proactive intent timestamp."""
+        async with self.lock:
+            candidates: list[float] = []
+            if await self._table_exists_unlocked("pending_owner_dms"):
+                row = await self.one(
+                    "SELECT MAX(COALESCE(sent_at, created)) FROM pending_owner_dms "
+                    "WHERE status IN ('sent','delivered')"
+                )
+                if row and row[0]:
+                    candidates.append(float(row[0]))
+            if await self._table_exists_unlocked("scheduled_intents"):
+                row = await self.one(
+                    "SELECT MAX(updated_at) FROM scheduled_intents "
+                    "WHERE status='done' AND target_scope!=''"
+                )
+                if row and row[0]:
+                    candidates.append(float(row[0]))
+        return max(candidates) if candidates else 0.0
+
+    async def recent_life_rule_receipts(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Return recent life_rule_receipts rows, or [] when table is absent."""
+        async with self.lock:
+            if not await self._table_exists_unlocked("life_rule_receipts"):
+                return []
+            rows = await self.all(
+                "SELECT rule_id,event_id,outcome,intent_id,created_at FROM life_rule_receipts "
+                "ORDER BY created_at DESC,rowid DESC LIMIT ?",
+                (int(limit),),
+            )
+        return [dict(row) for row in rows]
+
+    async def scheduled_intent_status(self, intent_id: str) -> str | None:
+        """Return status of a scheduled_intents row, or None if missing/table absent."""
+        async with self.lock:
+            if not await self._table_exists_unlocked("scheduled_intents"):
+                return None
+            row = await self.one(
+                "SELECT status FROM scheduled_intents WHERE id=?",
+                (intent_id,),
+            )
+        return str(row["status"]) if row is not None else None
+
+    async def get_admin_config_blob(self, key: str) -> bytes | None:
+        """Read a raw sealed payload blob from admin_config by key."""
+        async with self.lock:
+            row = await self.one("SELECT payload FROM admin_config WHERE key=?", (key,))
+        if row is None or not row[0]:
+            return None
+        return bytes(row[0])
+
+    async def set_admin_config_blob(self, key: str, payload: bytes) -> None:
+        """Persist a sealed payload blob in admin_config inside a durable transaction."""
+        async with self.transaction():
+            await self.db.execute(
+                "INSERT INTO admin_config VALUES (?,?) ON CONFLICT(key) "
+                "DO UPDATE SET payload=excluded.payload",
+                (key, payload),
+            )
+
+    async def delete_admin_config(self, key: str) -> None:
+        """Delete a key from admin_config inside a durable transaction."""
+        async with self.transaction():
+            await self.db.execute("DELETE FROM admin_config WHERE key=?", (key,))
