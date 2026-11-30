@@ -11,6 +11,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from datetime import time as day_time
 from functools import lru_cache
@@ -184,6 +185,52 @@ def _day_bounds(stamp: float, tz_name: str) -> tuple[float, float]:
     return start.timestamp(), end.timestamp()
 
 
+@dataclass
+class _PlanPreflight:
+    state: dict[str, Any]
+    day: str
+    morning: bool
+    local_dt: datetime
+    calendar: Any
+    checkpoint: Any
+
+
+@dataclass
+class _PlanSnapshot:
+    day: str
+    local_dt: datetime
+    zone: ZoneInfo
+    calendar: Any
+    agenda_day_iso: str
+    agenda_rows: list[dict[str, Any]]
+    near_horizon: dict[str, Any]
+    events: list[MilestoneEvent]
+    known_modules: set[str]
+    planning_context: dict[str, Any]
+    module_fingerprints: dict[str, str]
+    ledger_due_digest: str
+    next_ledger_due: float | None
+    tainted_by_owner_memory: bool
+    budget: dict[str, Any]
+    preferences: dict[str, Any]
+    offered: set[str]
+    active_session: Any
+    planner_payload: dict[str, Any]
+    signature: str
+
+
+@dataclass(frozen=True)
+class _AcquiredPlan:
+    run_id: str
+    scheduled_at: float
+    morning: bool
+    calendar: Any
+    agenda_rows: list[dict[str, Any]]
+    plan: WireLifePlan
+    plan_source: str
+    reasons: dict[str, int]
+
+
 class LifeBlockPlanner:
     """Write one waking-day itinerary and revisit it on events or periodic reviews."""
 
@@ -349,11 +396,9 @@ class LifeBlockPlanner:
         await self.sync_wake(self.clock(), state)
         self.last_plan_at, self.last_plan_source = state["last_at"], state["last_source"]
 
-    async def plan_once(
-        self, now: float | None = None, *, automatic: bool = False
-    ) -> dict[str, Any]:
-        entered = self.clock()
-        ts = entered if now is None else now
+    async def _preflight_plan_gate(
+        self, ts: float, *, automatic: bool
+    ) -> tuple[_PlanPreflight | None, dict[str, Any] | None]:
         state = await self.journal.initialize(
             ts, initial_interval=self.config.planner_min_minutes * 60
         )
@@ -362,12 +407,20 @@ class LifeBlockPlanner:
         ws = self.service.world_state
         morning = await self.sync_wake(ts, state)
         if automatic and ts < self.next_plan_at:
-            return {"status": "not_due", "next_plan_at": self.next_plan_at, "intents_enqueued": 0}
+            return None, {
+                "status": "not_due",
+                "next_plan_at": self.next_plan_at,
+                "intents_enqueued": 0,
+            }
         if not self.planning_enabled:
             reason = "disabled" if not cfg.enabled else "no_active_modules"
             self.next_plan_at = ts + 1800.0
             await self.journal.pause(day, ts, self.next_plan_at, reason)
-            return {"status": reason, "next_plan_at": self.next_plan_at, "intents_enqueued": 0}
+            return None, {
+                "status": reason,
+                "next_plan_at": self.next_plan_at,
+                "intents_enqueued": 0,
+            }
 
         await ws.experience.advance(ts)
         if nap_end := self.store.runtime.day_rest_end(ts):
@@ -375,7 +428,8 @@ class LifeBlockPlanner:
             self.next_plan_at = nap_end
             await self.journal.pause(day, ts, nap_end, "day_rest")
             self.last_plan_at, self.last_plan_source = ts, "day_rest"
-            return {"status": "day_rest", "next_plan_at": nap_end, "intents_enqueued": 0}
+            return None, {"status": "day_rest", "next_plan_at": nap_end, "intents_enqueued": 0}
+
         local_dt = self._local(ts)
         calendar = self.calendar(local_dt.date())
         checkpoint = await self.journal.prepared() if state["prepared"] else None
@@ -386,16 +440,17 @@ class LifeBlockPlanner:
             self.last_plan_source = "sleeping"
             await self.journal.pause(day, ts, wake_at, "sleeping")
             await self.sync_wake(ts, {"next_at": wake_at})
-            return {"status": "sleeping", "next_plan_at": self.next_plan_at, "intents_enqueued": 0}
+            return None, {
+                "status": "sleeping",
+                "next_plan_at": self.next_plan_at,
+                "intents_enqueued": 0,
+            }
+        return _PlanPreflight(state, day, morning, local_dt, calendar, checkpoint), None
 
-        current = ws.current
-        events = await ws.unconsumed_events(limit=20)
-        modules_reg = self.service.modules
-        module_data = await modules_reg.context_data(limit=4, now=ts)
-        sensors = await modules_reg.collect_sensor_summaries()
-        active_modules = list(modules_reg.active())
-        known_modules = {"idle", *(m.module_id for m in active_modules)}
-        planning_context = {}
+    async def _merge_module_planning_contexts(
+        self, active_modules: list[Any], cfg: LifeEngineConfig, ts: float
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        planning_context: dict[str, Any] = {}
         module_fingerprints: dict[str, str] = {}
         ctx_chunks = (
             await asyncio.gather(
@@ -419,6 +474,55 @@ class LifeBlockPlanner:
             fp = sanitize_sensor_text(module.planning_fingerprint(), self.s, max_tokens=32)
             if fp:
                 module_fingerprints[module.module_id] = fp
+        return planning_context, module_fingerprints
+
+    def _opportunity_signature(
+        self,
+        *,
+        offered: set[str],
+        day_rest_available: bool,
+        known_modules: set[str],
+        planning_context: dict[str, Any],
+        budget: dict[str, Any],
+        ledger_due_digest: str,
+        module_fingerprints: dict[str, str],
+        near_has_pending: bool,
+    ) -> str:
+        ws = self.service.world_state
+        return self.store.vault.digest(
+            "planner-opportunities",
+            json.dumps(
+                {
+                    "actions": sorted(offered),
+                    "day_rest_available": day_rest_available,
+                    "modules": sorted(known_modules),
+                    "audiences": planning_context.get("available_groups", []),
+                    "owner_available": planning_context.get("owner_dm_available", False),
+                    "focus_lock": ws.current.current_module if ws.proactive_suspended() else None,
+                    "funded": paid_lane_available(budget, PROACTIVE_LANE),
+                    "ledger_due": ledger_due_digest,
+                    "module_fp": module_fingerprints,
+                    "near_horizon_has_pending": near_has_pending,
+                },
+                sort_keys=True,
+            ),
+        )
+
+    async def _collect_planning_snapshot(
+        self, ts: float, preflight: _PlanPreflight
+    ) -> _PlanSnapshot:
+        cfg = self.config
+        ws = self.service.world_state
+        current = ws.current
+        events = await ws.unconsumed_events(limit=20)
+        modules_reg = self.service.modules
+        module_data = await modules_reg.context_data(limit=4, now=ts)
+        sensors = await modules_reg.collect_sensor_summaries()
+        active_modules = list(modules_reg.active())
+        known_modules = {"idle", *(m.module_id for m in active_modules)}
+        planning_context, module_fingerprints = await self._merge_module_planning_contexts(
+            active_modules, cfg, ts
+        )
 
         if self.ledger is not None:
             ledger_items, ledger_due_digest, next_ledger_due = await self.ledger.planner_state(ts)
@@ -441,10 +545,10 @@ class LifeBlockPlanner:
         ]
         offered = {action["name"] for action in available_actions}
         active_session = self.engine.active_session_exit()
-        agenda_day_iso = calendar.day.isoformat()
+        agenda_day_iso = preflight.calendar.day.isoformat()
         async with self.store.lock:
             agenda_rows = await agenda_items(self.store, agenda_day_iso)
-        near_horizon = await self._near_horizon_summary(calendar, ts, rows=agenda_rows)
+        near_horizon = await self._near_horizon_summary(preflight.calendar, ts, rows=agenda_rows)
         zone = _zone(self.s.bot_timezone)
         current_world_state: dict[str, Any] = {
             "current_module": current.current_module,
@@ -457,8 +561,10 @@ class LifeBlockPlanner:
         if active_session is not None:
             current_world_state["active_session_exit_action"] = active_session[1].name
         planner_payload: dict[str, Any] = {
-            "local_time": local_dt.strftime("%Y-%m-%d %H:%M"),
-            "weekday": ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[local_dt.weekday()],
+            "local_time": preflight.local_dt.strftime("%Y-%m-%d %H:%M"),
+            "weekday": ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[
+                preflight.local_dt.weekday()
+            ],
             "current_world_state": current_world_state,
             "module_sensors": sensors,
             "unconsumed_events": [
@@ -483,187 +589,282 @@ class LifeBlockPlanner:
             ]
         if owner_ctx:
             planner_payload["owner_recent_context"] = owner_ctx
-        if morning:
+        if preflight.morning:
             recent_done = await self._recent_completed_intents(ts)
             if recent_done:
                 planner_payload["recent_completed_intents"] = recent_done
 
-        def _make_signature(near_has_pending: bool) -> str:
-            return self.store.vault.digest(
-                "planner-opportunities",
-                json.dumps(
-                    {
-                        "actions": sorted(offered),
-                        "day_rest_available": preferences["day_rest_available"],
-                        "modules": sorted(known_modules),
-                        "audiences": planning_context.get("available_groups", []),
-                        "owner_available": planning_context.get("owner_dm_available", False),
-                        "focus_lock": current.current_module if ws.proactive_suspended() else None,
-                        "funded": paid_lane_available(budget, PROACTIVE_LANE),
-                        "ledger_due": ledger_due_digest,
-                        "module_fp": module_fingerprints,
-                        "near_horizon_has_pending": near_has_pending,
-                    },
-                    sort_keys=True,
-                ),
-            )
+        signature = self._opportunity_signature(
+            offered=offered,
+            day_rest_available=preferences["day_rest_available"],
+            known_modules=known_modules,
+            planning_context=planning_context,
+            budget=budget,
+            ledger_due_digest=ledger_due_digest,
+            module_fingerprints=module_fingerprints,
+            near_has_pending=near_horizon["has_pending"],
+        )
+        return _PlanSnapshot(
+            day=preflight.day,
+            local_dt=preflight.local_dt,
+            zone=zone,
+            calendar=preflight.calendar,
+            agenda_day_iso=agenda_day_iso,
+            agenda_rows=agenda_rows,
+            near_horizon=near_horizon,
+            events=events,
+            known_modules=known_modules,
+            planning_context=planning_context,
+            module_fingerprints=module_fingerprints,
+            ledger_due_digest=ledger_due_digest,
+            next_ledger_due=next_ledger_due,
+            tainted_by_owner_memory=tainted_by_owner_memory,
+            budget=budget,
+            preferences=preferences,
+            offered=offered,
+            active_session=active_session,
+            planner_payload=planner_payload,
+            signature=signature,
+        )
 
-        signature = _make_signature(near_horizon["has_pending"])
-        public_events = planner_payload["unconsumed_events"]
-        if checkpoint:
-            row, body = checkpoint
-            run_id, scheduled_at, next_at = row["id"], row["started"], row["next_at"]
-            morning = row["trigger"] == "morning"
-            calendar = self.calendar(date.fromisoformat(row["day"]))
-            if calendar.day.isoformat() != agenda_day_iso:
-                agenda_day_iso = calendar.day.isoformat()
-                async with self.store.lock:
-                    agenda_rows = await agenda_items(self.store, agenda_day_iso)
-            plan = WireLifePlan.model_validate(body)
-            plan_source = row["source"]
-            reasons = json.loads(row["reasons"])
-        else:
-            scheduled_at = ts
-            next_at = ts + self.rng.uniform(
-                cfg.planner_min_minutes * 60, cfg.planner_max_minutes * 60
-            )
-            if (
-                next_ledger_due is not None
-                and ts < next_ledger_due < next_at
-                and not self.store.runtime.is_resting(next_ledger_due)
-            ):
-                next_at = max(ts + 5.0, next_ledger_due)
-            if active_session is not None:
-                next_at = min(next_at, ts + ACTIVE_SESSION_REVIEW_SECONDS)
-            planner_funded = paid_lane_available(budget, PROACTIVE_LANE)
-            restless_bored = current.boredom >= 70
-            owner_longing_wake = preferences.get("owner_longing", 0) >= 65 and bool(
-                planning_context.get("owner_dm_available")
-            )
-            quiet = bool(
-                automatic
-                and not morning
-                and not public_events
-                and not restless_bored
-                and not owner_longing_wake
-                and active_session is None
-                and state["signature"] == signature
-                and ts < state["explore_at"]
-                and planner_funded
-            )
-            trigger = (
-                "morning"
-                if morning
-                else "manual"
-                if not automatic
-                else "milestone"
-                if public_events
-                else "active_session_review"
-                if active_session is not None
-                else "opportunities_changed"
-                if state["signature"] != signature
-                else "unchanged"
-                if quiet
-                else "exploration"
-            )
-            explore_at = (
-                state["explore_at"]
-                if quiet
-                else ts
-                + self.rng.uniform(cfg.planner_max_minutes * 120, cfg.planner_max_minutes * 180)
-            )
-            policy = model_preferences(self.s)
-            thinking_level = supported_level(
-                policy.primary_model,
-                policy.scene_levels.get("world.morning" if morning else "world.revision", "medium"),
-            )
-            run_id = await self.journal.start(
-                day,
-                ts,
-                trigger=trigger,
-                next_at=next_at,
-                signature=signature,
-                explore_at=explore_at,
-                events=[ev.id for ev in events],
-                prior_signal=state["signal_at"],
-                thinking_level=thinking_level,
-            )
-            if run_id is None:
-                await self.sync_wake(ts)
-                return {
-                    "status": "not_due",
-                    "next_plan_at": self.next_plan_at,
-                    "intents_enqueued": 0,
-                }
-            can_choose_rest = planner_funded and preferences["day_rest_available"]
-            if quiet or (not offered and not can_choose_rest):
-                reason = "unchanged_state" if quiet else "no_available_actions"
-                await self.journal.commit(
-                    ws,
-                    run_id,
-                    tickets=[],
-                    candidates=0,
-                    source="local_idle",
-                    outcome=reason,
-                    reasons={reason: 1},
-                    avoided=planner_funded,
-                )
-                self.last_plan_at, self.last_plan_source = ts, "local_idle"
-                await self.sync_wake(ts)
-                return {
-                    "status": "resting",
-                    "reason": reason,
-                    "intents_enqueued": 0,
-                    "next_plan_at": self.next_plan_at,
-                }
+    def _compute_plan_schedule(
+        self,
+        ts: float,
+        *,
+        automatic: bool,
+        morning: bool,
+        state: dict[str, Any],
+        snapshot: _PlanSnapshot,
+    ) -> tuple[float, bool, bool, str, float, str]:
+        cfg = self.config
+        current = self.service.world_state.current
+        next_at = ts + self.rng.uniform(cfg.planner_min_minutes * 60, cfg.planner_max_minutes * 60)
+        if (
+            snapshot.next_ledger_due is not None
+            and ts < snapshot.next_ledger_due < next_at
+            and not self.store.runtime.is_resting(snapshot.next_ledger_due)
+        ):
+            next_at = max(ts + 5.0, snapshot.next_ledger_due)
+        if snapshot.active_session is not None:
+            next_at = min(next_at, ts + ACTIVE_SESSION_REVIEW_SECONDS)
 
-            plan = None
-            reasons = {}
-            plan_source = "local_fallback"
-            if planner_funded:
-                subject = self.store.vault.digest("life-planner", self.s.namespace)
-                try:
-                    planner_payload.update(
-                        await self.agenda_context(
-                            calendar, ts, morning, near_horizon=near_horizon, rows=agenda_rows
-                        )
+        planner_funded = paid_lane_available(snapshot.budget, PROACTIVE_LANE)
+        public_events = snapshot.planner_payload["unconsumed_events"]
+        restless_bored = current.boredom >= 70
+        owner_longing_wake = snapshot.preferences.get("owner_longing", 0) >= 65 and bool(
+            snapshot.planning_context.get("owner_dm_available")
+        )
+        quiet = bool(
+            automatic
+            and not morning
+            and not public_events
+            and not restless_bored
+            and not owner_longing_wake
+            and snapshot.active_session is None
+            and state["signature"] == snapshot.signature
+            and ts < state["explore_at"]
+            and planner_funded
+        )
+        trigger = (
+            "morning"
+            if morning
+            else "manual"
+            if not automatic
+            else "milestone"
+            if public_events
+            else "active_session_review"
+            if snapshot.active_session is not None
+            else "opportunities_changed"
+            if state["signature"] != snapshot.signature
+            else "unchanged"
+            if quiet
+            else "exploration"
+        )
+        explore_at = (
+            state["explore_at"]
+            if quiet
+            else ts + self.rng.uniform(cfg.planner_max_minutes * 120, cfg.planner_max_minutes * 180)
+        )
+        policy = model_preferences(self.s)
+        thinking_level = supported_level(
+            policy.primary_model,
+            policy.scene_levels.get("world.morning" if morning else "world.revision", "medium"),
+        )
+        return next_at, planner_funded, quiet, trigger, explore_at, thinking_level
+
+    async def _resume_checkpoint_plan(
+        self, checkpoint: tuple[Any, Any], snapshot: _PlanSnapshot
+    ) -> _AcquiredPlan:
+        row, body = checkpoint
+        calendar = self.calendar(date.fromisoformat(row["day"]))
+        agenda_rows = snapshot.agenda_rows
+        if calendar.day.isoformat() != snapshot.agenda_day_iso:
+            async with self.store.lock:
+                agenda_rows = await agenda_items(self.store, calendar.day.isoformat())
+        return _AcquiredPlan(
+            run_id=row["id"],
+            scheduled_at=row["started"],
+            morning=row["trigger"] == "morning",
+            calendar=calendar,
+            agenda_rows=agenda_rows,
+            plan=WireLifePlan.model_validate(body),
+            plan_source=row["source"],
+            reasons=json.loads(row["reasons"]),
+        )
+
+    async def _generate_llm_or_fallback_plan(
+        self,
+        ts: float,
+        *,
+        run_id: str,
+        morning: bool,
+        thinking_level: str,
+        planner_funded: bool,
+        snapshot: _PlanSnapshot,
+    ) -> tuple[WireLifePlan, str, dict[str, int]]:
+        plan: WireLifePlan | None = None
+        reasons: dict[str, int] = {}
+        plan_source = "local_fallback"
+        if planner_funded:
+            subject = self.store.vault.digest("life-planner", self.s.namespace)
+            try:
+                snapshot.planner_payload.update(
+                    await self.agenda_context(
+                        snapshot.calendar,
+                        ts,
+                        morning,
+                        near_horizon=snapshot.near_horizon,
+                        rows=snapshot.agenda_rows,
                     )
-                    with model_work("world.plan", run_id):
-                        raw_plan = await self.service.ai.generate(
-                            {
-                                k: v
-                                for k, v in planner_payload.items()
-                                if k != "desktop_active_recently"
-                            },
-                            subject,
-                            budget_lane=PROACTIVE_LANE,
-                            life_plan=True,
-                            morning_thinking=thinking_level if morning else None,
-                        )
-                    plan = WireLifePlan.model_validate_json(raw_plan)
-                    if plan.agenda_changes:
-                        editable = {
-                            i["id"]
-                            for i in planner_payload["today_agenda"]
-                            if i["status"] == "pending" and not morning
-                        }
-                        valid = [edit for edit in plan.agenda_changes if edit.intent_id in editable]
-                        if ignored := len(plan.agenda_changes) - len(valid):
-                            reasons["agenda_item_unavailable"] = ignored
-                        plan = plan.model_copy(update={"agenda_changes": valid})
-                    plan_source = "llm"
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    reasons["model_unavailable_or_invalid"] = 1
-            else:
-                reasons["planner_budget_closed"] = 1
-            if plan is None:
-                plan = await fallback_plan(
-                    self.engine, planner_payload, local_dt, ts, offered, planner_funded
                 )
-            await self.journal.checkpoint(run_id, plan_source, plan.model_dump(), reasons)
+                with model_work("world.plan", run_id):
+                    raw_plan = await self.service.ai.generate(
+                        {
+                            k: v
+                            for k, v in snapshot.planner_payload.items()
+                            if k != "desktop_active_recently"
+                        },
+                        subject,
+                        budget_lane=PROACTIVE_LANE,
+                        life_plan=True,
+                        morning_thinking=thinking_level if morning else None,
+                    )
+                plan = WireLifePlan.model_validate_json(raw_plan)
+                if plan.agenda_changes:
+                    editable = {
+                        i["id"]
+                        for i in snapshot.planner_payload["today_agenda"]
+                        if i["status"] == "pending" and not morning
+                    }
+                    valid = [edit for edit in plan.agenda_changes if edit.intent_id in editable]
+                    if ignored := len(plan.agenda_changes) - len(valid):
+                        reasons["agenda_item_unavailable"] = ignored
+                    plan = plan.model_copy(update={"agenda_changes": valid})
+                plan_source = "llm"
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                reasons["model_unavailable_or_invalid"] = 1
+        else:
+            reasons["planner_budget_closed"] = 1
+        if plan is None:
+            plan = await fallback_plan(
+                self.engine,
+                snapshot.planner_payload,
+                snapshot.local_dt,
+                ts,
+                snapshot.offered,
+                planner_funded,
+            )
+        return plan, plan_source, reasons
 
+    async def _acquire_or_generate_plan(
+        self,
+        ts: float,
+        *,
+        automatic: bool,
+        preflight: _PlanPreflight,
+        snapshot: _PlanSnapshot,
+    ) -> tuple[_AcquiredPlan | None, dict[str, Any] | None]:
+        if preflight.checkpoint:
+            return await self._resume_checkpoint_plan(preflight.checkpoint, snapshot), None
+
+        next_at, planner_funded, quiet, trigger, explore_at, thinking_level = (
+            self._compute_plan_schedule(
+                ts,
+                automatic=automatic,
+                morning=preflight.morning,
+                state=preflight.state,
+                snapshot=snapshot,
+            )
+        )
+        run_id = await self.journal.start(
+            preflight.day,
+            ts,
+            trigger=trigger,
+            next_at=next_at,
+            signature=snapshot.signature,
+            explore_at=explore_at,
+            events=[ev.id for ev in snapshot.events],
+            prior_signal=preflight.state["signal_at"],
+            thinking_level=thinking_level,
+        )
+        if run_id is None:
+            await self.sync_wake(ts)
+            return None, {
+                "status": "not_due",
+                "next_plan_at": self.next_plan_at,
+                "intents_enqueued": 0,
+            }
+
+        can_choose_rest = planner_funded and snapshot.preferences["day_rest_available"]
+        if quiet or (not snapshot.offered and not can_choose_rest):
+            reason = "unchanged_state" if quiet else "no_available_actions"
+            await self.journal.commit(
+                self.service.world_state,
+                run_id,
+                tickets=[],
+                candidates=0,
+                source="local_idle",
+                outcome=reason,
+                reasons={reason: 1},
+                avoided=planner_funded,
+            )
+            self.last_plan_at, self.last_plan_source = ts, "local_idle"
+            await self.sync_wake(ts)
+            return None, {
+                "status": "resting",
+                "reason": reason,
+                "intents_enqueued": 0,
+                "next_plan_at": self.next_plan_at,
+            }
+
+        plan, plan_source, reasons = await self._generate_llm_or_fallback_plan(
+            ts,
+            run_id=run_id,
+            morning=preflight.morning,
+            thinking_level=thinking_level,
+            planner_funded=planner_funded,
+            snapshot=snapshot,
+        )
+        await self.journal.checkpoint(run_id, plan_source, plan.model_dump(), reasons)
+        return (
+            _AcquiredPlan(
+                run_id=run_id,
+                scheduled_at=ts,
+                morning=preflight.morning,
+                calendar=snapshot.calendar,
+                agenda_rows=snapshot.agenda_rows,
+                plan=plan,
+                plan_source=plan_source,
+                reasons=reasons,
+            ),
+            None,
+        )
+
+    def _resolve_plan_world_state(
+        self, plan: WireLifePlan, known_modules: set[str], modules_reg: Any
+    ) -> tuple[str, Literal["LOW", "MEDIUM", "HIGH"], str]:
         resolved_module = sanitize_sensor_text(plan.current_module, self.s, max_tokens=16) or "idle"
         if resolved_module not in known_modules or (
             resolved_module != "idle" and modules_reg.inactive_reason(resolved_module)
@@ -673,236 +874,245 @@ class LifeBlockPlanner:
         if resolved_focus == "HIGH":
             resolved_focus = "MEDIUM"
         resolved_mood = sanitize_sensor_text(plan.mood, self.s, max_tokens=16) or "calm"
+        return resolved_module, resolved_focus, resolved_mood
 
-        tickets = []
-        # Forged IDs were discarded before checkpointing. They are still audit candidates.
-        edit_candidates = len(plan.agenda_changes) + reasons.get("agenda_item_unavailable", 0)
+    def _validate_intent_item(
+        self,
+        item: Any,
+        *,
+        index: int,
+        acquired: _AcquiredPlan,
+        snapshot: _PlanSnapshot,
+        calendar: Any,
+        applied_at: float,
+        resolved_mood: str,
+        modules_reg: Any,
+    ) -> tuple[IntentTicketCreate | None, str | None]:
+        raw_note = str(item.intent_note or "").strip()
+        if not raw_note:
+            return None, "empty_note"
+        try:
+            _check_no_prewritten_speech(raw_note)
+        except ValueError:
+            return None, "prewritten_speech"
+        bounded_note = trim_complete_text(raw_note, 120)
+        raw_scope = item.target_scope.strip()
+        resolved_scope = (
+            RecipientResolver(self.s, modules_reg).normalize(raw_scope) if raw_scope else ""
+        )
+        if resolved_scope is None:
+            return None, "recipient_unavailable"
 
-        def skip(reason):
-            reasons[reason] = reasons.get(reason, 0) + 1
-
-        limit = MORNING_INTENT_LIMIT if morning else REVISION_INTENT_LIMIT
-        if len(plan.intents) > limit:
-            reasons["round_cap"] = len(plan.intents) - limit
-        applied_at = ts + max(0, self.clock() - entered)
-        calendar = self.calendar(calendar.day)
-        for index, item in enumerate(plan.intents[:limit]):
-            raw_note = str(item.intent_note or "").strip()
-            if not raw_note:
-                skip("empty_note")
-                continue
-            try:
-                _check_no_prewritten_speech(raw_note)
-            except ValueError:
-                skip("prewritten_speech")
-                continue
-            bounded_note = trim_complete_text(raw_note, 120)
-            raw_scope = item.target_scope.strip()
-            resolved_scope = (
-                RecipientResolver(self.s, modules_reg).normalize(raw_scope) if raw_scope else ""
+        catalog = self.engine.catalog
+        target_module, action_type = item.target_module, item.action_type
+        resolved_action_name = item.action_name
+        if item.action_name:
+            canon_name = catalog.canonical_name(item.action_name) or item.action_name
+            spec = catalog.actions.get(canon_name)
+            if not spec:
+                return None, "unknown_action"
+            target_module = catalog.owners.get(canon_name, "")
+            alias = next((a for a in spec.aliases if a[0] == target_module), None)
+            action_type = alias[1] if alias else canon_name
+            resolved_action_name = canon_name
+        try:
+            arguments = json.loads(item.arguments_json)
+            spec, args = self.engine.resolve(
+                {
+                    "action_name": resolved_action_name,
+                    "origin": "planner",
+                    "arguments": arguments,
+                    "target_module": target_module,
+                    "action_type": action_type,
+                    "target_scope": resolved_scope,
+                }
             )
-            if resolved_scope is None:
-                skip("recipient_unavailable")
-                continue
-            catalog = self.engine.catalog
-            target_module, action_type = item.target_module, item.action_type
-            resolved_action_name = item.action_name
-            if item.action_name:
-                canon_name = catalog.canonical_name(item.action_name) or item.action_name
-                spec = catalog.actions.get(canon_name)
-                if not spec:
-                    skip("unknown_action")
-                    continue
-                target_module = catalog.owners.get(canon_name, "")
-                alias = next((a for a in spec.aliases if a[0] == target_module), None)
-                action_type = alias[1] if alias else canon_name
-                resolved_action_name = canon_name
-            try:
-                arguments = json.loads(item.arguments_json)
-                spec, args = self.engine.resolve(
-                    {
-                        "action_name": resolved_action_name,
-                        "origin": "planner",
-                        "arguments": arguments,
-                        "target_module": target_module,
-                        "action_type": action_type,
-                        "target_scope": resolved_scope,
-                    }
-                )
-            except ValueError:
-                skip("invalid_action")
-                continue
+        except ValueError:
+            return None, "invalid_action"
 
-            if spec.name not in offered:
-                skip("unavailable_action")
-                continue
+        if spec.name not in snapshot.offered:
+            return None, "unavailable_action"
 
-            is_owner_scope = bool(
-                resolved_scope and is_verified_owner_scope(resolved_scope, self.s)
+        is_owner_scope = bool(resolved_scope and is_verified_owner_scope(resolved_scope, self.s))
+        if spec.social and not is_owner_scope and snapshot.tainted_by_owner_memory:
+            bounded_note = GROUP_SCRUBBED_INTENT_NOTE
+
+        ttl_sec = max(600.0, min(float(item.ttl_minutes) * 60.0, 6.0 * 3600.0))
+        window = self.calendar(calendar.day, social=spec.social).window(
+            at=item.at_local_time,
+            earliest=acquired.scheduled_at + 1,
+            relative=acquired.scheduled_at + max(1, item.delay_minutes) * 60,
+            ttl=ttl_sec,
+        )
+        if not window or window[1] <= applied_at:
+            return None, "window_expired"
+        execute_after, expire_at = window
+        gate_cond = {"allow_desktop_care": True} if item.allow_desktop_care else {}
+        if (
+            acquired.plan_source == "local_fallback"
+            and action_type == "group_chat_share"
+            and target_module == "bilibili_surf"
+        ):
+            gate_cond["share_news"] = True
+        try:
+            ticket = IntentTicketCreate(
+                origin="planner",
+                dedupe_key=f"plan:{acquired.run_id}:{index}",
+                action_name=spec.name,
+                arguments=args.model_dump(),
+                target_module=target_module,
+                target_scope=resolved_scope,
+                action_type=action_type,
+                execute_after=execute_after,
+                expire_at=expire_at,
+                mood=resolved_mood,
+                gate_condition=gate_cond,
+                intent_note=bounded_note,
             )
-            if spec.social and not is_owner_scope and tainted_by_owner_memory:
-                bounded_note = GROUP_SCRUBBED_INTENT_NOTE
+        except (ValidationError, ValueError):
+            return None, "invalid_ticket"
+        return ticket, None
 
-            ttl_sec = max(600.0, min(float(item.ttl_minutes) * 60.0, 6.0 * 3600.0))
-            window = self.calendar(calendar.day, social=spec.social).window(
-                at=item.at_local_time,
-                earliest=scheduled_at + 1,
-                relative=scheduled_at + max(1, item.delay_minutes) * 60,
-                ttl=ttl_sec,
+    def _build_intent_tickets(
+        self,
+        acquired: _AcquiredPlan,
+        snapshot: _PlanSnapshot,
+        *,
+        calendar: Any,
+        applied_at: float,
+        resolved_mood: str,
+        modules_reg: Any,
+    ) -> list[IntentTicketCreate]:
+        limit = MORNING_INTENT_LIMIT if acquired.morning else REVISION_INTENT_LIMIT
+        if len(acquired.plan.intents) > limit:
+            acquired.reasons["round_cap"] = len(acquired.plan.intents) - limit
+        tickets: list[IntentTicketCreate] = []
+        for index, item in enumerate(acquired.plan.intents[:limit]):
+            ticket, skip_reason = self._validate_intent_item(
+                item,
+                index=index,
+                acquired=acquired,
+                snapshot=snapshot,
+                calendar=calendar,
+                applied_at=applied_at,
+                resolved_mood=resolved_mood,
+                modules_reg=modules_reg,
             )
-            if not window or window[1] <= applied_at:
-                skip("window_expired")
-                continue
-            execute_after, expire_at = window
-            gate_cond = {"allow_desktop_care": True} if item.allow_desktop_care else {}
-            if (
-                plan_source == "local_fallback"
-                and action_type == "group_chat_share"
-                and target_module == "bilibili_surf"
-            ):
-                gate_cond["share_news"] = True
-            try:
-                ticket = IntentTicketCreate(
-                    origin="planner",
-                    dedupe_key=f"plan:{run_id}:{index}",
-                    action_name=spec.name,
-                    arguments=args.model_dump(),
-                    target_module=target_module,
-                    target_scope=resolved_scope,
-                    action_type=action_type,
-                    execute_after=execute_after,
-                    expire_at=expire_at,
-                    mood=resolved_mood,
-                    gate_condition=gate_cond,
-                    intent_note=bounded_note,
-                )
-            except (ValidationError, ValueError):
-                skip("invalid_ticket")
-                continue
-            tickets.append(ticket)
+            if skip_reason is not None:
+                acquired.reasons[skip_reason] = acquired.reasons.get(skip_reason, 0) + 1
+            elif ticket is not None:
+                tickets.append(ticket)
+        return tickets
 
-        changes = []
-        agenda_snapshot: list[dict] = agenda_rows
-        if plan.agenda_changes and not morning and plan_source == "llm":
-            items = agenda_snapshot
-            pending = {
-                i["id"]: i
-                for i in items
-                if i["status"] == "pending" and i["execute_after"] > applied_at
-            }
-            if len(plan.agenda_changes) > MORNING_INTENT_LIMIT:
-                reasons["round_cap"] = (
-                    reasons.get("round_cap", 0) + len(plan.agenda_changes) - MORNING_INTENT_LIMIT
+    def _validate_agenda_changes(
+        self,
+        acquired: _AcquiredPlan,
+        *,
+        calendar: Any,
+        applied_at: float,
+    ) -> list[tuple[str, tuple[float, float] | None]]:
+        if not (
+            acquired.plan.agenda_changes and not acquired.morning and acquired.plan_source == "llm"
+        ):
+            return []
+        pending = {
+            i["id"]: i
+            for i in acquired.agenda_rows
+            if i["status"] == "pending" and i["execute_after"] > applied_at
+        }
+        if len(acquired.plan.agenda_changes) > MORNING_INTENT_LIMIT:
+            acquired.reasons["round_cap"] = (
+                acquired.reasons.get("round_cap", 0)
+                + len(acquired.plan.agenda_changes)
+                - MORNING_INTENT_LIMIT
+            )
+        changes: list[tuple[str, tuple[float, float] | None]] = []
+        for change in acquired.plan.agenda_changes[:MORNING_INTENT_LIMIT]:
+            item = pending.pop(change.intent_id, None)
+            if not item:
+                acquired.reasons["agenda_item_unavailable"] = (
+                    acquired.reasons.get("agenda_item_unavailable", 0) + 1
                 )
-            for change in plan.agenda_changes[:MORNING_INTENT_LIMIT]:
-                item = pending.pop(change.intent_id, None)
-                if not item:
-                    skip("agenda_item_unavailable")
-                    continue
-                window = None
-                if change.operation == "move":
-                    spec = self.engine.catalog.get(item["action_name"])
-                    if spec is None:
-                        skip("unavailable_action")
-                        continue
-                    window = (
-                        self.calendar(calendar.day, social=spec.social).window(
-                            at=change.at_local_time,
-                            earliest=applied_at + 1,
-                            relative=0,
-                            ttl=item["expire_at"] - item["execute_after"],
-                        )
-                        if change.at_local_time
-                        else None
+                continue
+            window = None
+            if change.operation == "move":
+                spec = self.engine.catalog.get(item["action_name"])
+                if spec is None:
+                    acquired.reasons["unavailable_action"] = (
+                        acquired.reasons.get("unavailable_action", 0) + 1
                     )
-                    if not window:
-                        skip("invalid_agenda_time")
-                        continue
-                changes.append((change.intent_id, window))
-
-        outcome = (
-            "accepted"
-            if tickets
-            else "all_filtered"
-            if plan.intents or edit_candidates
-            else "model_chose_idle"
-            if plan_source == "llm"
-            else "local_idle"
-        )
-        day_rest = None
-        if plan.rest_minutes and resolved_module == "idle":
-            # A delayed/checkpointed plan cannot backdate rest or restart an expired nap.
-            decision_at = ts + max(0, self.clock() - entered)
-            end = min(
-                self.engine.day_rest_limit(decision_at), scheduled_at + plan.rest_minutes * 60
-            )
-            day_rest = (decision_at, end)
-        horizon_end = ts + NEAR_HORIZON_SECONDS
-        change_map = dict(changes)
-        post_near_has_pending = any(
-            ticket.expire_at > ts and ticket.execute_after <= horizon_end for ticket in tickets
-        ) or any(
-            (
-                change_map[item["id"]] is not None
-                and change_map[item["id"]][1] > ts
-                and change_map[item["id"]][0] <= horizon_end
-            )
-            if item["id"] in change_map
-            else (item["expire_at"] > ts and item["execute_after"] <= horizon_end)
-            for item in agenda_snapshot
-            if item["status"] in ("pending", "executing")
-        )
-        enqueued_ids = await self.journal.commit(
-            ws,
-            run_id,
-            tickets=tickets,
-            candidates=len(plan.intents) + edit_candidates,
-            source=plan_source,
-            outcome=outcome,
-            reasons=reasons,
-            avoided=False,
-            plan=(resolved_module, resolved_focus, resolved_mood),
-            day_rest=day_rest,
-            agenda_changes=changes,
-            applied_at=applied_at,
-            final_signature=_make_signature(post_near_has_pending),
-        )
-        if day_rest:
-            await ws.refresh()
-            await self.engine.exit_active_session(applied_at, reason="day_rest")
-        if plan_source == "llm" and self.ledger is not None:
-            for post_item in plan.ledger_posts[:4]:
-                if not str(post_item.summary or "").strip():
                     continue
-                vis: Literal["public", "owner_private"] = (
-                    "owner_private" if tainted_by_owner_memory else post_item.visibility
-                )
-                due_ts = _parse_local_due(post_item.due_at_local, local_dt, zone)
-                ttl_sec = max(1, min(int(post_item.ttl_hours), 336)) * 3600.0
-                try:
-                    await self.ledger.post(
-                        "planner",
-                        "self_memo",
-                        post_item.summary,
-                        target_module=post_item.target_module,
-                        dedupe_key=post_item.key or None,
-                        due_at=due_ts,
-                        ttl_seconds=ttl_sec,
-                        visibility=vis,
-                        now=ts,
+                window = (
+                    self.calendar(calendar.day, social=spec.social).window(
+                        at=change.at_local_time,
+                        earliest=applied_at + 1,
+                        relative=0,
+                        ttl=item["expire_at"] - item["execute_after"],
                     )
-                except ValueError:
+                    if change.at_local_time
+                    else None
+                )
+                if not window:
+                    acquired.reasons["invalid_agenda_time"] = (
+                        acquired.reasons.get("invalid_agenda_time", 0) + 1
+                    )
                     continue
-            for consume_ref in plan.ledger_consumes[:6]:
-                await self.ledger.consume(
-                    consume_ref,
-                    consumer="planner",
-                    allow_owner_private=True,
-                    allowed_sources={"planner", "owner_chat", "qq_owner"},
+            changes.append((change.intent_id, window))
+        return changes
+
+    async def _sync_plan_ledger(
+        self,
+        plan: WireLifePlan,
+        *,
+        plan_source: str,
+        snapshot: _PlanSnapshot,
+        ts: float,
+    ) -> None:
+        if plan_source != "llm" or self.ledger is None:
+            return
+        for post_item in plan.ledger_posts[:4]:
+            if not str(post_item.summary or "").strip():
+                continue
+            vis: Literal["public", "owner_private"] = (
+                "owner_private" if snapshot.tainted_by_owner_memory else post_item.visibility
+            )
+            due_ts = _parse_local_due(post_item.due_at_local, snapshot.local_dt, snapshot.zone)
+            ttl_sec = max(1, min(int(post_item.ttl_hours), 336)) * 3600.0
+            try:
+                await self.ledger.post(
+                    "planner",
+                    "self_memo",
+                    post_item.summary,
+                    target_module=post_item.target_module,
+                    dedupe_key=post_item.key or None,
+                    due_at=due_ts,
+                    ttl_seconds=ttl_sec,
+                    visibility=vis,
                     now=ts,
                 )
-        await self.sync_wake(applied_at)
+            except ValueError:
+                continue
+        for consume_ref in plan.ledger_consumes[:6]:
+            await self.ledger.consume(
+                consume_ref,
+                consumer="planner",
+                allow_owner_private=True,
+                allowed_sources={"planner", "owner_chat", "qq_owner"},
+                now=ts,
+            )
 
+    async def _apply_plan_side_effects(
+        self,
+        plan: WireLifePlan,
+        *,
+        run_id: str,
+        resolved_module: str,
+        resolved_focus: Literal["LOW", "MEDIUM", "HIGH"],
+        resolved_mood: str,
+        calendar: Any,
+        applied_at: float,
+        ts: float,
+    ) -> None:
         longnick_text = str(plan.mood_longnick or "").strip()
         if longnick_text and any(
             start <= applied_at < end
@@ -918,16 +1128,110 @@ class LifeBlockPlanner:
                 f"life-block:{run_id}",
                 resolved_module,
                 "life_block",
-                (f"时段计划 {resolved_module}({resolved_focus}) · 预期心情 {resolved_mood}"),
+                f"时段计划 {resolved_module}({resolved_focus}) · 预期心情 {resolved_mood}",
                 now=ts,
             )
 
+    async def _commit_plan_and_effects(
+        self,
+        acquired: _AcquiredPlan,
+        snapshot: _PlanSnapshot,
+        *,
+        tickets: list[IntentTicketCreate],
+        changes: list[tuple[str, tuple[float, float] | None]],
+        edit_candidates: int,
+        resolved_module: str,
+        resolved_focus: Literal["LOW", "MEDIUM", "HIGH"],
+        resolved_mood: str,
+        calendar: Any,
+        entered: float,
+        ts: float,
+        applied_at: float,
+    ) -> dict[str, Any]:
+        ws = self.service.world_state
+        plan = acquired.plan
+        outcome = (
+            "accepted"
+            if tickets
+            else "all_filtered"
+            if plan.intents or edit_candidates
+            else "model_chose_idle"
+            if acquired.plan_source == "llm"
+            else "local_idle"
+        )
+        day_rest = None
+        if plan.rest_minutes and resolved_module == "idle":
+            # A delayed/checkpointed plan cannot backdate rest or restart an expired nap.
+            decision_at = ts + max(0, self.clock() - entered)
+            end = min(
+                self.engine.day_rest_limit(decision_at),
+                acquired.scheduled_at + plan.rest_minutes * 60,
+            )
+            day_rest = (decision_at, end)
+
+        horizon_end = ts + NEAR_HORIZON_SECONDS
+        change_map = dict(changes)
+        post_near_has_pending = any(
+            ticket.expire_at > ts and ticket.execute_after <= horizon_end for ticket in tickets
+        ) or any(
+            (
+                change_map[item["id"]] is not None
+                and change_map[item["id"]][1] > ts
+                and change_map[item["id"]][0] <= horizon_end
+            )
+            if item["id"] in change_map
+            else (item["expire_at"] > ts and item["execute_after"] <= horizon_end)
+            for item in acquired.agenda_rows
+            if item["status"] in ("pending", "executing")
+        )
+        final_signature = self._opportunity_signature(
+            offered=snapshot.offered,
+            day_rest_available=snapshot.preferences["day_rest_available"],
+            known_modules=snapshot.known_modules,
+            planning_context=snapshot.planning_context,
+            budget=snapshot.budget,
+            ledger_due_digest=snapshot.ledger_due_digest,
+            module_fingerprints=snapshot.module_fingerprints,
+            near_has_pending=post_near_has_pending,
+        )
+        enqueued_ids = await self.journal.commit(
+            ws,
+            acquired.run_id,
+            tickets=tickets,
+            candidates=len(plan.intents) + edit_candidates,
+            source=acquired.plan_source,
+            outcome=outcome,
+            reasons=acquired.reasons,
+            avoided=False,
+            plan=(resolved_module, resolved_focus, resolved_mood),
+            day_rest=day_rest,
+            agenda_changes=changes,
+            applied_at=applied_at,
+            final_signature=final_signature,
+        )
+        if day_rest:
+            await ws.refresh()
+            await self.engine.exit_active_session(applied_at, reason="day_rest")
+        await self._sync_plan_ledger(
+            plan, plan_source=acquired.plan_source, snapshot=snapshot, ts=ts
+        )
+        await self.sync_wake(applied_at)
+        await self._apply_plan_side_effects(
+            plan,
+            run_id=acquired.run_id,
+            resolved_module=resolved_module,
+            resolved_focus=resolved_focus,
+            resolved_mood=resolved_mood,
+            calendar=calendar,
+            applied_at=applied_at,
+            ts=ts,
+        )
         self.last_plan_at = ts
-        self.last_plan_source = plan_source
+        self.last_plan_source = acquired.plan_source
         return {
             "status": "planned",
-            "planning_mode": "morning" if morning else "revision",
-            "source": plan_source,
+            "planning_mode": "morning" if acquired.morning else "revision",
+            "source": acquired.plan_source,
             "current_module": resolved_module,
             "focus_level": resolved_focus,
             "mood": resolved_mood,
@@ -935,6 +1239,64 @@ class LifeBlockPlanner:
             "intent_ids": enqueued_ids,
             "next_plan_at": self.next_plan_at,
         }
+
+    async def plan_once(
+        self, now: float | None = None, *, automatic: bool = False
+    ) -> dict[str, Any]:
+        entered = self.clock()
+        ts = entered if now is None else now
+        preflight, early = await self._preflight_plan_gate(ts, automatic=automatic)
+        if early is not None or preflight is None:
+            return early or {
+                "status": "not_due",
+                "next_plan_at": self.next_plan_at,
+                "intents_enqueued": 0,
+            }
+
+        snapshot = await self._collect_planning_snapshot(ts, preflight)
+        acquired, early = await self._acquire_or_generate_plan(
+            ts, automatic=automatic, preflight=preflight, snapshot=snapshot
+        )
+        if early is not None or acquired is None:
+            return early or {
+                "status": "not_due",
+                "next_plan_at": self.next_plan_at,
+                "intents_enqueued": 0,
+            }
+
+        modules_reg = self.service.modules
+        resolved_module, resolved_focus, resolved_mood = self._resolve_plan_world_state(
+            acquired.plan, snapshot.known_modules, modules_reg
+        )
+        # Forged IDs were discarded before checkpointing. They are still audit candidates.
+        edit_candidates = len(acquired.plan.agenda_changes) + acquired.reasons.get(
+            "agenda_item_unavailable", 0
+        )
+        applied_at = ts + max(0, self.clock() - entered)
+        calendar = self.calendar(acquired.calendar.day)
+        tickets = self._build_intent_tickets(
+            acquired,
+            snapshot,
+            calendar=calendar,
+            applied_at=applied_at,
+            resolved_mood=resolved_mood,
+            modules_reg=modules_reg,
+        )
+        changes = self._validate_agenda_changes(acquired, calendar=calendar, applied_at=applied_at)
+        return await self._commit_plan_and_effects(
+            acquired,
+            snapshot,
+            tickets=tickets,
+            changes=changes,
+            edit_candidates=edit_candidates,
+            resolved_module=resolved_module,
+            resolved_focus=resolved_focus,
+            resolved_mood=resolved_mood,
+            calendar=calendar,
+            entered=entered,
+            ts=ts,
+            applied_at=applied_at,
+        )
 
     async def _near_horizon_summary(
         self, calendar, now: float, *, rows: list[dict] | None = None

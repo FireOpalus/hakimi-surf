@@ -196,3 +196,41 @@ async def test_admin_store_helpers_durable_roundtrip(settings, message):
         assert await second.live_watches() == []
     finally:
         await second.close()
+
+
+async def test_store_facade_delegates_to_budget_and_queue_stores(store, message):
+    import hakimi.store as store_mod
+    import hakimi.store_budget as store_budget_mod
+    import hakimi.store_queue as store_queue_mod
+
+    assert isinstance(store.budget, store_budget_mod.BudgetLedgerStore)
+    assert isinstance(store.queue, store_queue_mod.WorkQueueStore)
+    assert store_mod.BudgetLedgerStore is store_budget_mod.BudgetLedgerStore
+    assert store_mod.WorkQueueStore is store_queue_mod.WorkQueueStore
+    assert store_mod.DigestReviewCredit is store_budget_mod.DigestReviewCredit
+    assert store_mod.VALID_PROVIDERS is store_budget_mod.VALID_PROVIDERS
+    assert store_mod.microdollars is store_budget_mod.microdollars
+    assert store_mod._classify_usage_category is store_budget_mod._classify_usage_category
+
+    # Budget delegation parity between Store facade and BudgetLedgerStore
+    subject = store.subject(message)
+    reservation = await store.budget.reserve(subject, "chat", Decimal("0.05"))
+    await store.settle(reservation, Decimal("0.02"))
+    status_via_facade = await store.budget_status()
+    status_via_budget = await store.budget.budget_status()
+    assert status_via_facade["daily"] == status_via_budget["daily"] == 20_000
+    assert (await store.usage_overview())["lanes"] == (await store.budget.usage_overview())["lanes"]
+
+    # Queue delegation parity between Store facade and WorkQueueStore
+    store.job_wakeup.clear()
+    assert await store.queue.admit(message) == "accepted"
+    assert store.job_wakeup.is_set()
+    claimed = await store.claim()
+    assert claimed is not None
+    store.reply_wakeup.clear()
+    await store.queue.enqueue_reply(claimed["id"], message, "pong")
+    assert store.reply_wakeup.is_set()
+    reply = await store.claim_reply()
+    assert reply is not None and reply["text"] == "pong"
+    assert await store.queue.finish_reply(reply["id"], "sent") is True
+    await store.finish(claimed["id"])

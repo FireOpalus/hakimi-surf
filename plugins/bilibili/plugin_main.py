@@ -6,7 +6,6 @@ import asyncio
 import logging
 import math
 import os
-import signal
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
@@ -20,6 +19,8 @@ from hakimi_plugin_sdk import (
     PluginRpcError,
     PluginRuntimeConfig,
     ThinkingSceneSpec,
+    resolve_plugin_connection_env,
+    run_plugin_main,
 )
 
 from .client import BiliClientError, BiliPublicClient
@@ -419,19 +420,17 @@ class BilibiliPlugin:
 
 def bilibili_config_from_env(**overrides: Any) -> PluginRuntimeConfig:
     """Build PluginRuntimeConfig for `bilibili_surf` from environment variables."""
-    ws_url = str(
-        overrides.pop("ws_url", None)
-        or os.getenv("HAKIMI_PLUGIN_WS_URL")
-        or "ws://127.0.0.1:12141/ws/plugin"
+    ws_url, token = resolve_plugin_connection_env(
+        "HAKIMI_PLUGIN_BILIBILI_TOKEN",
+        overrides={
+            k: overrides.pop(k)
+            for k in ("ws_url", "token")
+            if k in overrides and overrides[k] is not None
+        },
+        require_token=True,
     )
-    token = str(
-        overrides.pop("token", None)
-        or os.getenv("HAKIMI_PLUGIN_BILIBILI_TOKEN")
-        or os.getenv("HAKIMI_PLUGIN_TOKEN")
-        or ""
-    ).strip()
-    if not token:
-        raise RuntimeError("HAKIMI_PLUGIN_BILIBILI_TOKEN (or HAKIMI_PLUGIN_TOKEN) is required")
+    overrides.pop("ws_url", None)
+    overrides.pop("token", None)
     raw_region = (
         str(
             overrides.pop("node_region", None)
@@ -476,26 +475,7 @@ def build_bilibili_plugin_from_env(**overrides: Any) -> BilibiliPlugin:
 
 async def main() -> None:
     """Async CLI entrypoint for the Bilibili remote plugin container."""
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    plugin = build_bilibili_plugin_from_env()
-    loop = asyncio.get_running_loop()
-
-    def _handle_signal() -> None:
-        asyncio.create_task(plugin.client.stop())
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _handle_signal)
-        except NotImplementedError:
-            pass
-
-    try:
-        await plugin.client.run_forever()
-    finally:
-        await plugin.close()
+    await run_plugin_main(build_bilibili_plugin_from_env)
 
 
 if __name__ == "__main__":

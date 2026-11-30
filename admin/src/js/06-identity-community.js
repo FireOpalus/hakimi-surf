@@ -1,3 +1,7 @@
+((App)=>{
+const {$,text,el,pill,dateTime,debounceFn,table,kpiCard,button,trackDirty,clearDirty,onLogout,bindFormSubmit,regionName,cfgSourceLabels,formatPlatformBadge}=App.core;
+const api=(...a)=>App.core.api(...a),busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDialog=(...a)=>App.core.confirmDialog(...a),promptDialog=(...a)=>App.core.promptDialog(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
+
 let identityState=null,pluginBusState=null,currentPluginToken='',currentPluginTokenId='';
 const DEFAULT_PLUGIN_SCOPES=['actions','sensors','thinking_scenes','chat','media','owner_notify','node_bridge'];
 
@@ -103,27 +107,24 @@ function renderIdentityPersonsList(){
     const saveBtn=el('button','保存档案','primary');saveBtn.type='submit';
     footerRow.append(saveBtn);
     form.append(footerRow);
-    if(typeof enhanceLabels==='function')enhanceLabels(form);
+    if(typeof App.actions.enhanceLabels==='function')App.actions.enhanceLabels(form);
 
-    form.addEventListener('submit',e=>{
-      e.preventDefault();
-      busy(saveBtn,async()=>{
-        const rawTags=tagsInput.value.trim();
-        const parsed=rawTags?rawTags.split(/[\n,，]+/).map(s=>s.trim()).filter(Boolean):[];
-        const deduped=[...new Set(parsed)];
-        if(deduped.length>8)throw Error('L2 标签最多 8 个（当前 '+deduped.length+' 个）');
-        for(const item of deduped){
-          if(item.length>32)throw Error('单个 L2 标签不能超过 32 个字符');
-        }
-        const trimmedName=nameInput.value.trim();
-        if(!trimmedName&&p.display_name)throw Error('显示名称不能为空');
-        const payload={l2_tags:deduped};
-        if(trimmedName)payload.display_name=trimmedName;
-        if(!p.is_owner)payload.muted=mutedInput.checked;
-        const next=await api('identity/persons/'+encodeURIComponent(p.person_id),'PUT',payload);
-        await applyIdentityResponse(next);
-        notice('已更新身份档案：'+(payload.display_name||p.person_id));
-      });
+    bindFormSubmit(form,saveBtn,async()=>{
+      const rawTags=tagsInput.value.trim();
+      const parsed=rawTags?rawTags.split(/[\n,，]+/).map(s=>s.trim()).filter(Boolean):[];
+      const deduped=[...new Set(parsed)];
+      if(deduped.length>8)throw Error('L2 标签最多 8 个（当前 '+deduped.length+' 个）');
+      for(const item of deduped){
+        if(item.length>32)throw Error('单个 L2 标签不能超过 32 个字符');
+      }
+      const trimmedName=nameInput.value.trim();
+      if(!trimmedName&&p.display_name)throw Error('显示名称不能为空');
+      const payload={l2_tags:deduped};
+      if(trimmedName)payload.display_name=trimmedName;
+      if(!p.is_owner)payload.muted=mutedInput.checked;
+      const next=await api('identity/persons/'+encodeURIComponent(p.person_id),'PUT',payload);
+      await applyIdentityResponse(next);
+      notice('已更新身份档案：'+(payload.display_name||p.person_id));
     });
     const fold=el('details',undefined,'card-edit-fold');
     fold.append(el('summary','编辑档案 / 标签 / 屏蔽'),form);
@@ -164,41 +165,35 @@ async function applyIdentityResponse(next){
 }
 async function identityCenter(){
   const d=await api('identity/persons');
-  if(!token)return;
+  if(!App.core.token)return;
   renderIdentityCenter(d);
 }
 $('refresh-identity').addEventListener('click',e=>busy(e.target,identityCenter));
 const debouncedIdentitySearch=debounceFn(()=>{if(identityState)renderIdentityPersonsList();},150);
 $('identity-search').addEventListener('input',debouncedIdentitySearch);
-$('id-link-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('id-link-submit'),async()=>{
-    const personId=$('id-link-person').value.trim();
-    const platform=$('id-link-platform').value.trim().toLowerCase();
-    const userId=$('id-link-uid').value.trim();
-    const nickname=$('id-link-nickname').value.trim();
-    if(!personId)throw Error('请填写目标 person_id');
-    if(!/^[a-z][a-z0-9_]{0,47}$/.test(platform))throw Error('平台标识须以小写字母开头，仅含小写字母、数字和下划线');
-    if(!userId)throw Error('请填写账号 user_id');
-    const next=await api('identity/link','POST',{person_id:personId,platform,user_id:userId,nickname});
-    $('id-link-uid').value='';$('id-link-nickname').value='';
-    await applyIdentityResponse(next);
-    notice('已将 '+platform+':'+userId+' 绑定到 '+personId);
-  });
+bindFormSubmit('id-link-form','id-link-submit',async()=>{
+  const personId=$('id-link-person').value.trim();
+  const platform=$('id-link-platform').value.trim().toLowerCase();
+  const userId=$('id-link-uid').value.trim();
+  const nickname=$('id-link-nickname').value.trim();
+  if(!personId)throw Error('请填写目标 person_id');
+  if(!/^[a-z][a-z0-9_]{0,47}$/.test(platform))throw Error('平台标识须以小写字母开头，仅含小写字母、数字和下划线');
+  if(!userId)throw Error('请填写账号 user_id');
+  const next=await api('identity/link','POST',{person_id:personId,platform,user_id:userId,nickname});
+  $('id-link-uid').value='';$('id-link-nickname').value='';
+  await applyIdentityResponse(next);
+  notice('已将 '+platform+':'+userId+' 绑定到 '+personId);
 });
-$('id-merge-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('id-merge-submit'),async()=>{
-    const src=$('id-merge-source').value.trim();
-    const dst=$('id-merge-target').value.trim();
-    if(!src||!dst)throw Error('请选择源身份与目标身份');
-    if(src===dst)throw Error('源身份与目标身份不能相同');
-    if(!(await confirmDialog('确认将 '+src+' 合并至 '+dst+'？源身份的账号将全部转入目标身份，若任一方存在屏蔽或好感为 0 则合并后强制全平台屏蔽并归零。',{danger:true,confirmLabel:'确认合并'})))return;
-    const next=await api('identity/merge','POST',{source_person_id:src,target_person_id:dst});
-    $('id-merge-source').value='';$('id-merge-target').value='';
-    await applyIdentityResponse(next);
-    notice('已将 '+src+' 合并至 '+dst);
-  });
+bindFormSubmit('id-merge-form','id-merge-submit',async()=>{
+  const src=$('id-merge-source').value.trim();
+  const dst=$('id-merge-target').value.trim();
+  if(!src||!dst)throw Error('请选择源身份与目标身份');
+  if(src===dst)throw Error('源身份与目标身份不能相同');
+  if(!(await confirmDialog('确认将 '+src+' 合并至 '+dst+'？源身份的账号将全部转入目标身份，若任一方存在屏蔽或好感为 0 则合并后强制全平台屏蔽并归零。',{danger:true,confirmLabel:'确认合并'})))return;
+  const next=await api('identity/merge','POST',{source_person_id:src,target_person_id:dst});
+  $('id-merge-source').value='';$('id-merge-target').value='';
+  await applyIdentityResponse(next);
+  notice('已将 '+src+' 合并至 '+dst);
 });
 
 const PLUGIN_SCOPE_LABELS={
@@ -345,24 +340,21 @@ function renderPluginBus(d){
     const saveBtn=el('button','保存配置','primary');saveBtn.type='submit';
     editFoot.append(enabledLabel,saveBtn);
     form.append(editFoot);
-    if(typeof enhanceLabels==='function')enhanceLabels(form);
+    if(typeof App.actions.enhanceLabels==='function')App.actions.enhanceLabels(form);
 
-    form.addEventListener('submit',e=>{
-      e.preventDefault();
-      busy(saveBtn,async()=>{
-        const displayName=nameInput.value.trim();
-        if(!displayName)throw Error('展示名称不能为空');
-        const nextScopes=[...scopesWrap.querySelectorAll('input[type=checkbox]:checked')].map(c=>c.value);
-        const payload={
-          display_name:displayName,
-          scopes:nextScopes,
-          node_region:regionSel.value==='CN'?'CN':'KR',
-          enabled:enabledCb.checked
-        };
-        const next=await api('plugins/'+encodeURIComponent(p.plugin_id),'PUT',payload);
-        await applyPluginBusResponse(next);
-        notice('已保存插件配置：'+p.plugin_id);
-      });
+    bindFormSubmit(form,saveBtn,async()=>{
+      const displayName=nameInput.value.trim();
+      if(!displayName)throw Error('展示名称不能为空');
+      const nextScopes=[...scopesWrap.querySelectorAll('input[type=checkbox]:checked')].map(c=>c.value);
+      const payload={
+        display_name:displayName,
+        scopes:nextScopes,
+        node_region:regionSel.value==='CN'?'CN':'KR',
+        enabled:enabledCb.checked
+      };
+      const next=await api('plugins/'+encodeURIComponent(p.plugin_id),'PUT',payload);
+      await applyPluginBusResponse(next);
+      notice('已保存插件配置：'+p.plugin_id);
     });
     const fold=el('details',undefined,'card-edit-fold');
     fold.append(el('summary','编辑插件配置 / Scope'),form);
@@ -375,14 +367,14 @@ async function applyPluginBusResponse(next){
     renderPluginBus(next);
   }else{
     const fresh=await api('plugins');
-    if(!token)return;
+    if(!App.core.token)return;
     renderPluginBus(fresh);
   }
 }
 async function pluginBus(){
   clearPluginTokenBanner();
   const d=await api('plugins');
-  if(!token)return;
+  if(!App.core.token)return;
   renderPluginBus(d);
 }
 $('refresh-plugin-bus').addEventListener('click',e=>busy(e.target,pluginBus));
@@ -393,24 +385,21 @@ $('pb-token-copy').addEventListener('click',e=>busy(e.target,async()=>{
   notice('已复制插件 Token 到剪贴板');
 }));
 $('pb-token-dismiss').addEventListener('click',clearPluginTokenBanner);
-$('pb-create-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('pb-create-submit'),async()=>{
-    const pluginId=$('pb-create-id').value.trim();
-    const displayName=$('pb-create-name').value.trim();
-    const nodeRegion=$('pb-create-region').value==='CN'?'CN':'KR';
-    const scopes=[...$('pb-create-scopes').querySelectorAll('input[type=checkbox]:checked')].map(c=>c.value);
-    if(!/^[a-z][a-z0-9_]{1,47}$/.test(pluginId))throw Error('插件 ID 须为 2～48 位，以小写字母开头，仅含小写字母、数字和下划线');
-    if(!displayName)throw Error('显示名称不能为空');
-    const res=await api('plugins','POST',{plugin_id:pluginId,display_name:displayName,scopes,node_region:nodeRegion});
-    $('pb-create-id').value='';
-    $('pb-create-name').value='';
-    $('pb-create-region').value='KR';
-    renderScopeCheckboxes($('pb-create-scopes'),pluginBusState?.allowed_scopes_catalog||DEFAULT_PLUGIN_SCOPES,[]);
-    await applyPluginBusResponse(res?.state||null);
-    showPluginTokenBanner(res,pluginId);
-    notice('已签发远程插件凭据：'+pluginId+'（请立即保存一次性 Token）');
-  });
+bindFormSubmit('pb-create-form','pb-create-submit',async()=>{
+  const pluginId=$('pb-create-id').value.trim();
+  const displayName=$('pb-create-name').value.trim();
+  const nodeRegion=$('pb-create-region').value==='CN'?'CN':'KR';
+  const scopes=[...$('pb-create-scopes').querySelectorAll('input[type=checkbox]:checked')].map(c=>c.value);
+  if(!/^[a-z][a-z0-9_]{1,47}$/.test(pluginId))throw Error('插件 ID 须为 2～48 位，以小写字母开头，仅含小写字母、数字和下划线');
+  if(!displayName)throw Error('显示名称不能为空');
+  const res=await api('plugins','POST',{plugin_id:pluginId,display_name:displayName,scopes,node_region:nodeRegion});
+  $('pb-create-id').value='';
+  $('pb-create-name').value='';
+  $('pb-create-region').value='KR';
+  renderScopeCheckboxes($('pb-create-scopes'),pluginBusState?.allowed_scopes_catalog||DEFAULT_PLUGIN_SCOPES,[]);
+  await applyPluginBusResponse(res?.state||null);
+  showPluginTokenBanner(res,pluginId);
+  notice('已签发远程插件凭据：'+pluginId+'（请立即保存一次性 Token）');
 });
 
 let affectionState=null;
@@ -601,13 +590,13 @@ async function loadAffectionHistory(filter){
   if(nextFilter.mode==='user'){
     const targetPath=encodeURIComponent((nextFilter.platform||'onebot')+':'+nextFilter.user_id);
     d=await api('affection/users/'+targetPath+'/history');
-    if(!token)return;
+    if(!App.core.token)return;
     affHistoryFilter=nextFilter;
     const who=nextFilter.nickname?(nextFilter.nickname+' ('+nextFilter.user_id+')'):nextFilter.user_id;
     text('aff-history-scope','用户流水 · '+who+' ['+nextFilter.platform+'] · 最近 30 条');
   }else{
     d=await api('affection/history');
-    if(!token)return;
+    if(!App.core.token)return;
     affHistoryFilter=nextFilter;
     text('aff-history-scope','最近全局 50 条加密审计流水');
   }
@@ -641,7 +630,7 @@ function renderAffection(d){
 async function affection(){
   const targetFilter=affHistoryFilter.mode==='user'?affHistoryFilter:{mode:'all'};
   const [affRes,histRes]=await Promise.allSettled([api('affection'),loadAffectionHistory(targetFilter)]);
-  if(!token)return;
+  if(!App.core.token)return;
   if(affRes.status==='rejected')throw affRes.reason;
   renderAffection(affRes.value);
   if(histRes.status==='rejected'&&histRes.reason?.name!=='AbortError'){
@@ -686,50 +675,47 @@ $('aff-history-all').addEventListener('click',e=>busy(e.target,()=>loadAffection
 $('aff-history-refresh').addEventListener('click',e=>busy(e.target,()=>loadAffectionHistory(affHistoryFilter)));
 const debouncedAffSearch=debounceFn(()=>{if(affectionState)renderAffectionUsers();},150);
 $('aff-search').addEventListener('input',debouncedAffSearch);
-$('aff-config-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('aff-save-config'),async()=>{
-    const initScore=Number($('aff-initial-score').value);
-    const dailyCap=Number($('aff-daily-cap').value);
-    const unmuteScore=Number($('aff-unmute-score').value);
-    const cooldownDaysRaw=$('aff-cooldown-days').value.trim();
-    const cooldownTargetRaw=$('aff-cooldown-target').value.trim();
-    const violInjRaw=$('aff-viol-inj').value.trim();
-    const violBlkRaw=$('aff-viol-blk').value.trim();
-    const violFloorRaw=$('aff-viol-floor').value.trim();
-    const cooldownDays=Number(cooldownDaysRaw);
-    const cooldownTarget=Number(cooldownTargetRaw);
-    const violInj=Number(violInjRaw);
-    const violBlk=Number(violBlkRaw);
-    const violFloor=Number(violFloorRaw);
-    const farewell=$('aff-farewell').value.trim();
-    if(!Number.isInteger(initScore)||initScore<1||initScore>100)throw Error('非 Owner 初始分须为 1–100 的整数');
-    if(!Number.isInteger(dailyCap)||dailyCap<0||dailyCap>50)throw Error('每日正向加分上限须为 0–50 的整数');
-    if(!Number.isInteger(unmuteScore)||unmuteScore<1||unmuteScore>60)throw Error('解封恢复分须为 1–60 的整数');
-    if(!cooldownDaysRaw||!Number.isInteger(cooldownDays)||cooldownDays<0||cooldownDays>90)throw Error('冷静期自动回暖天数须为 0–90 的整数');
-    if(!cooldownTargetRaw||!Number.isInteger(cooldownTarget)||cooldownTarget<20||cooldownTarget>60)throw Error('冷静期回暖目标分须为 20–60 的整数');
-    if(!violInjRaw||!Number.isInteger(violInj)||violInj<-50||violInj>0)throw Error('注入拦截好感扣分须为 -50–0 的整数');
-    if(!violBlkRaw||!Number.isInteger(violBlk)||violBlk<-50||violBlk>0)throw Error('内容拦截好感扣分须为 -50–0 的整数');
-    if(!violFloorRaw||!Number.isInteger(violFloor)||violFloor<0||violFloor>50)throw Error('安全拦截好感保底分须为 0–50 的整数');
-    if(!farewell||farewell.length>120)throw Error('归零绝交告别语须为 1–120 字');
-    const next=await api('affection','PUT',{
-      enabled:$('aff-enabled').checked,
-      initial_score:initScore,
-      daily_positive_cap:dailyCap,
-      unmute_recovery_score:unmuteScore,
-      farewell_message:farewell,
-      cooldown_recovery_days:cooldownDays,
-      cooldown_recovery_target:cooldownTarget,
-      penalize_rate_limit:$('aff-penalize-rl').checked,
-      penalize_poke_ignored:$('aff-penalize-poke').checked,
-      decouple_safety_violations:$('aff-decouple-safety').checked,
-      violation_injection_delta:violInj,
-      violation_content_delta:violBlk,
-      violation_affection_floor:violFloor
-    });
-    renderAffection(next);
-    notice('好感度全局策略已保存并立即生效');
+bindFormSubmit('aff-config-form','aff-save-config',async()=>{
+  const initScore=Number($('aff-initial-score').value);
+  const dailyCap=Number($('aff-daily-cap').value);
+  const unmuteScore=Number($('aff-unmute-score').value);
+  const cooldownDaysRaw=$('aff-cooldown-days').value.trim();
+  const cooldownTargetRaw=$('aff-cooldown-target').value.trim();
+  const violInjRaw=$('aff-viol-inj').value.trim();
+  const violBlkRaw=$('aff-viol-blk').value.trim();
+  const violFloorRaw=$('aff-viol-floor').value.trim();
+  const cooldownDays=Number(cooldownDaysRaw);
+  const cooldownTarget=Number(cooldownTargetRaw);
+  const violInj=Number(violInjRaw);
+  const violBlk=Number(violBlkRaw);
+  const violFloor=Number(violFloorRaw);
+  const farewell=$('aff-farewell').value.trim();
+  if(!Number.isInteger(initScore)||initScore<1||initScore>100)throw Error('非 Owner 初始分须为 1–100 的整数');
+  if(!Number.isInteger(dailyCap)||dailyCap<0||dailyCap>50)throw Error('每日正向加分上限须为 0–50 的整数');
+  if(!Number.isInteger(unmuteScore)||unmuteScore<1||unmuteScore>60)throw Error('解封恢复分须为 1–60 的整数');
+  if(!cooldownDaysRaw||!Number.isInteger(cooldownDays)||cooldownDays<0||cooldownDays>90)throw Error('冷静期自动回暖天数须为 0–90 的整数');
+  if(!cooldownTargetRaw||!Number.isInteger(cooldownTarget)||cooldownTarget<20||cooldownTarget>60)throw Error('冷静期回暖目标分须为 20–60 的整数');
+  if(!violInjRaw||!Number.isInteger(violInj)||violInj<-50||violInj>0)throw Error('注入拦截好感扣分须为 -50–0 的整数');
+  if(!violBlkRaw||!Number.isInteger(violBlk)||violBlk<-50||violBlk>0)throw Error('内容拦截好感扣分须为 -50–0 的整数');
+  if(!violFloorRaw||!Number.isInteger(violFloor)||violFloor<0||violFloor>50)throw Error('安全拦截好感保底分须为 0–50 的整数');
+  if(!farewell||farewell.length>120)throw Error('归零绝交告别语须为 1–120 字');
+  const next=await api('affection','PUT',{
+    enabled:$('aff-enabled').checked,
+    initial_score:initScore,
+    daily_positive_cap:dailyCap,
+    unmute_recovery_score:unmuteScore,
+    farewell_message:farewell,
+    cooldown_recovery_days:cooldownDays,
+    cooldown_recovery_target:cooldownTarget,
+    penalize_rate_limit:$('aff-penalize-rl').checked,
+    penalize_poke_ignored:$('aff-penalize-poke').checked,
+    decouple_safety_violations:$('aff-decouple-safety').checked,
+    violation_injection_delta:violInj,
+    violation_content_delta:violBlk,
+    violation_affection_floor:violFloor
   });
+  renderAffection(next);
+  notice('好感度全局策略已保存并立即生效');
 });
 $('aff-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('移除后台覆盖值，恢复默认好感度全局策略？',{danger:true,confirmLabel:'恢复默认'})))return;
@@ -737,23 +723,20 @@ $('aff-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
   renderAffection(next);
   notice('已恢复默认好感度策略');
 }));
-$('aff-user-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('aff-set-submit'),async()=>{
-    const platform=$('aff-set-platform').value.trim().toLowerCase();
-    const uid=$('aff-set-uid').value.trim();
-    const score=Number($('aff-set-score').value);
-    const nickname=$('aff-set-nickname').value.trim();
-    const reason=$('aff-set-reason').value.trim()||'admin_set';
-    if(!/^[a-z][a-z0-9_]{0,47}$/.test(platform))throw Error('平台标识须以小写字母开头，仅含小写字母、数字和下划线');
-    if(platform==='onebot'&&!/^[1-9][0-9]{0,19}$/.test(uid))throw Error('OneBot QQ 号须为不含前导零的纯数字');
-    else if(platform==='qq'&&!/^[A-Za-z0-9_-]{1,128}$/.test(uid))throw Error('QQ 官方 ID 仅支持字母、数字、下划线或短横线');
-    else if(platform!=='onebot'&&platform!=='qq'&&!/^[A-Za-z0-9_.:@-]{1,128}$/.test(uid))throw Error('用户 ID 须为 1–128 位字母、数字或 _ . : @ -');
-    if(!Number.isInteger(score)||score<0||score>120)throw Error('目标好感度须为 0–120 的整数');
-    await saveAffectionUser(uid,platform,score,nickname,reason);
-    $('aff-set-uid').value='';
-    $('aff-set-nickname').value='';
-  });
+bindFormSubmit('aff-user-form','aff-set-submit',async()=>{
+  const platform=$('aff-set-platform').value.trim().toLowerCase();
+  const uid=$('aff-set-uid').value.trim();
+  const score=Number($('aff-set-score').value);
+  const nickname=$('aff-set-nickname').value.trim();
+  const reason=$('aff-set-reason').value.trim()||'admin_set';
+  if(!/^[a-z][a-z0-9_]{0,47}$/.test(platform))throw Error('平台标识须以小写字母开头，仅含小写字母、数字和下划线');
+  if(platform==='onebot'&&!/^[1-9][0-9]{0,19}$/.test(uid))throw Error('OneBot QQ 号须为不含前导零的纯数字');
+  else if(platform==='qq'&&!/^[A-Za-z0-9_-]{1,128}$/.test(uid))throw Error('QQ 官方 ID 仅支持字母、数字、下划线或短横线');
+  else if(platform!=='onebot'&&platform!=='qq'&&!/^[A-Za-z0-9_.:@-]{1,128}$/.test(uid))throw Error('用户 ID 须为 1–128 位字母、数字或 _ . : @ -');
+  if(!Number.isInteger(score)||score<0||score>120)throw Error('目标好感度须为 0–120 的整数');
+  await saveAffectionUser(uid,platform,score,nickname,reason);
+  $('aff-set-uid').value='';
+  $('aff-set-nickname').value='';
 });
 
 function parseCommunityMuteTarget(value){
@@ -779,21 +762,15 @@ function parseCommunityMuteTarget(value){
   return {platform:'onebot',user_id:raw,target:raw};
 }
 function communityPlatformBadge(platform){
-  const p=String(platform||'onebot').toLowerCase();
-  if(typeof formatPlatformBadge==='function')return formatPlatformBadge(p);
-  if(p==='onebot')return pill('QQ','paid');
-  if(p==='qq')return pill('QQ 官方','vertex');
-  if(p==='telegram')return pill('Telegram','tg');
-  return pill(p,'muted');
+  return formatPlatformBadge(platform);
 }
 async function syncCommunityAndAffection(){await community();await affection().catch(()=>{});}
 const muteDeleteLabels={none:'仅屏蔽',not_requested:'仅屏蔽',not_supported:'不适用（跨平台）',requested:'待删好友',attempted:'删好友中',done:'已删好友',deleted:'已删好友',not_friend:'非好友',uncertain:'结果不确定',unavailable:'暂不可用',failed:'删好友失败'};
 const proposalStatusLabels={pending:'待审批',approved:'已批准',rejected:'已驳回'};
-const cfgSourceLabels={admin:'SQLite 热配置',sqlite:'SQLite 热配置',env:'.env 默认值',none:'未配置'};
 const signStatusLabels={never:'尚未自动换签',ok:'更新成功',updated:'更新成功',skipped:'冷却跳过',disabled:'未启用',failed:'更新失败'};
 
 async function longnick(){
-  const n=await api('longnick');if(!token)return;
+  const n=await api('longnick');if(!App.core.token)return;
   $('sign-enabled').checked=n.config.enabled;
   $('sign-cooldown').value=n.config.cooldown_hours;
   clearDirty('sign-config-form');
@@ -801,7 +778,7 @@ async function longnick(){
   text('sign-state','设置来源：'+(cfgSourceLabels[n.source]||n.source)+' · 最近状态 '+(signStatusLabels[n.status]||n.status)+' · 成功时间 '+(n.last_success?dateTime(n.last_success):'尚无记录')+(n.last_error?' · '+n.last_error:'')+' · 下次自动可更新 '+nextAutoText);
 }
 async function community(){
-  const m=await api('moderation');if(!token)return;
+  const m=await api('moderation');if(!App.core.token)return;
   const mutedRows=[];
   const seenMuted=new Set();
   for(const item of [...(Array.isArray(m.muted_users)?m.muted_users:[]),...(Array.isArray(m.platform_muted_users)?m.platform_muted_users:[])]){
@@ -853,24 +830,21 @@ async function community(){
   }));
 }
 $('refresh-community').addEventListener('click',e=>busy(e.target,syncCommunityAndAffection));
-$('mute-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy(e.submitter,async()=>{
-    const parsed=parseCommunityMuteTarget($('mute-qq').value),remove=$('mute-delete').checked;
-    if(remove&&parsed.platform!=='onebot')throw Error('仅 QQ（OneBot）账号支持同时移除好友，请取消勾选后再加入小黑屋');
-    if(remove&&!(await confirmDialog('确认屏蔽并移除 QQ '+parsed.user_id+' 的好友关系（若存在）？',{danger:true,confirmLabel:'屏蔽并删好友'})))return;
-    const r=await api('moderation/users','PUT',{user_id:parsed.target,muted:true,delete_friend:remove});
-    notice('屏蔽已生效（'+parsed.platform+':'+parsed.user_id+'） · 好友操作 '+(muteDeleteLabels[r.delete_status]||r.delete_status));
-    $('mute-qq').value='';$('mute-delete').checked=false;
-    await syncCommunityAndAffection();
-  });
+bindFormSubmit('mute-form',async()=>{
+  const parsed=parseCommunityMuteTarget($('mute-qq').value),remove=$('mute-delete').checked;
+  if(remove&&parsed.platform!=='onebot')throw Error('仅 QQ（OneBot）账号支持同时移除好友，请取消勾选后再加入小黑屋');
+  if(remove&&!(await confirmDialog('确认屏蔽并移除 QQ '+parsed.user_id+' 的好友关系（若存在）？',{danger:true,confirmLabel:'屏蔽并删好友'})))return;
+  const r=await api('moderation/users','PUT',{user_id:parsed.target,muted:true,delete_friend:remove});
+  notice('屏蔽已生效（'+parsed.platform+':'+parsed.user_id+'） · 好友操作 '+(muteDeleteLabels[r.delete_status]||r.delete_status));
+  $('mute-qq').value='';$('mute-delete').checked=false;
+  await syncCommunityAndAffection();
 });
-$('sign-config-form').addEventListener('submit',e=>{e.preventDefault();busy(e.submitter,async()=>{await api('longnick/config','PUT',{enabled:$('sign-enabled').checked,cooldown_hours:Number($('sign-cooldown').value)});notice('换签设置已保存');await longnick();});});
+bindFormSubmit('sign-config-form',async()=>{await api('longnick/config','PUT',{enabled:$('sign-enabled').checked,cooldown_hours:Number($('sign-cooldown').value)});notice('换签设置已保存');await longnick();});
 $('sign-reset').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复每日心情个签的 .env 初始设置？',{danger:true,confirmLabel:'恢复默认'})))return;
   await api('longnick/config','DELETE');notice('已恢复 .env 换签设置');await longnick();
 }));
-$('sign-form').addEventListener('submit',e=>{e.preventDefault();busy(e.submitter,async()=>{const r=await api('longnick','POST',{text:$('sign-text').value});notice('签名更新：'+r.status+(r.error?' · '+r.error:''));await longnick();});});
+bindFormSubmit('sign-form',async()=>{const r=await api('longnick','POST',{text:$('sign-text').value});notice('签名更新：'+r.status+(r.error?' · '+r.error:''));await longnick();});
 
 trackDirty('aff-config-form','好感度全局策略');
 trackDirty('sign-config-form','每日心情个签设置');
@@ -885,3 +859,13 @@ onLogout(()=>{
   text('aff-history-scope','最近全局 50 条加密审计流水');
   for(const id of ['id-link-submit','id-merge-submit','pb-create-submit','aff-save-config','aff-reset-config','aff-set-submit'])$(id).disabled=true;
 });
+
+Object.assign(App.views,{
+  renderIdentityCenter,identityCenter,renderPluginBus,pluginBus,renderAffection,
+  renderAffectionHistory,affection,community,longnick
+});
+
+Object.assign(App.actions,{
+  parseCommunityMuteTarget,saveAffectionUser,resetAffectionUser,syncCommunityAndAffection
+});
+})(App);

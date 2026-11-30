@@ -2,15 +2,13 @@
 
 import asyncio
 import inspect
-import ipaddress
 import json
 import logging
 import os
 import re
-import socket
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -20,9 +18,18 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from .memory_compressor import check_memory_text
+from .net_safety import (
+    DnsResolver,
+    IPAddress,
+    UnsafeNetworkError,
+    is_public_ip,
+    resolve_public_ips,
+    validate_public_url,
+)
 from .output_links import fact_text
 from .security import Rejected, clean_text, configured_secrets, safe_output
 from .streaming import cancellable
+from .vector_codec import supports_kwarg
 
 log = logging.getLogger("hakimi")
 
@@ -280,33 +287,21 @@ def search_query(message, settings, *, batch_messages=None, link_titles=None):
     return text
 
 
+_PUBLIC_URL_FORBID_RE = re.compile(r"[\s<>\[\]\\\x00-\x1f]")
+_PUBLIC_URL_DOMAIN_RE = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,63}", re.I)
+
+
 def public_url(value):
-    if not isinstance(value, str) or len(value) > 600 or re.search(r"[\s<>\[\]\\\x00-\x1f]", value):
-        return None
-    try:
-        u = urlsplit(value)
-        if (
-            u.scheme != "https"
-            or not u.hostname
-            or u.username
-            or u.password
-            or u.port not in (443, None)
-        ):
-            return None
-        if "." not in u.hostname or u.hostname.endswith(
-            (".local", ".localhost", ".internal", ".invalid")
-        ):
-            return None
-        if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,63}", u.hostname, re.I):
-            return None
-        try:
-            if not ipaddress.ip_address(u.hostname).is_global:
-                return None
-        except ValueError:
-            pass
-        return value
-    except ValueError:
-        return None
+    return validate_public_url(
+        value,
+        schemes=("https",),
+        max_length=600,
+        allow_fragment=True,
+        allow_ip_literal=False,
+        require_dotted_domain=True,
+        forbid_chars_re=_PUBLIC_URL_FORBID_RE,
+        domain_re=_PUBLIC_URL_DOMAIN_RE,
+    )
 
 
 def field(value, key, default=None):
@@ -532,67 +527,7 @@ async def execute_remote_web_search(
     return parsed
 
 
-_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-_BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
-_6TO4_RELAY_NET = ipaddress.ip_network("192.88.99.0/24")
-_BLOCKED_DNS_HOSTS = frozenset(
-    {
-        "localhost",
-        "localhost.localdomain",
-        "metadata",
-        "metadata.goog",
-        "metadata.google.internal",
-        "instance-data",
-    }
-)
-_BLOCKED_DNS_SUFFIXES = (
-    ".local",
-    ".localhost",
-    ".internal",
-    ".invalid",
-    ".arpa",
-    ".localdomain",
-)
-IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
-DnsResolver = Callable[[str, int], Awaitable[Sequence[Any]]]
-
-
-def _is_public_ip(ip: IPAddress) -> bool:
-    """Return True only for globally routable unicast public IPv4/IPv6 addresses."""
-    if (
-        not ip.is_global
-        or ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    ):
-        return False
-    if isinstance(ip, ipaddress.IPv4Address):
-        return ip not in _CGNAT_NET and ip not in _BENCHMARK_NET and ip not in _6TO4_RELAY_NET
-    return not (
-        ip.is_site_local
-        or ip.ipv4_mapped is not None
-        or ip.sixtofour is not None
-        or ip.teredo is not None
-    )
-
-
-def _extract_resolved_ip(entry: Any) -> IPAddress:
-    if isinstance(entry, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
-        return entry
-    if isinstance(entry, str):
-        raw = entry.strip()
-        if not raw or "%" in raw:
-            raise Rejected("web_search_failed")
-        return ipaddress.ip_address(raw)
-    if isinstance(entry, tuple) and len(entry) >= 5 and isinstance(entry[4], tuple) and entry[4]:
-        raw = str(entry[4][0]).strip()
-        if not raw or "%" in raw:
-            raise Rejected("web_search_failed")
-        return ipaddress.ip_address(raw)
-    raise Rejected("web_search_failed")
+_is_public_ip = is_public_ip
 
 
 async def _resolve_public_ips(
@@ -602,49 +537,10 @@ async def _resolve_public_ips(
     resolver: DnsResolver | None = None,
 ) -> tuple[IPAddress, ...]:
     """Resolve `host` at connect time and require every returned IP to be globally public."""
-    clean_host = (host or "").strip().lower().rstrip(".")
-    if (
-        not clean_host
-        or "%" in clean_host
-        or clean_host in _BLOCKED_DNS_HOSTS
-        or clean_host.endswith(_BLOCKED_DNS_SUFFIXES)
-    ):
-        raise Rejected("web_search_failed")
-
     try:
-        literal = ipaddress.ip_address(clean_host)
-    except ValueError:
-        literal = None
-    if literal is not None:
-        if not _is_public_ip(literal):
-            raise Rejected("web_search_failed")
-        return (literal,)
-
-    try:
-        if resolver is not None:
-            entries = await resolver(clean_host, port)
-        else:
-            entries = await asyncio.get_running_loop().getaddrinfo(
-                clean_host, port, type=socket.SOCK_STREAM
-            )
-    except Rejected:
-        raise
-    except OSError:
+        return await resolve_public_ips(host, port, resolver=resolver)
+    except UnsafeNetworkError:
         raise Rejected("web_search_failed") from None
-
-    seen: dict[IPAddress, None] = {}
-    for entry in entries or ():
-        try:
-            ip = _extract_resolved_ip(entry)
-        except (ValueError, Rejected):
-            raise Rejected("web_search_failed") from None
-        if not _is_public_ip(ip):
-            raise Rejected("web_search_failed")
-        seen[ip] = None
-
-    if not seen:
-        raise Rejected("web_search_failed")
-    return tuple(seen)
 
 
 class _PinnedPublicTransport(httpx.AsyncBaseTransport):
@@ -1167,12 +1063,8 @@ class WebSearch:
                 "before_call": before_call,
                 "cancel_event": cancel_event,
             }
-            if search_trace is not None:
-                sig = inspect.signature(ai.search)
-                if "search_trace" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    kwargs["search_trace"] = search_trace
+            if search_trace is not None and supports_kwarg(ai.search, "search_trace"):
+                kwargs["search_trace"] = search_trace
             return ai.search(query, subject, **kwargs)
 
         bus = plugin_bus if plugin_bus is not None else self.plugin_bus

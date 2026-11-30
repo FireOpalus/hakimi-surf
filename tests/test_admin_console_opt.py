@@ -643,10 +643,7 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     ledger_js = (ADMIN_DIR / "src" / "js" / "02-overview-ledger.js").read_text(encoding="utf-8")
-    shell_js = (ADMIN_DIR / "src" / "js" / "08-modules-shell.js").read_text(encoding="utf-8")
-    colab_start = shell_js.index("const colabErrorLabels=")
-    colab_end = shell_js.index("async function colabCompute(")
-    colab_view_js = shell_js[colab_start:colab_end]
+    colab_js = (ADMIN_DIR / "src" / "js" / "08b-colab.js").read_text(encoding="utf-8")
 
     # Collect every static HTML ID so the mock document returns a valid MockElement for all of them.
     html = build_html()
@@ -655,15 +652,21 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
 
     harness = f"""
     {load_admin_dom_harness(collector.ids)}
-    function previewWakeWindow(){{}}
-    function lifeFmt(v){{ return String(v||''); }}
-    function showNotebookAvailability(){{}}
-    function stampDashboard(){{}}
-    function providerBadge(p){{ return String(p||''); }}
 
     {core_js}
     {ledger_js}
-    {colab_view_js}
+    {colab_js}
+    const {{ $, logout }} = App.core;
+    const {{
+      colabErrorLabels,
+      renderUnifiedCloudColab,
+      renderColabAnalyticsOnPage,
+      renderUnifiedCloudGcp,
+      renderColabOverview,
+      renderGcpBilling,
+      renderUnifiedBalance,
+      renderCuTrendChart
+    }} = App.views;
 
     // 1. Full contract rendering (GCP reconciliation + 30d Colab trend + warm + GPU + accel)
     const trend30 = [];
@@ -739,7 +742,7 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
         cache_venv_hits: 8, cache_venv_misses: 6, measured_jobs: 14
       }}
     }};
-    cachedColabOverview = fullColab;
+    App.views.cachedColabOverview = fullColab;
     renderUnifiedCloudColab(fullColab, '');
     renderColabAnalyticsOnPage(fullColab, 'colab');
     assert(
@@ -775,7 +778,7 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
 
     // Switch to 30d window
     $('cloud-trend-30d').dispatch('click');
-    assert(cloudTrendDays === 30, 'trend toggle did not switch to 30');
+    assert(App.views.cloudTrendDays === 30, 'trend toggle did not switch to 30');
     assert($('cloud-trend-30d').getAttribute('aria-pressed') === 'true', '30d aria-pressed');
     assert($('colab-trend-30d').getAttribute('aria-pressed') === 'true', 'colab 30d sync');
     const hits30 = walk($('cloud-cu-chart')).filter(n => n.className === 'cu-hit');
@@ -982,7 +985,7 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
 
     // 4. Logout clears all cloud view state
     logout();
-    assert(cloudTrendDays === 14, 'logout should reset trend days to 14');
+    assert(App.views.cloudTrendDays === 14, 'logout should reset trend days to 14');
     assert($('cloud-cu-chart').children.length === 0, 'logout should clear cloud-cu-chart');
     assert($('cloud-sync-bq').disabled === true, 'logout should disable cloud-sync-bq');
     """
@@ -1079,19 +1082,31 @@ def test_colab_and_songs_ui_physical_decoupling():
     find_js_engine("No local JS engine (node/jsc) available for decoupled UI runtime test")
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
-    media_js = (ADMIN_DIR / "src" / "js" / "07-media-bili.js").read_text(encoding="utf-8")
-    song_start = media_js.index("let songGeneration=0")
-    song_end = media_js.index("async function songs()")
-    song_helpers_js = media_js[song_start:song_end]
+    songs_storage_js = (ADMIN_DIR / "src" / "js" / "07b-songs-storage.js").read_text(
+        encoding="utf-8"
+    )
+    songs_lib_js = (ADMIN_DIR / "src" / "js" / "07c-songs-library.js").read_text(encoding="utf-8")
 
     harness = f"""
     {load_admin_dom_harness(id_set)}
-    const cfgSourceLabels = {{
-      admin: 'SQLite 热配置', sqlite: 'SQLite 热配置', env: '.env 默认值', none: '未配置'
-    }};
 
     {core_js}
-    {song_helpers_js}
+    {songs_storage_js}
+    {songs_lib_js}
+    const {{ $ }} = App.core;
+    const {{
+      renderSongStorageBar,
+      renderSongStorageDetails,
+      renderSongInboxSelect,
+      renderSongInboxTable,
+      songErrorLabels,
+      renderSongLearnGpuPolicy,
+      showSongLearnResult,
+      syncSongLearnEngineFields,
+      clearSongLearnForm,
+      renderSongVoices,
+      renderSongList
+    }} = App.views;
 
     // 1. Song storage bar displays Drive & Colab independently (Drive ready while Colab offline)
     renderSongStorageBar({{
@@ -1330,7 +1345,7 @@ def test_colab_and_songs_ui_physical_decoupling():
         drive_backed: false,
         source_origin: 'local'
       }}
-    ], songGeneration);
+    ], App.views.songGeneration);
     const listText = $('song-list').textContent;
     assert(
       listText.includes('YingMusic-SVC')
@@ -1363,35 +1378,27 @@ def test_colab_config_and_song_learn_form_submit_payloads():
     collector.feed(html)
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
-    shell_js = (ADMIN_DIR / "src" / "js" / "08-modules-shell.js").read_text(encoding="utf-8")
-    media_js = (ADMIN_DIR / "src" / "js" / "07-media-bili.js").read_text(encoding="utf-8")
-
-    colab_cfg_start = shell_js.index("$('colab-config-form').addEventListener('submit'")
-    colab_cfg_end = shell_js.index("$('colab-reset').addEventListener('click'")
-    colab_cfg_submit_js = shell_js[colab_cfg_start:colab_cfg_end]
-
-    song_start = media_js.index("let songGeneration=0")
-    song_end = media_js.index("async function songs()")
-    song_helpers_js = media_js[song_start:song_end]
-    song_submit_start = media_js.index("$('song-learn-form').addEventListener('submit'")
-    song_submit_end = media_js.index("$('song-file').addEventListener('change'")
-    song_submit_js = media_js[song_submit_start:song_submit_end]
+    colab_js = (ADMIN_DIR / "src" / "js" / "08b-colab.js").read_text(encoding="utf-8")
+    songs_storage_js = (ADMIN_DIR / "src" / "js" / "07b-songs-storage.js").read_text(
+        encoding="utf-8"
+    )
+    songs_lib_js = (ADMIN_DIR / "src" / "js" / "07c-songs-library.js").read_text(encoding="utf-8")
 
     harness = f"""
     {load_admin_dom_harness(collector.ids)}
-    const cfgSourceLabels = {{}};
 
     {core_js}
+    const {{ $ }} = App.core;
 
     const calls = [];
     const pendingTasks = [];
-    const origBusy = busy;
-    busy = (btn, fn) => {{
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
       const p = origBusy(btn, fn);
       pendingTasks.push(p);
       return p;
     }};
-    api = async (path, method='GET', data) => {{
+    App.core.api = async (path, method='GET', data) => {{
       calls.push({{ path, method, data }});
       if (path === 'colab' && method === 'PUT') return {{ config: data }};
       if (path === 'songs/learn' && method === 'POST') {{
@@ -1399,13 +1406,12 @@ def test_colab_config_and_song_learn_form_submit_payloads():
       }}
       return {{}};
     }};
-    function renderColabOverview(){{}}
-    function throwColabError(err){{ throw err; }}
-    async function songs(){{}}
 
-    {song_helpers_js}
-    {colab_cfg_submit_js}
-    {song_submit_js}
+    {colab_js}
+    {songs_storage_js}
+    {songs_lib_js}
+    App.views.renderColabOverview = () => {{}};
+    App.views.songs = async () => {{}};
 
     (async () => {{
       // 1. #colab-config-form submits only enabled, job_timeout_seconds,
@@ -1495,14 +1501,14 @@ def test_colab_config_and_song_learn_form_submit_payloads():
       assert(!('ref_voice' in calls[3].data) && !('svc_steps' in calls[3].data), 'rvc omits SVC');
 
       // 5. Dual-engine song take preview & activate buttons use path-only URLs (zero query params)
-      token = 'test-token';
+      App.core.token = 'test-token';
       const fetchPaths = [];
       const origCreateObjectURL = globalThis.URL?.createObjectURL;
       globalThis.URL = {{
         createObjectURL() {{ return 'blob:take-seed-vc'; }},
         revokeObjectURL() {{}}
       }};
-      songRequest = async (path) => {{
+      App.actions.songRequest = async (path) => {{
         fetchPaths.push('/admin/api/songs' + path);
         return {{ blob: async () => ({{}}) }};
       }};
@@ -1511,7 +1517,7 @@ def test_colab_config_and_song_learn_form_submit_payloads():
         for (const c of (node.children || [])) walkAll(c, acc);
         return acc;
       }}
-      renderSongList([
+      App.views.renderSongList([
         {{
           id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
           title: '枝垂桜',
@@ -1537,7 +1543,7 @@ def test_colab_config_and_song_learn_form_submit_payloads():
             }}
           ]
         }}
-      ], songGeneration);
+      ], App.views.songGeneration);
       const btns = walkAll($('song-list')).filter(n => n.tagName === 'BUTTON');
       const previewAltBtn = btns.find(b => b.textContent === '试听此版');
       const activateAltBtn = btns.find(b => b.textContent === '设为当前');
@@ -1665,18 +1671,14 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
     byId.get('gcp-bq-form').parentElement = bqFold;
 
     const scheduledTimers = domHarness.recordTimeouts();
-    function previewWakeWindow(){{}}
-    function lifeFmt(v){{ return String(v||''); }}
-    function showNotebookAvailability(){{}}
-    function stampDashboard(){{}}
-    function providerBadge(p){{ return String(p||''); }}
 
     {core_js}
-    token = 'test-token';
-    confirmDialog = async () => true;
+    const {{ $, markDirty }} = App.core;
+    App.core.token = 'test-token';
+    App.core.confirmDialog = async () => true;
     const pendingTasks = [];
-    const origBusy = busy;
-    busy = (btn, fn) => {{
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
       const p = origBusy(btn, fn);
       pendingTasks.push(p);
       return p;
@@ -1724,7 +1726,7 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
       notebook: {{ enabled: false }}
     }};
 
-    api = (path, method='GET', data) => {{
+    App.core.api = (path, method='GET', data) => {{
       apiCalls.push({{ path, method, data }});
       if (path === 'colab' || path === 'colab/refresh') {{
         return new Promise(resolve => colabResolvers.push({{ path, method, resolve }}));
@@ -1764,6 +1766,7 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
     }};
 
     {ledger_js}
+    const {{ dashboard, ledger }} = App.views;
 
     async function flushMicrotasks() {{
       for (let i = 0; i < 6; i++) await Promise.resolve();
@@ -1813,7 +1816,7 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
       );
 
       // 2. ledger() renders immediately WITHOUT waiting for api('colab')
-      cachedColabOverview = null;
+      App.views.cachedColabOverview = null;
       await ledger();
       assert(colabResolvers.length === 1 && colabResolvers[0].path === 'colab',
         'ledger colab should be in-flight');
@@ -1889,9 +1892,13 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
 
 def test_song_finder_ui_rendering_and_fetch_prefill_runtime():
     """Verify renderSongFinderResults() builds valid DOM nodes and fetchOne() prefills cleanly."""
-    media_js = (ADMIN_DIR / "src" / "js" / "07-media-bili.js").read_text(encoding="utf-8")
+    media_files = sorted((ADMIN_DIR / "src" / "js").glob("07*.js"))
+    assert len(media_files) >= 2, "Expected split 07*.js media/song modules"
+    combined_media_js = "\n".join(p.read_text(encoding="utf-8") for p in media_files)
     for stale_fn in ("refreshSongInbox", "guessTitleFromFilename", "setSongLearnInboxValue"):
-        assert stale_fn not in media_js, f"Undefined helper {stale_fn!r} still in 07-media-bili.js"
+        assert stale_fn not in combined_media_js, (
+            f"Undefined helper {stale_fn!r} still in 07*.js modules"
+        )
 
     find_js_engine("No local JS engine (node/jsc) available for Song Finder JS runtime test")
 
@@ -1900,26 +1907,26 @@ def test_song_finder_ui_rendering_and_fetch_prefill_runtime():
     collector = _IdCollector()
     collector.feed(html)
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
-    song_start = media_js.index("let songGeneration=0")
-    song_end = media_js.index("async function songs()")
-    song_helpers_js = media_js[song_start:song_end]
+    songs_storage_js = (ADMIN_DIR / "src" / "js" / "07b-songs-storage.js").read_text(
+        encoding="utf-8"
+    )
 
     harness = f"""
     {load_admin_dom_harness(collector.ids)}
-    const cfgSourceLabels = {{}};
 
     {core_js}
-    token = 'test-token';
+    const {{ $, el }} = App.core;
+    App.core.token = 'test-token';
     const pendingTasks = [];
-    const origBusy = busy;
-    busy = (btn, fn) => {{
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
       const p = origBusy(btn, fn);
       pendingTasks.push(p);
       return p;
     }};
     const apiCalls = [];
     let inboxItems = [];
-    api = async (path, method='GET', data) => {{
+    App.core.api = async (path, method='GET', data) => {{
       apiCalls.push({{ path, method, data }});
       if (path === 'songs/fetch-to-inbox' && method === 'POST') {{
         const saved = {{
@@ -1938,7 +1945,8 @@ def test_song_finder_ui_rendering_and_fetch_prefill_runtime():
       return {{}};
     }};
 
-    {song_helpers_js}
+    {songs_storage_js}
+    const {{ renderSongFinderResults }} = App.views;
 
     (async () => {{
       // 1. el() array child support stays XSS-safe
@@ -2136,24 +2144,27 @@ def test_views_polish_js_runtime_behaviors():
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     life_js = (ADMIN_DIR / "src" / "js" / "05-life-companion.js").read_text(encoding="utf-8")
     comm_js = (ADMIN_DIR / "src" / "js" / "06-identity-community.js").read_text(encoding="utf-8")
-    media_js = (ADMIN_DIR / "src" / "js" / "07-media-bili.js").read_text(encoding="utf-8")
+    bili_js = (ADMIN_DIR / "src" / "js" / "07a-bili-memes.js").read_text(encoding="utf-8")
+    songs_storage_js = (ADMIN_DIR / "src" / "js" / "07b-songs-storage.js").read_text(
+        encoding="utf-8"
+    )
+    songs_lib_js = (ADMIN_DIR / "src" / "js" / "07c-songs-library.js").read_text(encoding="utf-8")
 
     harness = f"""
     {load_admin_dom_harness(collector.ids)}
     domHarness.setClosestFallback(
       (node, sel) => sel === 'section.tab' ? {{ id: node._tabId || 'bili-account' }} : null
     );
-    function renderRestHours(){{}}
-    function regionName(r){{ return r === 'CN' ? '境内' : '境外'; }}
     const revealedTargets = [];
-    function revealSectionFor(target) {{ revealedTargets.push(target?.id || null); }}
 
     {core_js}
-    token = 'polish-token';
-    confirmDialog = async () => true;
+    const {{ $, dirtyRegistry, logoutHooks }} = App.core;
+    App.actions.revealSectionFor = target => revealedTargets.push(target?.id || null);
+    App.core.token = 'polish-token';
+    App.core.confirmDialog = async () => true;
     const pendingTasks = [];
-    const origBusy = busy;
-    busy = (btn, fn) => {{
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
       const p = origBusy(btn, fn);
       pendingTasks.push(p);
       return p;
@@ -2175,7 +2186,7 @@ def test_views_polish_js_runtime_behaviors():
       alerts: []
     }};
     let inboxItems = [];
-    api = async (path, method='GET', data) => {{
+    App.core.api = async (path, method='GET', data) => {{
       apiCalls.push({{ path, method, data }});
       if (path === 'proactive' && method === 'GET') return {{ assigned: false }};
       if (path === 'life/modules' && method === 'GET') return modulesResp;
@@ -2221,12 +2232,29 @@ def test_views_polish_js_runtime_behaviors():
 
     {life_js}
     {comm_js}
-    {media_js}
+    {bili_js}
+    {songs_storage_js}
+    {songs_lib_js}
+
+    const {{
+      proactive,
+      renderScreenWatch,
+      renderMinecraft,
+      renderPluginBus,
+      renderIdentityCenter,
+      renderAffection,
+      renderAffectionHistory,
+      renderSongInboxTable,
+      renderSongFinderResults
+    }} = App.views;
 
     (async () => {{
       // 1. proactive() falls back to telegram owner-delivery when proactive returns assigned=false
       await proactive();
-      assert(activeProactiveBase === 'life/modules/telegram/owner-delivery', 'base mismatch');
+      assert(
+        App.views.activeProactiveBase === 'life/modules/telegram/owner-delivery',
+        'base mismatch'
+      );
       assert($('dm-test').disabled === false && $('dm-now').disabled === false, 'buttons enabled');
       assert($('proactive-stats').textContent.includes('Telegram (telegram)'), 'TG label missing');
       assert(!$('proactive-stats').textContent.includes('NapCat'), 'NapCat leaked');
@@ -2261,7 +2289,7 @@ def test_views_polish_js_runtime_behaviors():
       // Graceful unassigned fallback when life/modules returns non-array
       modulesResp = {{}};
       await proactive();
-      assert(activeProactiveBase === 'proactive', 'unassigned must reset base');
+      assert(App.views.activeProactiveBase === 'proactive', 'unassigned must reset base');
       assert($('dm-test').disabled === true, 'dm-test must disable when unassigned');
       assert(
         $('proactive-state').textContent.includes('Owner 投递已分配给其他社交模块'),
@@ -2289,16 +2317,19 @@ def test_views_polish_js_runtime_behaviors():
         waypoints: [{{ name: 'home', pos: [1, 64, 2] }}],
         action_log: [{{ ts: 1795780800, trigger: 'plan', action: 'mine', outcome: 'ok' }}]
       }});
-      activeProactiveBase = 'life/modules/telegram/owner-delivery';
+      App.views.activeProactiveBase = 'life/modules/telegram/owner-delivery';
       for (const fn of logoutHooks) fn();
-      assert(activeProactiveBase === 'proactive', 'logout must reset activeProactiveBase');
+      assert(
+        App.views.activeProactiveBase === 'proactive',
+        'logout must reset activeProactiveBase'
+      );
       assert($('mc-waypoints-list').children.length === 0, 'logout must clear mc-waypoints-list');
       assert($('mc-action-log').children.length === 0, 'logout must clear mc-action-log');
       assert(
         $('mc-plan-summary').textContent === '暂无连贯计划或路标记录。',
         'logout must reset mc-plan-summary'
       );
-      token = 'polish-token';
+      App.core.token = 'polish-token';
 
       // 3. #plugin-bus card edit form folded + unified Telegram platform badge across tables
       renderPluginBus({{
@@ -2432,3 +2463,280 @@ def test_views_polish_js_runtime_behaviors():
     assert "VIEWS_POLISH_JS_OK" in proc.stdout, (
         f"Views polish async JS test did not complete:\n{proc.stderr}\n{proc.stdout}"
     )
+
+
+def test_admin_app_namespace_and_split_modules():
+    """Verify P1-7 App namespace convergence, split module manifest, and full bundle smoke."""
+    js_dir = ADMIN_DIR / "src" / "js"
+    js_files = sorted(js_dir.glob("*.js"))
+    names = [p.name for p in js_files]
+
+    assert "07-media-bili.js" not in names
+    assert "08-modules-shell.js" not in names
+    assert names == [
+        "01-core.js",
+        "02-overview-ledger.js",
+        "03-routing-reply.js",
+        "04-admission-memory.js",
+        "05-life-companion.js",
+        "06-identity-community.js",
+        "07a-bili-memes.js",
+        "07b-songs-storage.js",
+        "07c-songs-library.js",
+        "08a-modules.js",
+        "08b-colab.js",
+        "08c-shell.js",
+        "09-ux.js",
+    ]
+    for split_name in (
+        "07a-bili-memes.js",
+        "07b-songs-storage.js",
+        "07c-songs-library.js",
+        "08a-modules.js",
+        "08b-colab.js",
+        "08c-shell.js",
+    ):
+        line_count = len((js_dir / split_name).read_text(encoding="utf-8").splitlines())
+        assert line_count < 750, f"{split_name} should stay focused (<750L), got {line_count}L"
+
+    # Only `const App = ...` is declared in the shared top-level script scope;
+    # every JS module wraps its body inside an `((App)=>{ ... })(App);` IIFE.
+    top_level_decls: list[str] = []
+    for path in js_files:
+        # Strip leading single-line banner comments before checking the IIFE boundary.
+        lines = path.read_text(encoding="utf-8").splitlines()
+        while lines and (not lines[0].strip() or lines[0].lstrip().startswith("//")):
+            lines.pop(0)
+        src = "\n".join(lines).strip()
+        if path.name == "01-core.js":
+            assert src.startswith("const App={core:{},views:{},actions:{}};")
+            rest = src.split("\n", 1)[1].strip()
+            assert rest.startswith("((App)=>{") and rest.endswith("})(App);")
+            top_level_decls.append("App")
+        else:
+            assert src.startswith("((App)=>{") and src.endswith("})(App);"), (
+                f"{path.name} must wrap its implementation in ((App)=>{{...}})(App);"
+            )
+    assert top_level_decls == ["App"]
+
+    html = build_html()
+    assert audit_html(html) == []
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+    assert len(scripts) == 1
+    full_script = scripts[0]
+    combined_modules_js = "\n".join(p.read_text(encoding="utf-8") for p in js_files)
+
+    find_js_engine("No local JS engine (node/jsc) available for App namespace runtime test")
+    collector = _IdCollector()
+    collector.feed(html)
+
+    # 1. Production wrapped <script> runs cleanly and keeps `App` encapsulated inside its IIFE.
+    prod_harness = f"""
+    {load_admin_dom_harness(collector.ids)}
+    {full_script}
+    assert(typeof App === 'undefined', 'production bundle IIFE must not leak App to globalThis');
+    if (typeof print === 'function') print('PROD_BUNDLE_OK');
+    else console.log('PROD_BUNDLE_OK');
+    """
+    prod_proc = run_js_harness(prod_harness, cwd=REPO_ROOT)
+    assert prod_proc.returncode == 0, (
+        f"Prod bundle JS smoke failed:\n{prod_proc.stderr}\n{prod_proc.stdout}"
+    )
+    assert "PROD_BUNDLE_OK" in prod_proc.stdout
+
+    # 2. All 13 JS modules loaded in order populate App.core / App.views / App.actions cleanly.
+    harness = f"""
+    {load_admin_dom_harness(collector.ids)}
+    {combined_modules_js}
+
+    assert(typeof App === 'object' && App !== null, 'App namespace missing');
+    assert(typeof App.core === 'object' && Object.keys(App.core).length >= 30, 'App.core sparse');
+    assert(
+      typeof App.views === 'object' && Object.keys(App.views).length >= 50,
+      'App.views sparse'
+    );
+    assert(
+      typeof App.actions === 'object' && Object.keys(App.actions).length >= 25,
+      'App.actions sparse'
+    );
+    assert(typeof App.core.bindFormSubmit === 'function', 'App.core.bindFormSubmit missing');
+
+    // Live state accessors on App.core reflect mutations and reset cleanly on logout().
+    App.core.token = 'ns-test-token';
+    App.core.tab = 'songs';
+    App.core.displayZone = 'UTC';
+    App.core.session = 'sess-123';
+    assert(App.core.token === 'ns-test-token', 'token getter/setter');
+    assert(App.core.tab === 'songs', 'tab getter/setter');
+    assert(App.core.displayZone === 'UTC', 'displayZone getter/setter');
+    assert(App.core.session === 'sess-123', 'session getter/setter');
+
+    App.core.logout();
+    assert(App.core.token === '', 'logout must clear App.core.token');
+    assert(App.core.session === null, 'logout must clear App.core.session');
+
+    if (typeof print === 'function') print('APP_NAMESPACE_OK');
+    else console.log('APP_NAMESPACE_OK');
+    """
+    proc = run_js_harness(harness, cwd=REPO_ROOT)
+    assert proc.returncode == 0, f"App namespace JS test failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "APP_NAMESPACE_OK" in proc.stdout
+
+
+def test_admin_bind_form_submit_runtime_and_audit():
+    """Verify bindFormSubmit adoption, runtime behavior, and build.py static DOM/query audits."""
+    js_dir = ADMIN_DIR / "src" / "js"
+    bind_calls = 0
+    raw_submit_hits: list[str] = []
+    for path in sorted(js_dir.glob("*.js")):
+        src = path.read_text(encoding="utf-8")
+        # Exclude the helper definition itself (`function bindFormSubmit(`)
+        bind_calls += len(re.findall(r"(?<!function )bindFormSubmit\(", src))
+        for lineno, line in enumerate(src.splitlines(), start=1):
+            if "addEventListener('submit'" in line or 'addEventListener("submit"' in line:
+                raw_submit_hits.append(f"{path.name}:{lineno}")
+
+    assert bind_calls >= 50, f"Expected >=50 bindFormSubmit call sites, got {bind_calls}"
+    # Only modalForm and bindFormSubmit itself (both in 01-core.js) may bind raw submit listeners.
+    assert all(hit.startswith("01-core.js:") for hit in raw_submit_hits), (
+        f"Unexpected raw submit listeners outside 01-core.js: {raw_submit_hits}"
+    )
+    assert len(raw_submit_hits) == 2
+
+    # Static build.py audit catches nonexistent form/button IDs passed to bindFormSubmit
+    # as well as query parameters on App.core.api(...).
+    base_html = build_html()
+    assert audit_html(base_html) == []
+
+    bad_form_html = base_html.replace(
+        "</script>",
+        "\nApp.core.bindFormSubmit('missing-form-id-xyz',async()=>{});\n</script>",
+        1,
+    )
+    bad_form_issues = audit_html(bad_form_html)
+    assert any("missing-form-id-xyz" in issue for issue in bad_form_issues), bad_form_issues
+
+    bad_btn_html = base_html.replace(
+        "</script>",
+        "\nApp.core.bindFormSubmit('login-form','missing-btn-id-xyz',async()=>{});\n</script>",
+        1,
+    )
+    bad_btn_issues = audit_html(bad_btn_html)
+    assert any("missing-btn-id-xyz" in issue for issue in bad_btn_issues), bad_btn_issues
+
+    bad_api_query_html = base_html.replace(
+        "</script>",
+        "\nApp.core.api('status?foo=1');\n</script>",
+        1,
+    )
+    bad_api_issues = audit_html(bad_api_query_html)
+    assert any("query parameter" in issue for issue in bad_api_issues), bad_api_issues
+
+    # Runtime execution of App.core.bindFormSubmit across all call signatures and error paths.
+    find_js_engine("No local JS engine (node/jsc) available for bindFormSubmit runtime test")
+    collector = _IdCollector()
+    collector.feed(base_html)
+    core_js = (js_dir / "01-core.js").read_text(encoding="utf-8")
+
+    harness = f"""
+    {load_admin_dom_harness(collector.ids)}
+    {core_js}
+    const {{ $, el, bindFormSubmit }} = App.core;
+
+    const pending = [];
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
+      const p = origBusy(btn, fn);
+      pending.push(p);
+      return p;
+    }};
+
+    (async () => {{
+      // 1. Missing form or non-function handler returns null without throwing
+      assert(bindFormSubmit('nonexistent-form-id', async () => {{}}) === null, 'missing form');
+      assert(bindFormSubmit('login-form', 'not-a-fn') === null, 'missing handler');
+
+      // 2. 3-arg (formId, btnId, handler): prevents default, disables/re-enables button
+      let prevented = false;
+      let busyObserved = false;
+      let receivedForm = null;
+      let receivedBtn = null;
+      const listener1 = bindFormSubmit('colab-config-form', 'colab-save', async (e, form, btn) => {{
+        busyObserved = btn.disabled === true && btn.getAttribute('aria-busy') === 'true';
+        receivedForm = form;
+        receivedBtn = btn;
+      }});
+      assert(typeof listener1 === 'function', '3-arg bindFormSubmit returns listener');
+      $('colab-config-form').dispatch('submit', {{ preventDefault() {{ prevented = true; }} }});
+      await Promise.all(pending.splice(0));
+      assert(prevented === true, 'must call e.preventDefault()');
+      assert(busyObserved === true, 'button must be disabled + aria-busy during handler');
+      assert($('colab-save').disabled === false, 'button must re-enable after completion');
+      assert(
+        receivedForm === $('colab-config-form') && receivedBtn === $('colab-save'),
+        'handler args'
+      );
+
+      // 3. 2-arg (formId, handler): falls back to e.submitter
+      const submitterBtn = el('button', 'Go');
+      let usedSubmitter = null;
+      bindFormSubmit('login-form', async (e, form, btn) => {{
+        usedSubmitter = btn;
+        assert(btn.disabled === true, 'submitter must be disabled during handler');
+      }});
+      $('login-form').dispatch('submit', {{ submitter: submitterBtn }});
+      await Promise.all(pending.splice(0));
+      assert(usedSubmitter === submitterBtn, '2-arg form must pass e.submitter as btn');
+      assert(submitterBtn.disabled === false, 'submitter must re-enable');
+
+      // 4. Direct DOM node target (dynamic form + dynamic button)
+      const dynForm = el('form');
+      const dynBtn = el('button', 'Save');
+      let dynRan = false;
+      bindFormSubmit(dynForm, dynBtn, async () => {{
+        dynRan = true;
+        assert(dynBtn.disabled === true, 'dynamic button disabled');
+      }});
+      dynForm.dispatch('submit');
+      await Promise.all(pending.splice(0));
+      assert(dynRan === true && dynBtn.disabled === false, 'dynamic form submit');
+
+      // 5. Rejected handler reports notice(err.message, true) and still re-enables button
+      const errForm = el('form');
+      const errBtn = el('button', 'Fail');
+      bindFormSubmit(errForm, errBtn, async () => {{
+        throw new Error('boom-submit-error');
+      }});
+      errForm.dispatch('submit');
+      await Promise.all(pending.splice(0));
+      assert(errBtn.disabled === false, 'button must re-enable after error');
+      assert(
+        $('notice-text').textContent.includes('boom-submit-error'),
+        'error must surface via notice'
+      );
+
+      // 6. AbortError is swallowed silently without overwriting notice
+      $('notice-text').textContent = 'untouched';
+      const abortForm = el('form');
+      const abortBtn = el('button', 'Abort');
+      bindFormSubmit(abortForm, abortBtn, async () => {{
+        throw new DOMException('aborted', 'AbortError');
+      }});
+      abortForm.dispatch('submit');
+      await Promise.all(pending.splice(0));
+      assert(abortBtn.disabled === false, 'button must re-enable after AbortError');
+      assert($('notice-text').textContent === 'untouched', 'AbortError must not overwrite notice');
+
+      if (typeof print === 'function') print('BIND_FORM_SUBMIT_OK');
+      else console.log('BIND_FORM_SUBMIT_OK');
+    }})().catch(err => {{
+      const detail = String(err) + '\\n' + (err && err.stack ? err.stack : '');
+      if (typeof print === 'function') print('ERR: ' + detail);
+      else console.error(detail);
+      if (typeof process !== 'undefined' && process.exit) process.exit(1);
+      throw err;
+    }});
+    """
+    proc = run_js_harness(harness, cwd=REPO_ROOT)
+    assert proc.returncode == 0, f"bindFormSubmit JS test failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "BIND_FORM_SUBMIT_OK" in proc.stdout

@@ -1,3 +1,7 @@
+((App)=>{
+const {$,text,el,pill,usd,money,dateTime,lifeFmt,table,kpiCard,trackDirty,markDirty,clearDirty,onLogout,bindFormSubmit,zoneLabel,loadJsonFileInto}=App.core;
+const api=(...a)=>App.core.api(...a),busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDialog=(...a)=>App.core.confirmDialog(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
+
 let gcpBillingState=null;
 let accountBalanceState=null;
 let cachedProvidersOverview=null;
@@ -38,7 +42,7 @@ async function fetchColabOverview(force=false){
     try{
       return await api('colab/refresh','POST');
     }catch(err){
-      if(err?.name==='AbortError'||!token)throw err;
+      if(err?.name==='AbortError'||!App.core.token)throw err;
       if(/HTTP (?:404|405)|not found/i.test(String(err?.message||'')))return api('colab');
       throw err;
     }
@@ -52,25 +56,25 @@ function applyColabOverviewUpdate(colab,unavailReason=''){
   if(lastOverviewDash){
     renderOverviewRoutingGcp(lastOverviewDash,cachedProvidersOverview,cachedGcpOverview,colab);
   }
-  if(colab&&tab==='colab-compute'&&typeof renderColabOverview==='function'){
-    renderColabOverview(colab);
+  if(colab&&App.core.tab==='colab-compute'&&typeof App.views.renderColabOverview==='function'){
+    App.views.renderColabOverview(colab);
   }
 }
 function scheduleColabFollowUp(gen){
   clearColabAutoRefresh();
   colabAutoRefreshTimer=setTimeout(()=>{
     colabAutoRefreshTimer=null;
-    if(!token||document.hidden||gen!==colabFetchGen)return;
+    if(!App.core.token||document.hidden||gen!==colabFetchGen)return;
     refreshColabAsync({force:false,allowAutoRetry:false});
   },3000);
 }
 function refreshColabAsync({force=false,allowAutoRetry=true}={}){
-  const signal=force?sessionRequests.signal:tabRequests.signal;
+  const signal=force?App.core.sessionRequests.signal:App.core.tabRequests.signal;
   const gen=++colabFetchGen;
   clearColabAutoRefresh();
   colabLoading=true;
   return fetchColabOverview(force).then(data=>{
-    if(!token||signal.aborted||gen!==colabFetchGen){
+    if(!App.core.token||signal.aborted||gen!==colabFetchGen){
       if(gen===colabFetchGen)colabLoading=false;
       return null;
     }
@@ -81,13 +85,13 @@ function refreshColabAsync({force=false,allowAutoRetry=true}={}){
     }
     return data;
   }).catch(err=>{
-    if(!token||signal.aborted||gen!==colabFetchGen||err?.name==='AbortError'){
+    if(!App.core.token||signal.aborted||gen!==colabFetchGen||err?.name==='AbortError'){
       if(gen===colabFetchGen)colabLoading=false;
       return null;
     }
     colabLoading=false;
     const rawMsg=err?.message||'colab_unconfigured';
-    const labels=typeof colabErrorLabels!=='undefined'?colabErrorLabels:null;
+    const labels=App.views.colabErrorLabels||null;
     const reason=labels?.[rawMsg]||rawMsg;
     applyColabOverviewUpdate(null,reason);
     return null;
@@ -600,7 +604,7 @@ function renderUnifiedCloudColab(colab,unavailReason=''){
   ].filter(Boolean));
   const cuNote=refreshing
     ?(cuAvail!=null?'正在后台同步最新 CU 余额…（当前为缓存值）':'正在后台同步最新 CU 余额…')
-    :(w.reachable?'账号实时 Compute Units 余额':(w.error?('Worker 离线：'+(colabErrorLabels?.[w.error]||w.error)):'Worker 离线时暂不可查询'));
+    :(w.reachable?'账号实时 Compute Units 余额':(w.error?('Worker 离线：'+(App.views.colabErrorLabels?.[w.error]||w.error)):'Worker 离线时暂不可查询'));
   kpiBox.replaceChildren(
     kpiCard('Colab CU 余额',cuAvail!=null?cuAvail.toFixed(2)+' CU':(refreshing?'同步中…':'未知'),cuNote,cuAvail!=null?(cuAvail<2?'warn':'ok'):''),
     kpiCard('今日作业',jobsCount+' 次','累计 '+Number(sum.total_jobs??0)+' 次 · 成功率 '+(sum.success_rate!=null?pctText(sum.success_rate):'—')+(sum.derived_legacy?'（近 30 条估算）':''),''),
@@ -633,7 +637,7 @@ function renderRestHours(r){
   $('rest-start').value=(parts[0]||'23:00').slice(0,5);
   $('rest-end').value=(parts[1]||'08:00').slice(0,5);
   text('rest-hours-status',mode+(r.day_rest_until?' · 预计 '+lifeFmt(r.day_rest_until,r.timezone)+' 醒来':'')+' · 当前时间 '+r.local_time+'（'+zoneLabel(r.timezone)+'）· Owner 私聊'+(c.allow_owner_private?'照常响应':'同步休息')+' · 来源 '+(r.source==='admin'?'后台 SQLite（重启保留）':'.env 初始值'));
-  previewWakeWindow();
+  App.views.previewWakeWindow?.();
   clearDirty('life-config-form');
 }
 
@@ -758,22 +762,27 @@ function renderLanes(lanes,total){
   }));
 }
 
+function stampDashboard(){
+  const now=new Date();$('last-updated').dateTime=now.toISOString();
+  text('last-updated','更新于 '+now.toLocaleTimeString('zh-CN',{timeZone:App.core.displayZone,hour12:false}));
+}
+
 async function fetchOverviewPayload(){
   try{
     return await api('global/overview');
   }catch(e){
-    if(e.name==='AbortError'||!token)throw e;
+    if(e.name==='AbortError'||!App.core.token)throw e;
     if(/HTTP (?:404|405)|not found/i.test(e.message))return api('global/dashboard');
     throw e;
   }
 }
 
 async function dashboard(initial,{lightweight=false}={}){
-  const signal=tabRequests.signal;
+  const signal=App.core.tabRequests.signal;
   let d,prov=cachedProvidersOverview,gcp=cachedGcpOverview;
   if(lightweight){
     d=initial??await fetchOverviewPayload();
-    if(!token||signal.aborted)return;
+    if(!App.core.token||signal.aborted)return;
   }else{
     // Colab 算力状态独立并发拉取，绝不阻塞主总览首屏渲染。
     refreshColabAsync({force:false,allowAutoRetry:true});
@@ -783,17 +792,17 @@ async function dashboard(initial,{lightweight=false}={}){
       api('gcp-billing')
     ]);
     if(dashRes.status!=='fulfilled')throw dashRes.reason;
-    if(!token||signal.aborted)return;
+    if(!App.core.token||signal.aborted)return;
     d=dashRes.value;
     if(provRes.status==='fulfilled'){prov=provRes.value;cachedProvidersOverview=prov;}
     if(gcpRes.status==='fulfilled'){gcp=gcpRes.value;cachedGcpOverview=gcp;}
   }
   lastOverviewDash=d;
-  displayZone=d.usage.timezone||d.usage.budget_timezone||'Asia/Shanghai';
-  text('sidebar-zone',zoneLabel(displayZone));
+  App.core.displayZone=d.usage.timezone||d.usage.budget_timezone||'Asia/Shanghai';
+  text('sidebar-zone',zoneLabel(App.core.displayZone));
   stampDashboard();
   renderRestHours(d.rest_hours);
-  showNotebookAvailability(Boolean(d.notebook?.enabled));
+  App.views.showNotebookAvailability?.(Boolean(d.notebook?.enabled));
   const usage=d.usage,lanes=usage.lanes||[];
   const breakdown=Array.isArray(usage.categories)&&usage.categories.length?usage.categories:lanes;
   const laneTotal=lanes.reduce((sum,lane)=>sum+lane.amount,0);
@@ -807,7 +816,7 @@ async function dashboard(initial,{lightweight=false}={}){
   text('stat-uptime',hours>=24?Math.floor(hours/24)+'天 '+(hours%24)+'时':hours?hours+'时 '+minutes+'分':minutes+'分');
   const day=usage.day_local||usage.day||usage.day_utc||'';
   $('overview-day').dateTime=day;
-  text('overview-day',day+' · '+zoneLabel(displayZone));
+  text('overview-day',day+' · '+zoneLabel(App.core.displayZone));
   const pipe=d.pipeline||{};
   text('pipeline-state','守门 '+(pipe.gate??0)+' / 推理 '+(pipe.generating??0));
   text('image-cache',((pipe.image_cache_bytes??0)/1048576).toFixed(1)+' MiB');
@@ -1022,7 +1031,7 @@ $('cloud-refresh').addEventListener('click',e=>busy(e.target,async()=>{
     api('account-balance'),
     refreshColabAsync({force:true,allowAutoRetry:false})
   ]);
-  if(!token)return;
+  if(!App.core.token)return;
   if(balRes.status==='fulfilled')accountBalanceState=balRes.value;
   if(gcpRes.status==='fulfilled'){
     gcpBillingState=gcpRes.value;
@@ -1041,8 +1050,8 @@ $('refresh-gcp-billing').addEventListener('click',e=>busy(e.target,async()=>{
 }));
 $('gcp-sync-bq').addEventListener('click',e=>busy(e.target,async()=>{const g=await api('gcp-billing/sync-bigquery','POST');await refreshUnifiedAfterGcp(g);notice('BigQuery 账单同步完成');}));
 $('gcp-sync-monitoring').addEventListener('click',e=>busy(e.target,async()=>{const g=await api('gcp-billing/sync-monitoring','POST');renderGcpBilling(g);notice('Cloud Monitoring 对账完成');}));
-$('gcp-bq-form').addEventListener('submit',e=>{e.preventDefault();busy($('gcp-save-config'),async()=>{const g=await api('gcp-billing','PUT',collectGcpConfigPayload());await refreshUnifiedAfterGcp(g);notice('BigQuery 与对账配置已保存');});});
-$('gcp-mon-form').addEventListener('submit',e=>{e.preventDefault();busy($('gcp-save-mon'),async()=>{const g=await api('gcp-billing','PUT',collectGcpConfigPayload());renderGcpBilling(g);notice('Cloud Monitoring 配置已保存');});});
+bindFormSubmit('gcp-bq-form','gcp-save-config',async()=>{const g=await api('gcp-billing','PUT',collectGcpConfigPayload());await refreshUnifiedAfterGcp(g);notice('BigQuery 与对账配置已保存');});
+bindFormSubmit('gcp-mon-form','gcp-save-mon',async()=>{const g=await api('gcp-billing','PUT',collectGcpConfigPayload());renderGcpBilling(g);notice('Cloud Monitoring 配置已保存');});
 $('gcp-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('移除后台覆盖值，恢复 .env 默认 GCP Billing 与对账配置？',{danger:true,confirmLabel:'恢复默认'})))return;
   const g=await api('gcp-billing','DELETE');
@@ -1050,14 +1059,14 @@ $('gcp-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
   notice('已恢复 .env 默认 GCP 账单配置');
 }));
 $('gcp-sa-file').addEventListener('change',e=>busy($('gcp-save-sa'),()=>loadJsonFileInto(e.target,$('gcp-sa-json'))));
-$('gcp-sa-form').addEventListener('submit',e=>{e.preventDefault();busy($('gcp-save-sa'),async()=>{
+bindFormSubmit('gcp-sa-form','gcp-save-sa',async()=>{
   const raw=$('gcp-sa-json').value.trim();
   if(!raw)throw Error('请先粘贴或导入 Service Account JSON');
   try{const parsed=JSON.parse(raw);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw 0;}catch{throw Error('Service Account JSON 格式无效，请检查内容');}
   const g=await api('gcp-billing/credentials','POST',{gcp_service_account_json:raw,clear:false});
   $('gcp-sa-json').value='';$('gcp-sa-file').value='';clearDirty('gcp-sa-form');
   renderGcpBilling(g);notice('独立 Service Account JSON 已加密保存');
-});});
+});
 $('gcp-clear-sa').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('清除独立覆盖的 Service Account JSON，回退共享「全局模型通道」凭据？',{danger:true,confirmLabel:'清除覆盖'})))return;
   const g=await api('gcp-billing/credentials','POST',{gcp_service_account_json:'',clear:true});
@@ -1072,7 +1081,7 @@ async function ledger({forceColabRefresh=false,refreshColab=true}={}){
   if(dashRes.status!=='fulfilled')throw dashRes.reason;
   if(polRes.status!=='fulfilled')throw polRes.reason;
   const d=dashRes.value,policy=polRes.value;
-  if(!token)return;
+  if(!App.core.token)return;
   lastLedgerDash=d;
   const gcpVal=gcpRes.status==='fulfilled'?gcpRes.value:null;
   let balVal=d.budget_status?.account_balance??null;
@@ -1081,15 +1090,16 @@ async function ledger({forceColabRefresh=false,refreshColab=true}={}){
       if(err?.name==='AbortError')throw err;
       return accountBalanceState;
     });
-    if(!token)return;
+    if(!App.core.token)return;
   }
   if(gcpVal)gcpBillingState=gcpVal;
   if(balVal)accountBalanceState=balVal;
   const usage=d.usage,periods=[['today','今日 '+zoneLabel(usage.timezone||usage.budget_timezone||'Asia/Shanghai')],['month','本月 '+zoneLabel(usage.timezone||usage.budget_timezone||'Asia/Shanghai')],['lifetime','累计可追溯']];
   const modelLabels={hydrogen:'Hydrogen',neon:'Neon',carbon:'Carbon',memory_flex:'Hydrogen Flex',neon_flex:'Neon Flex',carbon_flex:'Carbon Flex',decision:'Decisions',unknown:'历史未归属（Gemini）'};
   const thinkingStatLabels={low:'low · 轻量',medium:'medium · 均衡',high:'high · 深入',xhigh:'xhigh · 最高',minimal:'minimal · 极简',none:'none · 无思考（门卫）',unknown:'历史未记录档位'};
+  const fmtProv=p=>App.views.providerBadge?App.views.providerBadge(p):pill(p||'—','muted');
   table('token-ledger',['范围','API 尝试 / 有用量','输入','缓存输入','输出','思考','观测缓存 / Interactions 输入'],periods.map(([key,label])=>{const t=usage.token_usage?.[key];if(!t)return[label,'未知','未知','未知','未知','未知','未知'];const cache=t.cache_hit_ratio===null||t.cache_hit_ratio===undefined?'未知':(100*t.cache_hit_ratio).toFixed(1)+'%';return[label,t.calls+' / '+t.known_usage_calls+(t.unknown_usage_calls?'（'+t.unknown_usage_calls+' 次用量未知）':''),t.known_usage_calls?t.input_tokens:'未知',t.cache_known_calls?t.cached_tokens:'未知',t.known_usage_calls?t.output_tokens:'未知',t.thought_known_calls?t.thought_tokens:'未知',cache+(t.cache_coverage_complete===false?'（下界）':'')+' · 覆盖 '+t.cache_known_calls+'/'+t.interaction_calls+' 次 Interactions'];}));
-  table('provider-ledger',['范围','API 通道','调用次数','输入','输出','思考','缓存 Token','预算扣账','已确认估算'],periods.flatMap(([key,label])=>(usage.token_usage?.[key]?.by_provider||[]).map(p=>[label,providerBadge(p.provider),p.calls,p.input_tokens??0,p.output_tokens??0,p.thought_tokens??0,p.cached_tokens??0,p.provider==='gemini_free'?'$0.000000 (Free)':money(p.charged_amount),p.estimated_amount!=null?money(p.estimated_amount):'未知'])));
+  table('provider-ledger',['范围','API 通道','调用次数','输入','输出','思考','缓存 Token','预算扣账','已确认估算'],periods.flatMap(([key,label])=>(usage.token_usage?.[key]?.by_provider||[]).map(p=>[label,fmtProv(p.provider),p.calls,p.input_tokens??0,p.output_tokens??0,p.thought_tokens??0,p.cached_tokens??0,p.provider==='gemini_free'?'$0.000000 (Free)':money(p.charged_amount),p.estimated_amount!=null?money(p.estimated_amount):'未知'])));
   table('work-ledger',['动作','动作编号','所属任务','模型调用','已确认估算','含预留扣账'],(usage.recent_work||[]).map(w=>[
     w.kind==='legacy'?'升级前未记录归属':w.kind,w.work_id||'—',w.root_id&&w.root_id!==w.work_id?w.root_id:'—',w.calls,
     w.known_calls?money(w.estimated_microdollars)+(w.known_calls<w.calls?'（部分）':''):'未知',money(w.charged_microdollars)
@@ -1114,14 +1124,14 @@ async function ledger({forceColabRefresh=false,refreshColab=true}={}){
   else renderUnifiedCloudGcp(null,balVal,usage);
   renderUnifiedCloudColab(cachedColabOverview,colabUnavailableReason);
 }
-$('budget-policy').addEventListener('submit',e=>{e.preventDefault();busy(e.submitter,async()=>{await api('budget','PUT',{daily_usd:$('budget-daily').value,monthly_usd:$('budget-monthly').value,user_daily_usd:$('budget-user').value,patrol_daily_usd:$('budget-patrol').value,memory_daily_usd:$('budget-memory').value,proactive_daily_usd:$('budget-proactive').value,admin_daily_usd:$('budget-admin').value});notice('全局与分项预算已保存并立即生效');await ledger({refreshColab:false});});});
+bindFormSubmit('budget-policy',async()=>{await api('budget','PUT',{daily_usd:$('budget-daily').value,monthly_usd:$('budget-monthly').value,user_daily_usd:$('budget-user').value,patrol_daily_usd:$('budget-patrol').value,memory_daily_usd:$('budget-memory').value,proactive_daily_usd:$('budget-proactive').value,admin_daily_usd:$('budget-admin').value});notice('全局与分项预算已保存并立即生效');await ledger({refreshColab:false});});
 $('reset-budget').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('移除后台覆盖值，恢复 .env 中的全局与分项预算？',{danger:true,confirmLabel:'恢复 .env 预算'})))return;
   await api('budget','DELETE');
   notice('已恢复 .env 全局与分项预算');
   await ledger({refreshColab:false});
 }));
-$('balance-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-balance'),async()=>{
+bindFormSubmit('balance-form','save-balance',async()=>{
   const val=Number($('balance-input').value);
   if(!Number.isFinite(val)||val<0||val>100000)throw Error('请输入 0–100000 之间的余额数字');
   const res=await api('account-balance','PUT',{balance_usd:$('balance-input').value});
@@ -1131,7 +1141,7 @@ $('balance-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-
   clearDirty('balance-form');
   notice(res.mode==='merged'?('手动补充余额已设为 '+usd(res.set_usd??val,2)+' · 当前统一可用余额 '+usd(res.remaining_usd,4)):('账户余额已校准为 '+usd(res.remaining_usd,4)));
   await ledger({refreshColab:false});
-});});
+});
 $('clear-balance').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('清除当前手动账户余额记录？',{danger:true,confirmLabel:'清除记录'})))return;
   const res=await api('account-balance','DELETE');
@@ -1181,3 +1191,27 @@ onLogout(()=>{
   for(const id of ['lane-stats','overview-routing-pills','overview-gcp-strip','unified-balance-pills','unified-balance-strip','gcp-bq-pills','gcp-kpi-strip','gcp-mon-pills','gcp-grants-list','token-ledger','work-ledger','provider-ledger','cost-ledger','budget-periods','model-ledger','thinking-ledger','effective-cache','gcp-credits-table','gcp-mon-compare-table','gcp-mon-models-table','cloud-gcp-pills','cloud-gcp-kpis','cloud-colab-pills','cloud-colab-kpis','cloud-warm-sessions','cloud-cu-chart','cloud-gpu-breakdown','cloud-accel-stats','colab-warm-sessions','colab-cu-chart','colab-gpu-breakdown','colab-accel-stats'])$(id).replaceChildren();
   for(const id of ['save-balance','clear-balance','gcp-sync-bq','gcp-sync-monitoring','gcp-save-config','gcp-reset-config','gcp-save-mon','gcp-save-sa','gcp-clear-sa','cloud-sync-bq','cloud-sync-mon'])$(id).disabled=true;
 });
+
+Object.defineProperties(App.views,{
+  cachedProvidersOverview:{get:()=>cachedProvidersOverview,set:v=>{cachedProvidersOverview=v;},enumerable:true},
+  cachedColabOverview:{get:()=>cachedColabOverview,set:v=>{cachedColabOverview=v;},enumerable:true},
+  colabUnavailableReason:{get:()=>colabUnavailableReason,set:v=>{colabUnavailableReason=v;},enumerable:true},
+  colabFetchGen:{get:()=>colabFetchGen,set:v=>{colabFetchGen=v;},enumerable:true},
+  cloudTrendDays:{get:()=>cloudTrendDays,set:v=>{cloudTrendDays=v;},enumerable:true},
+  gcpBillingState:{get:()=>gcpBillingState,set:v=>{gcpBillingState=v;},enumerable:true},
+  accountBalanceState:{get:()=>accountBalanceState,set:v=>{accountBalanceState=v;},enumerable:true}
+});
+
+Object.assign(App.views,{
+  isColabWorkerRefreshing,colabSyncNoteText,setColabSyncNote,formatTtlCompact,syncTrendButtons,
+  renderWarmSessionsList,renderCuTrendChart,renderGpuBreakdownList,renderAccelStatsList,
+  renderColabAnalyticsOnPage,renderUnifiedCloudGcp,renderUnifiedCloudColab,renderRestHours,
+  monStatusPill,resolveUnifiedBalance,renderOverviewRoutingGcp,stampDashboard,dashboard,
+  renderGcpBilling,renderUnifiedBalance,ledger
+});
+
+Object.assign(App.actions,{
+  fetchColabOverview,applyColabOverviewUpdate,scheduleColabFollowUp,refreshColabAsync,
+  setCloudTrendDays,fetchOverviewPayload
+});
+})(App);

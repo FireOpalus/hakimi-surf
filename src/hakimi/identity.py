@@ -10,7 +10,7 @@ import secrets
 import time
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,7 +34,12 @@ from .config import Settings
 from .context_budget import estimate_tokens
 from .models import Message
 from .security import Rejected, clean_text, configured_secrets
-from .social import chat_registry
+from .social import (
+    configured_owner_accounts,
+    is_configured_owner_id,
+    is_known_bot_id,
+    known_group_ids_and_platforms,
+)
 from .social_chat_config import cached_remote_chat_config, load_remote_chat_config
 
 SCHEMA = """
@@ -217,34 +222,29 @@ class IdentityService:
             return False
         return not (self._tables_ready and self._init_task is asyncio.current_task())
 
+    def _is_valid_l2_tag(
+        self, text: str, known_groups: set[str], prefixes: tuple[str, ...]
+    ) -> bool:
+        if not text or self._contains_secret(text):
+            return False
+        if _INJECTION_RE.search(text) or "<" in text or ">" in text:
+            return False
+        if _GROUP_EVENT_TAG_RE.search(text):
+            return False
+        return not any(
+            len(gid) >= 3
+            and (
+                text == gid
+                or f"群{gid}" in text
+                or any(f"{prefix}{gid}" in text for prefix in prefixes)
+            )
+            for gid in known_groups
+        )
+
     def _sanitize_l2_tags(self, tags: list[str] | tuple[str, ...] | None) -> list[str]:
         if not tags:
             return []
-        known_groups: set[str] = {
-            str(g).strip()
-            for g in (
-                *getattr(self.s, "onebot_allowed_groups", ()),
-                *getattr(self.s, "qq_allowed_groups", ()),
-            )
-            if str(g).strip()
-        }
-        remote_platforms: set[str] = {"telegram"}
-        reg = chat_registry(self.s)
-        if reg is not None:
-            for plat, mod in (getattr(reg, "chat_platforms", None) or {}).items():
-                if plat not in {"onebot", "qq"}:
-                    remote_platforms.add(str(plat))
-                    if hasattr(mod, "allowed_groups"):
-                        for g in mod.allowed_groups():
-                            if str(g).strip():
-                                known_groups.add(str(g).strip())
-        for plat in remote_platforms:
-            cfg = cached_remote_chat_config(self.s, plat)
-            if cfg is not None:
-                for g in (*cfg.allowed_groups, *cfg.proactive_groups):
-                    if str(g).strip():
-                        known_groups.add(str(g).strip())
-
+        known_groups, remote_platforms = known_group_ids_and_platforms(self.s)
         prefixes = ("group:", "onebot:", "qq:", *(f"{plat}:" for plat in sorted(remote_platforms)))
         out: list[str] = []
         seen: set[str] = set()
@@ -252,23 +252,7 @@ class IdentityService:
             if isinstance(raw, bool) or not isinstance(raw, str):
                 continue
             text = _COLLAPSE_WS_RE.sub(" ", clean_text(raw)).strip()
-            if not text:
-                continue
-            if self._contains_secret(text):
-                continue
-            if _INJECTION_RE.search(text) or "<" in text or ">" in text:
-                continue
-            if _GROUP_EVENT_TAG_RE.search(text):
-                continue
-            if any(
-                len(gid) >= 3
-                and (
-                    text == gid
-                    or f"群{gid}" in text
-                    or any(f"{prefix}{gid}" in text for prefix in prefixes)
-                )
-                for gid in known_groups
-            ):
+            if not self._is_valid_l2_tag(text, known_groups, prefixes):
                 continue
             tag = text[:MAX_L2_TAG_CHARS].strip()
             if not tag or tag in seen:
@@ -282,25 +266,9 @@ class IdentityService:
     def _configured_owner_accounts(self) -> list[tuple[str, str]]:
         accounts: list[tuple[str, str]] = []
         seen: set[tuple[str, str]] = set()
-        for uid in {self.s.owner_qq_id, *self.s.onebot_owner_ids} - {""}:
+        for plat, raw_uid in configured_owner_accounts(self.s):
             try:
-                norm = validate_platform_user("onebot", str(uid))
-            except Rejected:
-                continue
-            if ("onebot", norm) not in seen:
-                seen.add(("onebot", norm))
-                accounts.append(("onebot", norm))
-        for uid in set(self.s.qq_owner_ids) - {""}:
-            try:
-                norm = validate_platform_user("qq", str(uid))
-            except Rejected:
-                continue
-            if ("qq", norm) not in seen:
-                seen.add(("qq", norm))
-                accounts.append(("qq", norm))
-        for plat, binding in self.s.social_owner_bindings.items():
-            try:
-                norm = validate_platform_user(plat, str(binding.user_id))
+                norm = validate_platform_user(plat, raw_uid)
             except Rejected:
                 continue
             if (plat, norm) not in seen:
@@ -309,15 +277,7 @@ class IdentityService:
         return accounts
 
     def _is_configured_owner_account(self, platform: str, user_id: str) -> bool:
-        uid = str(user_id or "").strip()
-        if not uid:
-            return False
-        if platform == "onebot":
-            return uid in ({self.s.owner_qq_id, *self.s.onebot_owner_ids} - {""})
-        if platform == "qq":
-            return uid in (set(self.s.qq_owner_ids) - {""})
-        binding = self.s.social_owner_bindings.get(platform)
-        return binding is not None and uid == binding.user_id
+        return is_configured_owner_id(self.s, platform, user_id)
 
     def is_owner_account(self, platform: str, user_id: str) -> bool:
         uid = str(user_id or "").strip()
@@ -328,19 +288,7 @@ class IdentityService:
         return self._account_to_person.get((platform, uid)) == "owner"
 
     def _is_known_bot(self, platform: str, user_id: str, bot_id: str = "") -> bool:
-        uid = str(user_id or "").strip()
-        if not uid:
-            return False
-        if bot_id and uid == bot_id:
-            return True
-        if platform == "onebot" and (
-            uid in self.s.bot_qq_ids or (self.s.onebot_self_id and uid == self.s.onebot_self_id)
-        ):
-            return True
-        if platform == "qq" and self.s.qq_app_id and uid == self.s.qq_app_id:
-            return True
-        binding = self.s.social_owner_bindings.get(platform)
-        return binding is not None and uid == binding.bot_id
+        return is_known_bot_id(self.s, platform, user_id, bot_id)
 
     def is_muted(self, platform: str, user_id: str) -> bool:
         uid = str(user_id or "").strip()
@@ -393,6 +341,248 @@ class IdentityService:
         self._account_to_person[(platform, user_id)] = person_id
         self._person_accounts.setdefault(person_id, set()).add((platform, user_id))
 
+    def _open_person_payload(self, person_id: str, raw_payload: Any) -> dict[str, Any]:
+        opened = self.store.vault.open(self._person_seal_ctx(person_id), raw_payload)
+        return dict(opened) if isinstance(opened, dict) else {}
+
+    def _open_link_payload(self, account_key: str, raw_payload: Any) -> dict[str, Any]:
+        opened = self.store.vault.open(self._link_seal_ctx(account_key), raw_payload)
+        return dict(opened) if isinstance(opened, dict) else {}
+
+    def _decode_link_account_entry(self, lrow: Any) -> dict[str, Any] | None:
+        opened_l = self.store.vault.open(self._link_seal_ctx(lrow["account_key"]), lrow["payload"])
+        if not isinstance(opened_l, dict):
+            return None
+        return {
+            "platform": str(opened_l.get("platform", "")),
+            "user_id": str(opened_l.get("user_id", "")),
+            "nickname": str(opened_l.get("nickname", "")),
+            "source": str(opened_l.get("source", "auto")),
+            "linked_at": float(opened_l.get("linked_at", 0.0) or 0.0),
+        }
+
+    def _decode_link_account_pairs(self, lrows: list[Any]) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        for lrow in lrows:
+            ol = self.store.vault.open(self._link_seal_ctx(lrow["account_key"]), lrow["payload"])
+            if isinstance(ol, dict) and ol.get("platform") and ol.get("user_id"):
+                pairs.append((str(ol["platform"]), str(ol["user_id"])))
+        return pairs
+
+    async def _insert_person_in_tx(
+        self, person_id: str, *, muted: bool, payload: dict[str, Any], now: float
+    ) -> None:
+        await self.store.db.execute(
+            "INSERT INTO identity_persons(person_id, scope, muted, payload, updated) "
+            "VALUES (?,?,?,?,?)",
+            (
+                person_id,
+                self.scope,
+                1 if muted else 0,
+                self.store.vault.seal(self._person_seal_ctx(person_id), payload),
+                now,
+            ),
+        )
+
+    async def _update_person_in_tx(
+        self,
+        person_id: str,
+        *,
+        payload: dict[str, Any],
+        now: float,
+        muted: bool | None = None,
+    ) -> None:
+        sealed = self.store.vault.seal(self._person_seal_ctx(person_id), payload)
+        if muted is None:
+            await self.store.db.execute(
+                "UPDATE identity_persons SET payload=?, updated=? WHERE person_id=? AND scope=?",
+                (sealed, now, person_id, self.scope),
+            )
+            return
+        await self.store.db.execute(
+            "UPDATE identity_persons SET muted=?, payload=?, updated=? "
+            "WHERE person_id=? AND scope=?",
+            (1 if muted else 0, sealed, now, person_id, self.scope),
+        )
+
+    async def _insert_link_in_tx(
+        self,
+        acc_key: str,
+        person_id: str,
+        platform: str,
+        payload: dict[str, Any],
+        now: float,
+        *,
+        upsert: bool = False,
+    ) -> None:
+        sql = (
+            "INSERT INTO identity_links"
+            "(account_key, scope, person_id, platform, payload, updated) "
+            "VALUES (?,?,?,?,?,?)"
+        )
+        if upsert:
+            sql += (
+                " ON CONFLICT(account_key) DO UPDATE SET "
+                "person_id=excluded.person_id, platform=excluded.platform, "
+                "payload=excluded.payload, updated=excluded.updated"
+            )
+        await self.store.db.execute(
+            sql,
+            (
+                acc_key,
+                self.scope,
+                person_id,
+                platform,
+                self.store.vault.seal(self._link_seal_ctx(acc_key), payload),
+                now,
+            ),
+        )
+
+    async def _update_link_payload_in_tx(
+        self,
+        acc_key: str,
+        payload: dict[str, Any],
+        now: float,
+        *,
+        person_id: str | None = None,
+    ) -> None:
+        sealed = self.store.vault.seal(self._link_seal_ctx(acc_key), payload)
+        if person_id is None:
+            await self.store.db.execute(
+                "UPDATE identity_links SET payload=?, updated=? WHERE account_key=? AND scope=?",
+                (sealed, now, acc_key, self.scope),
+            )
+            return
+        await self.store.db.execute(
+            "UPDATE identity_links SET person_id=?, payload=?, updated=? "
+            "WHERE account_key=? AND scope=?",
+            (person_id, sealed, now, acc_key, self.scope),
+        )
+
+    async def _seed_owner_person_in_tx(self, now: float) -> None:
+        owner_row = await self.store.one(
+            "SELECT muted, payload FROM identity_persons WHERE person_id='owner'"
+        )
+        if not owner_row:
+            await self._insert_person_in_tx(
+                "owner",
+                muted=False,
+                payload={
+                    "display_name": "BOISER",
+                    "l2_tags": [],
+                    "created_at": now,
+                    "updated_at": now,
+                    "mute_source": "",
+                },
+                now=now,
+            )
+        elif int(owner_row["muted"]) != 0:
+            await self.store.db.execute(
+                "UPDATE identity_persons SET muted=0, scope=?, updated=? WHERE person_id='owner'",
+                (self.scope, now),
+            )
+
+    async def _sync_configured_owner_links_in_tx(self, now: float) -> None:
+        for plat, uid in self._configured_owner_accounts():
+            acc_key = self.account_key(plat, uid)
+            existing = await self.store.one(
+                "SELECT person_id, payload FROM identity_links WHERE account_key=? AND scope=?",
+                (acc_key, self.scope),
+            )
+            if not existing:
+                await self._insert_link_in_tx(
+                    acc_key,
+                    "owner",
+                    plat,
+                    {
+                        "platform": plat,
+                        "user_id": uid,
+                        "nickname": "BOISER",
+                        "source": "owner_config",
+                        "linked_at": now,
+                    },
+                    now,
+                )
+            elif existing["person_id"] != "owner":
+                link_payload = self._open_link_payload(acc_key, existing["payload"])
+                link_payload.update(
+                    platform=plat,
+                    user_id=uid,
+                    source="owner_config",
+                    linked_at=float(link_payload.get("linked_at", now) or now),
+                )
+                await self._update_link_payload_in_tx(acc_key, link_payload, now, person_id="owner")
+
+    async def _sync_initial_muted_onebot_in_tx(self, now: float) -> None:
+        for uid in sorted(set(getattr(self.s, "muted_user_ids", set()))):
+            try:
+                norm_uid = validate_platform_user("onebot", uid)
+            except Rejected:
+                continue
+            if self._is_configured_owner_account("onebot", norm_uid) or self._is_known_bot(
+                "onebot", norm_uid
+            ):
+                continue
+            acc_key = self.account_key("onebot", norm_uid)
+            existing = await self.store.one(
+                "SELECT person_id FROM identity_links WHERE account_key=? AND scope=?",
+                (acc_key, self.scope),
+            )
+            if existing:
+                pid = str(existing["person_id"])
+                if pid != "owner":
+                    await self.store.db.execute(
+                        "UPDATE identity_persons SET muted=1, updated=? "
+                        "WHERE person_id=? AND scope=?",
+                        (now, pid, self.scope),
+                    )
+            else:
+                pid = "p_" + uuid.uuid4().hex[:16]
+                await self._insert_person_in_tx(
+                    pid,
+                    muted=True,
+                    payload={
+                        "display_name": f"onebot:{norm_uid}"[:48],
+                        "l2_tags": [],
+                        "created_at": now,
+                        "updated_at": now,
+                        "mute_source": "manual",
+                    },
+                    now=now,
+                )
+                await self._insert_link_in_tx(
+                    acc_key,
+                    pid,
+                    "onebot",
+                    {
+                        "platform": "onebot",
+                        "user_id": norm_uid,
+                        "nickname": "",
+                        "source": "auto",
+                        "linked_at": now,
+                    },
+                    now,
+                )
+
+    async def _bind_runtime_and_migrate_affection(self) -> None:
+        if cached_remote_chat_config(self.s, "telegram") is None:
+            try:
+                await load_remote_chat_config(self.store, "telegram", settings=self.s)
+            except Exception:
+                pass
+        if self.store.runtime is not None and getattr(self.store.runtime, "identity", None) is None:
+            self.store.runtime.identity = self
+        aff = getattr(self.store.runtime, "affection", None)
+        if aff is None:
+            return
+        if hasattr(aff, "bind_identity"):
+            aff.bind_identity(self)
+        if getattr(aff, "initialized", False) and hasattr(aff, "migrate_to_identity"):
+            try:
+                await aff.migrate_to_identity(_identity_ready=True)
+            except TypeError:
+                await aff.migrate_to_identity()
+
     async def initialize(self) -> None:
         async with self._init_lock:
             if self.initialized:
@@ -405,189 +595,15 @@ class IdentityService:
                         sql = stmt.strip()
                         if sql:
                             await self.store.db.execute(sql)
-
-                    # Seed or sanitize reserved "owner" person.
-                    owner_row = await self.store.one(
-                        "SELECT muted, payload FROM identity_persons WHERE person_id='owner'"
-                    )
-                    if not owner_row:
-                        owner_payload = {
-                            "display_name": "BOISER",
-                            "l2_tags": [],
-                            "created_at": now,
-                            "updated_at": now,
-                            "mute_source": "",
-                        }
-                        await self.store.db.execute(
-                            "INSERT INTO identity_persons"
-                            "(person_id, scope, muted, payload, updated) "
-                            "VALUES ('owner', ?, 0, ?, ?)",
-                            (
-                                self.scope,
-                                self.store.vault.seal(
-                                    self._person_seal_ctx("owner"), owner_payload
-                                ),
-                                now,
-                            ),
-                        )
-                    elif int(owner_row["muted"]) != 0:
-                        await self.store.db.execute(
-                            "UPDATE identity_persons SET muted=0, scope=?, updated=? "
-                            "WHERE person_id='owner'",
-                            (self.scope, now),
-                        )
-
-                    # Link all configured owner accounts to "owner".
-                    for plat, uid in self._configured_owner_accounts():
-                        acc_key = self.account_key(plat, uid)
-                        existing = await self.store.one(
-                            "SELECT person_id, payload FROM identity_links "
-                            "WHERE account_key=? AND scope=?",
-                            (acc_key, self.scope),
-                        )
-                        if not existing:
-                            link_payload = {
-                                "platform": plat,
-                                "user_id": uid,
-                                "nickname": "BOISER",
-                                "source": "owner_config",
-                                "linked_at": now,
-                            }
-                            await self.store.db.execute(
-                                "INSERT INTO identity_links"
-                                "(account_key, scope, person_id, platform, payload, updated) "
-                                "VALUES (?,?,?,?,?,?)",
-                                (
-                                    acc_key,
-                                    self.scope,
-                                    "owner",
-                                    plat,
-                                    self.store.vault.seal(
-                                        self._link_seal_ctx(acc_key), link_payload
-                                    ),
-                                    now,
-                                ),
-                            )
-                        elif existing["person_id"] != "owner":
-                            opened = self.store.vault.open(
-                                self._link_seal_ctx(acc_key), existing["payload"]
-                            )
-                            link_payload = dict(opened) if isinstance(opened, dict) else {}
-                            link_payload.update(
-                                platform=plat,
-                                user_id=uid,
-                                source="owner_config",
-                                linked_at=float(link_payload.get("linked_at", now) or now),
-                            )
-                            await self.store.db.execute(
-                                "UPDATE identity_links "
-                                "SET person_id='owner', payload=?, updated=? "
-                                "WHERE account_key=? AND scope=?",
-                                (
-                                    self.store.vault.seal(
-                                        self._link_seal_ctx(acc_key), link_payload
-                                    ),
-                                    now,
-                                    acc_key,
-                                    self.scope,
-                                ),
-                            )
-
-                    # Sync any already-muted onebot user IDs from settings into identity tables.
-                    for uid in sorted(set(getattr(self.s, "muted_user_ids", set()))):
-                        try:
-                            norm_uid = validate_platform_user("onebot", uid)
-                        except Rejected:
-                            continue
-                        if self._is_configured_owner_account(
-                            "onebot", norm_uid
-                        ) or self._is_known_bot("onebot", norm_uid):
-                            continue
-                        acc_key = self.account_key("onebot", norm_uid)
-                        existing = await self.store.one(
-                            "SELECT person_id FROM identity_links WHERE account_key=? AND scope=?",
-                            (acc_key, self.scope),
-                        )
-                        if existing:
-                            pid = str(existing["person_id"])
-                            if pid != "owner":
-                                await self.store.db.execute(
-                                    "UPDATE identity_persons SET muted=1, updated=? "
-                                    "WHERE person_id=? AND scope=?",
-                                    (now, pid, self.scope),
-                                )
-                        else:
-                            pid = "p_" + uuid.uuid4().hex[:16]
-                            person_payload = {
-                                "display_name": f"onebot:{norm_uid}"[:48],
-                                "l2_tags": [],
-                                "created_at": now,
-                                "updated_at": now,
-                                "mute_source": "manual",
-                            }
-                            link_payload = {
-                                "platform": "onebot",
-                                "user_id": norm_uid,
-                                "nickname": "",
-                                "source": "auto",
-                                "linked_at": now,
-                            }
-                            await self.store.db.execute(
-                                "INSERT INTO identity_persons"
-                                "(person_id, scope, muted, payload, updated) VALUES (?,?,?,?,?)",
-                                (
-                                    pid,
-                                    self.scope,
-                                    1,
-                                    self.store.vault.seal(
-                                        self._person_seal_ctx(pid), person_payload
-                                    ),
-                                    now,
-                                ),
-                            )
-                            await self.store.db.execute(
-                                "INSERT INTO identity_links"
-                                "(account_key, scope, person_id, platform, payload, updated) "
-                                "VALUES (?,?,?,?,?,?)",
-                                (
-                                    acc_key,
-                                    self.scope,
-                                    pid,
-                                    "onebot",
-                                    self.store.vault.seal(
-                                        self._link_seal_ctx(acc_key), link_payload
-                                    ),
-                                    now,
-                                ),
-                            )
+                    await self._seed_owner_person_in_tx(now)
+                    await self._sync_configured_owner_links_in_tx(now)
+                    await self._sync_initial_muted_onebot_in_tx(now)
 
                 await self._reload_caches()
                 self._tables_ready = True
-
-                # Warm cached Telegram RemoteChatConfig if persisted, for sync _sanitize_l2_tags.
-                if cached_remote_chat_config(self.s, "telegram") is None:
-                    try:
-                        await load_remote_chat_config(self.store, "telegram", settings=self.s)
-                    except Exception:
-                        pass
-
                 # Ensure runtime reference and complete affection migration BEFORE releasing
                 # _init_lock and exposing initialized=True (same-task re-entry uses _init_task).
-                if (
-                    self.store.runtime is not None
-                    and getattr(self.store.runtime, "identity", None) is None
-                ):
-                    self.store.runtime.identity = self
-                aff = getattr(self.store.runtime, "affection", None)
-                if aff is not None:
-                    if hasattr(aff, "bind_identity"):
-                        aff.bind_identity(self)
-                    if getattr(aff, "initialized", False) and hasattr(aff, "migrate_to_identity"):
-                        try:
-                            await aff.migrate_to_identity(_identity_ready=True)
-                        except TypeError:
-                            await aff.migrate_to_identity()
-
+                await self._bind_runtime_and_migrate_affection()
                 self.initialized = True
             finally:
                 if not self.initialized:
@@ -681,66 +697,45 @@ class IdentityService:
                     pid = str(row["person_id"])
                 elif is_owner:
                     pid = "owner"
-                    link_payload = {
-                        "platform": platform,
-                        "user_id": uid,
-                        "nickname": clean_nick or "BOISER",
-                        "source": "owner_config",
-                        "linked_at": now,
-                    }
-                    await self.store.db.execute(
-                        "INSERT INTO identity_links"
-                        "(account_key, scope, person_id, platform, payload, updated) "
-                        "VALUES (?,?,?,?,?,?)",
-                        (
-                            acc_key,
-                            self.scope,
-                            "owner",
-                            platform,
-                            self.store.vault.seal(self._link_seal_ctx(acc_key), link_payload),
-                            now,
-                        ),
+                    await self._insert_link_in_tx(
+                        acc_key,
+                        "owner",
+                        platform,
+                        {
+                            "platform": platform,
+                            "user_id": uid,
+                            "nickname": clean_nick or "BOISER",
+                            "source": "owner_config",
+                            "linked_at": now,
+                        },
+                        now,
                     )
                 else:
                     pid = "p_" + uuid.uuid4().hex[:16]
-                    display_name = clean_nick or f"{platform}:{uid}"[:48]
-                    person_payload = {
-                        "display_name": display_name,
-                        "l2_tags": [],
-                        "created_at": now,
-                        "updated_at": now,
-                        "mute_source": "",
-                    }
-                    link_payload = {
-                        "platform": platform,
-                        "user_id": uid,
-                        "nickname": clean_nick,
-                        "source": source,
-                        "linked_at": now,
-                    }
-                    await self.store.db.execute(
-                        "INSERT INTO identity_persons(person_id, scope, muted, payload, updated) "
-                        "VALUES (?,?,?,?,?)",
-                        (
-                            pid,
-                            self.scope,
-                            0,
-                            self.store.vault.seal(self._person_seal_ctx(pid), person_payload),
-                            now,
-                        ),
+                    await self._insert_person_in_tx(
+                        pid,
+                        muted=False,
+                        payload={
+                            "display_name": clean_nick or f"{platform}:{uid}"[:48],
+                            "l2_tags": [],
+                            "created_at": now,
+                            "updated_at": now,
+                            "mute_source": "",
+                        },
+                        now=now,
                     )
-                    await self.store.db.execute(
-                        "INSERT INTO identity_links"
-                        "(account_key, scope, person_id, platform, payload, updated) "
-                        "VALUES (?,?,?,?,?,?)",
-                        (
-                            acc_key,
-                            self.scope,
-                            pid,
-                            platform,
-                            self.store.vault.seal(self._link_seal_ctx(acc_key), link_payload),
-                            now,
-                        ),
+                    await self._insert_link_in_tx(
+                        acc_key,
+                        pid,
+                        platform,
+                        {
+                            "platform": platform,
+                            "user_id": uid,
+                            "nickname": clean_nick,
+                            "source": source,
+                            "linked_at": now,
+                        },
+                        now,
                     )
                     created_new = True
             if created_new:
@@ -781,6 +776,31 @@ class IdentityService:
             return ""
         return str(opened.get("mute_source", ""))
 
+    def _build_person_view(
+        self,
+        person_id: str,
+        prow: Any,
+        pdata: dict[str, Any],
+        accounts: list[dict[str, Any]],
+        *,
+        score: int,
+        lv: str,
+        tier_label: str,
+    ) -> dict[str, Any]:
+        is_owner = person_id == "owner"
+        return {
+            "person_id": person_id,
+            "display_name": str(pdata.get("display_name", "BOISER" if is_owner else person_id)),
+            "is_owner": is_owner,
+            "muted": False if is_owner else bool(prow["muted"]),
+            "score": score,
+            "lv": lv,
+            "tier_label": tier_label,
+            "l2_tags": self._sanitize_l2_tags(pdata.get("l2_tags")),
+            "accounts": accounts,
+            "updated_at": float(prow["updated"]),
+        }
+
     async def _load_person_dict_unlocked(
         self, person_id: str, *, affection: Any = None
     ) -> dict[str, Any]:
@@ -797,40 +817,16 @@ class IdentityService:
                 "WHERE scope=? AND person_id=? ORDER BY updated ASC",
                 (self.scope, person_id),
             )
-        opened_p = self.store.vault.open(self._person_seal_ctx(person_id), prow["payload"])
-        pdata = dict(opened_p) if isinstance(opened_p, dict) else {}
-        accounts: list[dict[str, Any]] = []
-        for lrow in lrows:
-            opened_l = self.store.vault.open(
-                self._link_seal_ctx(lrow["account_key"]), lrow["payload"]
-            )
-            if not isinstance(opened_l, dict):
-                continue
-            accounts.append(
-                {
-                    "platform": str(opened_l.get("platform", "")),
-                    "user_id": str(opened_l.get("user_id", "")),
-                    "nickname": str(opened_l.get("nickname", "")),
-                    "source": str(opened_l.get("source", "auto")),
-                    "linked_at": float(opened_l.get("linked_at", 0.0) or 0.0),
-                }
-            )
-        is_owner = person_id == "owner"
+        pdata = self._open_person_payload(person_id, prow["payload"])
+        accounts = [
+            entry for lrow in lrows if (entry := self._decode_link_account_entry(lrow)) is not None
+        ]
         score, lv, tier_label = await self._score_summary_for_person(
-            person_id, is_owner=is_owner, affection=affection
+            person_id, is_owner=(person_id == "owner"), affection=affection
         )
-        return {
-            "person_id": person_id,
-            "display_name": str(pdata.get("display_name", "BOISER" if is_owner else person_id)),
-            "is_owner": is_owner,
-            "muted": False if is_owner else bool(prow["muted"]),
-            "score": score,
-            "lv": lv,
-            "tier_label": tier_label,
-            "l2_tags": self._sanitize_l2_tags(pdata.get("l2_tags")),
-            "accounts": accounts,
-            "updated_at": float(prow["updated"]),
-        }
+        return self._build_person_view(
+            person_id, prow, pdata, accounts, score=score, lv=lv, tier_label=tier_label
+        )
 
     async def _score_summary_for_person(
         self, person_id: str, *, is_owner: bool, affection: Any = None
@@ -884,6 +880,55 @@ class IdentityService:
             finally:
                 self._syncing_accounts.discard((plat, uid))
 
+    def _mutable_onebot_uids(self, accounts: list[tuple[str, str]]) -> set[str]:
+        return {
+            u
+            for p, u in accounts
+            if p == "onebot" and not self.is_owner_account(p, u) and not self._is_known_bot(p, u)
+        }
+
+    async def _sync_onebot_unmute(self, platform: str, uid: str, *, moderation: Any = None) -> None:
+        if platform == "onebot" and uid in getattr(self.s, "muted_user_ids", set()):
+            self.s.muted_user_ids = set(self.s.muted_user_ids) - {uid}
+            await self._sync_moderation_for_accounts(
+                [(platform, uid)], False, moderation=moderation
+            )
+
+    async def _prepare_affection_for_merge(
+        self, affection: Any = None
+    ) -> tuple[Any, dict[str, int] | None]:
+        """Initialize affection BEFORE taking identity._lock to prevent AB-BA deadlocks."""
+        aff = affection if affection is not None else getattr(self.store.runtime, "affection", None)
+        fallback_scores: dict[str, int] | None = None
+        if aff is not None:
+            if hasattr(aff, "initialize"):
+                await aff.initialize()
+            if hasattr(aff, "_ensure_identity_ready"):
+                await aff._ensure_identity_ready()
+            if not hasattr(aff, "_person_score_in_tx") and hasattr(aff, "person_scores_snapshot"):
+                fallback_scores = await aff.person_scores_snapshot()
+        return aff, fallback_scores
+
+    @asynccontextmanager
+    async def _identity_and_affection_locks(self, aff: Any):
+        """Acquire locks in canonical order: ALWAYS identity._lock first, then aff._lock."""
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(self._lock)
+            if aff is not None and hasattr(aff, "_lock"):
+                await stack.enter_async_context(aff._lock)
+            yield
+
+    async def _person_has_zero_score_in_tx(
+        self, aff: Any, person_id: str, fallback_scores: dict[str, int] | None
+    ) -> bool:
+        if aff is None:
+            return False
+        if hasattr(aff, "_person_score_in_tx"):
+            return await aff._person_score_in_tx(self.store.db, person_id) == 0
+        if fallback_scores is not None:
+            return fallback_scores.get(person_id) == 0
+        return False
+
     async def set_person_muted(
         self,
         person_id: str,
@@ -913,41 +958,24 @@ class IdentityService:
                     "SELECT account_key, payload FROM identity_links WHERE scope=? AND person_id=?",
                     (self.scope, person_id),
                 )
-                for lrow in lrows:
-                    opened_l = self.store.vault.open(
-                        self._link_seal_ctx(lrow["account_key"]), lrow["payload"]
-                    )
-                    if isinstance(opened_l, dict):
-                        plat = str(opened_l.get("platform", ""))
-                        uid = str(opened_l.get("user_id", ""))
-                        if plat and uid:
-                            if self._is_configured_owner_account(plat, uid):
-                                raise Rejected("protected_identity")
-                            linked_list.append((plat, uid))
-                            if plat == "onebot" and not self._is_known_bot(plat, uid):
-                                onebot_uids.add(uid)
+                for plat, uid in self._decode_link_account_pairs(lrows):
+                    if self._is_configured_owner_account(plat, uid):
+                        raise Rejected("protected_identity")
+                    linked_list.append((plat, uid))
+                    if plat == "onebot" and not self._is_known_bot(plat, uid):
+                        onebot_uids.add(uid)
 
-                opened_p = self.store.vault.open(self._person_seal_ctx(person_id), prow["payload"])
-                pdata = dict(opened_p) if isinstance(opened_p, dict) else {}
+                pdata = self._open_person_payload(person_id, prow["payload"])
                 pdata["updated_at"] = now
                 pdata["mute_source"] = source if target_muted else ""
-                await self.store.db.execute(
-                    "UPDATE identity_persons SET muted=?, payload=?, updated=? "
-                    "WHERE person_id=? AND scope=?",
-                    (
-                        1 if target_muted else 0,
-                        self.store.vault.seal(self._person_seal_ctx(person_id), pdata),
-                        now,
-                        person_id,
-                        self.scope,
-                    ),
+                await self._update_person_in_tx(
+                    person_id, payload=pdata, now=now, muted=target_muted
                 )
             self._person_muted[person_id] = target_muted
             current_muted = set(getattr(self.s, "muted_user_ids", set()))
-            if target_muted:
-                self.s.muted_user_ids = current_muted | onebot_uids
-            else:
-                self.s.muted_user_ids = current_muted - onebot_uids
+            self.s.muted_user_ids = (
+                current_muted | onebot_uids if target_muted else current_muted - onebot_uids
+            )
 
         await self._sync_moderation_for_accounts(
             linked_list, target_muted, moderation=moderation, source=source
@@ -1028,8 +1056,7 @@ class IdentityService:
                 )
                 if not row:
                     raise Rejected("person_not_found")
-                opened = self.store.vault.open(self._person_seal_ctx(person_id), row["payload"])
-                pdata = dict(opened) if isinstance(opened, dict) else {}
+                pdata = self._open_person_payload(person_id, row["payload"])
                 if display_name is not None:
                     clean_name = self._sanitize_display_name(display_name)
                     if not clean_name:
@@ -1038,16 +1065,7 @@ class IdentityService:
                 if l2_tags is not None:
                     pdata["l2_tags"] = self._sanitize_l2_tags(l2_tags)
                 pdata["updated_at"] = now
-                await self.store.db.execute(
-                    "UPDATE identity_persons SET payload=?, updated=? "
-                    "WHERE person_id=? AND scope=?",
-                    (
-                        self.store.vault.seal(self._person_seal_ctx(person_id), pdata),
-                        now,
-                        person_id,
-                        self.scope,
-                    ),
-                )
+                await self._update_person_in_tx(person_id, payload=pdata, now=now)
         if muted is not None:
             if person_id == "owner":
                 if muted:
@@ -1057,6 +1075,189 @@ class IdentityService:
                     person_id, bool(muted), moderation=moderation, source="admin"
                 )
         return await self._load_person_dict_unlocked(person_id)
+
+    async def _load_old_person_state_in_tx(
+        self, old_pid: str | None, acc_key: str
+    ) -> tuple[int, bool, str, list[str]]:
+        if old_pid is None:
+            return 0, False, "", []
+        old_prow = await self.store.one(
+            "SELECT muted, payload FROM identity_persons WHERE person_id=? AND scope=?",
+            (old_pid, self.scope),
+        )
+        cnt_row = await self.store.one(
+            "SELECT COUNT(*) FROM identity_links WHERE scope=? AND person_id=? AND account_key!=?",
+            (self.scope, old_pid, acc_key),
+        )
+        old_remaining = int(cnt_row[0]) if cnt_row else 0
+        if not old_prow:
+            return old_remaining, False, "", []
+        opened_op = self._open_person_payload(old_pid, old_prow["payload"])
+        return (
+            old_remaining,
+            bool(old_prow["muted"]),
+            str(opened_op.get("mute_source", "")),
+            self._sanitize_l2_tags(opened_op.get("l2_tags")),
+        )
+
+    async def _compute_link_target_state_in_tx(
+        self,
+        person_id: str,
+        target_row: Any,
+        *,
+        old_pid: str | None,
+        old_remaining: int,
+        old_was_muted: bool,
+        old_mute_source: str,
+        old_tags: list[str],
+        platform: str,
+        uid: str,
+        aff: Any,
+        fallback_scores: dict[str, int] | None,
+        now: float,
+    ) -> tuple[bool, bool, dict[str, Any]]:
+        target_muted = False if person_id == "owner" else bool(target_row["muted"])
+        force_zero = False
+        tp_data = self._open_person_payload(person_id, target_row["payload"])
+        if old_tags and old_remaining == 0:
+            tp_data["l2_tags"] = self._sanitize_l2_tags(
+                [*self._sanitize_l2_tags(tp_data.get("l2_tags")), *old_tags]
+            )
+        tp_data["updated_at"] = now
+
+        if person_id != "owner":
+            if old_was_muted:
+                target_muted = True
+                force_zero = old_mute_source == "ai_affection_zero"
+                tp_data["mute_source"] = old_mute_source or "manual"
+            if platform == "onebot" and uid in getattr(self.s, "muted_user_ids", set()):
+                target_muted = True
+                tp_data.setdefault("mute_source", "manual")
+            if aff is not None and old_pid is not None and old_remaining == 0:
+                zero_hit = await self._person_has_zero_score_in_tx(
+                    aff, old_pid, fallback_scores
+                ) or await self._person_has_zero_score_in_tx(aff, person_id, fallback_scores)
+                if zero_hit:
+                    target_muted = True
+                    force_zero = True
+                    tp_data["mute_source"] = "ai_affection_zero"
+        return target_muted, force_zero, tp_data
+
+    async def _finalize_link_post_tx(
+        self,
+        person_id: str,
+        platform: str,
+        uid: str,
+        *,
+        old_pid: str | None,
+        old_remaining: int,
+        target_muted: bool,
+        force_zero: bool,
+        merged_in_tx: bool,
+        aff: Any,
+        moderation: Any,
+    ) -> None:
+        if aff is not None and not merged_in_tx:
+            if old_pid is not None and old_remaining == 0 and hasattr(aff, "merge_person_scores"):
+                await aff.merge_person_scores(old_pid, person_id, force_zero=force_zero)
+            elif hasattr(aff, "refresh_person_caches"):
+                await aff.refresh_person_caches(person_id)
+
+        if person_id == "owner" or not target_muted:
+            await self._sync_onebot_unmute(platform, uid, moderation=moderation)
+            return
+        target_accounts = self.linked_accounts_cached(person_id)
+        onebot_uids = self._mutable_onebot_uids(target_accounts)
+        self.s.muted_user_ids = set(getattr(self.s, "muted_user_ids", set())) | onebot_uids
+        await self._sync_moderation_for_accounts(
+            target_accounts,
+            True,
+            moderation=moderation,
+            source="ai_affection_zero" if force_zero else "manual",
+        )
+
+    async def _reassign_link_in_tx(
+        self,
+        person_id: str,
+        target_row: Any,
+        *,
+        old_pid: str | None,
+        acc_key: str,
+        platform: str,
+        uid: str,
+        clean_nick: str,
+        source: str,
+        aff: Any,
+        fallback_scores: dict[str, int] | None,
+        now: float,
+        merge_cache_meta: dict[str, Any],
+    ) -> tuple[int, bool, bool, bool]:
+        if old_pid == "owner" and self._is_configured_owner_account(platform, uid):
+            raise Rejected("protected_identity")
+        (
+            old_remaining,
+            old_was_muted,
+            old_mute_source,
+            old_tags,
+        ) = await self._load_old_person_state_in_tx(old_pid, acc_key)
+        target_muted, force_zero, tp_data = await self._compute_link_target_state_in_tx(
+            person_id,
+            target_row,
+            old_pid=old_pid,
+            old_remaining=old_remaining,
+            old_was_muted=old_was_muted,
+            old_mute_source=old_mute_source,
+            old_tags=old_tags,
+            platform=platform,
+            uid=uid,
+            aff=aff,
+            fallback_scores=fallback_scores,
+            now=now,
+        )
+        await self._insert_link_in_tx(
+            acc_key,
+            person_id,
+            platform,
+            {
+                "platform": platform,
+                "user_id": uid,
+                "nickname": clean_nick or ("BOISER" if person_id == "owner" else ""),
+                "source": source,
+                "linked_at": now,
+            },
+            now,
+            upsert=True,
+        )
+        await self._update_person_in_tx(
+            person_id,
+            payload=tp_data,
+            now=now,
+            muted=(False if person_id == "owner" else target_muted),
+        )
+        if old_pid is not None and old_pid != "owner" and old_remaining == 0:
+            await self.store.db.execute(
+                "DELETE FROM identity_persons WHERE person_id=? AND scope=?",
+                (old_pid, self.scope),
+            )
+        merged_in_tx = False
+        if (
+            aff is not None
+            and old_pid is not None
+            and old_remaining == 0
+            and hasattr(aff, "merge_person_scores_in_tx")
+        ):
+            linked_after = [*self.linked_accounts_cached(person_id), (platform, uid)]
+            await aff.merge_person_scores_in_tx(
+                self.store.db,
+                old_pid,
+                person_id,
+                force_zero=force_zero,
+                now=now,
+                linked_accounts=linked_after,
+                _cache_out=merge_cache_meta,
+            )
+            merged_in_tx = True
+        return old_remaining, target_muted, force_zero, merged_in_tx
 
     async def link_account(
         self,
@@ -1077,18 +1278,7 @@ class IdentityService:
         if self._is_configured_owner_account(platform, uid) and person_id != "owner":
             raise Rejected("protected_identity")
 
-        aff = affection if affection is not None else getattr(self.store.runtime, "affection", None)
-        # Ensure affection is initialized BEFORE taking identity._lock (breaks AB-BA deadlock
-        # with AffectionManager.init_lock -> identity._lock).
-        fallback_scores: dict[str, int] | None = None
-        if aff is not None:
-            if hasattr(aff, "initialize"):
-                await aff.initialize()
-            if hasattr(aff, "_ensure_identity_ready"):
-                await aff._ensure_identity_ready()
-            if not hasattr(aff, "_person_score_in_tx") and hasattr(aff, "person_scores_snapshot"):
-                fallback_scores = await aff.person_scores_snapshot()
-
+        aff, fallback_scores = await self._prepare_affection_for_merge(affection)
         acc_key = self.account_key(platform, uid)
         now = float(self.clock())
         clean_nick = self._sanitize_nickname(nickname)
@@ -1100,11 +1290,7 @@ class IdentityService:
         merged_in_tx = False
         merge_cache_meta: dict[str, Any] = {}
 
-        async with AsyncExitStack() as stack:
-            await stack.enter_async_context(self._lock)
-            if aff is not None and hasattr(aff, "_lock"):
-                await stack.enter_async_context(aff._lock)
-
+        async with self._identity_and_affection_locks(aff):
             async with self.store.transaction():
                 target_row = await self.store.one(
                     "SELECT muted, payload FROM identity_persons WHERE person_id=? AND scope=?",
@@ -1120,156 +1306,31 @@ class IdentityService:
                 if old_pid == person_id:
                     same_person_noop = True
                     if existing_link:
-                        opened_l = self.store.vault.open(
-                            self._link_seal_ctx(acc_key), existing_link["payload"]
-                        )
-                        ldata = dict(opened_l) if isinstance(opened_l, dict) else {}
+                        ldata = self._open_link_payload(acc_key, existing_link["payload"])
                         if clean_nick:
                             ldata["nickname"] = clean_nick
                         ldata["source"] = source
-                        await self.store.db.execute(
-                            "UPDATE identity_links SET payload=?, updated=? "
-                            "WHERE account_key=? AND scope=?",
-                            (
-                                self.store.vault.seal(self._link_seal_ctx(acc_key), ldata),
-                                now,
-                                acc_key,
-                                self.scope,
-                            ),
-                        )
+                        await self._update_link_payload_in_tx(acc_key, ldata, now)
                 else:
-                    if old_pid == "owner" and self._is_configured_owner_account(platform, uid):
-                        raise Rejected("protected_identity")
-
-                    old_was_muted = False
-                    old_mute_source = ""
-                    old_tags: list[str] = []
-                    if old_pid is not None:
-                        old_prow = await self.store.one(
-                            "SELECT muted, payload FROM identity_persons "
-                            "WHERE person_id=? AND scope=?",
-                            (old_pid, self.scope),
-                        )
-                        cnt_row = await self.store.one(
-                            "SELECT COUNT(*) FROM identity_links "
-                            "WHERE scope=? AND person_id=? AND account_key!=?",
-                            (self.scope, old_pid, acc_key),
-                        )
-                        old_remaining = int(cnt_row[0]) if cnt_row else 0
-                        if old_prow:
-                            old_was_muted = bool(old_prow["muted"])
-                            opened_op = self.store.vault.open(
-                                self._person_seal_ctx(old_pid), old_prow["payload"]
-                            )
-                            if isinstance(opened_op, dict):
-                                old_tags = self._sanitize_l2_tags(opened_op.get("l2_tags"))
-                                old_mute_source = str(opened_op.get("mute_source", ""))
-
-                    target_muted = False if person_id == "owner" else bool(target_row["muted"])
-                    opened_tp = self.store.vault.open(
-                        self._person_seal_ctx(person_id), target_row["payload"]
+                    (
+                        old_remaining,
+                        target_muted,
+                        force_zero,
+                        merged_in_tx,
+                    ) = await self._reassign_link_in_tx(
+                        person_id,
+                        target_row,
+                        old_pid=old_pid,
+                        acc_key=acc_key,
+                        platform=platform,
+                        uid=uid,
+                        clean_nick=clean_nick,
+                        source=source,
+                        aff=aff,
+                        fallback_scores=fallback_scores,
+                        now=now,
+                        merge_cache_meta=merge_cache_meta,
                     )
-                    tp_data = dict(opened_tp) if isinstance(opened_tp, dict) else {}
-                    if old_tags and old_remaining == 0:
-                        tp_data["l2_tags"] = self._sanitize_l2_tags(
-                            [*self._sanitize_l2_tags(tp_data.get("l2_tags")), *old_tags]
-                        )
-                    tp_data["updated_at"] = now
-
-                    if person_id != "owner" and old_was_muted:
-                        target_muted = True
-                        force_zero = old_mute_source == "ai_affection_zero"
-                        tp_data["mute_source"] = old_mute_source or "manual"
-                    if (
-                        person_id != "owner"
-                        and platform == "onebot"
-                        and uid in getattr(self.s, "muted_user_ids", set())
-                    ):
-                        target_muted = True
-                        tp_data.setdefault("mute_source", "manual")
-
-                    if (
-                        aff is not None
-                        and old_pid is not None
-                        and old_remaining == 0
-                        and person_id != "owner"
-                    ):
-                        if hasattr(aff, "_person_score_in_tx"):
-                            old_score = await aff._person_score_in_tx(self.store.db, old_pid)
-                            dst_score = await aff._person_score_in_tx(self.store.db, person_id)
-                            zero_hit = (old_score == 0) or (dst_score == 0)
-                        elif fallback_scores is not None:
-                            zero_hit = (
-                                fallback_scores.get(old_pid) == 0
-                                or fallback_scores.get(person_id) == 0
-                            )
-                        else:
-                            zero_hit = False
-                        if zero_hit:
-                            target_muted = True
-                            force_zero = True
-                            tp_data["mute_source"] = "ai_affection_zero"
-
-                    link_payload = {
-                        "platform": platform,
-                        "user_id": uid,
-                        "nickname": clean_nick or ("BOISER" if person_id == "owner" else ""),
-                        "source": source,
-                        "linked_at": now,
-                    }
-
-                    await self.store.db.execute(
-                        "INSERT INTO identity_links"
-                        "(account_key, scope, person_id, platform, payload, updated) "
-                        "VALUES (?,?,?,?,?,?) "
-                        "ON CONFLICT(account_key) DO UPDATE SET "
-                        "person_id=excluded.person_id, platform=excluded.platform, "
-                        "payload=excluded.payload, updated=excluded.updated",
-                        (
-                            acc_key,
-                            self.scope,
-                            person_id,
-                            platform,
-                            self.store.vault.seal(self._link_seal_ctx(acc_key), link_payload),
-                            now,
-                        ),
-                    )
-                    await self.store.db.execute(
-                        "UPDATE identity_persons SET muted=?, payload=?, updated=? "
-                        "WHERE person_id=? AND scope=?",
-                        (
-                            0 if person_id == "owner" else int(target_muted),
-                            self.store.vault.seal(self._person_seal_ctx(person_id), tp_data),
-                            now,
-                            person_id,
-                            self.scope,
-                        ),
-                    )
-                    if old_pid is not None and old_pid != "owner" and old_remaining == 0:
-                        await self.store.db.execute(
-                            "DELETE FROM identity_persons WHERE person_id=? AND scope=?",
-                            (old_pid, self.scope),
-                        )
-                    if (
-                        aff is not None
-                        and old_pid is not None
-                        and old_remaining == 0
-                        and hasattr(aff, "merge_person_scores_in_tx")
-                    ):
-                        linked_after = [
-                            *self.linked_accounts_cached(person_id),
-                            (platform, uid),
-                        ]
-                        await aff.merge_person_scores_in_tx(
-                            self.store.db,
-                            old_pid,
-                            person_id,
-                            force_zero=force_zero,
-                            now=now,
-                            linked_accounts=linked_after,
-                            _cache_out=merge_cache_meta,
-                        )
-                        merged_in_tx = True
 
             if not same_person_noop:
                 self._cache_put_link(person_id, platform, uid)
@@ -1285,45 +1346,18 @@ class IdentityService:
         if same_person_noop:
             return await self._load_person_dict_unlocked(person_id, affection=aff)
 
-        if aff is not None:
-            if (
-                not merged_in_tx
-                and old_pid is not None
-                and old_remaining == 0
-                and hasattr(aff, "merge_person_scores")
-            ):
-                await aff.merge_person_scores(old_pid, person_id, force_zero=force_zero)
-            elif not merged_in_tx and hasattr(aff, "refresh_person_caches"):
-                await aff.refresh_person_caches(person_id)
-
-        target_accounts = self.linked_accounts_cached(person_id)
-        if person_id == "owner":
-            if platform == "onebot" and uid in getattr(self.s, "muted_user_ids", set()):
-                self.s.muted_user_ids = set(self.s.muted_user_ids) - {uid}
-                await self._sync_moderation_for_accounts(
-                    [(platform, uid)], False, moderation=moderation
-                )
-        elif target_muted:
-            onebot_uids = {
-                u
-                for p, u in target_accounts
-                if p == "onebot"
-                and not self.is_owner_account(p, u)
-                and not self._is_known_bot(p, u)
-            }
-            self.s.muted_user_ids = set(getattr(self.s, "muted_user_ids", set())) | onebot_uids
-            await self._sync_moderation_for_accounts(
-                target_accounts,
-                True,
-                moderation=moderation,
-                source="ai_affection_zero" if force_zero else "manual",
-            )
-        elif platform == "onebot" and uid in getattr(self.s, "muted_user_ids", set()):
-            self.s.muted_user_ids = set(self.s.muted_user_ids) - {uid}
-            await self._sync_moderation_for_accounts(
-                [(platform, uid)], False, moderation=moderation
-            )
-
+        await self._finalize_link_post_tx(
+            person_id,
+            platform,
+            uid,
+            old_pid=old_pid,
+            old_remaining=old_remaining,
+            target_muted=target_muted,
+            force_zero=force_zero,
+            merged_in_tx=merged_in_tx,
+            aff=aff,
+            moderation=moderation,
+        )
         return await self._load_person_dict_unlocked(person_id, affection=aff)
 
     async def unlink_account(
@@ -1364,8 +1398,9 @@ class IdentityService:
                         "SELECT COUNT(*) FROM identity_links WHERE scope=? AND person_id='owner'",
                         (self.scope,),
                     )
-                    owner_link_count = int(cnt_row[0]) if cnt_row else 0
-                    if (platform, uid) in configured_owners and owner_link_count <= 1:
+                    if (platform, uid) in configured_owners and (
+                        int(cnt_row[0]) if cnt_row else 0
+                    ) <= 1:
                         raise Rejected("protected_identity")
                 cnt_old = await self.store.one(
                     "SELECT COUNT(*) FROM identity_links "
@@ -1374,42 +1409,23 @@ class IdentityService:
                 )
                 old_remaining = int(cnt_old[0]) if cnt_old else 0
 
-                opened_l = self.store.vault.open(self._link_seal_ctx(acc_key), lrow["payload"])
-                ldata = dict(opened_l) if isinstance(opened_l, dict) else {}
+                ldata = self._open_link_payload(acc_key, lrow["payload"])
                 clean_nick = self._sanitize_nickname(ldata.get("nickname", ""))
-
                 new_pid = "p_" + uuid.uuid4().hex[:16]
-                new_person_payload = {
-                    "display_name": clean_nick or f"{platform}:{uid}"[:48],
-                    "l2_tags": [],
-                    "created_at": now,
-                    "updated_at": now,
-                    "mute_source": "",
-                }
                 ldata.update(platform=platform, user_id=uid, source="admin", linked_at=now)
-
-                await self.store.db.execute(
-                    "INSERT INTO identity_persons(person_id, scope, muted, payload, updated) "
-                    "VALUES (?,?,?,?,?)",
-                    (
-                        new_pid,
-                        self.scope,
-                        0,
-                        self.store.vault.seal(self._person_seal_ctx(new_pid), new_person_payload),
-                        now,
-                    ),
+                await self._insert_person_in_tx(
+                    new_pid,
+                    muted=False,
+                    payload={
+                        "display_name": clean_nick or f"{platform}:{uid}"[:48],
+                        "l2_tags": [],
+                        "created_at": now,
+                        "updated_at": now,
+                        "mute_source": "",
+                    },
+                    now=now,
                 )
-                await self.store.db.execute(
-                    "UPDATE identity_links SET person_id=?, payload=?, updated=? "
-                    "WHERE account_key=? AND scope=?",
-                    (
-                        new_pid,
-                        self.store.vault.seal(self._link_seal_ctx(acc_key), ldata),
-                        now,
-                        acc_key,
-                        self.scope,
-                    ),
-                )
+                await self._update_link_payload_in_tx(acc_key, ldata, now, person_id=new_pid)
                 if old_pid != "owner" and old_remaining == 0:
                     await self.store.db.execute(
                         "DELETE FROM identity_persons WHERE person_id=? AND scope=?",
@@ -1422,11 +1438,7 @@ class IdentityService:
                 self._person_muted.pop(old_pid, None)
                 self._person_accounts.pop(old_pid, None)
 
-        if platform == "onebot" and uid in getattr(self.s, "muted_user_ids", set()):
-            self.s.muted_user_ids = set(self.s.muted_user_ids) - {uid}
-            await self._sync_moderation_for_accounts(
-                [(platform, uid)], False, moderation=moderation
-            )
+        await self._sync_onebot_unmute(platform, uid, moderation=moderation)
         if aff is not None and hasattr(aff, "refresh_person_caches"):
             await aff.refresh_person_caches(new_pid)
             if old_remaining > 0:
@@ -1435,6 +1447,99 @@ class IdentityService:
         result = await self._load_person_dict_unlocked(new_pid, affection=aff)
         result["previous_person_id"] = old_pid
         return result
+
+    async def _compute_merged_person_in_tx(
+        self,
+        source_person_id: str,
+        target_person_id: str,
+        src_row: Any,
+        dst_row: Any,
+        all_accounts: list[tuple[str, str]],
+        *,
+        aff: Any,
+        fallback_scores: dict[str, int] | None,
+        now: float,
+    ) -> tuple[bool, bool, dict[str, Any]]:
+        src_data = self._open_person_payload(source_person_id, src_row["payload"])
+        dst_data = self._open_person_payload(target_person_id, dst_row["payload"])
+        is_owner_target = target_person_id == "owner"
+
+        src_score_zero = await self._person_has_zero_score_in_tx(
+            aff, source_person_id, fallback_scores
+        )
+        dst_score_zero = await self._person_has_zero_score_in_tx(
+            aff, target_person_id, fallback_scores
+        )
+        any_onebot_muted = any(
+            p == "onebot" and u in getattr(self.s, "muted_user_ids", set()) for p, u in all_accounts
+        )
+        either_muted = (
+            bool(src_row["muted"])
+            or bool(dst_row["muted"])
+            or any_onebot_muted
+            or src_score_zero
+            or dst_score_zero
+        )
+        merged_muted = False if is_owner_target else either_muted
+        force_zero = (not is_owner_target) and either_muted
+
+        merged_tags = self._sanitize_l2_tags(
+            [
+                *self._sanitize_l2_tags(dst_data.get("l2_tags")),
+                *self._sanitize_l2_tags(src_data.get("l2_tags")),
+            ]
+        )
+        merged_display = (
+            self._sanitize_display_name(dst_data.get("display_name"))
+            or self._sanitize_display_name(src_data.get("display_name"))
+            or ("BOISER" if is_owner_target else target_person_id)
+        )
+        mute_source = ""
+        if merged_muted:
+            mute_source = (
+                "ai_affection_zero"
+                if (src_score_zero or dst_score_zero)
+                else str(dst_data.get("mute_source") or src_data.get("mute_source") or "manual")
+            )
+        merged_payload = {
+            "display_name": merged_display,
+            "l2_tags": merged_tags,
+            "created_at": float(dst_data.get("created_at", now) or now),
+            "updated_at": now,
+            "mute_source": mute_source,
+        }
+        return merged_muted, force_zero, merged_payload
+
+    async def _finalize_merge_post_tx(
+        self,
+        source_person_id: str,
+        target_person_id: str,
+        all_accounts: list[tuple[str, str]],
+        *,
+        merged_muted: bool,
+        force_zero: bool,
+        merged_in_tx: bool,
+        aff: Any,
+        moderation: Any,
+    ) -> None:
+        if not merged_in_tx and aff is not None and hasattr(aff, "merge_person_scores"):
+            await aff.merge_person_scores(source_person_id, target_person_id, force_zero=force_zero)
+
+        onebot_uids = self._mutable_onebot_uids(all_accounts)
+        if target_person_id == "owner":
+            if onebot_uids:
+                self.s.muted_user_ids = set(getattr(self.s, "muted_user_ids", set())) - onebot_uids
+                await self._sync_moderation_for_accounts(
+                    [("onebot", u) for u in onebot_uids], False, moderation=moderation
+                )
+        elif merged_muted:
+            self.s.muted_user_ids = set(getattr(self.s, "muted_user_ids", set())) | onebot_uids
+            await self._sync_moderation_for_accounts(
+                all_accounts,
+                True,
+                moderation=moderation,
+                source="ai_affection_zero" if force_zero else "manual",
+            )
 
     async def merge_persons(
         self,
@@ -1456,26 +1561,12 @@ class IdentityService:
             if source_person_id == "owner":
                 source_person_id, target_person_id = target_person_id, "owner"
 
-        aff = affection if affection is not None else getattr(self.store.runtime, "affection", None)
-        # Ensure affection is initialized BEFORE taking identity._lock (breaks AB-BA deadlock).
-        fallback_scores: dict[str, int] | None = None
-        if aff is not None:
-            if hasattr(aff, "initialize"):
-                await aff.initialize()
-            if hasattr(aff, "_ensure_identity_ready"):
-                await aff._ensure_identity_ready()
-            if not hasattr(aff, "_person_score_in_tx") and hasattr(aff, "person_scores_snapshot"):
-                fallback_scores = await aff.person_scores_snapshot()
-
+        aff, fallback_scores = await self._prepare_affection_for_merge(affection)
         now = float(self.clock())
         merged_in_tx = False
         merge_cache_meta: dict[str, Any] = {}
 
-        async with AsyncExitStack() as stack:
-            await stack.enter_async_context(self._lock)
-            if aff is not None and hasattr(aff, "_lock"):
-                await stack.enter_async_context(aff._lock)
-
+        async with self._identity_and_affection_locks(aff):
             async with self.store.transaction():
                 src_row = await self.store.one(
                     "SELECT muted, payload FROM identity_persons WHERE person_id=? AND scope=?",
@@ -1495,107 +1586,27 @@ class IdentityService:
                     "SELECT account_key, payload FROM identity_links WHERE scope=? AND person_id=?",
                     (self.scope, target_person_id),
                 )
-
-                src_opened = self.store.vault.open(
-                    self._person_seal_ctx(source_person_id), src_row["payload"]
-                )
-                dst_opened = self.store.vault.open(
-                    self._person_seal_ctx(target_person_id), dst_row["payload"]
-                )
-                src_data = dict(src_opened) if isinstance(src_opened, dict) else {}
-                dst_data = dict(dst_opened) if isinstance(dst_opened, dict) else {}
-
-                src_accounts: list[tuple[str, str]] = []
-                dst_accounts: list[tuple[str, str]] = []
-                for lrow in src_links:
-                    ol = self.store.vault.open(
-                        self._link_seal_ctx(lrow["account_key"]), lrow["payload"]
-                    )
-                    if isinstance(ol, dict) and ol.get("platform") and ol.get("user_id"):
-                        src_accounts.append((str(ol["platform"]), str(ol["user_id"])))
-                for lrow in dst_links:
-                    ol = self.store.vault.open(
-                        self._link_seal_ctx(lrow["account_key"]), lrow["payload"]
-                    )
-                    if isinstance(ol, dict) and ol.get("platform") and ol.get("user_id"):
-                        dst_accounts.append((str(ol["platform"]), str(ol["user_id"])))
-
+                src_accounts = self._decode_link_account_pairs(src_links)
+                dst_accounts = self._decode_link_account_pairs(dst_links)
                 all_accounts = [*dst_accounts, *src_accounts]
-                is_owner_target = target_person_id == "owner"
 
-                src_score_zero = False
-                dst_score_zero = False
-                if aff is not None:
-                    if hasattr(aff, "_person_score_in_tx"):
-                        src_score_zero = (
-                            await aff._person_score_in_tx(self.store.db, source_person_id) == 0
-                        )
-                        dst_score_zero = (
-                            await aff._person_score_in_tx(self.store.db, target_person_id) == 0
-                        )
-                    elif fallback_scores is not None:
-                        src_score_zero = fallback_scores.get(source_person_id) == 0
-                        dst_score_zero = fallback_scores.get(target_person_id) == 0
-
-                any_onebot_muted = any(
-                    p == "onebot" and u in getattr(self.s, "muted_user_ids", set())
-                    for p, u in all_accounts
+                merged_muted, force_zero, merged_payload = await self._compute_merged_person_in_tx(
+                    source_person_id,
+                    target_person_id,
+                    src_row,
+                    dst_row,
+                    all_accounts,
+                    aff=aff,
+                    fallback_scores=fallback_scores,
+                    now=now,
                 )
-                either_muted = (
-                    bool(src_row["muted"])
-                    or bool(dst_row["muted"])
-                    or any_onebot_muted
-                    or src_score_zero
-                    or dst_score_zero
-                )
-                merged_muted = False if is_owner_target else either_muted
-                force_zero = (not is_owner_target) and either_muted
-
-                merged_tags = self._sanitize_l2_tags(
-                    [
-                        *self._sanitize_l2_tags(dst_data.get("l2_tags")),
-                        *self._sanitize_l2_tags(src_data.get("l2_tags")),
-                    ]
-                )
-                merged_display = (
-                    self._sanitize_display_name(dst_data.get("display_name"))
-                    or self._sanitize_display_name(src_data.get("display_name"))
-                    or ("BOISER" if is_owner_target else target_person_id)
-                )
-                mute_source = ""
-                if merged_muted:
-                    if src_score_zero or dst_score_zero:
-                        mute_source = "ai_affection_zero"
-                    else:
-                        mute_source = str(
-                            dst_data.get("mute_source") or src_data.get("mute_source") or "manual"
-                        )
-
-                merged_payload = {
-                    "display_name": merged_display,
-                    "l2_tags": merged_tags,
-                    "created_at": float(dst_data.get("created_at", now) or now),
-                    "updated_at": now,
-                    "mute_source": mute_source,
-                }
-
                 await self.store.db.execute(
                     "UPDATE identity_links SET person_id=?, updated=? "
                     "WHERE scope=? AND person_id=?",
                     (target_person_id, now, self.scope, source_person_id),
                 )
-                await self.store.db.execute(
-                    "UPDATE identity_persons SET muted=?, payload=?, updated=? "
-                    "WHERE person_id=? AND scope=?",
-                    (
-                        1 if merged_muted else 0,
-                        self.store.vault.seal(
-                            self._person_seal_ctx(target_person_id), merged_payload
-                        ),
-                        now,
-                        target_person_id,
-                        self.scope,
-                    ),
+                await self._update_person_in_tx(
+                    target_person_id, payload=merged_payload, now=now, muted=merged_muted
                 )
                 await self.store.db.execute(
                     "DELETE FROM identity_persons WHERE person_id=? AND scope=?",
@@ -1623,29 +1634,16 @@ class IdentityService:
                     source_person_id, target_person_id, merge_cache_meta, identity=self
                 )
 
-        if not merged_in_tx and aff is not None and hasattr(aff, "merge_person_scores"):
-            await aff.merge_person_scores(source_person_id, target_person_id, force_zero=force_zero)
-
-        onebot_uids = {
-            u
-            for p, u in all_accounts
-            if p == "onebot" and not self.is_owner_account(p, u) and not self._is_known_bot(p, u)
-        }
-        if is_owner_target:
-            if onebot_uids:
-                self.s.muted_user_ids = set(getattr(self.s, "muted_user_ids", set())) - onebot_uids
-                await self._sync_moderation_for_accounts(
-                    [("onebot", u) for u in onebot_uids], False, moderation=moderation
-                )
-        elif merged_muted:
-            self.s.muted_user_ids = set(getattr(self.s, "muted_user_ids", set())) | onebot_uids
-            await self._sync_moderation_for_accounts(
-                all_accounts,
-                True,
-                moderation=moderation,
-                source="ai_affection_zero" if force_zero else "manual",
-            )
-
+        await self._finalize_merge_post_tx(
+            source_person_id,
+            target_person_id,
+            all_accounts,
+            merged_muted=merged_muted,
+            force_zero=force_zero,
+            merged_in_tx=merged_in_tx,
+            aff=aff,
+            moderation=moderation,
+        )
         result = await self._load_person_dict_unlocked(target_person_id, affection=aff)
         result["merged_from"] = source_person_id
         return result
@@ -1790,19 +1788,9 @@ class IdentityService:
                     (acc_key, self.scope),
                 )
                 if lrow:
-                    opened_l = self.store.vault.open(self._link_seal_ctx(acc_key), lrow["payload"])
-                    ldata = dict(opened_l) if isinstance(opened_l, dict) else {}
+                    ldata = self._open_link_payload(acc_key, lrow["payload"])
                     ldata["source"] = "bind_code"
-                    await self.store.db.execute(
-                        "UPDATE identity_links SET payload=?, updated=? "
-                        "WHERE account_key=? AND scope=?",
-                        (
-                            self.store.vault.seal(self._link_seal_ctx(acc_key), ldata),
-                            float(self.clock()),
-                            acc_key,
-                            self.scope,
-                        ),
-                    )
+                    await self._update_link_payload_in_tx(acc_key, ldata, float(self.clock()))
         return entry.person_id
 
     def _prune_owner_recaps(self, now: float) -> None:
@@ -1924,43 +1912,27 @@ class IdentityService:
 
         accounts_by_person: dict[str, list[dict[str, Any]]] = {}
         for lrow in link_rows:
-            opened_l = self.store.vault.open(
-                self._link_seal_ctx(lrow["account_key"]), lrow["payload"]
-            )
-            if not isinstance(opened_l, dict):
-                continue
-            pid = str(lrow["person_id"])
-            accounts_by_person.setdefault(pid, []).append(
-                {
-                    "platform": str(opened_l.get("platform", "")),
-                    "user_id": str(opened_l.get("user_id", "")),
-                    "nickname": str(opened_l.get("nickname", "")),
-                    "source": str(opened_l.get("source", "auto")),
-                    "linked_at": float(opened_l.get("linked_at", 0.0) or 0.0),
-                }
-            )
+            entry = self._decode_link_account_entry(lrow)
+            if entry is not None:
+                accounts_by_person.setdefault(str(lrow["person_id"]), []).append(entry)
 
         persons: list[dict[str, Any]] = []
         for prow in person_rows:
             pid = str(prow["person_id"])
             is_owner = pid == "owner"
-            opened_p = self.store.vault.open(self._person_seal_ctx(pid), prow["payload"])
-            pdata = dict(opened_p) if isinstance(opened_p, dict) else {}
+            pdata = self._open_person_payload(pid, prow["payload"])
             score = scores.get(pid, 120 if is_owner else default_member_score)
             caps = capabilities_for_score(score, is_owner=is_owner)
             persons.append(
-                {
-                    "person_id": pid,
-                    "display_name": str(pdata.get("display_name", "BOISER" if is_owner else pid)),
-                    "is_owner": is_owner,
-                    "muted": False if is_owner else bool(prow["muted"]),
-                    "score": score,
-                    "lv": caps.lv,
-                    "tier_label": caps.tier_label,
-                    "l2_tags": self._sanitize_l2_tags(pdata.get("l2_tags")),
-                    "accounts": accounts_by_person.get(pid, []),
-                    "updated_at": float(prow["updated"]),
-                }
+                self._build_person_view(
+                    pid,
+                    prow,
+                    pdata,
+                    accounts_by_person.get(pid, []),
+                    score=score,
+                    lv=caps.lv,
+                    tier_label=caps.tier_label,
+                )
             )
 
         persons.sort(key=lambda item: (0 if item["is_owner"] else 1, -item["updated_at"]))

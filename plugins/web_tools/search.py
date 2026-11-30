@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -14,6 +13,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
+
+from hakimi_plugin_sdk.http_utils import read_bounded_json_response
 
 from .ssrf import (
     REDIRECT_STATUSES,
@@ -326,22 +327,24 @@ async def _ensure_dns_if_needed(
 
 
 async def _read_bounded_json_response(response: httpx.Response) -> dict[str, Any]:
-    try:
-        raw = await read_bounded_body(
-            response,
+    async def _read_raw(resp: httpx.Response) -> bytes:
+        return await read_bounded_body(
+            resp,
             max_raw_bytes=SEARCH_MAX_RAW_BYTES,
             max_decoded_bytes=SEARCH_MAX_DECODED_BYTES,
             strict_size=True,
         )
+
+    try:
+        return await read_bounded_json_response(
+            response,
+            reader=_read_raw,
+            error_cls=SearchError,
+            invalid_shape_code="web_search_failed",
+            invalid_json_code="web_search_failed",
+        )
     except (BodyTooLargeError, ValueError):
         raise SearchError("web_search_failed") from None
-    try:
-        obj = json.loads(raw)
-    except ValueError:
-        raise SearchError("web_search_failed") from None
-    if not isinstance(obj, dict):
-        raise SearchError("web_search_failed")
-    return obj
 
 
 def _check_redirect_ssrf(response: httpx.Response) -> None:

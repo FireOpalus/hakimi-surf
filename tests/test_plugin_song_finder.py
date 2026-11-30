@@ -1451,3 +1451,38 @@ async def test_bili_anon_spi_buvid_and_targeted_candidate_fetch_and_admin_routes
             assert fetch_calls[-1]["candidate_id"] == "bilibili_public:BV1epqZBVEPY"
             # Crucial invariant: searching and saving to inbox creates ZERO Colab GPU jobs!
             assert compute.submitted_jobs == []
+
+
+def test_song_finder_split_container_isolation_and_sdk_wbi_reuse() -> None:
+    """Split song_finder modules must remain kernel-free and reuse SDK stateless WBI signing."""
+    import ast
+
+    from hakimi_plugin_sdk.bili_common import wbi_sign
+
+    sf_dir = Path(__file__).resolve().parents[1] / "plugins" / "song_finder"
+    py_files = sorted(sf_dir.glob("*.py"))
+    assert len(py_files) >= 6
+
+    for py_path in py_files:
+        src = py_path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "hakimi"
+                    assert not alias.name.startswith(("hakimi.", "plugins.bilibili"))
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module != "hakimi"
+                assert not node.module.startswith(("hakimi.", "plugins.bilibili"))
+        assert "bilibili_surf" not in src
+        assert "SESSDATA" not in src
+        assert "bili_jct" not in src
+
+    bili_src = (sf_dir / "provider_bilibili.py").read_text(encoding="utf-8")
+    assert "hakimi_plugin_sdk.bili_common" in bili_src
+    assert "_WBI_MIXIN_KEY_ENC_TAB" not in bili_src
+
+    prov = BilibiliPublicProvider(clock=lambda: 1_760_000_000.0)
+    keys = ("a" * 32, "b" * 32)
+    params = {"search_type": "video", "keyword": "test!()*"}
+    assert prov._sign_wbi(params, keys) == wbi_sign(params, keys, 1_760_000_000.0)

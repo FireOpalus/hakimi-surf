@@ -10,7 +10,6 @@ import asyncio
 import contextlib
 import logging
 import os
-import signal
 import time
 from collections.abc import Callable, Sequence
 from typing import Any, Literal
@@ -25,6 +24,10 @@ from hakimi_plugin_sdk import (
     HakimiPluginClient,
     PluginRpcError,
     PluginRuntimeConfig,
+    parse_positive_float_env,
+    parse_positive_int_env,
+    resolve_plugin_connection_env,
+    run_plugin_main,
 )
 from plugins.song_finder.providers import (
     DEFAULT_COOLDOWN_SECONDS,
@@ -328,36 +331,15 @@ class SongFinderPlugin:
         )
 
 
-def _parse_positive_int_env(name: str, default: int) -> int:
-    raw = (os.getenv(name) or "").strip()
-    if not raw:
-        return default
-    try:
-        val = int(raw)
-        return val if val > 0 else default
-    except ValueError:
-        return default
-
-
-def _parse_positive_float_env(name: str, default: float) -> float:
-    raw = (os.getenv(name) or "").strip()
-    if not raw:
-        return default
-    try:
-        val = float(raw)
-        return val if val > 0 else default
-    except ValueError:
-        return default
+_parse_positive_int_env = parse_positive_int_env
+_parse_positive_float_env = parse_positive_float_env
 
 
 def build_song_finder_plugin_from_env(**overrides: Any) -> SongFinderPlugin:
     """Create a SongFinderPlugin instance from environment variables."""
-    ws_url = os.getenv("HAKIMI_PLUGIN_WS_URL") or "ws://127.0.0.1:12141/ws/plugin"
-    token = (
-        os.getenv("HAKIMI_PLUGIN_SONG_FINDER_TOKEN") or os.getenv("HAKIMI_PLUGIN_TOKEN") or ""
-    ).strip()
-    if not token and "token" not in overrides:
-        raise RuntimeError("HAKIMI_PLUGIN_SONG_FINDER_TOKEN (or HAKIMI_PLUGIN_TOKEN) is required")
+    ws_url, token = resolve_plugin_connection_env(
+        "HAKIMI_PLUGIN_SONG_FINDER_TOKEN", overrides=overrides
+    )
     raw_region = (os.getenv("SONG_FINDER_NODE_REGION") or "KR").strip().upper()
     node_region: Literal["KR", "CN"] = "CN" if raw_region == "CN" else "KR"
     kwargs: dict[str, Any] = {
@@ -382,26 +364,7 @@ def build_song_finder_plugin_from_env(**overrides: Any) -> SongFinderPlugin:
 
 async def main() -> None:
     """Async CLI entrypoint for the song_finder remote plugin container."""
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    plugin = build_song_finder_plugin_from_env()
-    loop = asyncio.get_running_loop()
-
-    def _handle_signal() -> None:
-        asyncio.create_task(plugin.client.stop())
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _handle_signal)
-        except NotImplementedError:
-            pass
-
-    try:
-        await plugin.client.run_forever()
-    finally:
-        await plugin.close()
+    await run_plugin_main(build_song_finder_plugin_from_env)
 
 
 if __name__ == "__main__":

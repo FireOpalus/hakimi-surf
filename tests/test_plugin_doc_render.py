@@ -993,9 +993,9 @@ def test_doc_render_plugin_zero_network_and_zero_arbitrary_disk_open():
             elif isinstance(node, ast.ImportFrom) and node.module:
                 top = node.module.split(".", 1)[0]
                 assert top not in forbidden_imports, f"{path.name} imports forbidden {top}"
-            if path.name == "parser.py" and isinstance(node, ast.Call):
+            if path.name.startswith("parser") and isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name) and node.func.id == "open":
-                    raise AssertionError("parser.py must never call built-in open()")
+                    raise AssertionError(f"{path.name} must never call built-in open()")
                 if isinstance(node.func, ast.Attribute) and node.func.attr in {
                     "open",
                     "read_bytes",
@@ -1008,7 +1008,7 @@ def test_doc_render_plugin_zero_network_and_zero_arbitrary_disk_open():
                         and node.func.value.attr == "_zf"
                     ):
                         raise AssertionError(
-                            f"parser.py calls forbidden file method .{node.func.attr}()"
+                            f"{path.name} calls forbidden file method .{node.func.attr}()"
                         )
 
 

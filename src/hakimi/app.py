@@ -1,10 +1,13 @@
 import asyncio
 import hmac
+import inspect
 import json
 import logging
 import re
 import sys
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
@@ -68,6 +71,52 @@ _AUTH_HEADER_RE = re.compile(
 _QUERY_SECRET_RE = re.compile(
     r"(?i)([?&](?:key|api_key|apikey|token|access_token|secret|auth)=)[^\s&\"'#]+"
 )
+_WS_ADAPTER_ID_RE = re.compile(r"[a-z][a-z0-9_-]{1,31}")
+_WS_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+async def _accept_authenticated_ws(
+    websocket: WebSocket,
+    *,
+    enabled: bool,
+    expected_path: str,
+    event_name: str,
+    expected_token: str | None = None,
+    extra_check: Callable[[], bool | Awaitable[bool]] | None = None,
+    target_factory: Callable[[], Any],
+    serve_args_factory: Callable[[], tuple[Any, ...]] | None = None,
+    serve_kwargs: dict[str, Any] | None = None,
+) -> None:
+    """Authenticate a reverse WebSocket handshake, accept it, and delegate to ``target.serve``."""
+    s = websocket.app.state.settings
+    source_ip = websocket_source_ip(websocket, s)
+    authorized = (
+        bool(enabled) and websocket.url.path == expected_path and not websocket.query_params
+    )
+    if authorized and expected_token is not None:
+        expected = "Bearer " + expected_token
+        authorized = hmac.compare_digest(
+            websocket.headers.get("authorization", "").encode(),
+            expected.encode(),
+        )
+    if authorized and extra_check is not None:
+        checked = extra_check()
+        authorized = bool(await checked if inspect.isawaitable(checked) else checked)
+    if not authorized:
+        logging.getLogger("hakimi").warning("event=%s source_ip=%s", event_name, source_ip)
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    target = target_factory()
+    extra_args = serve_args_factory() if serve_args_factory is not None else ()
+    await target.serve(
+        websocket.receive_text,
+        websocket.send_text,
+        websocket.close,
+        *extra_args,
+        source_ip=source_ip,
+        **(serve_kwargs or {}),
+    )
 
 
 def _scrub_log_text(text: str, settings: Settings | None = None) -> str:
@@ -310,8 +359,6 @@ def create_app(
     app.include_router(plugin_router)
     app.include_router(life_router)
     for platform, entry in platform_entries():
-        if platform.name == "weather":
-            continue
         if (router := getattr(entry, "admin_router", None)) is not None:
             if any(not isinstance(route, APIRoute) for route in router.routes):
                 raise ValueError(
@@ -403,159 +450,96 @@ def create_app(
     @app.websocket("/ws/onebot{suffix:path}")
     async def onebot_reverse(websocket: WebSocket, suffix: str = ""):
         s = websocket.app.state.settings
-        expected = "Bearer " + s.onebot_ws_token.get_secret_value()
-        source_ip = websocket_source_ip(websocket, s)
-        if (
-            not s.onebot_enabled
-            or s.onebot_mode != "ws_reverse"
-            or websocket.url.path != s.onebot_ws_path
-            or not hmac.compare_digest(
-                websocket.headers.get("authorization", "").encode(), expected.encode()
-            )
-            or websocket.headers.get("x-self-id") != s.onebot_self_id
-            or websocket.headers.get("x-client-role", "").lower() != "universal"
-            or websocket.query_params
-        ):
-            logging.getLogger("hakimi").warning(
-                "event=onebot_auth_rejected source_ip=%s", source_ip
-            )
-            await websocket.close(code=1008)
-            return
-        await websocket.accept()
-        await websocket.app.state.onebot.serve(
-            websocket.receive_text,
-            websocket.send_text,
-            websocket.close,
-            websocket.app.state.ws_event,
-            source_ip=source_ip,
+        await _accept_authenticated_ws(
+            websocket,
+            enabled=s.onebot_enabled and s.onebot_mode == "ws_reverse",
+            expected_path=s.onebot_ws_path,
+            event_name="onebot_auth_rejected",
+            expected_token=s.onebot_ws_token.get_secret_value(),
+            extra_check=lambda: (
+                websocket.headers.get("x-self-id") == s.onebot_self_id
+                and websocket.headers.get("x-client-role", "").lower() == "universal"
+            ),
+            target_factory=lambda: websocket.app.state.onebot,
+            serve_args_factory=lambda: (websocket.app.state.ws_event,),
         )
 
     @app.websocket("/ws/node{suffix:path}")
     async def node_reverse(websocket: WebSocket, suffix: str = ""):
         s = websocket.app.state.settings
-        expected = "Bearer " + s.node_ws_token.get_secret_value()
-        source_ip = websocket_source_ip(websocket, s)
         node_id = websocket.headers.get("x-node-id", "")
         region = websocket.headers.get("x-node-region", "")
-        if (
-            not s.node_ws_enabled
-            or websocket.url.path != s.node_ws_path
-            or not hmac.compare_digest(
-                websocket.headers.get("authorization", "").encode(), expected.encode()
-            )
-            or not hmac.compare_digest(node_id.encode(), s.node_id.encode())
-            or region != "CN"
-            or websocket.query_params
-        ):
-            logging.getLogger("hakimi").warning("event=node_auth_rejected source_ip=%s", source_ip)
-            await websocket.close(code=1008)
-            return
-        await websocket.accept()
-        await websocket.app.state.service.node_transport.serve(
-            websocket.receive_text,
-            websocket.send_text,
-            websocket.close,
-            source_ip=source_ip,
-            node_id=node_id,
-            region=region,
+        await _accept_authenticated_ws(
+            websocket,
+            enabled=s.node_ws_enabled,
+            expected_path=s.node_ws_path,
+            event_name="node_auth_rejected",
+            expected_token=s.node_ws_token.get_secret_value(),
+            extra_check=lambda: (
+                hmac.compare_digest(node_id.encode(), s.node_id.encode()) and region == "CN"
+            ),
+            target_factory=lambda: websocket.app.state.service.node_transport,
+            serve_kwargs={"node_id": node_id, "region": region},
         )
 
     @app.websocket("/ws/companion{suffix:path}")
     async def companion_reverse(websocket: WebSocket, suffix: str = ""):
         s = websocket.app.state.settings
-        expected = "Bearer " + s.companion_ws_token.get_secret_value()
-        source_ip = websocket_source_ip(websocket, s)
         adapter_id = websocket.headers.get("x-companion-adapter", "")
         client_id = websocket.headers.get("x-companion-client-id", "")
-        if (
-            not s.companion_ws_enabled
-            or websocket.url.path != s.companion_ws_path
-            or not hmac.compare_digest(
-                websocket.headers.get("authorization", "").encode(), expected.encode()
-            )
-            or bool(websocket.query_params)
-            or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", adapter_id)
-            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", client_id)
-        ):
-            logging.getLogger("hakimi").warning(
-                "event=companion_auth_rejected source_ip=%s", source_ip
-            )
-            await websocket.close(code=1008)
-            return
-        await websocket.accept()
-        await websocket.app.state.service.voice_companion.serve(
-            websocket.receive_text,
-            websocket.send_text,
-            websocket.close,
-            source_ip=source_ip,
-            adapter_id=adapter_id,
-            client_id=client_id,
+        await _accept_authenticated_ws(
+            websocket,
+            enabled=s.companion_ws_enabled,
+            expected_path=s.companion_ws_path,
+            event_name="companion_auth_rejected",
+            expected_token=s.companion_ws_token.get_secret_value(),
+            extra_check=lambda: bool(
+                _WS_ADAPTER_ID_RE.fullmatch(adapter_id) and _WS_CLIENT_ID_RE.fullmatch(client_id)
+            ),
+            target_factory=lambda: websocket.app.state.service.voice_companion,
+            serve_kwargs={"adapter_id": adapter_id, "client_id": client_id},
         )
 
     @app.websocket("/ws/screen{suffix:path}")
     async def screen_watch_reverse(websocket: WebSocket, suffix: str = ""):
         s = websocket.app.state.settings
-        expected = "Bearer " + s.screen_ws_token.get_secret_value()
-        source_ip = websocket_source_ip(websocket, s)
         adapter_id = websocket.headers.get("x-screen-adapter", "")
         client_id = websocket.headers.get("x-screen-client-id", "")
-        if (
-            not s.screen_ws_enabled
-            or websocket.url.path != s.screen_ws_path
-            or not hmac.compare_digest(
-                websocket.headers.get("authorization", "").encode(), expected.encode()
-            )
-            or bool(websocket.query_params)
-            or not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", adapter_id)
-            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", client_id)
-        ):
-            logging.getLogger("hakimi").warning(
-                "event=screen_watch_auth_rejected source_ip=%s", source_ip
-            )
-            await websocket.close(code=1008)
-            return
-        await websocket.accept()
-        await websocket.app.state.service.screen_watch.serve(
-            websocket.receive_text,
-            websocket.send_text,
-            websocket.close,
-            source_ip=source_ip,
-            adapter_id=adapter_id,
-            client_id=client_id,
+        await _accept_authenticated_ws(
+            websocket,
+            enabled=s.screen_ws_enabled,
+            expected_path=s.screen_ws_path,
+            event_name="screen_watch_auth_rejected",
+            expected_token=s.screen_ws_token.get_secret_value(),
+            extra_check=lambda: bool(
+                _WS_ADAPTER_ID_RE.fullmatch(adapter_id) and _WS_CLIENT_ID_RE.fullmatch(client_id)
+            ),
+            target_factory=lambda: websocket.app.state.service.screen_watch,
+            serve_kwargs={"adapter_id": adapter_id, "client_id": client_id},
         )
 
     @app.websocket("/ws/plugin{suffix:path}")
     async def plugin_reverse(websocket: WebSocket, suffix: str = ""):
         s = websocket.app.state.settings
-        source_ip = websocket_source_ip(websocket, s)
         plugin_id = websocket.headers.get("x-plugin-id", "")
         auth_header = websocket.headers.get("authorization", "")
         token = auth_header[7:] if auth_header.startswith("Bearer ") else ""
         service = getattr(websocket.app.state, "service", None)
         bus = getattr(service, "plugin_bus", None) if service is not None else None
-        cred = None
-        if (
-            s.plugin_bus_ws_enabled
-            and websocket.url.path == s.plugin_bus_ws_path
-            and not websocket.query_params
-            and bus is not None
-            and plugin_id
-            and token
-        ):
-            cred = await bus.authenticate(plugin_id, token)
-        if cred is None:
-            logging.getLogger("hakimi").warning(
-                "event=plugin_auth_rejected source_ip=%s", source_ip
-            )
-            await websocket.close(code=1008)
-            return
-        await websocket.accept()
-        await bus.serve(
-            websocket.receive_text,
-            websocket.send_text,
-            websocket.close,
-            source_ip=source_ip,
-            plugin_id=plugin_id,
+
+        async def _auth_plugin() -> bool:
+            if bus is None or not plugin_id or not token:
+                return False
+            return (await bus.authenticate(plugin_id, token)) is not None
+
+        await _accept_authenticated_ws(
+            websocket,
+            enabled=s.plugin_bus_ws_enabled,
+            expected_path=s.plugin_bus_ws_path,
+            event_name="plugin_auth_rejected",
+            extra_check=_auth_plugin,
+            target_factory=lambda: bus,
+            serve_kwargs={"plugin_id": plugin_id},
         )
 
     @app.post("/webhooks/qq")

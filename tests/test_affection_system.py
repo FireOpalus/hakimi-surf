@@ -2041,3 +2041,137 @@ async def test_p2_identity_merge_aggregates_safety_strikes_and_violations(settin
     assert merged_a["last_violation_at"] == 3_000.0
     assert merged_a["violations_30d"] == 3
     assert merged_a["safety_status"] == "risk"
+
+
+async def test_zero_score_unmuted_self_healing_reconciliation(
+    settings, store, message, monkeypatch
+):
+    """Self-healing reconciles inconsistent score==0 && !muted across identity and legacy paths."""
+    settings.affection_enabled = True
+    clock = [1_700_000_000.0]
+    ident = IdentityService(settings, store, clock=lambda: clock[0])
+    await ident.initialize()
+    wire = SimpleNamespace(call=AsyncMock(return_value=[]))
+    svc = SimpleNamespace(
+        s=settings,
+        store=store,
+        sender=SimpleNamespace(onebot=wire),
+        proactive=SimpleNamespace(alert=AsyncMock()),
+    )
+    mod = Moderation(svc, clock=lambda: clock[0])
+    await mod.initialize()
+    store.runtime.moderation = mod
+
+    aff = AffectionManager(store, clock=lambda: clock[0])
+    aff.bind_identity(ident)
+    await aff.initialize()
+    await aff.set_config(AffectionConfig(enabled=True))
+
+    # 1) Simulate crash/failure between score=0 SQLite commit and _maybe_mute_zero().
+    msg_a = _member_msg(message, user_id="30041", event_id="heal-a1", nickname="断链甲")
+    await aff.set_user_score("30041", 10, moderation=mod)
+    orig_mute = aff._maybe_mute_zero
+
+    async def _fail_once(*args, **kwargs):
+        raise RuntimeError("simulated_crash_before_mute")
+
+    monkeypatch.setattr(aff, "_maybe_mute_zero", _fail_once)
+    with pytest.raises(RuntimeError, match="simulated_crash_before_mute"):
+        await aff.apply_turn_delta(msg_a, -20, daily_first_bonus=False)
+
+    monkeypatch.setattr(aff, "_maybe_mute_zero", orig_mute)
+    assert (await aff.profile("onebot", "30041"))["score"] == 0
+    assert ident.is_muted("onebot", "30041") is False
+    assert "30041" not in settings.muted_user_ids
+
+    # capabilities_for() self-heals the score == 0 && !muted state without lock inversion.
+    caps = await aff.capabilities_for(msg_a)
+    assert caps.level == 0 and caps.tier == "blacklisted"
+    assert ident.is_muted("onebot", "30041") is True
+    assert "30041" in settings.muted_user_ids
+    pid_a = await ident.resolve_person_id("onebot", "30041", create=False)
+    assert pid_a is not None
+    assert await ident.person_mute_source(pid_a) == "ai_affection_zero"
+
+    # 2) Already-zero unmuted user on apply_turn_delta() heals mute WITHOUT re-emitting farewell.
+    msg_b = _member_msg(message, user_id="30042", event_id="heal-b1", nickname="断链乙")
+    await aff.set_user_score("30042", 5, moderation=mod)
+    monkeypatch.setattr(aff, "_maybe_mute_zero", _fail_once)
+    with pytest.raises(RuntimeError, match="simulated_crash_before_mute"):
+        await aff.apply_turn_delta(msg_b, -10, daily_first_bonus=False)
+    monkeypatch.setattr(aff, "_maybe_mute_zero", orig_mute)
+    assert ident.is_muted("onebot", "30042") is False
+
+    upd_b = await aff.apply_turn_delta(
+        msg_b.model_copy(update={"event_id": "heal-b2"}), -5, daily_first_bonus=False
+    )
+    assert upd_b.new_score == 0
+    assert upd_b.blacklisted_now is False and upd_b.farewell_message is None
+    assert ident.is_muted("onebot", "30042") is True
+    assert "30042" in settings.muted_user_ids
+
+    # 3) Cooldown recovery janitor & reconcile_zero_mutes() heal persisted score==0 && !muted
+    #    (including non-OneBot platforms), while never touching owner or skewing recovery count.
+    tg_msg = message.model_copy(
+        update={
+            "platform": "telegram",
+            "bot_id": "tg-bot",
+            "user_id": "990043",
+            "conversation_id": "990043",
+            "event_id": "heal-c1",
+            "sender_nickname": "TG断链丙",
+        }
+    )
+    await aff.set_user_score("990043", 5, platform="telegram", moderation=mod)
+    monkeypatch.setattr(aff, "_maybe_mute_zero", _fail_once)
+    with pytest.raises(RuntimeError, match="simulated_crash_before_mute"):
+        await aff.apply_turn_delta(tg_msg, -10, daily_first_bonus=False)
+    monkeypatch.setattr(aff, "_maybe_mute_zero", orig_mute)
+    assert ident.is_muted("telegram", "990043") is False
+
+    recovered = await aff.run_cooldown_recovery(now=clock[0])
+    assert recovered == 0
+    assert ident.is_muted("telegram", "990043") is True
+    assert ident.is_muted("onebot", settings.owner_qq_id) is False
+
+    # 4) Startup initialize() heals persisted score == 0 && !muted row on restart.
+    msg_d = _member_msg(message, user_id="30044", event_id="heal-d1", nickname="重启丁")
+    await aff.set_user_score("30044", 5, moderation=mod)
+    monkeypatch.setattr(aff, "_maybe_mute_zero", _fail_once)
+    with pytest.raises(RuntimeError, match="simulated_crash_before_mute"):
+        await aff.apply_turn_delta(msg_d, -10, daily_first_bonus=False)
+    monkeypatch.setattr(aff, "_maybe_mute_zero", orig_mute)
+    assert ident.is_muted("onebot", "30044") is False
+
+    restarted = AffectionManager(store, clock=lambda: clock[0])
+    restarted.bind_identity(ident)
+    await restarted.initialize()
+    assert ident.is_muted("onebot", "30044") is True
+    assert "30044" in settings.muted_user_ids
+    assert await restarted.reconcile_zero_mutes() == 0
+
+
+async def test_zero_score_unmuted_self_healing_legacy_onebot_without_identity(
+    aff_env, message, monkeypatch
+):
+    """Legacy OneBot mode (no IdentityService) also heals score == 0 && !muted via Moderation."""
+    aff, mod, _ = aff_env
+    msg = _member_msg(message, user_id="30055", event_id="legacy-heal-1", nickname="旧版断链")
+    await aff.set_user_score("30055", 5, moderation=mod)
+
+    orig_mute = aff._maybe_mute_zero
+
+    async def _fail_once(*args, **kwargs):
+        raise RuntimeError("legacy_crash_before_mute")
+
+    monkeypatch.setattr(aff, "_maybe_mute_zero", _fail_once)
+    with pytest.raises(RuntimeError, match="legacy_crash_before_mute"):
+        await aff.apply_turn_delta(msg, -10, daily_first_bonus=False)
+    monkeypatch.setattr(aff, "_maybe_mute_zero", orig_mute)
+
+    assert "30055" not in aff.s.muted_user_ids
+    healed = await aff.reconcile_zero_mutes(moderation=mod)
+    assert healed == 1
+    assert "30055" in aff.s.muted_user_ids
+    assert await mod.is_affection_muted("30055") is True
+    assert await aff.reconcile_zero_mutes(moderation=mod) == 0

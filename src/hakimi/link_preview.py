@@ -1,7 +1,6 @@
 """Bounded public-web title probe; validates every redirect hop and pins public DNS."""
 
 import asyncio
-import ipaddress
 import logging
 import os
 import re
@@ -9,16 +8,16 @@ import zlib
 from contextlib import nullcontext
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 import aiohttp
 
 from .media import PublicResolver
+from .net_safety import REDIRECT_STATUSES, validate_public_url
 from .security import Rejected
 
 log = logging.getLogger("hakimi")
 
-REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 WEB_TOOLS_PLUGIN_ID = "web_tools"
 WEB_TOOLS_PREVIEW_ACTION = "web_tools.preview"
 _REMOTE_CONNECTIVITY_ERRORS = frozenset(
@@ -114,24 +113,19 @@ class Head(HTMLParser):
 
 
 def public_url(url):
-    p = urlsplit(url)
-    host = (p.hostname or "").lower().rstrip(".")
-    if (
-        p.scheme not in {"https", "http"}
-        or p.port not in {None, 80, 443}
-        or p.username
-        or p.password
-        or not host
-        or len(url) > 2048
-        or host in {"localhost", "b23.tv", "bilibili.com"}
-        or host.endswith((".local", ".localhost", ".internal", ".invalid", ".bilibili.com"))
-    ):
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-        return ip.is_global and not ip.is_multicast and not (ip.version == 6 and ip.ipv4_mapped)
-    except ValueError:
-        return "." in host
+    return (
+        validate_public_url(
+            url,
+            schemes=("https", "http"),
+            max_length=2048,
+            allow_fragment=True,
+            allow_ip_literal=True,
+            require_dotted_domain=True,
+            blocked_hosts=("b23.tv", "bilibili.com"),
+            blocked_suffixes=(".bilibili.com",),
+        )
+        is not None
+    )
 
 
 def _decode_html(raw: bytes, encoding: str, content_type: str) -> str:

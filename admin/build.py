@@ -158,12 +158,14 @@ def build_html(version_override: str | None = None) -> str:
 def _extract_js_id_refs(script: str) -> list[str]:
     refs: list[str] = []
     # Direct literal calls: $('id'), text('id', ...), table('id', ...),
-    # trackDirty('id', ...), markDirty('id'), clearDirty('id').
+    # trackDirty('id', ...), markDirty('id'), clearDirty('id'), bindFormSubmit('id', ...).
     direct_patterns = (
         r"(?<![A-Za-z0-9_$.])\$\(\s*(['\"])([^'\"\n]+)\1\s*\)",
         r"(?<![A-Za-z0-9_$.])text\(\s*(['\"])([^'\"\n]+)\1\s*,",
         r"(?<![A-Za-z0-9_$.])table\(\s*(['\"])([^'\"\n]+)\1\s*,",
         r"(?<![A-Za-z0-9_$.])(?:trackDirty|markDirty|clearDirty)\(\s*(['\"])([^'\"\n]+)\1",
+        r"(?<![A-Za-z0-9_$.])(?:App\.core\.)?bindFormSubmit\(\s*(['\"])([^'\"\n]+)\1",
+        r"(?<![A-Za-z0-9_$.])(?:App\.core\.)?bindFormSubmit\(\s*[^,\n]+,\s*(['\"])([^'\"\n]+)\1",
     )
     for pat in direct_patterns:
         for match in re.finditer(pat, script):
@@ -268,7 +270,7 @@ def audit_html(html: str, version_override: str | None = None) -> list[str]:
             errors.append(f"Forbidden native dialog call in JS: {script[start:end]!r}")
 
         if re.search(r"['\"]/admin/[^'\"\n]*\?", script) or re.search(
-            r"(?<![A-Za-z0-9_$.])api\(\s*['\"][^'\"\n]*\?", script
+            r"(?<![A-Za-z0-9_$.])(?:App\.core\.)?api\(\s*['\"][^'\"\n]*\?", script
         ):
             errors.append("Forbidden query parameter in /admin/* or api() URL")
 

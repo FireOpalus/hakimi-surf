@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import ipaddress
 import json
 import math
 import os
@@ -24,6 +23,8 @@ from typing import Any
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 import httpx
+
+from hakimi.net_safety import all_public_addrinfo
 
 MAX_BYTES = 80 * 1024 * 1024
 MUX_HEADROOM_BYTES = 2 * 1024 * 1024
@@ -954,7 +955,7 @@ def execute(config, *, http_client: httpx.Client | None = None, sleep_fn=time.sl
             and int(port) == proxy_port
         ):
             return addresses
-        if any(not ipaddress.ip_address(row[4][0]).is_global for row in addresses):
+        if not all_public_addrinfo(addresses):
             raise WorkerError("video_download_network_forbidden")
         return addresses
 

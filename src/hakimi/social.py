@@ -150,15 +150,166 @@ def owner_dm_scope(settings, platform: PlatformId, *, include_inactive: bool = F
     return owner_dm_digest(settings, platform, binding.bot_id, binding.user_id)
 
 
+def _format_owner_scope(settings, platform: str, binding: OwnerBinding) -> str:
+    if platform == "onebot":
+        return f"owner:{binding.user_id}"
+    return f"boundowner:{owner_dm_digest(settings, platform, binding.bot_id, binding.user_id)}"
+
+
 def owner_target_scope(
     settings, platform: PlatformId, *, include_inactive: bool = False
 ) -> str | None:
     binding = _resolve_owner_binding(settings, platform, include_inactive=include_inactive)
     if binding is None:
         return None
+    return _format_owner_scope(settings, platform, binding)
+
+
+def configured_owner_accounts(settings) -> list[tuple[str, str]]:
+    """Return configured (platform, raw_user_id) owner pairs across OneBot, QQ, and bindings."""
+    accounts: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    onebot_ids = {
+        getattr(settings, "owner_qq_id", ""),
+        *(getattr(settings, "onebot_owner_ids", ()) or ()),
+    } - {""}
+    for uid in sorted(onebot_ids):
+        key = ("onebot", str(uid))
+        if key not in seen:
+            seen.add(key)
+            accounts.append(key)
+    for uid in sorted(set(getattr(settings, "qq_owner_ids", ()) or ()) - {""}):
+        key = ("qq", str(uid))
+        if key not in seen:
+            seen.add(key)
+            accounts.append(key)
+    for plat, binding in (getattr(settings, "social_owner_bindings", None) or {}).items():
+        key = (plat, str(binding.user_id))
+        if key not in seen:
+            seen.add(key)
+            accounts.append(key)
+    return accounts
+
+
+def is_configured_owner_id(settings, platform: str, user_id: str) -> bool:
+    """Return True when (platform, user_id) matches a configured Owner account."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return False
     if platform == "onebot":
-        return f"owner:{binding.user_id}"
-    return f"boundowner:{owner_dm_digest(settings, platform, binding.bot_id, binding.user_id)}"
+        owners = {
+            getattr(settings, "owner_qq_id", ""),
+            *(getattr(settings, "onebot_owner_ids", ()) or ()),
+        } - {""}
+        return uid in owners
+    if platform == "qq":
+        return uid in (set(getattr(settings, "qq_owner_ids", ()) or ()) - {""})
+    binding = (getattr(settings, "social_owner_bindings", None) or {}).get(platform)
+    return binding is not None and uid == binding.user_id
+
+
+def is_known_bot_id(settings, platform: str, user_id: str, bot_id: str = "") -> bool:
+    """Return True when (platform, user_id) matches a configured bot account."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return False
+    if bot_id and uid == bot_id:
+        return True
+    if platform == "onebot" and (
+        uid in (getattr(settings, "bot_qq_ids", ()) or ())
+        or (getattr(settings, "onebot_self_id", "") and uid == settings.onebot_self_id)
+    ):
+        return True
+    if platform == "qq" and getattr(settings, "qq_app_id", "") and uid == settings.qq_app_id:
+        return True
+    binding = (getattr(settings, "social_owner_bindings", None) or {}).get(platform)
+    return binding is not None and uid == binding.bot_id
+
+
+def allowlisted_proactive_groups(settings) -> list[str]:
+    """Discover allowlisted proactive group scopes across active modules or OneBot settings."""
+    registry = chat_registry(settings)
+    if registry is not None:
+        groups: list[str] = []
+        for module in registry.active():
+            for scope in module.proactive_groups():
+                if scope and scope not in groups:
+                    groups.append(scope)
+        return groups
+    if not getattr(settings, "onebot_enabled", False):
+        return []
+    policies = getattr(settings, "group_policies", {}) or {}
+    return [
+        f"onebot:{gid}"
+        for gid in sorted(getattr(settings, "onebot_allowed_groups", ()) or ())
+        if policies.get(f"onebot:{gid}", "at_only") != "muted"
+    ]
+
+
+def owner_target_candidates(settings) -> list[tuple[str, str]]:
+    """Return ordered (platform, canonical_owner_scope) pairs honoring owner_delivery_platform."""
+    registry = chat_registry(settings)
+    order: list[str] = []
+    preferred = getattr(settings, "owner_delivery_platform", "") or ""
+    for plat in (preferred, "onebot", *(getattr(settings, "social_owner_bindings", {}) or {})):
+        if not plat or plat == "qq" or plat in order:
+            continue
+        order.append(plat)
+    candidates: list[tuple[str, str]] = []
+    for plat in order:
+        if registry is not None and (
+            chat_module(settings, plat) is None or owner_binding(settings, plat) is None
+        ):
+            continue
+        scope = owner_target_scope(settings, plat, include_inactive=(registry is None))
+        if scope:
+            candidates.append((plat, scope))
+    return candidates
+
+
+def proactive_speak_action(settings, platform: str) -> str:
+    """Resolve the proactive speak action name for a target social platform."""
+    registry = chat_registry(settings)
+    if registry is not None:
+        if "social.speak" in registry.catalog.actions:
+            return "social.speak"
+        mod = chat_module(settings, platform)
+        if mod is not None:
+            for name, spec in registry.catalog.actions.items():
+                if registry.catalog.owners.get(name) == mod.module_id and spec.proactive_speak:
+                    return name
+    return "qq.speak" if platform == "onebot" else f"{platform}.speak"
+
+
+def known_group_ids_and_platforms(settings) -> tuple[set[str], set[str]]:
+    """Collect configured/cached group IDs and non-QQ remote social platform IDs."""
+    from .social_chat_config import cached_remote_chat_config
+
+    known_groups: set[str] = {
+        str(g).strip()
+        for g in (
+            *(getattr(settings, "onebot_allowed_groups", ()) or ()),
+            *(getattr(settings, "qq_allowed_groups", ()) or ()),
+        )
+        if str(g).strip()
+    }
+    remote_platforms: set[str] = {"telegram"}
+    reg = chat_registry(settings)
+    if reg is not None:
+        for plat, mod in (getattr(reg, "chat_platforms", None) or {}).items():
+            if plat not in {"onebot", "qq"}:
+                remote_platforms.add(str(plat))
+                if hasattr(mod, "allowed_groups"):
+                    for g in mod.allowed_groups():
+                        if str(g).strip():
+                            known_groups.add(str(g).strip())
+    for plat in remote_platforms:
+        cfg = cached_remote_chat_config(settings, plat)
+        if cfg is not None:
+            for g in (*cfg.allowed_groups, *cfg.proactive_groups):
+                if str(g).strip():
+                    known_groups.add(str(g).strip())
+    return known_groups, remote_platforms
 
 
 def resolve_owner_scope(
@@ -223,12 +374,7 @@ class RecipientResolver:
             )
             if binding is None:
                 return None
-            if platform == "onebot":
-                canonical = f"owner:{binding.user_id}"
-            else:
-                digest = owner_dm_digest(self.settings, platform, binding.bot_id, binding.user_id)
-                canonical = f"boundowner:{digest}"
-            return platform, binding, canonical
+            return platform, binding, _format_owner_scope(self.settings, platform, binding)
         if raw.startswith("private:"):
             uid = raw[len("private:") :].strip()
             binding = _resolve_owner_binding(

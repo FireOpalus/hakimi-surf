@@ -8,7 +8,6 @@ import logging
 import math
 import os
 import re
-import signal
 import time
 from typing import Any, Literal
 
@@ -21,6 +20,9 @@ from hakimi_plugin_sdk import (
     PluginRpcError,
     PluginRuntimeConfig,
     ThinkingSceneSpec,
+    parse_bool_env,
+    resolve_plugin_connection_env,
+    run_plugin_main,
 )
 
 from .play_brain import McBrainConfig, McPlayBrain, _sanitize_text
@@ -1820,19 +1822,14 @@ class MinecraftPlugin:
 
 def build_minecraft_plugin_from_env(**overrides: Any) -> MinecraftPlugin:
     """Create a MinecraftPlugin instance from environment variables."""
-    ws_url = os.getenv("HAKIMI_PLUGIN_WS_URL") or "ws://127.0.0.1:12141/ws/plugin"
-    token = (
-        os.getenv("HAKIMI_PLUGIN_MINECRAFT_TOKEN") or os.getenv("HAKIMI_PLUGIN_TOKEN") or ""
-    ).strip()
-    if not token and "token" not in overrides:
-        raise RuntimeError("HAKIMI_PLUGIN_MINECRAFT_TOKEN (or HAKIMI_PLUGIN_TOKEN) is required")
-    raw_brain = (os.getenv("MC_BRAIN_ENABLED") or "true").strip().lower()
-    enable_brain = raw_brain not in {"0", "false", "no", "off"}
+    ws_url, token = resolve_plugin_connection_env(
+        "HAKIMI_PLUGIN_MINECRAFT_TOKEN", overrides=overrides
+    )
     kwargs: dict[str, Any] = {
         "ws_url": ws_url,
         "token": token,
         "mc_bridge_url": os.getenv("MC_BRIDGE_URL") or "",
-        "enable_brain": enable_brain,
+        "enable_brain": parse_bool_env("MC_BRAIN_ENABLED", default=True),
     }
     kwargs.update(overrides)
     return MinecraftPlugin(**kwargs)
@@ -1840,26 +1837,7 @@ def build_minecraft_plugin_from_env(**overrides: Any) -> MinecraftPlugin:
 
 async def main() -> None:
     """Async CLI entrypoint for the Minecraft remote plugin container."""
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    plugin = build_minecraft_plugin_from_env()
-    loop = asyncio.get_running_loop()
-
-    def _handle_signal() -> None:
-        asyncio.create_task(plugin.client.stop())
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _handle_signal)
-        except NotImplementedError:
-            pass
-
-    try:
-        await plugin.client.run_forever()
-    finally:
-        await plugin.close()
+    await run_plugin_main(build_minecraft_plugin_from_env)
 
 
 if __name__ == "__main__":

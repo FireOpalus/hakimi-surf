@@ -4,7 +4,6 @@ import asyncio
 import base64
 import hashlib
 import io
-import ipaddress
 import logging
 import re
 import socket
@@ -20,6 +19,7 @@ from PIL import Image, ImageOps
 
 from .config import Settings
 from .models import ImageRef
+from .net_safety import UnsafeNetworkError, resolve_public_aiohttp_hosts, validate_public_url
 from .security import Rejected
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -30,48 +30,40 @@ BROWSER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0
 log = logging.getLogger("hakimi")
 
 
+def _allowed_image_host(scheme: str, host: str, *, allow_http: bool) -> bool:
+    if scheme == "http" and not (allow_http and host in HTTP_FALLBACK_HOSTS):
+        return False
+    return host.endswith(".qpic.cn") or host in {
+        "multimedia.nt.qq.com",
+        "multimedia.nt.qq.com.cn",
+    }
+
+
 def validate_image_url(url: str, *, allow_http: bool = False) -> str:
-    parsed = urlsplit(url)
-    host = (parsed.hostname or "").lower()
-    http = allow_http and parsed.scheme == "http" and host in HTTP_FALLBACK_HOSTS
-    if (
-        (parsed.scheme != "https" and not http)
-        or parsed.port not in ({None, 80} if http else {None, 443})
-        or parsed.username
-        or parsed.password
-        or parsed.fragment
-        or len(url) > 4096
-        or not (
-            host.endswith(".qpic.cn") or host in {"multimedia.nt.qq.com", "multimedia.nt.qq.com.cn"}
-        )
-    ):
+    schemes = ("https", "http") if allow_http else ("https",)
+    checked = validate_public_url(
+        url,
+        schemes=schemes,
+        max_length=4096,
+        allow_fragment=False,
+        allow_ip_literal=False,
+        host_validator=lambda scheme, host: _allowed_image_host(
+            scheme, host, allow_http=allow_http
+        ),
+    )
+    if checked is None:
         raise Rejected("image_origin_forbidden")
-    return url
+    return checked
 
 
 class PublicResolver(AbstractResolver):
     async def resolve(self, host, port=0, family=socket.AF_INET):
-        entries = await asyncio.get_running_loop().getaddrinfo(
-            host, port, family=family, type=socket.SOCK_STREAM
-        )
-        results = []
-        for address_family, _, protocol, _, address in entries:
-            ip = ipaddress.ip_address(address[0])
-            if not ip.is_global or ip.is_multicast or (ip.version == 6 and ip.ipv4_mapped):
-                raise Rejected("image_address_forbidden")
-            results.append(
-                {
-                    "hostname": host,
-                    "host": str(ip),
-                    "port": port,
-                    "family": address_family,
-                    "proto": protocol,
-                    "flags": socket.AI_NUMERICHOST,
-                }
-            )
-        if not results:
-            raise Rejected("image_dns_failed")
-        return results
+        try:
+            return await resolve_public_aiohttp_hosts(host, port, family=family)
+        except UnsafeNetworkError as exc:
+            if exc.code == "dns_failed":
+                raise Rejected("image_dns_failed") from None
+            raise Rejected("image_address_forbidden") from None
 
     async def close(self):
         pass

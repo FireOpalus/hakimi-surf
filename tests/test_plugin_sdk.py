@@ -1582,3 +1582,147 @@ async def test_sdk_media_react_typing_delivery_decorators():
         assert seen[-1][0] == "typing"
     finally:
         await client.stop()
+
+
+async def test_sdk_http_utils_bounded_json_and_reader():
+    import httpx
+
+    from hakimi_plugin_sdk.http_utils import (
+        BoundedHttpError,
+        bounded_json,
+        read_bounded_json_response,
+    )
+
+    class _CustomErr(Exception):
+        def __init__(self, code: str) -> None:
+            self.code = code
+            super().__init__(code)
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        path = req.url.path
+        if path == "/ok":
+            return httpx.Response(200, json={"hello": "world"})
+        if path == "/redir":
+            return httpx.Response(302, headers={"Location": "https://example.com/other"})
+        if path == "/big":
+            return httpx.Response(200, content=b'{"x":"' + b"a" * 200 + b'"}')
+        if path == "/list":
+            return httpx.Response(200, json=[1, 2, 3])
+        if path == "/bad":
+            return httpx.Response(200, content=b"{not-json")
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as http:
+        assert await bounded_json(http, "GET", "https://example.com/ok", max_bytes=128) == {
+            "hello": "world"
+        }
+
+        with pytest.raises(BoundedHttpError) as exc_redir:
+            await bounded_json(http, "GET", "https://example.com/redir")
+        assert exc_redir.value.code == "redirect_not_allowed"
+
+        with pytest.raises(BoundedHttpError) as exc_redir_forced:
+            await bounded_json(http, "GET", "https://example.com/redir", follow_redirects=True)
+        assert exc_redir_forced.value.code == "redirect_not_allowed"
+
+        with pytest.raises(_CustomErr) as exc_big:
+            await bounded_json(
+                http, "GET", "https://example.com/big", max_bytes=64, error_cls=_CustomErr
+            )
+        assert exc_big.value.code == "upstream_body_too_large"
+
+        with pytest.raises(BoundedHttpError) as exc_shape:
+            await bounded_json(http, "GET", "https://example.com/list")
+        assert exc_shape.value.code == "upstream_invalid_shape"
+
+        with pytest.raises(ValueError):
+            await bounded_json(http, "GET", "https://example.com/bad")
+
+        async with http.stream("GET", "https://example.com/bad") as resp:
+            with pytest.raises(_CustomErr) as exc_bad:
+                await read_bounded_json_response(
+                    resp,
+                    error_cls=_CustomErr,
+                    invalid_json_code="bad_json_custom",
+                )
+            assert exc_bad.value.code == "bad_json_custom"
+
+        async with http.stream("GET", "https://example.com/ok") as resp:
+            parsed = await read_bounded_json_response(
+                resp,
+                reader=lambda _r: asyncio.sleep(0, result=b'{"via":"reader"}'),
+            )
+            assert parsed == {"via": "reader"}
+
+
+async def test_sdk_runner_env_helpers_and_lifecycle(monkeypatch: pytest.MonkeyPatch):
+    from hakimi_plugin_sdk.runner import (
+        DEFAULT_PLUGIN_WS_URL,
+        parse_bool_env,
+        parse_positive_float_env,
+        parse_positive_int_env,
+        resolve_plugin_connection_env,
+        run_plugin_main,
+    )
+
+    monkeypatch.delenv("HAKIMI_PLUGIN_WS_URL", raising=False)
+    monkeypatch.delenv("HAKIMI_PLUGIN_DEMO_TOKEN", raising=False)
+    monkeypatch.delenv("HAKIMI_PLUGIN_TOKEN", raising=False)
+    with pytest.raises(RuntimeError, match="HAKIMI_PLUGIN_DEMO_TOKEN"):
+        resolve_plugin_connection_env("HAKIMI_PLUGIN_DEMO_TOKEN")
+
+    monkeypatch.setenv("HAKIMI_PLUGIN_TOKEN", "shared-tok")
+    assert resolve_plugin_connection_env("HAKIMI_PLUGIN_DEMO_TOKEN") == (
+        DEFAULT_PLUGIN_WS_URL,
+        "shared-tok",
+    )
+
+    monkeypatch.setenv("HAKIMI_PLUGIN_DEMO_TOKEN", "specific-tok")
+    monkeypatch.setenv("HAKIMI_PLUGIN_WS_URL", "wss://example.com/ws/plugin")
+    assert resolve_plugin_connection_env("HAKIMI_PLUGIN_DEMO_TOKEN") == (
+        "wss://example.com/ws/plugin",
+        "specific-tok",
+    )
+    assert resolve_plugin_connection_env(
+        "HAKIMI_PLUGIN_DEMO_TOKEN", overrides={"token": "ov-tok"}
+    ) == ("wss://example.com/ws/plugin", "ov-tok")
+
+    monkeypatch.setenv("TEST_POS_INT", "42")
+    assert parse_positive_int_env("TEST_POS_INT", 7) == 42
+    monkeypatch.setenv("TEST_POS_INT", "-3")
+    assert parse_positive_int_env("TEST_POS_INT", 7) == 7
+    monkeypatch.setenv("TEST_POS_FLOAT", "2.5")
+    assert parse_positive_float_env("TEST_POS_FLOAT", 1.0) == 2.5
+    monkeypatch.setenv("TEST_POS_FLOAT", "bad")
+    assert parse_positive_float_env("TEST_POS_FLOAT", 1.0) == 1.0
+    monkeypatch.setenv("TEST_POS_FLOAT", "inf")
+    assert parse_positive_float_env("TEST_POS_FLOAT", 1.0) == 1.0
+    monkeypatch.setenv("TEST_POS_FLOAT", "nan")
+    assert parse_positive_float_env("TEST_POS_FLOAT", 1.0) == 1.0
+    monkeypatch.setenv("TEST_BOOL_FLAG", "false")
+    assert parse_bool_env("TEST_BOOL_FLAG", default=True) is False
+    monkeypatch.setenv("TEST_BOOL_FLAG", "yes")
+    assert parse_bool_env("TEST_BOOL_FLAG", default=False) is True
+
+    events: list[str] = []
+
+    class _FakeClient:
+        async def run_forever(self) -> None:
+            events.append("run_forever")
+
+        async def stop(self) -> None:
+            events.append("stop")
+
+    class _FakePlugin:
+        def __init__(self) -> None:
+            self.client = _FakeClient()
+
+        async def close(self) -> None:
+            events.append("close")
+
+    await run_plugin_main(
+        _FakePlugin,
+        before_build=lambda: events.append("before_build"),
+        quiet_loggers=("httpx",),
+    )
+    assert events == ["before_build", "run_forever", "close"]
