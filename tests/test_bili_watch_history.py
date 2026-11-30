@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from hakimi.bili_history import MAX_READ_ATTEMPTS, READ_RETRY_SECONDS
-from hakimi.bili_watcher import BiliPolicy, BiliWatcher
+from hakimi.modules.bili_history import MAX_READ_ATTEMPTS, READ_RETRY_SECONDS
+from hakimi.modules.bili_watcher import BiliPolicy, BiliWatcher
 from hakimi.modules.bilibili_surf import BilibiliSurfModule
 from hakimi.security import Rejected
 from hakimi.work_usage import reservation_work

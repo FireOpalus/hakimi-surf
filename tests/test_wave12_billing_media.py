@@ -24,7 +24,6 @@ import hakimi.media_turn as media_turn_mod
 import hakimi.outgoing as outgoing_mod
 import hakimi.text_card as text_card_mod
 import hakimi.video_download_worker as video_worker_mod
-from hakimi.adapters import Sender
 from hakimi.affection import AffectionConfig, AffectionManager
 from hakimi.app import create_app
 from hakimi.audio_media import ModelAudio
@@ -37,6 +36,7 @@ from hakimi.gcp_billing import (
 )
 from hakimi.memes import MemeLibrary
 from hakimi.models import ImageRef
+from hakimi.modules.adapters import Sender
 from hakimi.outgoing import deliver_proactive_jit, is_affection_muted_only, send_platform_card
 from hakimi.security import Rejected
 from hakimi.songs import (

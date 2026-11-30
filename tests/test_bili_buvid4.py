@@ -8,7 +8,13 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from hakimi.bili_watcher import SPI_PATH, USER_AGENT, BiliPolicy, BiliWatcher, CredentialUpdate
+from hakimi.modules.bili_watcher import (
+    SPI_PATH,
+    USER_AGENT,
+    BiliPolicy,
+    BiliWatcher,
+    CredentialUpdate,
+)
 from hakimi.security import Rejected, configured_secrets
 from hakimi.video_downloader import cookie_file
 from tests.fakes import FakeGateway

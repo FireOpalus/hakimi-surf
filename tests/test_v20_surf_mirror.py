@@ -21,7 +21,7 @@ import pytest
 from hakimi.drive_client import TOKEN_URI, UPLOAD, FolderDrive
 from hakimi.drive_oauth import FOLDER_MARKER
 from hakimi.dual_memory import Extraction
-from hakimi.roaming_logger import RoamingLogger
+from hakimi.roaming_logger import PatrolDiary
 from hakimi.security import Rejected
 from hakimi.service import Service
 from hakimi.surf_mirror import MAX_MIRROR_BYTES, SurfMirror
@@ -331,7 +331,7 @@ async def test_surf_mirror_decrypts_owner_session_world_roaming_and_isolates_gro
     # 4. Seed today's roaming_events / roaming_counts and recent_surfed
     settings_roam = settings.model_copy(update={"roaming_enabled": True})
     svc.s = settings_roam
-    diary = RoamingLogger(settings_roam, store)
+    diary = PatrolDiary(settings_roam, store)
     await diary.initialize()
     await store.db.execute(
         "INSERT INTO roaming_events VALUES (?,?,?,?)",

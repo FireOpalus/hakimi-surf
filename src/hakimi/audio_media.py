@@ -12,24 +12,33 @@ import base64
 import binascii
 import hashlib
 import json
-import logging
 import math
 import re
 import shutil
 import subprocess
 import tempfile
-from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin
 
 import aiohttp
 
 from .config import Settings
-from .media import BROWSER_AGENT, PublicResolver
+from .media_fetch_base import (
+    BROWSER_AGENT as BROWSER_AGENT,
+)
+from .media_fetch_base import (
+    MediaFetchBase,
+    MediaHTTPFailure,
+    check_declared_byte_size,
+    decode_bounded_base64_payload,
+    fetch_bounded_http_media,
+)
+from .media_fetch_base import (
+    PublicResolver as PublicResolver,
+)
 from .models import AudioRef
-from .net_safety import REDIRECT_STATUSES, validate_public_url
+from .net_safety import validate_public_url
 from .security import Rejected
 
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
@@ -103,8 +112,6 @@ _REJECTED_HTTP_CONTENT_TYPES = frozenset(
     }
 )
 _FALLBACK_OUT_FORMATS = ("mp3", "wav", "ogg", "amr")
-
-log = logging.getLogger("hakimi")
 
 
 def valid_record_file_id(raw: Any) -> str:
@@ -459,14 +466,22 @@ def normalize_audio(
         return audio
 
 
-class AudioHTTPFailure(Rejected):
+class AudioHTTPFailure(MediaHTTPFailure):
     def __init__(self, status: int):
-        super().__init__("audio_http_failed")
-        self.status = status
+        super().__init__("audio_http_failed", status)
 
 
-class AudioLoader:
+class AudioLoader(MediaFetchBase):
     """Fetch QQ voice audio over OneBot get_record or public-IP-pinned HTTPS and normalize."""
+
+    _media_kind = "audio"
+    _warn_event = "audio_download_failed"
+    _http_timeout = HTTP_AUDIO_TIMEOUT
+    _legacy_tls = False
+    _cache_limit_bytes = 32 * 1024 * 1024
+    _cache_max_entries = 512
+    _cache_max_aliases = 2048
+    _decode_concurrency = 2
 
     def __init__(
         self,
@@ -477,43 +492,14 @@ class AudioLoader:
         ffmpeg_bin: str | None = None,
         ffprobe_bin: str | None = None,
     ):
-        self.s, self.transport = settings, transport
-        self.plugin_bus = plugin_bus
+        super().__init__(settings, transport, plugin_bus=plugin_bus)
         self.ffmpeg_bin = ffmpeg_bin
         self.ffprobe_bin = ffprobe_bin
         # Serializes OneBot WS audio transfers so domestic uplink stays responsive.
         self.ws_audios = asyncio.Semaphore(1)
-        self.decode_slots = asyncio.Semaphore(2)
-        self.download_slots = asyncio.Semaphore(2)
-        self.cache: OrderedDict[tuple[str, str], ModelAudio] = OrderedDict()
-        self.aliases: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
-        self.cache_bytes = 0
-        self.cache_limit = 32 * 1024 * 1024
-        self.fetch_locks = [asyncio.Lock() for _ in range(64)]
 
     def failure_status(self, ref: AudioRef) -> str:
         return "oversized" if ref.file_size and ref.file_size > MAX_AUDIO_BYTES else "unavailable"
-
-    def _client(self) -> aiohttp.ClientSession:
-        connector = aiohttp.TCPConnector(resolver=PublicResolver(), use_dns_cache=False, limit=2)
-        return aiohttp.ClientSession(
-            connector=connector,
-            trust_env=False,
-            cookie_jar=aiohttp.DummyCookieJar(),
-            auto_decompress=False,
-            timeout=aiohttp.ClientTimeout(total=HTTP_AUDIO_TIMEOUT, connect=5),
-        )
-
-    @staticmethod
-    def _warn(stage: str, exc: BaseException) -> None:
-        # Never log exception text, file IDs, signed URLs, QQ IDs, or raw bytes.
-        status = getattr(exc, "status", None)
-        log.warning(
-            "event=audio_download_failed stage=%s exception=%s status=%s",
-            stage,
-            type(exc).__name__,
-            status if isinstance(status, int) else "none",
-        )
 
     async def _napcat(self, ref: AudioRef) -> tuple[bytes | None, list[str]]:
         file_id = valid_record_file_id(ref.file)
@@ -531,24 +517,19 @@ class AudioLoader:
                         value = await self.transport.call(action, params)
                     if not isinstance(value, dict):
                         raise Rejected("audio_rpc_invalid")
-                    declared = value.get("file_size", value.get("size"))
-                    if (
-                        declared is not None
-                        and not isinstance(declared, bool)
-                        and str(declared).isdecimal()
-                        and int(declared) > MAX_AUDIO_BYTES
-                    ):
-                        raise Rejected("audio_too_large")
+                    check_declared_byte_size(
+                        value.get("file_size", value.get("size")),
+                        max_bytes=MAX_AUDIO_BYTES,
+                        too_large_code="audio_too_large",
+                    )
                     # Strictly ignore any local path keys ("file", "path", "file_path", etc.).
                     raw = value.get("base64")
                     if isinstance(raw, str) and raw:
-                        if raw.startswith("base64://"):
-                            raw = raw[9:]
-                        if len(raw) > 4 * ((MAX_AUDIO_BYTES + 2) // 3):
-                            raise Rejected("audio_too_large")
-                        decoded = base64.b64decode(raw, validate=True)
-                        if not decoded or len(decoded) > MAX_AUDIO_BYTES:
-                            raise Rejected("audio_too_large")
+                        decoded = decode_bounded_base64_payload(
+                            raw,
+                            max_bytes=MAX_AUDIO_BYTES,
+                            too_large_code="audio_too_large",
+                        )
                         return decoded, urls
                     url = value.get("url")
                     if isinstance(url, str) and url:
@@ -564,39 +545,20 @@ class AudioLoader:
     async def _http_one(
         self, client: aiohttp.ClientSession, url: str, *, maximum: int = MAX_AUDIO_BYTES
     ) -> bytes:
-        current = url
-        async with asyncio.timeout(HTTP_AUDIO_TIMEOUT):
-            for _ in range(3):
-                checked = validate_audio_url(current)
-                async with client.get(
-                    checked,
-                    allow_redirects=False,
-                    headers={"Accept": "audio/*,*/*;q=0.5", "User-Agent": BROWSER_AGENT},
-                ) as response:
-                    if response.status in REDIRECT_STATUSES:
-                        loc = response.headers.get("Location", "").strip()
-                        if not loc:
-                            raise AudioHTTPFailure(response.status)
-                        current = urljoin(checked, loc)
-                        continue
-                    if response.status != 200:
-                        raise AudioHTTPFailure(response.status)
-                    content_type = (response.content_type or "").lower()
-                    if (
-                        response.headers.get("Content-Encoding", "identity") != "identity"
-                        or content_type in _REJECTED_HTTP_CONTENT_TYPES
-                        or (response.content_length or 0) > maximum
-                    ):
-                        raise Rejected("audio_download_failed")
-                    raw = bytearray()
-                    async for chunk in response.content.iter_chunked(65536):
-                        raw.extend(chunk)
-                        if len(raw) > maximum:
-                            raise Rejected("audio_too_large")
-                    if not raw:
-                        raise Rejected("audio_download_failed")
-                    return bytes(raw)
-        raise Rejected("audio_download_failed")
+        return await fetch_bounded_http_media(
+            client,
+            url,
+            url_validator=validate_audio_url,
+            max_bytes=maximum,
+            timeout_seconds=HTTP_AUDIO_TIMEOUT,
+            accept="audio/*,*/*;q=0.5",
+            http_error_factory=AudioHTTPFailure,
+            download_failed_code="audio_download_failed",
+            too_large_code="audio_too_large",
+            rejected_content_types=_REJECTED_HTTP_CONTENT_TYPES,
+            max_redirects=2,
+            require_non_empty=True,
+        )
 
     async def _fetch_raw(
         self, client: aiohttp.ClientSession, ref: AudioRef, *, maximum: int = MAX_AUDIO_BYTES
@@ -604,14 +566,13 @@ class AudioLoader:
         if ref.file_size and ref.file_size > maximum:
             raise Rejected("audio_too_large")
         if ref.file.startswith("plugin_media:"):
-            if self.plugin_bus is None or not hasattr(self.plugin_bus, "fetch_plugin_media"):
-                raise Rejected("audio_url_unavailable")
-            raw = await self.plugin_bus.fetch_plugin_media(
-                ref.file, kind="audio", max_bytes=maximum
+            return await self._fetch_plugin_media(
+                ref.file,
+                maximum=maximum,
+                unavailable_code="audio_url_unavailable",
+                download_failed_code="audio_download_failed",
+                too_large_code="audio_too_large",
             )
-            if not raw or len(raw) > maximum:
-                raise Rejected("audio_too_large" if raw else "audio_download_failed")
-            return raw
         raw, refreshed = await self._napcat(ref)
         if raw is not None:
             if len(raw) > maximum:
@@ -638,35 +599,6 @@ class AudioLoader:
     async def _one(self, client: aiohttp.ClientSession, ref: AudioRef) -> ModelAudio:
         raw = await self._fetch_raw(client, ref, maximum=MAX_AUDIO_BYTES)
         return await self.normalize(raw)
-
-    async def cached_one(
-        self, client: aiohttp.ClientSession, ref: AudioRef, scope: str
-    ) -> ModelAudio:
-        async with self.fetch_locks[hash((scope, ref.identity)) % len(self.fetch_locks)]:
-            alias = self.aliases.get((scope, ref.identity))
-            if alias in self.cache:
-                self.cache.move_to_end(alias)
-                return self.cache[alias]
-            audio = await self._one(client, ref)
-            key = (scope, audio.digest or hashlib.sha256(audio.data.encode()).hexdigest())
-            if key not in self.cache:
-                self.cache[key] = audio
-                self.cache_bytes += audio.memory_bytes()
-            self.aliases[(scope, ref.identity)] = key
-
-            def evict(victim: tuple[str, str]) -> None:
-                old = self.cache.pop(victim)
-                self.cache_bytes -= old.memory_bytes()
-
-            own = [k for k in self.cache if k[0] == scope]
-            for victim in own[:-30]:
-                evict(victim)
-            while self.cache_bytes > self.cache_limit or len(self.cache) > 512:
-                evict(next(iter(self.cache)))
-            self.aliases = OrderedDict((k, v) for k, v in self.aliases.items() if v in self.cache)
-            while len(self.aliases) > 2048:
-                self.aliases.popitem(last=False)
-            return audio
 
     async def load_results(
         self,

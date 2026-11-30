@@ -6,17 +6,17 @@ from datetime import datetime
 import httpx
 import pytest
 
-from hakimi.adapters import Sender, notice_message
 from hakimi.bot_server import prompt_context
 from hakimi.context_budget import estimate_tokens
 from hakimi.dual_memory import Extraction
 from hakimi.generation_policy import Scenario
-from hakimi.onebot_transport import response_data, validate_action
+from hakimi.modules.adapters import Sender, notice_message
+from hakimi.modules.onebot_transport import response_data, validate_action
 from hakimi.outbound_actions import parse_actions
 from hakimi.prefix_runtime import StaticPrefixes
 from hakimi.proactive_dm import OwnerProactive
 from hakimi.reply_style import casual_reply, clean_chinese_punctuation
-from hakimi.roaming_logger import RoamingLogger
+from hakimi.roaming_logger import PatrolDiary
 from hakimi.routing import RouteDecision
 from hakimi.security import Rejected
 from hakimi.service import Service
@@ -198,7 +198,7 @@ async def test_proactive_companion_uses_memory_and_bili_finds_while_digest_stays
                 )
 
             # Digest must stay strictly public and never touch notebook.
-            svc.diary = RoamingLogger(settings, store)
+            svc.diary = PatrolDiary(settings, store)
             await svc.diary.initialize()
             settings.roaming_enabled = True
             await svc.diary.patrol("p1", "公开科学小记", now=now)

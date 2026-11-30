@@ -4,9 +4,9 @@ import asyncio
 
 import pytest
 
-from hakimi.bili_watcher import BiliPolicy
 from hakimi.budget_policy import BudgetConfig
 from hakimi.life_engine import LifeEngine
+from hakimi.modules.bili_watcher import BiliPolicy
 from hakimi.rest_policy import RestHoursConfig
 from tests.test_proactive_dm import dm as dm
 from tests.test_proactive_dm import stamp

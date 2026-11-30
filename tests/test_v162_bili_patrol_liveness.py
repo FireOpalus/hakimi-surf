@@ -5,15 +5,15 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from hakimi.adapters import Sender
-from hakimi.bili_watcher import BiliPolicy, BiliWatcher, CredentialUpdate
-from hakimi.bilibili import Bilibili
 from hakimi.bot_server import assemble_chat_input, prompt_context
 from hakimi.context_budget import estimate_tokens
 from hakimi.gemini import GeminiGateway
 from hakimi.generation_policy import Scenario
-from hakimi.longnick import LongnickConfig
 from hakimi.models import Video
+from hakimi.modules.adapters import Sender
+from hakimi.modules.bili_watcher import BiliPolicy, BiliWatcher, CredentialUpdate
+from hakimi.modules.bilibili import Bilibili
+from hakimi.modules.longnick import LongnickConfig
 from hakimi.prefix_runtime import StaticPrefixes
 from hakimi.security import Rejected
 from hakimi.service import Service

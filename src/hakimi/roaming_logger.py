@@ -567,25 +567,3 @@ class PatrolDiary:
         self._ensured_days = {d for d in self._ensured_days if d >= cutoff}
         for stale in [d for d in self._day_versions if d < cutoff]:
             self._day_versions.pop(stale, None)
-
-
-class RoamingLogger(PatrolDiary):
-    """Compatibility entry point for integrations that supply a Drive client directly."""
-
-    def __init__(self, settings, store, drive=None, *, gateway=None):
-        from .diary_sync import DiaryDriveSync
-
-        super().__init__(settings, store, gateway=gateway)
-        self.drive = drive
-        self._sync = DiaryDriveSync(self, drive, store)
-
-    async def sync_due(self, *, now=None, force=False):
-        now = time.time() if now is None else now
-        await self.prepare_due(now=now, force=force)
-        return await self._sync.sync_due(now=now, force=force)
-
-    async def run(self):
-        async with asyncio.TaskGroup() as workers:
-            workers.create_task(self.run_local())
-            if self.drive is not None:
-                workers.create_task(self._sync.run())

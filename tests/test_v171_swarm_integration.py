@@ -135,14 +135,14 @@ async def test_mounted_routes_dashboard_and_worker_liveness(settings):
             assert health.status_code == 200 and health.json() == {"status": "ok"}
 
             # Routes are mounted by create_app without manual include_router calls.
-            prov = await client.get("/admin/api/providers")
+            prov = await client.get("/admin/api/global/providers")
             assert prov.status_code == 200
             gcp = await client.get("/admin/api/gcp-billing")
             assert gcp.status_code == 200
 
-            # Upload shared SA JSON + keys via /admin/api/providers/credentials
+            # Upload shared SA JSON + keys via /admin/api/global/providers/credentials
             cred = await client.post(
-                "/admin/api/providers/credentials",
+                "/admin/api/global/providers/credentials",
                 json={
                     "gemini_free_api_key": "free-int-secret-111",
                     "vertex_api_key": "vertex-int-secret-222",
@@ -160,10 +160,8 @@ async def test_mounted_routes_dashboard_and_worker_liveness(settings):
             assert gcp_after["credentials"]["service_account_source"] == "provider_credentials"
 
             await client.put(
-                "/admin/api/providers",
+                "/admin/api/global/providers",
                 json={
-                    "default_group_privacy": "low",
-                    "default_private_privacy": "high",
                     "decision_context_tokens": 2300,
                     "free_tier_fallback_to_paid": True,
                     "vertex_enabled": True,

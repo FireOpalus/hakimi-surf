@@ -9,12 +9,12 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import SecretStr
 
-from hakimi.adapters import Sender
 from hakimi.app import create_app
 from hakimi.dual_memory import Extraction
 from hakimi.event_ledger import EventLedger
 from hakimi.life_engine import GROUP_SCRUBBED_INTENT_NOTE, LifeEngine
 from hakimi.modules.actions import Action, ActionCall, NoArgs, Outcome
+from hakimi.modules.adapters import Sender
 from hakimi.modules.base import BaseModule, sanitize_sensor_text
 from hakimi.service import Service
 from tests.fakes import FakeBili

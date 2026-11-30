@@ -285,7 +285,7 @@ async def test_sharing_reservation_requires_confirmed_delivery(settings, store, 
 async def test_low_social_charge_only_gates_ambient_group_speech(settings, store, message):
     import httpx
 
-    from hakimi.adapters import Sender
+    from hakimi.modules.adapters import Sender
     from hakimi.service import Service
     from tests.fakes import FakeBili, FakeGateway
     from tests.test_social_integration import Wire

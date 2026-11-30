@@ -12,14 +12,22 @@ works cleanly inside the minimal ``plugins/Dockerfile`` image.
 
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 import unicodedata
 from typing import Any
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from hakimi_plugin_sdk.bili_wbi import (
+    MIXIN_KEY_ENC_TAB,
+    derive_mixin_key,
+    extract_wbi_keys,
+    filter_wbi_value,
+    wbi_keys,
+    wbi_sign,
+)
 
 # ---------------------------------------------------------------------------
 # Identifiers, URLs, API origins & allowlists
@@ -90,73 +98,6 @@ PUBLIC_DEGRADE_ERRORS: frozenset[str] = frozenset(
         "redirect_not_allowed",
         "upstream_body_too_large",
     }
-)
-
-MIXIN_KEY_ENC_TAB: tuple[int, ...] = (
-    46,
-    47,
-    18,
-    2,
-    53,
-    8,
-    23,
-    32,
-    15,
-    50,
-    10,
-    31,
-    58,
-    3,
-    45,
-    35,
-    27,
-    43,
-    5,
-    49,
-    33,
-    9,
-    42,
-    19,
-    29,
-    28,
-    14,
-    39,
-    12,
-    38,
-    41,
-    13,
-    37,
-    48,
-    7,
-    16,
-    24,
-    55,
-    40,
-    61,
-    26,
-    17,
-    0,
-    1,
-    60,
-    51,
-    30,
-    4,
-    22,
-    25,
-    54,
-    21,
-    56,
-    59,
-    6,
-    63,
-    57,
-    62,
-    11,
-    36,
-    20,
-    34,
-    44,
-    52,
 )
 
 
@@ -309,51 +250,6 @@ def validate_cookie(value: Any) -> str:
     ):
         raise ValueError("Paste only the cookie value, not the complete Cookie header")
     return value
-
-
-def wbi_keys(
-    data: Any,
-    *,
-    error_cls: type[Exception] = ValueError,
-) -> tuple[str, str]:
-    """Extract 32-hex WBI image/sub keys from ``/x/web-interface/nav`` response data."""
-    wbi_img = data.get("wbi_img") if isinstance(data, dict) else None
-    if not isinstance(wbi_img, dict):
-        raise error_cls("bili_wbi_unavailable")
-    keys: list[str] = []
-    for name in ("img_url", "sub_url"):
-        url = str(wbi_img.get(name, "") or "")
-        try:
-            path = urlsplit(url).path
-        except ValueError:
-            raise error_cls("bili_wbi_unavailable") from None
-        key = path.rsplit("/", 1)[-1].split(".")[0]
-        if not re.fullmatch(r"[a-fA-F0-9]{32}", key):
-            raise error_cls("bili_wbi_unavailable")
-        keys.append(key)
-    return (keys[0], keys[1])
-
-
-def wbi_sign(
-    params: dict[str, Any],
-    keys: tuple[str, str] | list[str] | None,
-    now: float,
-    *,
-    error_cls: type[Exception] = ValueError,
-) -> dict[str, str]:
-    """Sign Bilibili WBI query parameters using current ``img_key`` + ``sub_key``."""
-    if not keys or not all(isinstance(k, str) for k in keys):
-        raise error_cls("bili_wbi_unavailable")
-    raw = "".join(keys)
-    if not re.fullmatch(r"[a-fA-F0-9]{64}", raw):
-        raise error_cls("bili_wbi_unavailable")
-    mixin = "".join(raw[index] for index in MIXIN_KEY_ENC_TAB)[:32]
-    values: dict[str, Any] = {**params, "wts": str(int(now))}
-    cleaned: dict[str, str] = {k: re.sub(r"[!'()*]", "", str(v)) for k, v in sorted(values.items())}
-    cleaned["w_rid"] = hashlib.md5(
-        (urlencode(cleaned, quote_via=quote) + mixin).encode()
-    ).hexdigest()
-    return cleaned
 
 
 def has_voucher(value: Any) -> bool:
@@ -519,10 +415,13 @@ __all__ = [
     "Pick",
     "Selection",
     "clean_bili_text",
+    "derive_mixin_key",
     "extract_bvid",
     "extract_url_bvid",
     "extract_url_video_ref",
     "extract_video_ref",
+    "extract_wbi_keys",
+    "filter_wbi_value",
     "has_voucher",
     "subtitle_text",
     "subtitle_timestamp",

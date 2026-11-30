@@ -771,7 +771,7 @@ async def test_decision_audit_tracks_downstream_sent_abstained_and_rejected(
 async def test_abstain_skips_output_screen_and_screen_rejection_avoids_duplicate_system_audit(
     settings, store, sdk_pair, message
 ):
-    from hakimi.bilibili import Video
+    from hakimi.modules.bilibili import Video
     from hakimi.service import Service
     from tests.fakes import FakeBili, FakeSender
 

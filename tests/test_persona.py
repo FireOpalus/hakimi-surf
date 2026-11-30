@@ -5,10 +5,10 @@ import time
 import pytest
 from pydantic import ValidationError
 
-from hakimi.adapters import onebot_message
 from hakimi.bot_server import is_persona_owner, prompt_context, untrusted_input
 from hakimi.config import Settings
 from hakimi.models import Message
+from hakimi.modules.adapters import onebot_message
 from hakimi.persona import OWNER_PERSONA_PROMPT, PUBLIC_PERSONA_PROMPT, SYSTEM_INSTRUCTION
 from hakimi.service import Service
 from tests.fakes import FakeBili, FakeGateway, FakeSender

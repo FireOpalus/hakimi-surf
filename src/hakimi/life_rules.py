@@ -7,8 +7,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
-from importlib import import_module
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from .modules.actions import reject_reason
 from .social import (
@@ -39,51 +38,6 @@ class Reaction:
 class Rule:
     name: str
     match: Callable[[MilestoneEvent], Reaction | None]
-
-
-_COMPAT_RULE_PROVIDERS: dict[str, Callable[..., Any]] = {}
-_RULE_MODULE_STEMS = ("inspiration", "milestones")
-
-
-def register_compat_rule_provider(name: str, provider: Callable[..., Any]) -> None:
-    """Register a rule factory for legacy direct callers without hardcoding platform imports."""
-    key = str(name or "").strip()
-    if not key:
-        raise ValueError("rule provider name must be non-empty")
-    if not callable(provider):
-        raise TypeError("rule provider must be callable")
-    _COMPAT_RULE_PROVIDERS[key] = provider
-
-
-def _resolve_compat_rule_provider(name: str) -> Callable[..., Any]:
-    provider = _COMPAT_RULE_PROVIDERS.get(name)
-    if provider is not None:
-        return provider
-    from .modules import PLATFORMS
-    from .modules.manifest import CATALOG
-
-    for platform in PLATFORMS:
-        base_dir = CATALOG / platform.path
-        for stem in _RULE_MODULE_STEMS:
-            if not (base_dir / f"{stem}.py").is_file():
-                continue
-            mod = import_module(f"hakimi.modules.platforms.{platform.name}.{stem}")
-            candidate = getattr(mod, name, None)
-            if callable(candidate):
-                _COMPAT_RULE_PROVIDERS[name] = candidate
-                return candidate
-    raise LookupError(f"rule_provider_not_found:{name}")
-
-
-# Backwards-compatible aliases; canonical implementations live in hakimi.social.
-_allowlisted_groups_for_settings = allowlisted_proactive_groups
-_owner_candidates_for_settings = owner_target_candidates
-_speak_action_for_platform = proactive_speak_action
-
-
-# Compatibility wrapper for callers of the pre-module rule API.
-def build_from_video(event):
-    return _resolve_compat_rule_provider("build_from_video")(event)
 
 
 def _select_milestone_recipient(ev: MilestoneEvent, settings) -> tuple[str, str] | None:

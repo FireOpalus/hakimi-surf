@@ -8,11 +8,11 @@ from types import SimpleNamespace as NS
 import pytest
 from PIL import Image
 
-from hakimi.adapters import notice_message
 from hakimi.hot_ring import HotRing
 from hakimi.media import ImageLoader, normalize_image
 from hakimi.memes import MemeLibrary
 from hakimi.models import ImageRef
+from hakimi.modules.adapters import notice_message
 from hakimi.outbound_actions import parse_actions
 from hakimi.outgoing import recover_receipts
 from hakimi.routing import RouteDecision
@@ -442,7 +442,7 @@ async def test_receipt_recovery_is_idempotent_and_group_public_index(settings, s
 async def test_forward_only_falls_back_on_explicit_unsupported(settings, message, unsupported):
     import httpx
 
-    from hakimi.adapters import Sender
+    from hakimi.modules.adapters import Sender
 
     calls = []
 

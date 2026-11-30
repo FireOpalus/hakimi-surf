@@ -7,10 +7,10 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from hakimi.bili_watcher import BiliPolicy, BiliWatcher, CredentialUpdate, wbi_sign
 from hakimi.budget_policy import BudgetConfig
 from hakimi.generation_policy import Scenario
 from hakimi.life_rules import milestone_sharing
+from hakimi.modules.bili_watcher import BiliPolicy, BiliWatcher, CredentialUpdate, wbi_sign
 from hakimi.security import Rejected
 from hakimi.session_manager import SessionManager
 from hakimi.world_state import MilestoneEvent

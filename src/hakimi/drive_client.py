@@ -10,15 +10,13 @@ from datetime import date
 from typing import Any
 
 import httpx
-from google.auth import jwt
-from google.oauth2 import service_account
 
 from .config import Settings
-from .http_json import bounded_json
+from .gcp_auth import TOKEN_URI as TOKEN_URI
+from .gcp_auth import GcpServiceAccountTokenCache, load_service_account_file
 from .security import Rejected
 
 SCOPE = "https://www.googleapis.com/auth/drive.file"
-TOKEN_URI = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/drive/v3/files"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 FILE_FIELDS = "id,name,parents,mimeType,trashed,appProperties"
@@ -51,21 +49,15 @@ class DriveAuth:
         self.credentials = None
         self.token = ""
         self.expires = 0.0
-        self.token_lock = asyncio.Lock()
+        self._token_cache = GcpServiceAccountTokenCache()
+        self.token_lock = self._token_cache._async_lock
 
     def _load_credentials(self):
-        path = self.s.gdrive_service_account_file
-        if path is None or path.stat().st_size > 65536:
-            raise Rejected("drive_credentials_invalid")
-        info = json.loads(path.read_bytes())
-        if (
-            info.get("type") != "service_account"
-            or info.get("token_uri") != TOKEN_URI
-            or not str(info.get("client_email", "")).endswith(".iam.gserviceaccount.com")
-        ):
-            raise Rejected("drive_credentials_invalid")
-        # No ADC, user OAuth, domain-wide delegation, impersonation or subject field.
-        return service_account.Credentials.from_service_account_info(info, scopes=[self.scope])
+        return load_service_account_file(
+            self.s.gdrive_service_account_file,
+            scopes=[self.scope],
+            error_code="drive_credentials_invalid",
+        )
 
     async def _access_token(self) -> str:
         async with self.token_lock:
@@ -73,35 +65,14 @@ class DriveAuth:
                 return self.token
             if self.credentials is None:
                 self.credentials = await asyncio.to_thread(self._load_credentials)
-            now = int(time.time())
-            assertion = jwt.encode(
-                self.credentials.signer,
-                {
-                    "iss": self.credentials.service_account_email,
-                    "scope": self.scope,
-                    "aud": TOKEN_URI,
-                    "iat": now,
-                    "exp": now + 3600,
-                },
-            ).decode("ascii")
-            token = await bounded_json(
+            self.token, self.expires = await self._token_cache.mint_and_exchange_unlocked(
                 self.http,
-                "POST",
-                TOKEN_URI,
-                max_bytes=16384,
-                data={
-                    "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-                    "assertion": assertion,
-                },
-                follow_redirects=False,
+                scope=self.scope,
+                credentials=self.credentials,
+                cache_key=(self.scope, self.credentials.service_account_email),
+                credentials_error_code="drive_credentials_invalid",
+                token_error_code="drive_token_failed",
             )
-            if (
-                not isinstance(token.get("access_token"), str)
-                or not 60 <= int(token.get("expires_in", 0)) <= 3600
-            ):
-                raise Rejected("drive_token_failed")
-            self.token = token["access_token"]
-            self.expires = time.monotonic() + int(token["expires_in"]) - 30
             return self.token
 
 

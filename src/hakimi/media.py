@@ -4,30 +4,37 @@ import asyncio
 import base64
 import hashlib
 import io
-import logging
 import re
-import socket
-import ssl
 import warnings
-from collections import OrderedDict
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import aiohttp
-from aiohttp.abc import AbstractResolver
 from PIL import Image, ImageOps
 
 from .config import Settings
+from .media_fetch_base import (
+    BROWSER_AGENT as BROWSER_AGENT,
+)
+from .media_fetch_base import (
+    MediaFetchBase,
+    MediaHTTPFailure,
+    check_declared_byte_size,
+    decode_bounded_base64_payload,
+    fetch_bounded_http_media,
+)
+from .media_fetch_base import (
+    PublicResolver as PublicResolver,
+)
 from .models import ImageRef
-from .net_safety import UnsafeNetworkError, resolve_public_aiohttp_hosts, validate_public_url
+from .net_safety import validate_public_url
 from .security import Rejected
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 HTTP_IMAGE_TIMEOUT = 12
 MAX_ENCODED_JPEG_BYTES = 800 * 1024
 HTTP_FALLBACK_HOSTS = {"multimedia.nt.qq.com.cn", "gchat.qpic.cn"}
-BROWSER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
-log = logging.getLogger("hakimi")
+_ALLOWED_IMAGE_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
 
 
 def _allowed_image_host(scheme: str, host: str, *, allow_http: bool) -> bool:
@@ -54,19 +61,6 @@ def validate_image_url(url: str, *, allow_http: bool = False) -> str:
     if checked is None:
         raise Rejected("image_origin_forbidden")
     return checked
-
-
-class PublicResolver(AbstractResolver):
-    async def resolve(self, host, port=0, family=socket.AF_INET):
-        try:
-            return await resolve_public_aiohttp_hosts(host, port, family=family)
-        except UnsafeNetworkError as exc:
-            if exc.code == "dns_failed":
-                raise Rejected("image_dns_failed") from None
-            raise Rejected("image_address_forbidden") from None
-
-    async def close(self):
-        pass
 
 
 @dataclass(frozen=True)
@@ -263,25 +257,25 @@ def normalize_image(
         raise Rejected("invalid_image") from None
 
 
-class ImageHTTPFailure(Rejected):
+class ImageHTTPFailure(MediaHTTPFailure):
     def __init__(self, status):
-        super().__init__("image_http_failed")
-        self.status = status
+        super().__init__("image_http_failed", status)
 
 
-class ImageLoader:
+class ImageLoader(MediaFetchBase):
+    _media_kind = "image"
+    _warn_event = "image_download_failed"
+    _http_timeout = HTTP_IMAGE_TIMEOUT
+    _legacy_tls = True
+    _cache_limit_bytes = 48 * 1024 * 1024
+    _cache_max_entries = 1024
+    _cache_max_aliases = 4096
+    _decode_concurrency = 1
+
     def __init__(self, settings: Settings, transport=None, *, plugin_bus=None):
-        self.s, self.transport = settings, transport
-        self.plugin_bus = plugin_bus
+        super().__init__(settings, transport, plugin_bus=plugin_bus)
         # Shared by all sessions; only one image transfer can occupy the domestic uplink.
         self.ws_images = asyncio.Semaphore(1)
-        self.decode_slots = asyncio.Semaphore(1)
-        self.download_slots = asyncio.Semaphore(2)
-        self.cache = OrderedDict()
-        self.aliases = OrderedDict()
-        self.cache_bytes = 0
-        self.cache_limit = 48 * 1024 * 1024
-        self.fetch_locks = [asyncio.Lock() for _ in range(64)]
 
     def failure_status(self, ref):
         limit = min(self.s.image_max_bytes, MAX_IMAGE_BYTES)
@@ -298,37 +292,6 @@ class ImageLoader:
                 images.append(await self.cached_one(client, ref, "legacy"))
         return images
 
-    def _client(self):
-        # Keep the existing DNS pinning resolver: httpx's high-level API cannot pin a
-        # validated DNS result while preserving TLS SNI. Compatibility TLS is restricted
-        # to this QQ-CDN-only client; it never affects Gemini/Bilibili/Drive clients.
-        legacy_tls = ssl.create_default_context()
-        legacy_tls.check_hostname = False
-        legacy_tls.verify_mode = ssl.CERT_NONE
-        legacy_tls.set_ciphers("DEFAULT:@SECLEVEL=1")
-        connector = aiohttp.TCPConnector(
-            resolver=PublicResolver(), use_dns_cache=False, limit=2, ssl=legacy_tls
-        )
-        return aiohttp.ClientSession(
-            connector=connector,
-            trust_env=False,
-            cookie_jar=aiohttp.DummyCookieJar(),
-            auto_decompress=False,
-            timeout=aiohttp.ClientTimeout(total=HTTP_IMAGE_TIMEOUT, connect=5),
-        )
-
-    @staticmethod
-    def _warn(stage, exc):
-        # Exception class and numeric status are sufficient diagnostics. Never log
-        # exception text, file IDs, signed URLs, QQ identities or raw image bytes.
-        status = getattr(exc, "status", None)
-        log.warning(
-            "event=image_download_failed stage=%s exception=%s status=%s",
-            stage,
-            type(exc).__name__,
-            status if isinstance(status, int) else "none",
-        )
-
     async def _napcat(self, ref):
         if self.transport is None or not re.fullmatch(r"[A-Za-z0-9_.=+\-]{1,1024}", ref.file):
             return None, []
@@ -343,18 +306,18 @@ class ImageLoader:
                         value = await self.transport.call(action, {"file": ref.file})
                     if not isinstance(value, dict):
                         raise Rejected("image_rpc_invalid")
-                    declared = value.get("file_size")
-                    if str(declared).isdecimal() and int(declared) > maximum:
-                        raise Rejected("image_too_large")
+                    check_declared_byte_size(
+                        value.get("file_size"),
+                        max_bytes=maximum,
+                        too_large_code="image_too_large",
+                    )
                     raw = value.get("base64")
                     if isinstance(raw, str) and raw:
-                        if raw.startswith("base64://"):
-                            raw = raw[9:]
-                        if len(raw) > 4 * ((maximum + 2) // 3):
-                            raise Rejected("image_too_large")
-                        decoded = base64.b64decode(raw, validate=True)
-                        if not decoded or len(decoded) > maximum:
-                            raise Rejected("image_too_large")
+                        decoded = decode_bounded_base64_payload(
+                            raw,
+                            max_bytes=maximum,
+                            too_large_code="image_too_large",
+                        )
                         return decoded, urls
                     url = value.get("url")
                     if isinstance(url, str) and url.startswith("https://"):
@@ -368,43 +331,32 @@ class ImageLoader:
 
     async def _http_one(self, client, url, *, allow_http=False):
         maximum = min(self.s.image_max_bytes, MAX_IMAGE_BYTES)
-        async with asyncio.timeout(HTTP_IMAGE_TIMEOUT):
-            async with client.get(
-                validate_image_url(url, allow_http=allow_http),
-                allow_redirects=False,
-                headers={
-                    "Accept": "image/jpeg,image/png,image/webp,image/gif",
-                    "User-Agent": BROWSER_AGENT,
-                },
-            ) as response:
-                if response.status != 200:
-                    raise ImageHTTPFailure(response.status)
-                if (
-                    response.headers.get("Content-Encoding", "identity") != "identity"
-                    or response.content_type
-                    not in {"image/jpeg", "image/png", "image/webp", "image/gif"}
-                    or (response.content_length or 0) > maximum
-                ):
-                    raise Rejected("image_download_failed")
-                raw = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    raw.extend(chunk)
-                    if len(raw) > maximum:
-                        raise Rejected("image_too_large")
-            return bytes(raw)
+        return await fetch_bounded_http_media(
+            client,
+            url,
+            url_validator=lambda candidate: validate_image_url(candidate, allow_http=allow_http),
+            max_bytes=maximum,
+            timeout_seconds=HTTP_IMAGE_TIMEOUT,
+            accept="image/jpeg,image/png,image/webp,image/gif",
+            http_error_factory=ImageHTTPFailure,
+            download_failed_code="image_download_failed",
+            too_large_code="image_too_large",
+            allowed_content_types=_ALLOWED_IMAGE_CONTENT_TYPES,
+            max_redirects=0,
+            require_non_empty=False,
+        )
 
     async def _fetch_raw_with_client(self, client, ref, *, maximum: int) -> bytes:
         if ref.file_size and ref.file_size > maximum:
             raise Rejected("image_too_large")
         if ref.file.startswith("plugin_media:"):
-            if self.plugin_bus is None or not hasattr(self.plugin_bus, "fetch_plugin_media"):
-                raise Rejected("image_url_unavailable")
-            raw = await self.plugin_bus.fetch_plugin_media(
-                ref.file, kind="image", max_bytes=maximum
+            return await self._fetch_plugin_media(
+                ref.file,
+                maximum=maximum,
+                unavailable_code="image_url_unavailable",
+                download_failed_code="image_download_failed",
+                too_large_code="image_too_large",
             )
-            if not raw or len(raw) > maximum:
-                raise Rejected("image_too_large" if raw else "image_download_failed")
-            return raw
         raw, refreshed = await self._napcat(ref)
         if raw is not None:
             if len(raw) > maximum:
@@ -454,41 +406,8 @@ class ImageLoader:
     def _current_edges(self):
         return (self.s.image_standard_max_edge, self.s.image_tall_max_edge)
 
-    def cache_get(self, scope, ref):
-        key = self.aliases.get((scope, ref.identity))
-        if key not in self.cache:
-            return None
-        self.cache.move_to_end(key)
-        return self.cache[key]
-
-    async def cached_one(self, client, ref, scope):
-        edges = self._current_edges()
-        async with self.fetch_locks[hash((scope, ref.identity)) % len(self.fetch_locks)]:
-            alias = self.aliases.get((scope, ref.identity))
-            if alias in self.cache and alias[2:] == edges:
-                self.cache.move_to_end(alias)
-                return self.cache[alias]
-            image = await self._one(client, ref)
-            key = (scope, image.digest or hashlib.sha256(image.data.encode()).hexdigest(), *edges)
-            if key not in self.cache:
-                self.cache[key] = image
-                self.cache_bytes += image.memory_bytes()
-            self.aliases[(scope, ref.identity)] = key
-
-            def evict(victim):
-                old = self.cache.pop(victim)
-                self.cache_bytes -= old.memory_bytes()
-
-            own = [k for k in self.cache if k[0] == scope]
-            for victim in own[:-30]:
-                evict(victim)
-            while self.cache_bytes > self.cache_limit or len(self.cache) > 1024:
-                evict(next(iter(self.cache)))
-            # Remove aliases to evicted data; cap aliases independently of repeated identities.
-            self.aliases = OrderedDict((k, v) for k, v in self.aliases.items() if v in self.cache)
-            while len(self.aliases) > 4096:
-                self.aliases.popitem(last=False)
-            return image
+    def _cache_variant(self):
+        return self._current_edges()
 
     async def load_results(
         self, refs: list[ImageRef], *, scope="legacy"

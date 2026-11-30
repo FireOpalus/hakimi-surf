@@ -10,11 +10,11 @@ import httpx
 import pytest
 from PIL import Image
 
-from hakimi.adapters import onebot_message
 from hakimi.gemini import GeminiGateway
 from hakimi.media import ImageLoader, normalize_image
 from hakimi.memory_compressor import check_memory_text
 from hakimi.models import ImageRef
+from hakimi.modules.adapters import onebot_message
 from hakimi.outbound_actions import MAX_IMAGE_DIGEST_CHARS, parse_actions
 from hakimi.rich_message_parser import parse_forward, parse_message
 from hakimi.routing import RouteDecision

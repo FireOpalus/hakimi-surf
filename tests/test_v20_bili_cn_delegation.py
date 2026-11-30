@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from hakimi.bili_watcher import SPI_PATH, BiliPolicy, BiliWatcher, CredentialUpdate
-from hakimi.bilibili import Bilibili
 from hakimi.generation_policy import Scenario
 from hakimi.media import ModelImage
+from hakimi.modules.bili_watcher import SPI_PATH, BiliPolicy, BiliWatcher, CredentialUpdate
+from hakimi.modules.bilibili import Bilibili
 from hakimi.modules.bilibili_surf import BilibiliSurfModule
 from hakimi.security import Rejected
 from hakimi.video_policy import VideoWatchConfig

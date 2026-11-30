@@ -1,7 +1,8 @@
 import asyncio
 from decimal import Decimal
 
-from hakimi.life_rules import build_from_video, milestone_sharing
+from hakimi.life_rules import milestone_sharing
+from hakimi.modules.platforms.minecraft.inspiration import build_from_video
 from hakimi.work_usage import model_work
 from hakimi.world_state import MilestoneEvent
 

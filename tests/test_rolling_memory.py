@@ -241,7 +241,7 @@ async def test_reset_cancels_legacy_pending_reply_by_scope_without_touching_othe
 async def test_reset_during_send_delay_prevents_legacy_reply(settings, store, message):
     import httpx
 
-    from hakimi.adapters import Sender
+    from hakimi.modules.adapters import Sender
 
     class WaitingSender(Sender):
         async def send(self, message, text, proactive=False, *, before_send=None):

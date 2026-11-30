@@ -748,16 +748,11 @@ def test_packaging_and_deploy_script_conventions():
     for forbidden in ("colab-adc.json", "BILI_COOKIE", "SESSDATA", "TG_BOT_TOKEN"):
         assert forbidden not in compose_text
 
-    # Verify every service block in compose.plugins.yaml enforces hardened security defaults.
-    blocks: dict[str, str] = {}
-    cur_svc: str | None = None
-    for line in compose_text.splitlines():
-        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
-            cur_svc = line.strip()[:-1]
-            blocks[cur_svc] = ""
-        elif cur_svc is not None:
-            blocks[cur_svc] += line + "\n"
-    assert set(blocks) == {
+    # Verify every resolved service in compose.plugins.yaml enforces hardened security defaults.
+    from tests.test_p2_ops_hygiene import parse_compose_yaml
+
+    services = parse_compose_yaml(compose_text)["services"]
+    assert set(services) == {
         "hakimi-plugin-weather",
         "hakimi-plugin-minecraft",
         "hakimi-plugin-bilibili",
@@ -766,15 +761,15 @@ def test_packaging_and_deploy_script_conventions():
         "hakimi-plugin-song-finder",
         "hakimi-plugin-telegram",
     }
-    for svc_name, block in blocks.items():
-        assert "read_only: true" in block, svc_name
-        assert "cap_drop: [ALL]" in block, svc_name
-        assert "no-new-privileges:true" in block, svc_name
-        assert "init: true" in block, svc_name
-        assert "volumes:" not in block, svc_name
-        assert "mem_limit:" in block, svc_name
-        assert "pids_limit:" in block, svc_name
-        assert "tmpfs:" in block, svc_name
+    for svc_name, cfg in services.items():
+        assert cfg.get("read_only") is True, svc_name
+        assert cfg.get("cap_drop") == ["ALL"], svc_name
+        assert "no-new-privileges:true" in (cfg.get("security_opt") or []), svc_name
+        assert cfg.get("init") is True, svc_name
+        assert "volumes" not in cfg, svc_name
+        assert cfg.get("mem_limit"), svc_name
+        assert cfg.get("pids_limit"), svc_name
+        assert cfg.get("tmpfs"), svc_name
 
     # Lightweight shared Dockerfile remains unbloated.
     for heavy in ("pillow", "pypdf", "yt-dlp", "ffmpeg", "fonts-wqy"):

@@ -4,8 +4,8 @@ import json
 import pytest
 
 from hakimi import world_experience
-from hakimi.bili_watcher import BiliPolicy
 from hakimi.modules.actions import Outcome
+from hakimi.modules.bili_watcher import BiliPolicy
 from hakimi.rest_policy import RestHoursConfig
 from hakimi.world_experience import (
     DAY_REST_COOLDOWN_SECONDS,

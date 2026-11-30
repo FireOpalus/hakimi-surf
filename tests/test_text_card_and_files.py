@@ -10,10 +10,10 @@ import pytest
 from PIL import Image
 from pydantic import SecretStr
 
-from hakimi.adapters import Sender, notice_message, onebot_message
 from hakimi.app import create_app
 from hakimi.file_reader import FileReader, decode_text_bytes
 from hakimi.models import FileRef
+from hakimi.modules.adapters import Sender, notice_message, onebot_message
 from hakimi.outgoing import deliver_actions
 from hakimi.rich_message_parser import parse_message, sanitize_filename, valid_file_id
 from hakimi.security import Rejected

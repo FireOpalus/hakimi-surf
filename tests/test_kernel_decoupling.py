@@ -5,7 +5,7 @@ Covers:
 2. `platform_hooks` registry (fail-closed defaults, QQ registration, custom hooks).
 3. `CommandRegistry` (registration, aliases, strict protocol-layer Owner gates).
 4. `media_turn` (sticker classification, image loading, forward expansion, turn files).
-5. `life_rules` dynamic compatibility resolution and `service.py` runtime song decoupling.
+5. `life_rules` milestone routing, legacy shim removal, and `service.py` runtime song decoupling.
 """
 
 from __future__ import annotations
@@ -19,13 +19,7 @@ import pytest
 
 from hakimi.commands import CommandRegistry, build_default_command_registry
 from hakimi.life_engine import DESKTOP_CONTEXT_HINT, JIT_TRIGGER_MESSAGE
-from hakimi.life_rules import (
-    Reaction,
-    Rule,
-    build_from_video,
-    milestone_sharing,
-    register_compat_rule_provider,
-)
+from hakimi.life_rules import Reaction, Rule, milestone_sharing
 from hakimi.media_turn import (
     expand_forwards,
     is_sticker_candidate,
@@ -34,8 +28,7 @@ from hakimi.media_turn import (
 )
 from hakimi.memory_mirror import MemoryMirror
 from hakimi.models import FileRef, ImageRef, Message
-from hakimi.modules.qq_delivery import JIT_TRIGGER_MESSAGE as QQ_JIT_TRIGGER_MESSAGE
-from hakimi.modules.qq_policy import DESKTOP_CONTEXT_HINT as QQ_DESKTOP_CONTEXT_HINT
+from hakimi.modules.platforms.minecraft.inspiration import build_from_video
 from hakimi.modules.qq_social import QQSocialModule, register_qq_platform_hooks
 from hakimi.outgoing import deliver_proactive_jit
 from hakimi.platform_hooks import (
@@ -48,6 +41,8 @@ from hakimi.platform_hooks import (
 from hakimi.security import Rejected, authorize
 from hakimi.service import Service
 from hakimi.social import permits_chat_export
+from hakimi.social_policy import DESKTOP_CONTEXT_HINT as SOCIAL_DESKTOP_CONTEXT_HINT
+from hakimi.social_speak import JIT_TRIGGER_MESSAGE as SOCIAL_JIT_TRIGGER_MESSAGE
 from hakimi.world_state import MilestoneEvent
 from tests.fakes import FakeBili, FakeGateway, FakeSender
 
@@ -143,9 +138,9 @@ def test_service_decoupled_from_songs_and_qq_and_uses_sdk_extract_bvid():
     )
 
 
-def test_life_engine_contract_constants_match_qq_platform():
-    assert JIT_TRIGGER_MESSAGE == QQ_JIT_TRIGGER_MESSAGE
-    assert DESKTOP_CONTEXT_HINT == QQ_DESKTOP_CONTEXT_HINT
+def test_life_engine_contract_constants_match_social_primitives():
+    assert JIT_TRIGGER_MESSAGE == SOCIAL_JIT_TRIGGER_MESSAGE
+    assert DESKTOP_CONTEXT_HINT == SOCIAL_DESKTOP_CONTEXT_HINT
 
 
 # ---------------------------------------------------------------------------
@@ -571,11 +566,16 @@ async def test_media_turn_load_turn_files_filters_unauthorized_and_recalled(
 
 
 # ---------------------------------------------------------------------------
-# life_rules dynamic compatibility tests
+# life_rules & legacy shim removal regression tests
 # ---------------------------------------------------------------------------
 
 
-def test_life_rules_compat_wrappers_work_without_static_platform_imports(settings):
+def test_life_rules_and_removed_legacy_shims(settings):
+    import importlib
+
+    import hakimi.life_rules as life_rules_mod
+    import hakimi.roaming_logger as roaming_logger_mod
+
     ev = MilestoneEvent(
         id="mc-1",
         source_module="bilibili_surf",
@@ -594,11 +594,30 @@ def test_life_rules_compat_wrappers_work_without_static_platform_imports(setting
     shared = rule.match(ev)
     assert shared is not None and shared.recipient == "owner:20000"
 
-    # Explicit registration via register_compat_rule_provider works and validates args.
-    with pytest.raises(ValueError):
-        register_compat_rule_provider("", lambda *_: None)
-    with pytest.raises(TypeError):
-        register_compat_rule_provider("x", "not-callable")  # type: ignore[arg-type]
+    # Removed dead legacy shims / aliases stay absent.
+    for stem in (
+        "adapters",
+        "bili_history",
+        "bili_watcher",
+        "bilibili",
+        "longnick",
+        "onebot_transport",
+    ):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("hakimi." + stem)
+    for mod_stem in ("milestones", "qq_delivery", "qq_policy"):
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module("hakimi.modules." + mod_stem)
+
+    assert not hasattr(roaming_logger_mod, "Roaming" + "Logger")
+    for dead_attr in (
+        "build_from_video",
+        "register_compat_rule_provider",
+        "_allowlisted_groups_for_settings",
+        "_owner_candidates_for_settings",
+        "_speak_action_for_platform",
+    ):
+        assert not hasattr(life_rules_mod, dead_attr)
 
     default_reg = build_default_command_registry()
     assert "/new-session" in default_reg.names

@@ -29,7 +29,6 @@ from hakimi_plugin_sdk.bili_common import (
     CREDENTIAL_KEYS,
     GET_PATHS,
     MAX_COVER_THUMB_BYTES,
-    MIXIN_KEY_ENC_TAB,
     POST_PATHS,
     PRIVATE_SHARE_PRIORITY_SECONDS,
     PUBLIC_DEGRADE_ERRORS,
@@ -52,12 +51,6 @@ from hakimi_plugin_sdk.bili_common import (
 from hakimi_plugin_sdk.bili_common import (
     validate_subtitle_url as _common_validate_subtitle_url,
 )
-from hakimi_plugin_sdk.bili_common import (
-    wbi_keys as _common_wbi_keys,
-)
-from hakimi_plugin_sdk.bili_common import (
-    wbi_sign as _common_wbi_sign,
-)
 from hakimi_plugin_sdk.bili_http import (
     CDN_DECOUPLED_RISK_HTTP_STATUSES,
     PLUGIN_ACCOUNT_POLICY,
@@ -72,6 +65,10 @@ from hakimi_plugin_sdk.bili_http import (
     normalize_cover_url,
     parse_patrol_selection,
     strip_legacy_policy_fields,
+)
+from hakimi_plugin_sdk.bili_wbi import (
+    MIXIN_KEY_ENC_TAB,
+    bind_wbi_helpers,
 )
 
 from .client import (
@@ -97,24 +94,7 @@ _PUBLIC_DEGRADE_ERRORS = PUBLIC_DEGRADE_ERRORS
 # calls maps to `bili_cookie_expired` alongside JSON code -101.
 _RISK_HTTP_STATUSES = CDN_DECOUPLED_RISK_HTTP_STATUSES
 _normalize_cover_url = normalize_cover_url
-
-
-def wbi_sign(
-    params: dict[str, Any], keys: tuple[str, str] | list[str] | None, now: float
-) -> dict[str, str]:
-    """Sign Bilibili WBI query parameters using current img_key + sub_key."""
-    return _common_wbi_sign(params, keys, now, error_cls=BiliClientError)
-
-
-wbi_sign.__wrapped__ = _common_wbi_sign  # type: ignore[attr-defined]
-
-
-def wbi_keys(data: dict[str, Any]) -> tuple[str, str]:
-    """Extract 32-hex WBI image/sub keys from `/x/web-interface/nav` response data."""
-    return _common_wbi_keys(data, error_cls=BiliClientError)
-
-
-wbi_keys.__wrapped__ = _common_wbi_keys  # type: ignore[attr-defined]
+wbi_keys, wbi_sign = bind_wbi_helpers(BiliClientError)
 
 
 def _validate_subtitle_url(url: str) -> None:

@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from hakimi.longnick import LongnickConfig
-from hakimi.onebot_transport import response_data, validate_action
+from hakimi.modules.longnick import LongnickConfig
+from hakimi.modules.onebot_transport import response_data, validate_action
 from hakimi.security import Rejected
 from tests.test_proactive_dm import dm as dm
 

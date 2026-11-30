@@ -285,15 +285,18 @@ async def test_app_lifespan_wiring_public_event_resonance_and_admin_api(settings
 
         # Admin API updates decoupled quotas & resonance_enabled cleanly
         put_res = await client.put(
-            "/admin/api/life/schedule",
+            "/admin/api/life/rhythm",
             json={
-                "max_owner_proactive_per_day": 8,
-                "max_group_proactive_per_day": 2,
-                "resonance_enabled": False,
+                "schedule": {
+                    "max_owner_proactive_per_day": 8,
+                    "max_group_proactive_per_day": 2,
+                    "resonance_enabled": False,
+                },
+                "rest": {},
             },
         )
         assert put_res.status_code == 200
-        updated = put_res.json()
+        updated = put_res.json()["world"]
         assert updated["config"]["max_owner_proactive_per_day"] == 8
         assert updated["config"]["max_group_proactive_per_day"] == 2
         assert updated["config"]["resonance_enabled"] is False

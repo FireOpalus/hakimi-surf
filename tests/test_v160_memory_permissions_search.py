@@ -5,14 +5,14 @@ from decimal import Decimal
 import httpx
 from pydantic import SecretStr
 
-from hakimi.adapters import Sender
-from hakimi.bili_watcher import BiliPolicy, BiliWatcher, CredentialUpdate
 from hakimi.gemini import GeminiGateway
 from hakimi.generation_policy import Scenario
 from hakimi.media import ModelImage
 from hakimi.memory_compressor import MemoryCompressor
 from hakimi.models import ImageRef
-from hakimi.roaming_logger import RoamingLogger
+from hakimi.modules.adapters import Sender
+from hakimi.modules.bili_watcher import BiliPolicy, BiliWatcher, CredentialUpdate
+from hakimi.roaming_logger import PatrolDiary
 from hakimi.security import Rejected, configured_secrets
 from hakimi.service import Service
 from hakimi.web_search import WebSearchConfig
@@ -58,7 +58,7 @@ async def test_roaming_diary_logs_allowlisted_chats_without_roaming_group_ids(
             "deepseek_api_key": SecretStr("sk-deepseek-secret-token-1234"),
         }
     )
-    diary = RoamingLogger(s, store, None)
+    diary = PatrolDiary(s, store)
     await diary.initialize()
     now = time.time()
     owner_dm = message.model_copy(update={"text": "今天调试代码"})

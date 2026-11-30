@@ -7,9 +7,9 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from hakimi.hot_ring import HotRing
-from hakimi.longnick import Longnick, LongnickConfig
+from hakimi.modules.longnick import Longnick, LongnickConfig
 from hakimi.owner_cloud_memory import OwnerCloudMemory
-from hakimi.roaming_logger import RoamingLogger
+from hakimi.roaming_logger import PatrolDiary
 
 
 def _stamp(value: str) -> float:
@@ -256,7 +256,7 @@ async def test_longnick_apply_life_block_enforces_20h_cooldown(settings, store):
 
 async def test_roaming_logger_world_event_and_backward_compat_render(settings, store):
     s = settings.model_copy(update={"roaming_enabled": True})
-    diary = RoamingLogger(s, store)
+    diary = PatrolDiary(s, store)
     await diary.initialize()
     now = _stamp("2026-11-17T14:20:00")
 

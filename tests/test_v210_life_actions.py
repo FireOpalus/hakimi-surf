@@ -11,9 +11,9 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from hakimi.adapters import Sender
 from hakimi.life_engine import LifeEngine
 from hakimi.modules.actions import Action, ActionCall, ActionCatalog, NoArgs, Outcome
+from hakimi.modules.adapters import Sender
 from hakimi.modules.base import BaseModule, ModuleRegistry
 from hakimi.modules.weather import WeatherModule
 from hakimi.modules.weather_location import WeatherLocation

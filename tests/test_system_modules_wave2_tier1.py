@@ -12,9 +12,9 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from hakimi.adapters import Sender
 from hakimi.life_engine import LifeEngine
 from hakimi.modules import ModuleRegistry
+from hakimi.modules.adapters import Sender
 from hakimi.proactive_dm import OwnerProactive
 from hakimi.service import Service
 from hakimi.system_modules import SystemResources, install_system_modules

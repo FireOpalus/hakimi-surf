@@ -14,7 +14,7 @@ from hakimi.app import create_app
 from hakimi.gemini import LIFE_PLAN_RESPONSE_SCHEMA, GeminiGateway
 from hakimi.life_engine import LifeEngine, LifeEngineConfig
 from hakimi.persona import PUBLIC_STATIC_CHARTER
-from hakimi.roaming_logger import RoamingLogger
+from hakimi.roaming_logger import PatrolDiary
 from tests.test_admin import TOKEN
 from tests.test_sdk_contract import decision_response, interaction_response
 from tests.test_sdk_contract import sdk_pair as sdk_pair
@@ -25,15 +25,6 @@ TZ = ZoneInfo("Asia/Shanghai")
 
 def _stamp(iso: str) -> float:
     return datetime.fromisoformat(iso).replace(tzinfo=TZ).timestamp()
-
-
-class FakeDrive:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str]] = []
-
-    async def sync_day(self, day: str, text: str) -> str:
-        self.calls.append((day, text))
-        return "diary-file-p2"
 
 
 async def test_phase2_end_to_end_milestone_gatekeeper_jit_receipts_and_admin(
@@ -117,7 +108,7 @@ async def test_phase2_end_to_end_milestone_gatekeeper_jit_receipts_and_admin(
         svc = app.state.service
         svc.sender.onebot = wire
         svc.s.roaming_enabled = True
-        diary = RoamingLogger(svc.s, svc.store, FakeDrive(), gateway=svc.ai)
+        diary = PatrolDiary(svc.s, svc.store, gateway=svc.ai)
         await diary.initialize()
         svc.diary = diary
 

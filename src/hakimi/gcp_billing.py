@@ -1,7 +1,6 @@
 """GCP Cloud Billing BigQuery export balance reconciliation and Cloud Monitoring calibration."""
 
 import asyncio
-import hashlib
 import json
 import re
 import time
@@ -10,24 +9,27 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
 import httpx
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from google.auth import jwt
-from google.oauth2 import service_account
+from google.auth import jwt as jwt
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .gcp_auth import (
+    MAX_SERVICE_ACCOUNT_BYTES,
+    GcpServiceAccountTokenCache,
+    service_account_fingerprint,
+    validate_service_account_info,
+)
+from .gcp_auth import MAX_TOKEN_JSON_BYTES as MAX_TOKEN_JSON_BYTES
+from .gcp_auth import SA_EMAIL_RE as SA_EMAIL_RE
+from .gcp_auth import TOKEN_URI as TOKEN_URI
 from .security import Rejected
 
-TOKEN_URI = "https://oauth2.googleapis.com/token"
 BIGQUERY_SCOPE = "https://www.googleapis.com/auth/bigquery.readonly"
 MONITORING_SCOPE = "https://www.googleapis.com/auth/monitoring.read"
 BIGQUERY_API_BASE = "https://bigquery.googleapis.com/bigquery/v2"
 MONITORING_API_BASE = "https://monitoring.googleapis.com/v3"
 MONITORING_METRIC_TYPE = "aiplatform.googleapis.com/publisher/online_serving/token_count"
 
-MAX_SERVICE_ACCOUNT_BYTES = 65536
 MAX_UPSTREAM_JSON_BYTES = 2_097_152
-MAX_TOKEN_JSON_BYTES = 16384
 MAX_POLL_ATTEMPTS = 10
 MAX_PAGES = 20
 _RETRY_BACKOFF_SECONDS: tuple[int, ...] = (60, 300, 900, 3600)
@@ -37,14 +39,7 @@ class _GcpUnauthorized(Exception):
     """Internal signal to evict a cached OAuth token and retry once on HTTP 401."""
 
 
-def _sa_fingerprint(raw: str | dict[str, Any]) -> str:
-    if isinstance(raw, str):
-        payload = raw.encode("utf-8", errors="surrogatepass")
-    else:
-        payload = json.dumps(raw, sort_keys=True, separators=(",", ":"), default=str).encode(
-            "utf-8", errors="surrogatepass"
-        )
-    return hashlib.sha256(payload).hexdigest()
+_sa_fingerprint = service_account_fingerprint
 
 
 BIGQUERY_TABLE_RE = re.compile(
@@ -53,7 +48,6 @@ BIGQUERY_TABLE_RE = re.compile(
 DATASET_TABLE_RE = re.compile(r"^[A-Za-z0-9_]{1,256}\.[A-Za-z0-9_]{1,256}$")
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 LOCATION_RE = re.compile(r"^[A-Za-z0-9_-]{0,64}$")
-SA_EMAIL_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\.iam\.gserviceaccount\.com$")
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 SAFE_PATH_PROJECT_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,64}$")
 
@@ -79,50 +73,11 @@ def validate_bigquery_table(table: str, default_project: str = "") -> str:
 
 def validate_service_account_json(raw: str | dict[str, Any]) -> dict[str, Any]:
     """Strictly validate a GCP service account JSON key without allowing delegation."""
-    if isinstance(raw, str):
-        encoded = raw.encode("utf-8", errors="strict")
-        if len(encoded) > MAX_SERVICE_ACCOUNT_BYTES:
-            raise Rejected("gcp_credentials_invalid")
-        try:
-            info = json.loads(raw)
-        except ValueError:
-            raise Rejected("gcp_credentials_invalid") from None
-    elif isinstance(raw, dict):
-        info = dict(raw)
-        if len(json.dumps(info).encode("utf-8")) > MAX_SERVICE_ACCOUNT_BYTES:
-            raise Rejected("gcp_credentials_invalid")
-    else:
-        raise Rejected("gcp_credentials_invalid")
-
-    if not isinstance(info, dict):
-        raise Rejected("gcp_credentials_invalid")
-    if info.get("type") != "service_account" or info.get("token_uri") != TOKEN_URI:
-        raise Rejected("gcp_credentials_invalid")
-    if info.get("subject"):
-        raise Rejected("gcp_credentials_invalid")
-    client_email = info.get("client_email")
-    if (
-        not isinstance(client_email, str)
-        or not SA_EMAIL_RE.fullmatch(client_email)
-        or any(ch.isspace() for ch in client_email)
-    ):
-        raise Rejected("gcp_credentials_invalid")
-    private_key = info.get("private_key")
-    if not isinstance(private_key, str) or not private_key.strip():
-        raise Rejected("gcp_credentials_invalid")
-    project_id = info.get("project_id", "")
-    if project_id is not None and not isinstance(project_id, str):
-        raise Rejected("gcp_credentials_invalid")
-    try:
-        key = serialization.load_pem_private_key(private_key.encode("utf-8"), password=None)
-        if not isinstance(key, rsa.RSAPrivateKey):
-            raise Rejected("gcp_credentials_invalid")
-        service_account.Credentials.from_service_account_info(info, scopes=[BIGQUERY_SCOPE])
-    except Rejected:
-        raise
-    except Exception:
-        raise Rejected("gcp_credentials_invalid") from None
-    return info
+    return validate_service_account_info(
+        raw,
+        error_code="gcp_credentials_invalid",
+        probe_scope=BIGQUERY_SCOPE,
+    )
 
 
 def _reject_non_bool(value: Any) -> bool:
@@ -429,16 +384,17 @@ class GcpBillingManager:
         self._bq_next_retry_at: float = 0.0
         self._mon_failures: int = 0
         self._mon_next_retry_at: float = 0.0
-        self._tokens: dict[tuple[str, str], tuple[str, float]] = {}
+        self._clock = clock or time.time
+        self._token_cache = GcpServiceAccountTokenCache(clock=self._clock)
+        self._tokens = self._token_cache._tokens
         self._validated_sa_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._prov_blob_cache: tuple[bytes, dict[str, Any]] | None = None
         self._cached_sa_project: str = ""
-        self._token_lock = asyncio.Lock()
+        self._token_lock = self._token_cache._async_lock
         self._bq_sync_lock = asyncio.Lock()
         self._mon_sync_lock = asyncio.Lock()
         self._config_lock = asyncio.Lock()
         self._transport = transport
-        self._clock = clock or time.time
 
     @staticmethod
     def _backoff_seconds(failures: int) -> int:
@@ -940,7 +896,7 @@ class GcpBillingManager:
                     )
                 self._dedicated_sa = info
             self._clear_sa_cache()
-            self._tokens.clear()
+            self._token_cache.clear()
             self._reset_all_backoffs()
         return await self.status()
 
@@ -975,21 +931,13 @@ class GcpBillingManager:
 
     @staticmethod
     def _token_cache_key(scope: str, sa_info: dict[str, Any]) -> tuple[str, str]:
-        fingerprint = hashlib.sha256(
-            (
-                str(sa_info.get("client_email", "")) + "|" + str(sa_info.get("private_key", ""))
-            ).encode("utf-8")
-        ).hexdigest()[:16]
-        return (scope, fingerprint)
+        return GcpServiceAccountTokenCache.cache_key(scope, sa_info)
 
     async def _evict_access_token(
         self, scope: str, sa_info: dict[str, Any], stale_token: str
     ) -> None:
         cache_key = self._token_cache_key(scope, sa_info)
-        async with self._token_lock:
-            cached = self._tokens.get(cache_key)
-            if cached is not None and cached[0] == stale_token:
-                self._tokens.pop(cache_key, None)
+        await self._token_cache.evict(cache_key, stale_token=stale_token)
 
     async def _authorized_json(
         self,
@@ -1028,57 +976,13 @@ class GcpBillingManager:
         sa_info: dict[str, Any],
         client: httpx.AsyncClient,
     ) -> str:
-        cache_key = self._token_cache_key(scope, sa_info)
-        async with self._token_lock:
-            cached = self._tokens.get(cache_key)
-            if cached and cached[0] and time.monotonic() < cached[1]:
-                return cached[0]
-            now = int(self._clock())
-
-            def _build_assertion() -> str:
-                creds = service_account.Credentials.from_service_account_info(
-                    sa_info,
-                    scopes=[scope],
-                )
-                return jwt.encode(
-                    creds.signer,
-                    {
-                        "iss": creds.service_account_email,
-                        "scope": scope,
-                        "aud": TOKEN_URI,
-                        "iat": now,
-                        "exp": now + 3600,
-                    },
-                ).decode("ascii")
-
-            try:
-                assertion = await asyncio.to_thread(_build_assertion)
-            except Exception:
-                raise Rejected("gcp_credentials_invalid") from None
-            token = await self._bounded_json(
-                client,
-                "POST",
-                TOKEN_URI,
-                max_bytes=MAX_TOKEN_JSON_BYTES,
-                error_code="gcp_token_failed",
-                data={
-                    "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-                    "assertion": assertion,
-                },
-            )
-            access_token = token.get("access_token")
-            try:
-                expires_in = int(token.get("expires_in", 0))
-            except (TypeError, ValueError):
-                expires_in = 0
-            if (
-                not isinstance(access_token, str)
-                or not access_token
-                or not 60 <= expires_in <= 3600
-            ):
-                raise Rejected("gcp_token_failed")
-            self._tokens[cache_key] = (access_token, time.monotonic() + expires_in - 30)
-            return access_token
+        return await self._token_cache.get_token_for_sa_info(
+            client,
+            scope,
+            sa_info,
+            credentials_error_code="gcp_credentials_invalid",
+            token_error_code="gcp_token_failed",
+        )
 
     async def _execute_bigquery_query(
         self,
