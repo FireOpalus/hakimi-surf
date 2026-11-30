@@ -343,3 +343,143 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
     )
     assert syntax.returncode == 0, syntax.stderr
     assert re.search(r"set -euo pipefail", call["stdin"])
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_vars"),
+    [
+        (
+            ("deploy", "--no-rev-check", "engine", "admin"),
+            {
+                "REMOTE_DIR": "/root/Document/hakimi-surf",
+                "BRANCH": "main",
+                "EXPECTED_REV": "",
+                "SKIP_PULL": "0",
+                "PROD_MODE": "all",
+                "PLUGINS_CSV": "",
+                "RESTART_WORKER": "0",
+                "DAEMON_RELOAD": "0",
+                "DEPLOY_VOICE_GW": "0",
+                "LOG_LINES": "25",
+            },
+        ),
+        (
+            ("deploy", "--no-rev-check", "plugin:telegram"),
+            {
+                "REMOTE_DIR": "/root/Document/hakimi-surf",
+                "BRANCH": "main",
+                "EXPECTED_REV": "",
+                "SKIP_PULL": "0",
+                "PROD_MODE": "",
+                "PLUGINS_CSV": "telegram",
+                "RESTART_WORKER": "0",
+                "DAEMON_RELOAD": "0",
+                "DEPLOY_VOICE_GW": "0",
+                "LOG_LINES": "25",
+            },
+        ),
+        (
+            ("deploy", "--no-rev-check", "pull-only"),
+            {
+                "REMOTE_DIR": "/root/Document/hakimi-surf",
+                "BRANCH": "main",
+                "EXPECTED_REV": "",
+                "SKIP_PULL": "0",
+                "PROD_MODE": "",
+                "PLUGINS_CSV": "",
+                "RESTART_WORKER": "0",
+                "DAEMON_RELOAD": "0",
+                "DEPLOY_VOICE_GW": "0",
+                "LOG_LINES": "25",
+            },
+        ),
+        (
+            ("status",),
+            {
+                "REMOTE_DIR": "/root/Document/hakimi-surf",
+                "LOG_SERVICE": "hakimi-bot",
+                "LOG_LINES": "30",
+                "ERRORS_ONLY": "0",
+                "SINCE": "",
+            },
+        ),
+        (
+            ("rollback", "engine"),
+            {
+                "REMOTE_DIR": "/root/Document/hakimi-surf",
+                "PROD_MODE": "engine",
+                "PLUGINS_CSV": "",
+            },
+        ),
+        (
+            ("rollback", "plugin:telegram"),
+            {
+                "REMOTE_DIR": "/root/Document/hakimi-surf",
+                "PROD_MODE": "",
+                "PLUGINS_CSV": "telegram",
+            },
+        ),
+        (
+            ("rollback", "--remote-dir", "/tmp/it's a $HOME;id dir", "admin"),
+            {
+                "REMOTE_DIR": "/tmp/it's a $HOME;id dir",
+                "PROD_MODE": "admin",
+                "PLUGINS_CSV": "",
+            },
+        ),
+    ],
+)
+def test_release_script_ssh_shell_quoting_preserves_empty_and_special_args(
+    tmp_path: Path,
+    argv: tuple[str, ...],
+    expected_vars: dict[str, str],
+) -> None:
+    """Simulate real OpenSSH space-joining + remote /bin/sh -c to prevent empty-arg shifts."""
+    log_file = tmp_path / "ssh_calls.jsonl"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+record = {{"argv": sys.argv[1:], "stdin": sys.stdin.read()}}
+with open({str(log_file)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record, ensure_ascii=False) + "\\n")
+""",
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(fake_ssh.stat().st_mode | stat.S_IXUSR)
+
+    env = {"PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
+    res = _run_release(*argv, env_extra=env)
+    assert res.returncode == 0, res.stderr or res.stdout
+
+    calls = [
+        json.loads(line)
+        for line in log_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(calls) == 1
+    ssh_argv: list[str] = calls[0]["argv"]
+    remote_stdin: str = calls[0]["stdin"]
+
+    host_idx = ssh_argv.index("tencent-cloud-KR")
+    remote_cmd = " ".join(ssh_argv[host_idx + 1 :])
+
+    # Extract the real remote prelude (set -euo pipefail + positional arg bindings before cd).
+    prelude = remote_stdin.split('cd "$REMOTE_DIR"', 1)[0]
+    dump_lines = "\n".join(f'printf "%s=%s\\n" {name} "${{{name}}}"' for name in expected_vars)
+    probe_script = f"{prelude}\n{dump_lines}\n"
+
+    sim = subprocess.run(
+        ["/bin/sh", "-c", remote_cmd],
+        input=probe_script,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert sim.returncode == 0, (
+        f"Simulated remote SSH shell failed:\n{sim.stderr}\ncmd={remote_cmd}"
+    )
+    parsed = dict(line.split("=", 1) for line in sim.stdout.splitlines() if "=" in line)
+    assert parsed == expected_vars
