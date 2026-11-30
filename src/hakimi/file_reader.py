@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import binascii
-import ipaddress
 import logging
 import os
 import time
@@ -17,6 +16,7 @@ import aiohttp
 from .media import PublicResolver
 from .memory_compressor import check_memory_text
 from .models import FileRef, Message
+from .net_safety import REDIRECT_STATUSES, validate_public_url
 from .security import Rejected, authorize, clean_text, configured_secrets
 
 MAX_FILE_HARD_BYTES = 262_144
@@ -152,32 +152,14 @@ def _sanitize_audio_filename(name: str) -> str | None:
 
 
 def _public_download_url(url: str) -> str | None:
-    if not isinstance(url, str) or len(url) > 4096:
-        return None
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return None
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if (
-        parsed.scheme not in {"https", "http"}
-        or parsed.port not in ({None, 443} if parsed.scheme == "https" else {None, 80})
-        or parsed.username
-        or parsed.password
-        or parsed.fragment
-        or not host
-        or host == "localhost"
-        or host.endswith((".local", ".localhost", ".internal", ".invalid"))
-    ):
-        return None
-    try:
-        ip = ipaddress.ip_address(host)
-        if not ip.is_global or ip.is_multicast or (ip.version == 6 and ip.ipv4_mapped):
-            return None
-    except ValueError:
-        if "." not in host:
-            return None
-    return url
+    return validate_public_url(
+        url,
+        schemes=("https", "http"),
+        max_length=4096,
+        allow_fragment=False,
+        allow_ip_literal=True,
+        require_dotted_domain=True,
+    )
 
 
 @dataclass(frozen=True)
@@ -397,7 +379,7 @@ class FileReader:
                 if not checked:
                     raise Rejected("unavailable")
                 async with client.get(checked, allow_redirects=False) as resp:
-                    if resp.status in {301, 302, 303, 307, 308}:
+                    if resp.status in REDIRECT_STATUSES:
                         loc = resp.headers.get("Location", "").strip()
                         if not loc:
                             raise Rejected("unavailable")

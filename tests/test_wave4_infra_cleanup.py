@@ -181,24 +181,10 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
     adm_js = (ADMIN_DIR / "src" / "js" / "04-admission-memory.js").read_text(encoding="utf-8")
     life_js = (ADMIN_DIR / "src" / "js" / "05-life-companion.js").read_text(encoding="utf-8")
     comm_js = (ADMIN_DIR / "src" / "js" / "06-identity-community.js").read_text(encoding="utf-8")
-    media_js = (ADMIN_DIR / "src" / "js" / "07-media-bili.js").read_text(encoding="utf-8")
-
-    # Extract slices cleanly
-    mc_start = life_js.index("const mcControls=")
-    mc_end = life_js.index("async function sendMcGoal")
-    mc_slice = life_js[mc_start:mc_end]
-
-    comm_start = comm_js.index("function parseCommunityMuteTarget(")
-    comm_end = comm_js.index("$('sign-config-form').addEventListener")
-    comm_slice = comm_js[comm_start:comm_end]
-
-    meme_req_start = media_js.index("function memeRequest(")
-    meme_req_end = media_js.index("function pumpMemeQueue(")
-    meme_req_slice = media_js[meme_req_start:meme_req_end]
-
-    song_req_start = media_js.index("const songErrorLabels=")
-    song_req_end = media_js.index("function setSelectedSongFile(")
-    song_req_slice = media_js[song_req_start:song_req_end]
+    bili_memes_js = (ADMIN_DIR / "src" / "js" / "07a-bili-memes.js").read_text(encoding="utf-8")
+    songs_storage_js = (ADMIN_DIR / "src" / "js" / "07b-songs-storage.js").read_text(
+        encoding="utf-8"
+    )
 
     harness = f"""
     {_mock_dom_prelude(all_ids)}
@@ -221,9 +207,6 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
     function clearInterval(){{}}
     const location = {{ hash: '', pathname: '/admin' }};
     const history = {{ replaceState(){{}}, pushState(){{}} }};
-    function lifeFmt(v){{ return String(v || ''); }}
-    function diagnosticCell(v){{ return String(v || ''); }}
-    async function affection(){{}}
 
     const fetchCalls = [];
     let nextFetchResponse = {{ ok: true, status: 200, json: async () => ({{ ok: true }}) }};
@@ -233,19 +216,20 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
     }}
 
     {core_js}
-    token = 'wave4-token';
+    const {{ $, table }} = App.core;
+    App.core.token = 'wave4-token';
     const pendingTasks = [];
-    const origBusy = busy;
-    busy = (btn, fn) => {{
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
       const p = origBusy(btn, fn);
       pendingTasks.push(p);
       return p;
     }};
-    confirmDialog = async () => true;
+    App.core.confirmDialog = async () => true;
 
     const apiCalls = [];
     let modPayload = {{ muted_users: [], platform_muted_users: [], proposals: [] }};
-    api = async (path, method='GET', data) => {{
+    App.core.api = async (path, method='GET', data) => {{
       apiCalls.push({{ path, method, data }});
       if (path === 'moderation' && method === 'GET') return modPayload;
       if (path === 'moderation/users' && method === 'PUT') {{
@@ -263,10 +247,10 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
     }};
 
     {adm_js}
-    {mc_slice}
-    {comm_slice}
-    {meme_req_slice}
-    {song_req_slice}
+    {life_js}
+    {comm_js}
+    {bili_memes_js}
+    {songs_storage_js}
 
     function walk(node, acc=[]) {{
       acc.push(node);
@@ -284,14 +268,14 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
       );
       table('mute-list', ['A'], [], '自定义空文案');
       assert($('mute-list').textContent.includes('自定义空文案'), 'custom emptyText ignored');
-      renderMinecraft({{ action_log: [] }});
+      App.views.renderMinecraft({{ action_log: [] }});
       assert(
         $('mc-action-log').textContent.includes('暂无 MC 动作流水'),
         'renderMinecraft custom emptyText not rendered'
       );
 
       // 2. TG allowed_users rejects negative IDs & 0; allowed_groups keeps negative IDs
-      const norm = normalizeTgDraft({{
+      const norm = App.views.normalizeTgDraft({{
         allowed_groups: ['-1001234567890', '12345'],
         proactive_groups: ['-1001234567890'],
         allowed_users: ['-1001234567890', '-42', '0', '555666777']
@@ -305,16 +289,21 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
         'normalizeTgDraft must filter negative/zero users: ' + JSON.stringify(norm.allowed_users)
       );
 
-      tgSocialDraft = normalizeTgDraft({{ allowed_groups: ['-1001234567890'], allowed_users: [] }});
+      App.views.tgSocialDraft = App.views.normalizeTgDraft({{
+        allowed_groups: ['-1001234567890'], allowed_users: []
+      }});
       $('tg-user-input').value = '-1001234567890';
       $('tg-add-user').dispatch('click');
-      assert(tgSocialDraft.allowed_users.length === 0, 'negative user ID must be rejected');
+      assert(
+        App.views.tgSocialDraft.allowed_users.length === 0,
+        'negative user ID must be rejected'
+      );
       assert($('notice-text').textContent.includes('正整数'), 'negative user notice mismatch');
 
       $('tg-user-input').value = '987654321';
       $('tg-add-user').dispatch('click');
       assert(
-        JSON.stringify(tgSocialDraft.allowed_users) === JSON.stringify(['987654321']),
+        JSON.stringify(App.views.tgSocialDraft.allowed_users) === JSON.stringify(['987654321']),
         'positive TG user ID must be accepted'
       );
 
@@ -340,7 +329,7 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
           }}
         ]
       }};
-      await community();
+      await App.views.community();
       const muteTxt = $('mute-list').textContent;
       assert(muteTxt.includes('Telegram') && muteTxt.includes('555666'), 'TG muted user missing');
       assert(muteTxt.includes('QQ') && muteTxt.includes('30000'), 'QQ muted user missing');
@@ -410,19 +399,19 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
       nextFetchResponse = {{
         ok: true, status: 200, json: async () => ({{ file_id: 'f1', name: 'a.mp3', size: 12 }})
       }};
-      await memeRequest('/m1/image');
+      await App.actions.memeRequest('/m1/image');
       assert(fetchCalls[0].url === '/admin/api/memes/m1/image', 'memeRequest URL mismatch');
       assert(
         fetchCalls[0].init.headers.Authorization === 'Bearer wave4-token',
         'memeRequest auth missing'
       );
 
-      await songRequest('/s1/audio', 'GET', undefined, {{ 'X-Test': '1' }});
+      await App.actions.songRequest('/s1/audio', 'GET', undefined, {{ 'X-Test': '1' }});
       assert(fetchCalls[1].url === '/admin/api/songs/s1/audio', 'songRequest URL mismatch');
       assert(fetchCalls[1].init.headers['X-Test'] === '1', 'songRequest extraHeaders missing');
 
       const fakeFile = {{ name: '猫猫歌.mp3', type: 'audio/mpeg' }};
-      const up1 = await uploadInboxAudio(fakeFile);
+      const up1 = await App.actions.uploadInboxAudio(fakeFile);
       assert(up1.file_id === 'f1', 'uploadInboxAudio JSON result mismatch');
       assert(fetchCalls[2].url === '/admin/api/songs/inbox', 'uploadInboxAudio URL mismatch');
       assert(
@@ -430,7 +419,7 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
         'uploadInboxAudio filename header mismatch'
       );
 
-      const up2 = await uploadRefVoiceAudio({{
+      const up2 = await App.actions.uploadRefVoiceAudio({{
         name: 'ref.wav', type: 'application/octet-stream'
       }});
       assert(up2.file_id === 'f1', 'uploadRefVoiceAudio JSON result mismatch');
@@ -448,7 +437,7 @@ def test_wave4_admin_js_runtime_table_empty_tg_users_moderation_and_dedup() -> N
       }};
       let caught = '';
       try {{
-        await uploadRefVoiceAudio(fakeFile);
+        await App.actions.uploadRefVoiceAudio(fakeFile);
       }} catch (e) {{
         caught = e.message;
       }}

@@ -1,3 +1,7 @@
+((App)=>{
+const {$,text,el,pill,selectOption,dateTime,table,trackDirty,markDirty,clearDirty,clearTabDirty,registerDiscardHandler,onLogout,bindFormSubmit,loadJsonFileInto,parseBotThreshold}=App.core;
+const api=(...a)=>App.core.api(...a),busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDialog=(...a)=>App.core.confirmDialog(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
+
 function providerBadge(key){
   if(key==='vertex'||key==='vertex_paid')return pill('Vertex AI','vertex');
   if(key==='gemini_free'||key==='free')return pill('Free Tier','free');
@@ -16,7 +20,7 @@ function privacyBadge(level){
 }
 function renderProviders(d){
   if(!d||!d.config)return;
-  cachedProvidersOverview=d;
+  App.views.cachedProvidersOverview=d;
   const c=d.config,creds=d.credentials||{};
   $('prov-cred-pills').replaceChildren(
     creds.gemini_paid_configured?pill('Paid Gemini · 已配置 (.env)','paid'):pill('Paid Gemini · 未配置','err'),
@@ -38,7 +42,7 @@ function renderProviders(d){
   clearDirty('prov-policy-form');
 }
 function renderQqPrivacy(data){
-  if(!token)return;
+  if(!App.core.token)return;
   $('prov-default-group-privacy').value=data.defaults.default_group_privacy;
   $('prov-default-private-privacy').value=data.defaults.default_private_privacy;
   $('qq-privacy-default-save').disabled=$('prov-add-session-policy').disabled=false;
@@ -60,19 +64,16 @@ function renderQqPrivacy(data){
   }));
 }
 async function qqPrivacy(){renderQqPrivacy(await api('qq/privacy'));}
-$('qq-privacy-defaults').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('qq-privacy-default-save'),async()=>{
-    renderQqPrivacy(await api('qq/privacy','PUT',{
-      default_group_privacy:$('prov-default-group-privacy').value,
-      default_private_privacy:$('prov-default-private-privacy').value
-    }));
-    notice('QQ 默认隐私等级已保存');
-  });
+bindFormSubmit('qq-privacy-defaults','qq-privacy-default-save',async()=>{
+  renderQqPrivacy(await api('qq/privacy','PUT',{
+    default_group_privacy:$('prov-default-group-privacy').value,
+    default_private_privacy:$('prov-default-private-privacy').value
+  }));
+  notice('QQ 默认隐私等级已保存');
 });
 async function providers(){
   const d=await api('global/providers');
-  if(!token)return;
+  if(!App.core.token)return;
   renderProviders(d);
 }
 $('refresh-providers').addEventListener('click',e=>busy(e.target,async()=>{
@@ -86,58 +87,52 @@ function syncCredentialClearState(){
   $('prov-save-creds').textContent=clearing?'保存并清除所选凭据':'加密保存凭据';
 }
 for(const id of ['prov-clear-free','prov-clear-vertex','prov-clear-sa'])$(id).addEventListener('change',syncCredentialClearState);
-$('prov-cred-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('prov-save-creds'),async()=>{
-    const payload={
-      gemini_free_api_key:$('prov-free-key').value.trim(),
-      vertex_api_key:$('prov-vertex-key').value.trim(),
-      gcp_service_account_json:$('prov-sa-json').value.trim(),
-      clear_gemini_free_api_key:$('prov-clear-free').checked,
-      clear_vertex_api_key:$('prov-clear-vertex').checked,
-      clear_gcp_service_account_json:$('prov-clear-sa').checked,
-      clear:false
-    };
-    if(!payload.gemini_free_api_key&&!payload.vertex_api_key&&!payload.gcp_service_account_json&&!payload.clear_gemini_free_api_key&&!payload.clear_vertex_api_key&&!payload.clear_gcp_service_account_json){
-      throw Error('请先输入需要更新的凭据，或勾选要清除的项目');
-    }
-    const clearing=[
-      payload.clear_gemini_free_api_key&&'Free Tier Gemini Key',
-      payload.clear_vertex_api_key&&'Vertex AI API Key',
-      payload.clear_gcp_service_account_json&&'GCP Service Account JSON'
-    ].filter(Boolean);
-    if(clearing.length&&!(await confirmDialog('将永久清除后台保存的：'+clearing.join('、')+'。相关通道会立即回退或停用。',{title:'清除已保存的凭据？',danger:true,confirmLabel:'确认清除并保存'})))return;
-    if(payload.gcp_service_account_json){
-      try{const parsed=JSON.parse(payload.gcp_service_account_json);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw 0;}catch{throw Error('Service Account JSON 格式无效，请检查内容');}
-    }
-    const next=await api('global/providers/credentials','POST',payload);
-    $('prov-free-key').value='';$('prov-vertex-key').value='';$('prov-sa-json').value='';$('prov-sa-file').value='';
-    $('prov-clear-free').checked=false;$('prov-clear-vertex').checked=false;$('prov-clear-sa').checked=false;
-    syncCredentialClearState();
-    clearDirty('prov-cred-form');
-    renderProviders(next);
-    notice('API 凭据与服务账号已加密更新');
-  });
+bindFormSubmit('prov-cred-form','prov-save-creds',async()=>{
+  const payload={
+    gemini_free_api_key:$('prov-free-key').value.trim(),
+    vertex_api_key:$('prov-vertex-key').value.trim(),
+    gcp_service_account_json:$('prov-sa-json').value.trim(),
+    clear_gemini_free_api_key:$('prov-clear-free').checked,
+    clear_vertex_api_key:$('prov-clear-vertex').checked,
+    clear_gcp_service_account_json:$('prov-clear-sa').checked,
+    clear:false
+  };
+  if(!payload.gemini_free_api_key&&!payload.vertex_api_key&&!payload.gcp_service_account_json&&!payload.clear_gemini_free_api_key&&!payload.clear_vertex_api_key&&!payload.clear_gcp_service_account_json){
+    throw Error('请先输入需要更新的凭据，或勾选要清除的项目');
+  }
+  const clearing=[
+    payload.clear_gemini_free_api_key&&'Free Tier Gemini Key',
+    payload.clear_vertex_api_key&&'Vertex AI API Key',
+    payload.clear_gcp_service_account_json&&'GCP Service Account JSON'
+  ].filter(Boolean);
+  if(clearing.length&&!(await confirmDialog('将永久清除后台保存的：'+clearing.join('、')+'。相关通道会立即回退或停用。',{title:'清除已保存的凭据？',danger:true,confirmLabel:'确认清除并保存'})))return;
+  if(payload.gcp_service_account_json){
+    try{const parsed=JSON.parse(payload.gcp_service_account_json);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw 0;}catch{throw Error('Service Account JSON 格式无效，请检查内容');}
+  }
+  const next=await api('global/providers/credentials','POST',payload);
+  $('prov-free-key').value='';$('prov-vertex-key').value='';$('prov-sa-json').value='';$('prov-sa-file').value='';
+  $('prov-clear-free').checked=false;$('prov-clear-vertex').checked=false;$('prov-clear-sa').checked=false;
+  syncCredentialClearState();
+  clearDirty('prov-cred-form');
+  renderProviders(next);
+  notice('API 凭据与服务账号已加密更新');
 });
-$('prov-policy-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('prov-save-policy'),async()=>{
-    const tokens=Number($('prov-decision-tokens').value);
-    if(!Number.isInteger(tokens)||tokens<600||tokens>4200)throw Error('Decisions 上下文 Token 上限须为 600～4200 的整数');
-    const payload={
-      decision_context_tokens:tokens,
-      free_tier_fallback_to_paid:$('prov-free-fallback').checked,
-      vertex_enabled:$('prov-vertex-enabled').checked,
-      vertex_auth_mode:$('prov-vertex-auth-mode').value,
-      vertex_project:$('prov-vertex-project').value.trim(),
-      vertex_location:$('prov-vertex-location').value.trim()||'global',
-      vertex_protocol:$('prov-vertex-protocol').value,
-      vertex_fallback_to_gemini:$('prov-vertex-fallback').checked
-    };
-    const next=await api('global/providers','PUT',payload);
-    renderProviders(next);
-    notice('全局模型通道已保存并立即生效');
-  });
+bindFormSubmit('prov-policy-form','prov-save-policy',async()=>{
+  const tokens=Number($('prov-decision-tokens').value);
+  if(!Number.isInteger(tokens)||tokens<600||tokens>4200)throw Error('Decisions 上下文 Token 上限须为 600～4200 的整数');
+  const payload={
+    decision_context_tokens:tokens,
+    free_tier_fallback_to_paid:$('prov-free-fallback').checked,
+    vertex_enabled:$('prov-vertex-enabled').checked,
+    vertex_auth_mode:$('prov-vertex-auth-mode').value,
+    vertex_project:$('prov-vertex-project').value.trim(),
+    vertex_location:$('prov-vertex-location').value.trim()||'global',
+    vertex_protocol:$('prov-vertex-protocol').value,
+    vertex_fallback_to_gemini:$('prov-vertex-fallback').checked
+  };
+  const next=await api('global/providers','PUT',payload);
+  renderProviders(next);
+  notice('全局模型通道已保存并立即生效');
 });
 $('prov-reset-policy').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复 .env 中的全局模型通道设置？',{danger:true,confirmLabel:'恢复默认'})))return;
@@ -145,18 +140,15 @@ $('prov-reset-policy').addEventListener('click',e=>busy(e.target,async()=>{
   renderProviders(next);
   notice('已恢复 .env 默认路由策略');
 }));
-$('prov-custom-session-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('prov-add-session-policy'),async()=>{
-    const kind=$('prov-custom-kind').value,id=$('prov-custom-id').value.trim();
-    const official=id.startsWith('qq:'),target=official?id.slice(3):id;
-    if(official?!/^[A-Za-z0-9_-]{1,128}$/.test(target):!/^[1-9][0-9]{0,19}$/.test(target)){
-      throw Error('请填写 QQ 号码，官方机器人的会话写作 qq:OpenID');
-    }
-    renderQqPrivacy(await api('qq/privacy','POST',{kind,platform:official?'qq':'onebot',target_id:target,privacy:$('prov-custom-privacy').value}));
-    $('prov-custom-id').value='';
-    notice('会话隐私等级已保存');
-  });
+bindFormSubmit('prov-custom-session-form','prov-add-session-policy',async()=>{
+  const kind=$('prov-custom-kind').value,id=$('prov-custom-id').value.trim();
+  const official=id.startsWith('qq:'),target=official?id.slice(3):id;
+  if(official?!/^[A-Za-z0-9_-]{1,128}$/.test(target):!/^[1-9][0-9]{0,19}$/.test(target)){
+    throw Error('请填写 QQ 号码，官方机器人的会话写作 qq:OpenID');
+  }
+  renderQqPrivacy(await api('qq/privacy','POST',{kind,platform:official?'qq':'onebot',target_id:target,privacy:$('prov-custom-privacy').value}));
+  $('prov-custom-id').value='';
+  notice('会话隐私等级已保存');
 });
 
 const thinkingLevels={auto:'auto · 自动分档',low:'low · 轻量',medium:'medium · 均衡',high:'high · 深入',xhigh:'xhigh · 最高'};
@@ -164,7 +156,7 @@ let thinkingReady=false,thinkingDirty=false,scenePolicy=null;
 const sceneEdits=new Map();
 function thinkingChanged(){thinkingDirty=true;text('thinking-edit-state','有待保存的修改');markDirty('thinking-policy');}
 function displayModelSettings(d){
-  if(!token)return;
+  if(!App.core.token)return;
   scenePolicy=d;sceneEdits.clear();
   const model=$('primary-model');
   model.replaceChildren(...Object.entries(d.models).map(([value,label])=>selectOption(value,label)));
@@ -214,13 +206,13 @@ $('apply-thinking-all').addEventListener('click',()=>{
   for(const select of $('thinking-fields').querySelectorAll('select'))if(Array.from(select.options).some(o=>o.value===level)){select.value=level;sceneEdits.set(select.dataset.scene,level);}
   thinkingChanged();
 });
-$('thinking-policy').addEventListener('submit',e=>{e.preventDefault();busy(e.submitter,async()=>{
+bindFormSubmit('thinking-policy',async()=>{
   if(!thinkingReady)return;
   const map=scenePolicy.model_levels[$('primary-model').value];
   const levels=Object.fromEntries(Array.from(sceneEdits,([key,value])=>[key,map[value]]));
   displayModelSettings(await api('models','PUT',{primary_model:$('primary-model').value,levels}));
   notice('已保存，下一次生成使用新设置');
-});});
+});
 $('reset-thinking').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复主模型及已安装场景的默认设置？',{danger:true,confirmLabel:'恢复默认'})))return;
   displayModelSettings(await api('models','DELETE'));notice('已恢复模型与思考默认设置');
@@ -228,7 +220,7 @@ $('reset-thinking').addEventListener('click',e=>busy(e.target,async()=>{
 
 let genCapFields={};
 async function generationCaps(){
-  const d=await api('generation-caps');if(!token)return;
+  const d=await api('generation-caps');if(!App.core.token)return;
   genCapFields=d.fields;
   $('gen-caps-fields').replaceChildren(...Object.entries(genCapFields).map(([key,field])=>{
     const label=el('label',field.title+'（'+field.minimum+'–'+field.maximum+'）'),input=el('input');
@@ -244,7 +236,7 @@ $('refresh-gen-caps').addEventListener('click',e=>busy(e.target,async()=>{
   resetThinkingDraft();
   await Promise.all([thinking(),generationCaps()]);
 }));
-$('gen-caps-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-gen-caps'),async()=>{const payload={};for(const key of Object.keys(genCapFields))payload[key]=Number($('gen-cap-'+key).value);await api('generation-caps','PUT',payload);notice('输出上限已保存并立即生效');await generationCaps();});});
+bindFormSubmit('gen-caps-form','save-gen-caps',async()=>{const payload={};for(const key of Object.keys(genCapFields))payload[key]=Number($('gen-cap-'+key).value);await api('generation-caps','PUT',payload);notice('输出上限已保存并立即生效');await generationCaps();});
 $('reset-gen-caps').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复本次启动读取的 .env 输出上限？',{danger:true,confirmLabel:'恢复默认'})))return;
   await api('generation-caps','DELETE');await generationCaps();notice('已恢复 .env 输出上限');
@@ -256,7 +248,7 @@ const rateLimitFields=[['user_requests_per_minute','单用户每分钟消息上�
 
 async function replySettings(){
   const [d,w,rl,il,ct]=await Promise.all([api('debounce'),api('web-search'),api('rate-limits'),api('image-limits'),api('content-tools')]);
-  if(!token)return;
+  if(!App.core.token)return;
   $('debounce-fields').replaceChildren(...debounceFields.map(([key,label])=>{const f=el('label',label),n=el('input');n.id='debounce-'+key;n.type='number';n.min='0';n.max='30';n.step='0.1';n.required=true;n.value=d.config[key];f.append(n);return f;}));
   text('debounce-source','当前来源：'+(d.source==='sqlite'?'后台 SQLite（重启保留）':'.env 初始值'));
   $('rate-limits-fields').replaceChildren(...rateLimitFields.map(([key,label,min,max,step])=>{const f=el('label',label),n=el('input');n.id='rate-limit-'+key;n.type='number';n.min=String(min);n.max=String(max);n.step=step;n.required=true;n.value=rl.config[key];f.append(n);return f;}));
@@ -293,12 +285,12 @@ for(const id of ['refresh-reply-settings','refresh-rate-limits','refresh-image-l
     await replySettings();
   }));
 }
-$('debounce-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-debounce'),async()=>{const c={};for(const [key] of debounceFields)c[key]=Number($('debounce-'+key).value);await api('debounce','PUT',c);notice('防抖时间已热更新，未开始的等待批次已调整');await replySettings();});});
-$('rate-limits-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-rate-limits'),async()=>{const c={};for(const [key,label,min,max,_,isInt] of rateLimitFields){const v=Number($('rate-limit-'+key).value);if(!Number.isFinite(v)||v<min||v>max||(isInt&&!Number.isInteger(v)))throw Error(label+' 参数超出有效范围');c[key]=v;}if(c.send_delay_max<c.send_delay_min)throw Error('发送最长延迟不得小于最短延迟');await api('rate-limits','PUT',c);notice('请求限流与发送延迟已保存并立即生效');await replySettings();});});
-$('image-limits-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-image-limits'),async()=>{const mib=Number($('img-max-mib').value),mp=Number($('img-max-mp').value),std=Number($('img-std-edge').value),tall=Number($('img-tall-edge').value);if(!Number.isFinite(mib)||mib<1||mib>20)throw Error('原图大小上限须为 1–20 MiB');if(!Number.isFinite(mp)||mp<1||mp>80)throw Error('原图总像素上限须为 1–80 MP');if(!Number.isInteger(std)||std<512||std>2560)throw Error('常规图长边须为 512–2560 的整数');if(!Number.isInteger(tall)||tall<1024||tall>4096||tall<std)throw Error('长截图长边须为 1024–4096 的整数且不得小于常规图长边');const bytes=Math.min(20971520,Math.max(1048576,Math.round(mib*1048576))),pixels=Math.min(80000000,Math.max(65536,Math.round(mp*1000000)));await api('image-limits','PUT',{image_max_bytes:bytes,image_max_pixels:pixels,image_standard_max_edge:std,image_tall_max_edge:tall});notice('图片尺寸与压缩设置已保存并立即生效');await replySettings();});});
-$('content-tools-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-content-tools'),async()=>{const kib=Number($('file-max-kib').value),daily=Number($('file-daily-limit').value);if(!Number.isInteger(kib)||kib<16||kib>256)throw Error('单文件大小上限须为 16–256 KiB 的整数');if(!Number.isInteger(daily)||daily<0||daily>100)throw Error('单用户每日上限须为 0–100 的整数');await api('content-tools','PUT',{file_read_enabled:$('file-read-enabled').checked,file_max_bytes:kib*1024,file_daily_limit_per_user:daily,text_card_mode:$('text-card-mode').value});notice('文件阅读与卡片设置已保存并立即生效');await replySettings();});});
-$('search-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-search'),async()=>{const daily=Number($('search-limit').value),monthly=Number($('search-monthly-limit').value);if(!Number.isInteger(daily)||daily<0||daily>500)throw Error('每日搜索上限须为 0–500 的整数');if(!Number.isInteger(monthly)||monthly<0||monthly>100000)throw Error('每月 Google 免费上限须为 0–100000 的整数');await api('web-search','PUT',{enabled:$('search-enabled').checked,daily_limit:daily,monthly_google_limit:monthly});notice('联网配置已保存并立即生效');await replySettings();});});
-$('deepseek-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-deepseek'),async()=>{await api('web-search/deepseek','POST',{api_key:$('deepseek-key').value.trim(),base_url:$('deepseek-base-url').value.trim(),model:$('deepseek-model').value.trim()});$('deepseek-key').value='';notice('DeepSeek 备用搜索配置已加密保存');await replySettings();});});
+bindFormSubmit('debounce-form','save-debounce',async()=>{const c={};for(const [key] of debounceFields)c[key]=Number($('debounce-'+key).value);await api('debounce','PUT',c);notice('防抖时间已热更新，未开始的等待批次已调整');await replySettings();});
+bindFormSubmit('rate-limits-form','save-rate-limits',async()=>{const c={};for(const [key,label,min,max,_,isInt] of rateLimitFields){const v=Number($('rate-limit-'+key).value);if(!Number.isFinite(v)||v<min||v>max||(isInt&&!Number.isInteger(v)))throw Error(label+' 参数超出有效范围');c[key]=v;}if(c.send_delay_max<c.send_delay_min)throw Error('发送最长延迟不得小于最短延迟');await api('rate-limits','PUT',c);notice('请求限流与发送延迟已保存并立即生效');await replySettings();});
+bindFormSubmit('image-limits-form','save-image-limits',async()=>{const mib=Number($('img-max-mib').value),mp=Number($('img-max-mp').value),std=Number($('img-std-edge').value),tall=Number($('img-tall-edge').value);if(!Number.isFinite(mib)||mib<1||mib>20)throw Error('原图大小上限须为 1–20 MiB');if(!Number.isFinite(mp)||mp<1||mp>80)throw Error('原图总像素上限须为 1–80 MP');if(!Number.isInteger(std)||std<512||std>2560)throw Error('常规图长边须为 512–2560 的整数');if(!Number.isInteger(tall)||tall<1024||tall>4096||tall<std)throw Error('长截图长边须为 1024–4096 的整数且不得小于常规图长边');const bytes=Math.min(20971520,Math.max(1048576,Math.round(mib*1048576))),pixels=Math.min(80000000,Math.max(65536,Math.round(mp*1000000)));await api('image-limits','PUT',{image_max_bytes:bytes,image_max_pixels:pixels,image_standard_max_edge:std,image_tall_max_edge:tall});notice('图片尺寸与压缩设置已保存并立即生效');await replySettings();});
+bindFormSubmit('content-tools-form','save-content-tools',async()=>{const kib=Number($('file-max-kib').value),daily=Number($('file-daily-limit').value);if(!Number.isInteger(kib)||kib<16||kib>256)throw Error('单文件大小上限须为 16–256 KiB 的整数');if(!Number.isInteger(daily)||daily<0||daily>100)throw Error('单用户每日上限须为 0–100 的整数');await api('content-tools','PUT',{file_read_enabled:$('file-read-enabled').checked,file_max_bytes:kib*1024,file_daily_limit_per_user:daily,text_card_mode:$('text-card-mode').value});notice('文件阅读与卡片设置已保存并立即生效');await replySettings();});
+bindFormSubmit('search-form','save-search',async()=>{const daily=Number($('search-limit').value),monthly=Number($('search-monthly-limit').value);if(!Number.isInteger(daily)||daily<0||daily>500)throw Error('每日搜索上限须为 0–500 的整数');if(!Number.isInteger(monthly)||monthly<0||monthly>100000)throw Error('每月 Google 免费上限须为 0–100000 的整数');await api('web-search','PUT',{enabled:$('search-enabled').checked,daily_limit:daily,monthly_google_limit:monthly});notice('联网配置已保存并立即生效');await replySettings();});
+bindFormSubmit('deepseek-form','save-deepseek',async()=>{await api('web-search/deepseek','POST',{api_key:$('deepseek-key').value.trim(),base_url:$('deepseek-base-url').value.trim(),model:$('deepseek-model').value.trim()});$('deepseek-key').value='';notice('DeepSeek 备用搜索配置已加密保存');await replySettings();});
 $('clear-deepseek').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('清除已保存的 DeepSeek 密钥与端点覆盖？',{danger:true,confirmLabel:'清除密钥'})))return;
   await api('web-search/deepseek','POST',{clear:true});$('deepseek-key').value='';notice('已清除 DeepSeek 后台密钥');await replySettings();
@@ -403,7 +395,7 @@ function auditOutcome(r){
   return details.length?' · '+details.join(' · '):'';
 }
 async function decisionAudit(){
-  const rows=await api('decision-audit');if(!token)return;
+  const rows=await api('decision-audit');if(!App.core.token)return;
   table('decision-audit',['时间 / 场景','隐私 / 门卫路由','脱敏摘要','注入 p / c','违规 p / c','回应 p / c','结果 / 原因','调用详情'],rows.map(r=>{
     const routeBox=el('div',undefined,'stack-xs');
     if(r.privacy_level)routeBox.append(privacyBadge(r.privacy_level));
@@ -422,14 +414,14 @@ async function decisionAudit(){
   }));
 }
 async function filters(){
-  const d=await api('filter');if(!token)return;
+  const d=await api('filter');if(!App.core.token)return;
   for(const [key,id] of Object.entries(thresholdInputs))$(id).value=d.config[key];
   $('filter-bot-reply').value=d.bot_reply_threshold??0.85;
   text('filter-source','配置来自 '+d.source+' · 外部来源 / 输出阈值：注入 '+d.source_thresholds.injection+'，违规 '+d.source_thresholds.unsafe);
   clearDirty('filter-policy');
   await decisionAudit();
 }
-$('filter-policy').addEventListener('submit',e=>{e.preventDefault();busy(e.submitter,async()=>{const value={};for(const [key,id] of Object.entries(thresholdInputs)){value[key]=Number($(id).value);if(!Number.isFinite(value[key])||value[key]<.01||value[key]>.99)throw Error('阈值须为 0.01～0.99');}const botReply=parseBotThreshold($('filter-bot-reply').value);await Promise.all([api('filter','PUT',value),api('bots/thresholds','PUT',{bot_reply_threshold:botReply})]);notice('来信阈值与 Bot 回复门槛已保存，群活跃度保持不变');await filters();});});
+bindFormSubmit('filter-policy',async()=>{const value={};for(const [key,id] of Object.entries(thresholdInputs)){value[key]=Number($(id).value);if(!Number.isFinite(value[key])||value[key]<.01||value[key]>.99)throw Error('阈值须为 0.01～0.99');}const botReply=parseBotThreshold($('filter-bot-reply').value);await Promise.all([api('filter','PUT',value),api('bots/thresholds','PUT',{bot_reply_threshold:botReply})]);notice('来信阈值与 Bot 回复门槛已保存，群活跃度保持不变');await filters();});
 $('reset-filter').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复 .env 来信阈值并移除后台群活跃度预设？',{danger:true,confirmLabel:'恢复默认'})))return;
   await api('filter','DELETE');notice('已恢复环境阈值与默认群活跃度');await filters();
@@ -461,7 +453,7 @@ trackDirty('prov-cred-form','API 凭据');
 trackDirty('prov-policy-form','全局模型通道');
 trackDirty('qq-privacy-defaults','QQ 默认隐私等级');
 trackDirty('thinking-policy','模型与思考设置');
-if(typeof registerDiscardHandler==='function')registerDiscardHandler('thinking-policy',resetThinkingDraft);
+registerDiscardHandler('thinking-policy',resetThinkingDraft);
 trackDirty('gen-caps-form','输出 Token 上限');
 trackDirty('debounce-form','回复防抖时间');
 trackDirty('rate-limits-form','请求限流与延迟');
@@ -478,3 +470,16 @@ onLogout(()=>{
   text('decision-result','尚未运行');text('preview-text','尚未运行');
   for(const id of ['prov-save-creds','prov-save-policy','prov-reset-policy','prov-add-session-policy','qq-privacy-default-save','primary-model','thinking-all','apply-thinking-all','save-thinking','reset-thinking','save-gen-caps','reset-gen-caps','save-debounce','reset-debounce','save-rate-limits','reset-rate-limits','save-image-limits','reset-image-limits','save-content-tools','reset-content-tools','save-search','reset-search','save-deepseek','clear-deepseek'])$(id).disabled=true;
 });
+
+Object.defineProperties(App.views,{
+  thinkingDirty:{get:()=>thinkingDirty,set:v=>{thinkingDirty=v;},enumerable:true},
+  sceneEdits:{get:()=>sceneEdits,enumerable:true}
+});
+
+Object.assign(App.views,{
+  providerBadge,decisionTierBadge,privacyBadge,renderProviders,renderQqPrivacy,
+  qqPrivacy,providers,thinkingChanged,displayModelSettings,renderSceneGroups,
+  resetThinkingDraft,thinking,generationCaps,replySettings,previewWakeWindow,
+  diagnosticCell,auditOutcome,decisionAudit,filters
+});
+})(App);

@@ -20,7 +20,7 @@ from hakimi import (
 from hakimi.modules import bili_watcher as builtin_watcher
 from hakimi.modules import bilibili as builtin_bili
 from hakimi.security import Rejected
-from hakimi_plugin_sdk import bili_common
+from hakimi_plugin_sdk import bili_common, bili_http
 from plugins.bilibili import client as plugin_client
 from plugins.bilibili import patrol as plugin_patrol
 
@@ -273,3 +273,171 @@ def test_wave1_url_port_page_festival_wbi_and_cookie_hardening_parity() -> None:
             bili_common.validate_cookie(bad_cookie)
         with pytest.raises(ValidationError):
             bili_common.CredentialUpdate(sessdata=bad_cookie)
+
+
+def test_bili_http_has_zero_hakimi_imports_and_clean_sdk_deps() -> None:
+    http_path = ROOT / "src" / "hakimi_plugin_sdk" / "bili_http.py"
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    allowed_top = stdlib_names | {"httpx", "pydantic", "hakimi_plugin_sdk"}
+    tree = ast.parse(http_path.read_text(encoding="utf-8"), filename=str(http_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                assert top != "hakimi"
+                assert top in allowed_top, f"Unexpected import: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "bili_http.py should not use relative imports"
+            top = (node.module or "").split(".", 1)[0]
+            assert top != "hakimi"
+            assert top in allowed_top, f"Unexpected import: {node.module}"
+
+
+def test_public_and_account_classes_share_bili_http_protocol_mixins() -> None:
+    assert issubclass(plugin_client.BiliPublicClient, bili_http.BiliPublicProtocolMixin)
+    assert issubclass(builtin_bili.Bilibili, bili_http.BiliPublicProtocolMixin)
+    assert plugin_client.PublicVideo is bili_http.PublicVideo
+    for method in ("_get", "_resolve_short_locked", "live_info", "live_status"):
+        assert getattr(plugin_client.BiliPublicClient, method) is getattr(
+            bili_http.BiliPublicProtocolMixin, method
+        )
+        assert getattr(builtin_bili.Bilibili, method) is getattr(
+            bili_http.BiliPublicProtocolMixin, method
+        )
+
+    assert issubclass(plugin_patrol.BiliPatrolEngine, bili_http.BiliAccountProtocolMixin)
+    assert issubclass(builtin_watcher.BiliWatcher, bili_http.BiliAccountProtocolMixin)
+    for method in (
+        "local",
+        "_ensure_current",
+        "_ensure_request_current",
+        "_headers",
+        "_pace_request",
+        "_delegated_bili_request",
+        "_fetch_spi_buvid4",
+        "_guarded_credentials_snapshot",
+        "_request",
+        "fetch_cover_thumbnail",
+        "_fetch_nav_identity",
+        "candidates",
+        "material",
+        "public_material",
+        "_bounded",
+        "_ensure_patrol_preflight",
+        "_interaction",
+    ):
+        assert getattr(plugin_patrol.BiliPatrolEngine, method) is getattr(
+            bili_http.BiliAccountProtocolMixin, method
+        )
+        assert getattr(builtin_watcher.BiliWatcher, method) is getattr(
+            bili_http.BiliAccountProtocolMixin, method
+        )
+
+
+def test_bili_http_pure_parsers_and_risk_classifiers() -> None:
+    # Unhashable malformed JSON codes (dict/list) and booleans must not crash risk classifiers.
+    assert bili_http.classify_envelope_risk({"code": {}, "data": {}}) is None
+    assert bili_http.classify_envelope_risk({"code": False, "data": {}}) is None
+    assert bili_http.classify_envelope_risk({"code": -101}) == "bili_cookie_expired"
+    assert bili_http.classify_envelope_risk({"code": -412}) == "bili_account_risk"
+    assert bili_http.classify_envelope_risk({"code": 0, "data": {"v_voucher": "x"}}) == (
+        "bili_account_risk"
+    )
+    assert bili_http.parse_spi_buvid4_response({"code": {}, "data": {"b_4": "x"}}) == (
+        None,
+        "unavailable",
+        "",
+    )
+    assert bili_http.parse_spi_buvid4_response({"code": 0, "data": {"b_4": "good-b4"}}) == (
+        None,
+        "ready",
+        "good-b4",
+    )
+    assert bili_http.validate_public_envelope({"code": {}, "data": {}}) == (None, False)
+    assert bili_http.validate_public_envelope({"code": -412, "data": None}) == (None, True)
+
+    # HTTP status risk policies: plugin decouples CDN/403/567; built-in keeps {401,403,412,429}.
+    assert (
+        bili_http.classify_http_status_risk(
+            403, policy=bili_http.PLUGIN_ACCOUNT_POLICY, subtitle=False, has_session_cookie=True
+        )
+        is None
+    )
+    assert (
+        bili_http.classify_http_status_risk(
+            401, policy=bili_http.PLUGIN_ACCOUNT_POLICY, subtitle=False, has_session_cookie=True
+        )
+        == "bili_cookie_expired"
+    )
+    assert (
+        bili_http.classify_http_status_risk(
+            412, policy=bili_http.PLUGIN_ACCOUNT_POLICY, subtitle=True, has_session_cookie=True
+        )
+        is None
+    )
+    assert (
+        bili_http.classify_http_status_risk(
+            403, policy=bili_http.BUILTIN_ACCOUNT_POLICY, subtitle=False, has_session_cookie=True
+        )
+        == "bili_account_risk"
+    )
+
+    # Feed/dynamic/comment/cover helpers
+    rcmd = bili_http.parse_rcmd_feed_candidates(
+        {"item": [{"goto": "av", "bvid": BV1, "title": "  标题  ", "owner": {"name": "UP"}}]}
+    )
+    assert list(rcmd) == [BV1] and rcmd[BV1]["title"] == "标题"
+    dyn = bili_http.parse_dynamic_feed_candidates(
+        {
+            "items": [
+                {
+                    "type": "DYNAMIC_TYPE_AV",
+                    "modules": {
+                        "module_author": {"name": "UP2"},
+                        "module_dynamic": {
+                            "major": {"archive": {"bvid": BV2, "title": "动态视频"}}
+                        },
+                    },
+                }
+            ]
+        }
+    )
+    assert list(dyn) == [BV2] and dyn[BV2]["category"] == "关注动态"
+    comments = bili_http.parse_hot_comments(
+        {
+            "upper": {"top": {"content": {"message": "置顶"}}},
+            "hots": [{"content": {"message": "置顶"}}, {"content": {"message": "热评1"}}],
+        }
+    )
+    assert comments == ["置顶", "热评1"]
+    assert (
+        bili_http.normalize_cover_url("//i0.hdslb.com/bfs/archive/x.jpg")
+        == "https://i0.hdslb.com/bfs/archive/x.jpg"
+    )
+    assert bili_http.normalize_cover_url("http://evil.test/bfs/x.jpg") is None
+
+
+async def test_plugin_client_bounded_json_delegates_to_sdk_http_utils() -> None:
+    import httpx
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(302, headers={"Location": "https://evil.test"})
+        )
+    ) as http:
+        with pytest.raises(plugin_client.BiliClientError, match="redirect_not_allowed"):
+            await plugin_client.bounded_json(http, "GET", "https://api.bilibili.com/test")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"k": "x" * 200}))
+    ) as http:
+        with pytest.raises(plugin_client.BiliClientError, match="upstream_body_too_large"):
+            await plugin_client.bounded_json(
+                http, "GET", "https://api.bilibili.com/test", max_bytes=32
+            )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=[1, 2, 3]))
+    ) as http:
+        with pytest.raises(plugin_client.BiliClientError, match="upstream_invalid_shape"):
+            await plugin_client.bounded_json(http, "GET", "https://api.bilibili.com/test")

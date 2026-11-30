@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import os
-import signal
 from typing import Any
 
 import httpx
@@ -17,6 +15,8 @@ from hakimi_plugin_sdk import (
     HakimiPluginClient,
     PluginRpcError,
     PluginRuntimeConfig,
+    resolve_plugin_connection_env,
+    run_plugin_main,
 )
 
 from .preview import (
@@ -323,12 +323,9 @@ class WebToolsPlugin:
 
 def build_web_tools_plugin_from_env(**overrides: Any) -> WebToolsPlugin:
     """Create a WebToolsPlugin instance from environment variables."""
-    ws_url = os.getenv("HAKIMI_PLUGIN_WS_URL") or "ws://127.0.0.1:12141/ws/plugin"
-    token = (
-        os.getenv("HAKIMI_PLUGIN_WEB_TOOLS_TOKEN") or os.getenv("HAKIMI_PLUGIN_TOKEN") or ""
-    ).strip()
-    if not token and "token" not in overrides:
-        raise RuntimeError("HAKIMI_PLUGIN_WEB_TOOLS_TOKEN (or HAKIMI_PLUGIN_TOKEN) is required")
+    ws_url, token = resolve_plugin_connection_env(
+        "HAKIMI_PLUGIN_WEB_TOOLS_TOKEN", overrides=overrides
+    )
     kwargs: dict[str, Any] = {
         "ws_url": ws_url,
         "token": token,
@@ -340,26 +337,7 @@ def build_web_tools_plugin_from_env(**overrides: Any) -> WebToolsPlugin:
 
 async def main() -> None:
     """Async CLI entrypoint for the web_tools remote plugin container."""
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    plugin = build_web_tools_plugin_from_env()
-    loop = asyncio.get_running_loop()
-
-    def _handle_signal() -> None:
-        asyncio.create_task(plugin.client.stop())
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _handle_signal)
-        except NotImplementedError:
-            pass
-
-    try:
-        await plugin.client.run_forever()
-    finally:
-        await plugin.close()
+    await run_plugin_main(build_web_tools_plugin_from_env)
 
 
 if __name__ == "__main__":

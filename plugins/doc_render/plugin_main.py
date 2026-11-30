@@ -7,8 +7,6 @@ import concurrent.futures
 import contextlib
 import functools
 import logging
-import os
-import signal
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +20,9 @@ from hakimi_plugin_sdk import (
     HakimiPluginClient,
     PluginRpcError,
     PluginRuntimeConfig,
+    parse_positive_float_env,
+    resolve_plugin_connection_env,
+    run_plugin_main,
 )
 
 from .parser import (
@@ -365,25 +366,14 @@ class DocRenderPlugin:
         )
 
 
-def _float_env(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = float(raw.strip())
-    except ValueError:
-        return default
-    return value if value > 0 else default
+_float_env = parse_positive_float_env
 
 
 def build_doc_render_plugin_from_env(**overrides: Any) -> DocRenderPlugin:
     """Create a DocRenderPlugin instance from environment variables."""
-    ws_url = os.getenv("HAKIMI_PLUGIN_WS_URL") or "ws://127.0.0.1:12141/ws/plugin"
-    token = (
-        os.getenv("HAKIMI_PLUGIN_DOC_RENDER_TOKEN") or os.getenv("HAKIMI_PLUGIN_TOKEN") or ""
-    ).strip()
-    if not token and "token" not in overrides:
-        raise RuntimeError("HAKIMI_PLUGIN_DOC_RENDER_TOKEN (or HAKIMI_PLUGIN_TOKEN) is required")
+    ws_url, token = resolve_plugin_connection_env(
+        "HAKIMI_PLUGIN_DOC_RENDER_TOKEN", overrides=overrides
+    )
     kwargs: dict[str, Any] = {
         "ws_url": ws_url,
         "token": token,
@@ -400,27 +390,10 @@ def build_doc_render_plugin_from_env(**overrides: Any) -> DocRenderPlugin:
 
 async def main() -> None:
     """Async CLI entrypoint for the doc_render remote plugin container."""
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    await run_plugin_main(
+        build_doc_render_plugin_from_env,
+        before_build=apply_pillow_pixel_limit,
     )
-    apply_pillow_pixel_limit()
-    plugin = build_doc_render_plugin_from_env()
-    loop = asyncio.get_running_loop()
-
-    def _handle_signal() -> None:
-        asyncio.create_task(plugin.client.stop())
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _handle_signal)
-        except NotImplementedError:
-            pass
-
-    try:
-        await plugin.client.run_forever()
-    finally:
-        await plugin.close()
 
 
 if __name__ == "__main__":

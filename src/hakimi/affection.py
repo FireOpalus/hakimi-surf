@@ -3,6 +3,8 @@
 import asyncio
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -37,7 +39,7 @@ from .affection_storage import _AffectionStorageMixin
 from .config import Settings
 from .models import Message
 from .security import Rejected
-from .social import chat_module
+from .social import chat_module, configured_owner_accounts, is_configured_owner_id, is_known_bot_id
 
 _MAX_SCORE_CACHE_ENTRIES = 10_000
 _MAX_SUBJECT_CACHE_ENTRIES = 20_000
@@ -75,6 +77,30 @@ __all__ = [
     "tier_matrix_rows",
     "validate_platform_user",
 ]
+
+
+@dataclass
+class _ScoreMutation:
+    new_score: int
+    updates: dict[str, Any] = field(default_factory=dict)
+    persist: bool = True
+    history_kind: str = ""
+    history_reason: str = ""
+    allow_zero_history: bool = False
+    reason: str = ""
+    early_exit: bool = False
+
+
+@dataclass
+class _ScoreTxResult:
+    record: dict[str, Any]
+    prev_score: int
+    new_score: int
+    delta: int
+    caps: AffectionCapabilities
+    reason: str
+    early_exit: bool
+    violations_30d: int = 0
 
 
 class AffectionManager(_AffectionStorageMixin):
@@ -218,66 +244,34 @@ class AffectionManager(_AffectionStorageMixin):
         uid = str(user_id or "").strip()
         if not uid:
             return False
-        if platform == "onebot":
-            owners = {self.s.owner_qq_id, *self.s.onebot_owner_ids} - {""}
-            if uid in owners:
-                return True
-        elif platform == "qq":
-            if uid in (set(self.s.qq_owner_ids) - {""}):
-                return True
-        else:
-            binding = self.s.social_owner_bindings.get(platform)
-            if binding is not None and uid == binding.user_id:
-                return True
-        identity = self._get_identity()
-        if identity is not None and identity.is_owner_account(platform, uid):
+        if is_configured_owner_id(self.s, platform, uid):
             return True
-        return False
+        identity = self._get_identity()
+        return bool(identity is not None and identity.is_owner_account(platform, uid))
 
     def _is_known_bot(self, platform: str, user_id: str, bot_id: str = "") -> bool:
         uid = str(user_id or "").strip()
         if not uid:
             return False
-        if bot_id and uid == bot_id:
-            return True
-        if platform == "onebot" and (
-            uid in self.s.bot_qq_ids or (self.s.onebot_self_id and uid == self.s.onebot_self_id)
-        ):
-            return True
-        if platform == "qq" and self.s.qq_app_id and uid == self.s.qq_app_id:
-            return True
-        binding = self.s.social_owner_bindings.get(platform)
-        if binding is not None and uid == binding.bot_id:
+        if is_known_bot_id(self.s, platform, uid, bot_id):
             return True
         resolved = self._bot_id(platform)
         return bool(resolved and uid == resolved)
 
     def _seed_owner_caches(self, identity: Any = None, *, identity_ready: bool = False) -> None:
         owner_caps = TIER_CAPS[6]
-        for uid in {self.s.owner_qq_id, *self.s.onebot_owner_ids} - {""}:
-            uk = self._user_key("onebot", uid)
+        for plat, uid in configured_owner_accounts(self.s):
+            uk = self._user_key(plat, uid)
             if uk not in self._user_scores:
                 self._put_user_score(uk, (120, True))
-            subj = self._subject("onebot", uid)
+            subj = self._subject(plat, uid)
             if subj not in self._subject_multipliers:
                 self._put_subject_multiplier(subj, owner_caps.budget_multiplier)
-        for uid in set(self.s.qq_owner_ids) - {""}:
-            uk = self._user_key("qq", uid)
-            if uk not in self._user_scores:
-                self._put_user_score(uk, (120, True))
-            subj = self._subject("qq", uid)
-            if subj not in self._subject_multipliers:
-                self._put_subject_multiplier(subj, owner_caps.budget_multiplier)
-        for plat, binding in self.s.social_owner_bindings.items():
-            uk = self._user_key(plat, binding.user_id)
-            if uk not in self._user_scores:
-                self._put_user_score(uk, (120, True))
-            subj_b = self._subject(plat, binding.user_id, binding.bot_id)
-            if subj_b not in self._subject_multipliers:
-                self._put_subject_multiplier(subj_b, owner_caps.budget_multiplier)
-            subj_d = self._subject(plat, binding.user_id)
-            if subj_d not in self._subject_multipliers:
-                self._put_subject_multiplier(subj_d, owner_caps.budget_multiplier)
+            binding = self.s.social_owner_bindings.get(plat)
+            if binding is not None and binding.user_id == uid:
+                subj_b = self._subject(plat, binding.user_id, binding.bot_id)
+                if subj_b not in self._subject_multipliers:
+                    self._put_subject_multiplier(subj_b, owner_caps.budget_multiplier)
         if identity is not None and (identity_ready or getattr(identity, "initialized", False)):
             ok = self._person_key("owner")
             if ok not in self._user_scores:
@@ -374,6 +368,7 @@ class AffectionManager(_AffectionStorageMixin):
 
     async def initialize(self) -> None:
         identity = self._get_identity()
+        did_init = False
         async with self.init_lock:
             if self.initialized:
                 if (
@@ -408,6 +403,20 @@ class AffectionManager(_AffectionStorageMixin):
             if identity is not None and getattr(identity, "initialized", False):
                 await self._migrate_to_identity_unlocked(identity)
             self.initialized = True
+            did_init = True
+
+        # Self-heal any inconsistent score == 0 && !muted records outside init_lock/_lock.
+        if (
+            did_init
+            and self.config.enabled
+            and any(score == 0 and not own for score, own in self._user_scores.values())
+        ):
+            ident_ready = identity is not None and getattr(identity, "initialized", False)
+            mod_ready = (
+                identity is None and getattr(self.store.runtime, "moderation", None) is not None
+            )
+            if ident_ready or mod_ready:
+                await self.reconcile_zero_mutes(_ensure_identity=False)
 
     async def person_scores_snapshot(self) -> dict[str, int]:
         await self.initialize()
@@ -533,11 +542,20 @@ class AffectionManager(_AffectionStorageMixin):
         cached = self._user_scores.get(uk)
         if cached is not None:
             self._user_scores.move_to_end(uk)
-            caps = capabilities_for_score(cached[0], is_owner=is_owner)
+            score = cached[0]
+            caps = capabilities_for_score(score, is_owner=is_owner)
             self._put_subject_multiplier(
                 self._subject(message.platform, message.user_id, message.bot_id),
                 caps.budget_multiplier,
             )
+            if score == 0 and not is_owner:
+                await self._reconcile_zero_mute(
+                    message.platform,
+                    message.user_id,
+                    message.sender_nickname,
+                    person_id=pid,
+                    identity=identity,
+                )
             return caps
         today = self._today_str()
         async with self.store.lock:
@@ -548,7 +566,7 @@ class AffectionManager(_AffectionStorageMixin):
                 today,
                 person_id=pid,
             )
-        return self._update_caches(
+        caps = self._update_caches(
             message.platform,
             message.user_id,
             record["score"],
@@ -557,6 +575,15 @@ class AffectionManager(_AffectionStorageMixin):
             person_id=pid,
             identity=identity,
         )
+        if int(record["score"]) == 0 and not is_owner:
+            await self._reconcile_zero_mute(
+                message.platform,
+                message.user_id,
+                record["nickname"],
+                person_id=pid,
+                identity=identity,
+            )
+        return caps
 
     async def capabilities_for_batch(
         self, message: Message, members: list[Message] | None = None
@@ -622,6 +649,35 @@ class AffectionManager(_AffectionStorageMixin):
             return round(max(0.12, base - 0.14), 4)
         return round(max(0.10, base - 0.20), 4)
 
+    def _is_currently_muted(
+        self,
+        platform: str,
+        user_id: str,
+        *,
+        person_id: str | None = None,
+        identity: Any = None,
+        muted_uids: set[str] | None = None,
+    ) -> bool:
+        if person_id == "owner" or self.is_owner_id(platform, user_id):
+            return False
+        muted_set = set(self.s.muted_user_ids) if muted_uids is None else muted_uids
+        if platform == "onebot" and user_id in muted_set:
+            return True
+        ident = identity if identity is not None else self._get_identity()
+        if ident is None:
+            return False
+        if ident.is_muted(platform, user_id):
+            return True
+        if person_id is not None:
+            if getattr(ident, "_person_muted", {}).get(person_id, False):
+                return True
+            if any(
+                (p == "onebot" and u in muted_set) or ident.is_muted(p, u)
+                for p, u in ident.linked_accounts_cached(person_id)
+            ):
+                return True
+        return False
+
     async def _maybe_mute_zero(
         self,
         platform: str,
@@ -630,9 +686,9 @@ class AffectionManager(_AffectionStorageMixin):
         moderation: Any = None,
         *,
         person_id: str | None = None,
-    ) -> None:
+    ) -> bool:
         if person_id == "owner" or self.is_owner_id(platform, user_id):
-            return
+            return False
         mod = (
             moderation
             if moderation is not None
@@ -643,15 +699,279 @@ class AffectionManager(_AffectionStorageMixin):
             await identity.set_person_muted(
                 person_id, True, moderation=mod, source="ai_affection_zero"
             )
-            return
-        if platform != "onebot":
-            return
-        if mod is None:
-            return
+            return True
+        if platform != "onebot" or mod is None:
+            return False
         if hasattr(mod, "mute_by_affection"):
             await mod.mute_by_affection(user_id, nickname)
-        elif hasattr(mod, "set_muted"):
+            return True
+        if hasattr(mod, "set_muted"):
             await mod.set_muted(user_id, True)
+            return True
+        return False
+
+    async def _reconcile_zero_mute(
+        self,
+        platform: str,
+        user_id: str,
+        nickname: str = "",
+        *,
+        person_id: str | None = None,
+        identity: Any = None,
+        moderation: Any = None,
+    ) -> bool:
+        """Self-heal an inconsistent score == 0 && !muted state outside self._lock."""
+        if not self.config.enabled:
+            return False
+        if (
+            person_id == "owner"
+            or self.is_owner_id(platform, user_id)
+            or self._is_known_bot(platform, user_id)
+        ):
+            return False
+        ident = identity if identity is not None else self._get_identity()
+        if self._is_currently_muted(platform, user_id, person_id=person_id, identity=ident):
+            return False
+        resolved_pid = person_id
+        if resolved_pid is None and ident is not None and getattr(ident, "initialized", False):
+            resolved_pid = await ident.resolve_person_id(
+                platform, user_id, nickname, create=True, source="auto"
+            )
+            if resolved_pid == "owner":
+                return False
+        return await self._maybe_mute_zero(
+            platform, user_id, nickname, moderation=moderation, person_id=resolved_pid
+        )
+
+    def _zero_unmuted_entry(
+        self, opened: Any, *, identity: Any, muted_uids: set[str]
+    ) -> tuple[str, str, str, str | None] | None:
+        if not isinstance(opened, dict):
+            return None
+        plat = str(opened.get("platform", "onebot"))
+        uid = str(opened.get("user_id", ""))
+        if not uid:
+            return None
+        pid = str(opened["person_id"]) if opened.get("person_id") else None
+        if (
+            pid == "owner"
+            or self.is_owner_id(plat, uid)
+            or self._is_known_bot(plat, uid)
+            or uid == self._bot_id(plat)
+        ):
+            return None
+        score = clamp_score(int(opened.get("score", self.config.initial_score)), is_owner=False)
+        if score != 0:
+            return None
+        if self._is_currently_muted(
+            plat, uid, person_id=pid, identity=identity, muted_uids=muted_uids
+        ):
+            return None
+        return plat, uid, str(opened.get("nickname", "")), pid
+
+    async def reconcile_zero_mutes(
+        self, *, moderation: Any = None, _ensure_identity: bool = True
+    ) -> int:
+        """Scan persisted rows and self-heal any non-owner record stuck at score == 0 && !muted."""
+        if not self.initialized:
+            await self.initialize()
+        if not self.config.enabled:
+            return 0
+        identity = await self._ensure_identity_ready() if _ensure_identity else self._get_identity()
+        muted_uids = set(self.s.muted_user_ids)
+        async with self.store.lock:
+            rows = await self.store.all(
+                "SELECT user_key, payload FROM user_affection WHERE scope=?",
+                (self.scope,),
+            )
+        to_heal = [
+            entry
+            for row in rows
+            if (
+                entry := self._zero_unmuted_entry(
+                    self.store.vault.open("affection:" + str(row["user_key"]), row["payload"]),
+                    identity=identity,
+                    muted_uids=muted_uids,
+                )
+            )
+            is not None
+        ]
+        healed = 0
+        for plat, uid, nickname, pid in to_heal:
+            if await self._reconcile_zero_mute(
+                plat, uid, nickname, person_id=pid, identity=identity, moderation=moderation
+            ):
+                healed += 1
+        return healed
+
+    async def _resolve_message_actor(self, message: Message) -> tuple[Any, str | None, bool, bool]:
+        await self.initialize()
+        identity = await self._ensure_identity_ready()
+        platform, uid = message.platform, message.user_id
+        is_bot = self._is_known_bot(platform, uid, message.bot_id)
+        pid = (
+            await identity.resolve_person_id(
+                platform, uid, message.sender_nickname, create=True, source="auto"
+            )
+            if identity is not None and not is_bot
+            else None
+        )
+        is_owner = (pid == "owner") or self.is_owner_id(platform, uid)
+        return identity, pid, is_owner, is_bot
+
+    def _skipped_update(
+        self, platform: str, user_id: str, *, is_owner: bool, reason: str
+    ) -> AffectionUpdate:
+        score = 120 if is_owner else self.config.initial_score
+        caps = capabilities_for_score(score, is_owner=is_owner)
+        return AffectionUpdate(
+            user_id=user_id,
+            platform=platform,
+            previous_score=score,
+            new_score=score,
+            delta=0,
+            tier=caps.tier,
+            tier_label=caps.tier_label,
+            level=caps.level,
+            is_owner=is_owner,
+            changed=False,
+            reason=reason,
+            today_positive_gain=0,
+        )
+
+    async def _mutate_score_tx(
+        self,
+        *,
+        platform: str,
+        user_id: str,
+        nickname: str,
+        now: float,
+        today: str,
+        is_owner: bool,
+        person_id: str | None,
+        identity: Any,
+        mutate: Callable[[dict[str, Any], bool, Any], _ScoreMutation],
+        bot_id: str | None = None,
+        pre_tx: Callable[[], Awaitable[Any]] | None = None,
+        count_violations_30d: bool = False,
+    ) -> _ScoreTxResult:
+        """Shared transactional score mutation template (always acquires self._lock -> store.tx)."""
+        user_key = (
+            self._person_key(person_id)
+            if person_id is not None
+            else self._legacy_user_key(platform, user_id)
+        )
+        violations_30d = 0
+        async with self._lock:
+            async with self.store.transaction():
+                pre_result = await pre_tx() if pre_tx is not None else None
+                record, existed = await self._load_user_unlocked(
+                    platform, user_id, nickname, today, person_id=person_id
+                )
+                prev_score = int(record["score"])
+                mutation = mutate(record, existed, pre_result)
+                new_score = int(mutation.new_score)
+                actual_delta = new_score - prev_score
+                if not mutation.early_exit and mutation.persist:
+                    record.update(mutation.updates)
+                    await self._save_user_in_tx(
+                        platform, user_id, record, bot_id=bot_id, person_id=person_id
+                    )
+                if (
+                    not mutation.early_exit
+                    and mutation.history_kind
+                    and (actual_delta != 0 or mutation.allow_zero_history)
+                ):
+                    await self._append_history_in_tx(
+                        user_key=user_key,
+                        platform=platform,
+                        user_id=user_id,
+                        person_id=person_id,
+                        nickname=record["nickname"],
+                        prev_score=prev_score,
+                        new_score=new_score,
+                        kind=mutation.history_kind,
+                        reason=mutation.history_reason or mutation.reason,
+                        now=now,
+                        allow_zero=mutation.allow_zero_history,
+                    )
+                if count_violations_30d and not is_owner:
+                    ev_row = await self.store.one(
+                        "SELECT COUNT(*) AS cnt FROM affection_events "
+                        "WHERE scope=? AND user_key=? AND created>=?",
+                        (self.scope, user_key, now - 30 * 86400),
+                    )
+                    violations_30d = int(ev_row["cnt"]) if ev_row else 0
+                caps = self._update_caches(
+                    platform,
+                    user_id,
+                    new_score,
+                    is_owner=is_owner,
+                    bot_id=bot_id,
+                    person_id=person_id,
+                    identity=identity,
+                )
+        return _ScoreTxResult(
+            record=record,
+            prev_score=prev_score,
+            new_score=new_score,
+            delta=actual_delta,
+            caps=caps,
+            reason=mutation.reason,
+            early_exit=mutation.early_exit,
+            violations_30d=violations_30d,
+        )
+
+    async def _finalize_message_update(
+        self,
+        tx: _ScoreTxResult,
+        *,
+        platform: str,
+        user_id: str,
+        is_owner: bool,
+        person_id: str | None,
+        identity: Any,
+    ) -> AffectionUpdate:
+        if tx.early_exit:
+            return AffectionUpdate(
+                user_id=user_id,
+                platform=platform,
+                previous_score=tx.prev_score,
+                new_score=tx.prev_score,
+                delta=0,
+                tier=tx.caps.tier,
+                tier_label=tx.caps.tier_label,
+                level=tx.caps.level,
+                is_owner=is_owner,
+                changed=False,
+                reason=tx.reason,
+                today_positive_gain=int(tx.record["today_positive_gain"]),
+            )
+        blacklisted_now = (not is_owner) and tx.prev_score > 0 and tx.new_score == 0
+        if blacklisted_now:
+            await self._maybe_mute_zero(
+                platform, user_id, tx.record["nickname"], person_id=person_id
+            )
+        elif not is_owner and tx.new_score == 0:
+            await self._reconcile_zero_mute(
+                platform, user_id, tx.record["nickname"], person_id=person_id, identity=identity
+            )
+        return AffectionUpdate(
+            user_id=user_id,
+            platform=platform,
+            previous_score=tx.prev_score,
+            new_score=tx.new_score,
+            delta=tx.delta,
+            tier=tx.caps.tier,
+            tier_label=tx.caps.tier_label,
+            level=tx.caps.level,
+            is_owner=is_owner,
+            changed=tx.delta != 0,
+            blacklisted_now=blacklisted_now,
+            farewell_message=self.config.farewell_message if blacklisted_now else None,
+            reason=tx.reason,
+            today_positive_gain=int(tx.record["today_positive_gain"]),
+        )
 
     async def apply_turn_delta(
         self,
@@ -662,153 +982,88 @@ class AffectionManager(_AffectionStorageMixin):
         daily_first_bonus: bool = True,
         reason: str = "chat",
     ) -> AffectionUpdate:
-        await self.initialize()
-        identity = await self._ensure_identity_ready()
+        identity, pid, is_owner, is_bot = await self._resolve_message_actor(message)
         platform, uid = message.platform, message.user_id
-        is_bot = self._is_known_bot(platform, uid, message.bot_id)
-        pid = (
-            await identity.resolve_person_id(
-                platform, uid, message.sender_nickname, create=True, source="auto"
-            )
-            if identity is not None and not is_bot
-            else None
-        )
-        is_owner = (pid == "owner") or self.is_owner_id(platform, uid)
         if not self.config.enabled or is_bot:
-            score = 120 if is_owner else self.config.initial_score
-            caps = capabilities_for_score(score, is_owner=is_owner)
-            return AffectionUpdate(
-                user_id=uid,
-                platform=platform,
-                previous_score=score,
-                new_score=score,
-                delta=0,
-                tier=caps.tier,
-                tier_label=caps.tier_label,
-                level=caps.level,
-                is_owner=is_owner,
-                changed=False,
-                reason="skipped",
-                today_positive_gain=0,
-            )
+            return self._skipped_update(platform, uid, is_owner=is_owner, reason="skipped")
 
-        if isinstance(model_delta, bool) or not isinstance(model_delta, int):
-            clamped_model = 0
-        else:
-            clamped_model = max(-35, min(2, model_delta))
-
+        clamped_model = (
+            0
+            if isinstance(model_delta, bool) or not isinstance(model_delta, int)
+            else max(-35, min(2, model_delta))
+        )
         now = float(self.clock())
         today = self._today_str(now)
         clean_reason = _sanitize_reason(reason, self.s, default="chat")
-        blacklisted_now = False
 
-        async with self._lock:
-            async with self.store.transaction():
-                record, existed = await self._load_user_unlocked(
-                    platform, uid, message.sender_nickname, today, person_id=pid
-                )
-                prev_score = int(record["score"])
-                today_gain = int(record["today_positive_gain"])
-                first_day = str(record["daily_first_day"])
+        def _mutate(record: dict[str, Any], existed: bool, _pre: Any) -> _ScoreMutation:
+            prev_score = int(record["score"])
+            today_gain = int(record["today_positive_gain"])
+            first_day = str(record["daily_first_day"])
 
-                if prev_score == 0 and not is_owner:
-                    new_score = 0
-                    effective_delta = 0
-                    new_today_gain = today_gain
+            if prev_score == 0 and not is_owner:
+                new_score = 0
+                new_today_gain = today_gain
+                next_first_day = first_day
+            else:
+                if sandbox_mode:
+                    desired_delta = min(0, clamped_model)
                     next_first_day = first_day
                 else:
-                    if sandbox_mode:
-                        desired_delta = min(0, clamped_model)
-                        next_first_day = first_day
-                    else:
-                        first_bonus = (
-                            1
-                            if (daily_first_bonus and clamped_model >= 0 and first_day != today)
-                            else 0
-                        )
-                        desired_delta = clamped_model + first_bonus
-                        next_first_day = (
-                            today if (daily_first_bonus and clamped_model >= 0) else first_day
-                        )
-
-                    if desired_delta > 0:
-                        remaining_cap = max(0, self.config.daily_positive_cap - today_gain)
-                        effective_delta = min(desired_delta, remaining_cap)
-                    else:
-                        effective_delta = desired_delta
-
-                    new_score = clamp_score(prev_score + effective_delta, is_owner=is_owner)
-                    actual_delta = new_score - prev_score
-                    new_today_gain = today_gain + max(0, actual_delta)
-
-                actual_delta = new_score - prev_score
-                changed = actual_delta != 0
-                should_persist = existed or not sandbox_mode or changed
-                if should_persist:
-                    updates: dict[str, Any] = {
-                        "score": new_score,
-                        "daily_day": today,
-                        "today_positive_gain": new_today_gain,
-                        "daily_first_day": next_first_day,
-                        "last_reason": clean_reason
-                        if (changed or not existed)
-                        else record["last_reason"],
-                        "last_delta": actual_delta if changed else record.get("last_delta", 0),
-                        "updated_at": now,
-                    }
-                    if actual_delta < 0:
-                        updates["last_negative_at"] = now
-                        updates["last_recovery_day"] = ""
-                    record.update(updates)
-                    await self._save_user_in_tx(
-                        platform, uid, record, bot_id=message.bot_id, person_id=pid
+                    first_bonus = (
+                        1
+                        if (daily_first_bonus and clamped_model >= 0 and first_day != today)
+                        else 0
                     )
-                if changed:
-                    user_key = (
-                        self._person_key(pid)
-                        if pid is not None
-                        else self._legacy_user_key(platform, uid)
+                    desired_delta = clamped_model + first_bonus
+                    next_first_day = (
+                        today if (daily_first_bonus and clamped_model >= 0) else first_day
                     )
-                    await self._append_history_in_tx(
-                        user_key=user_key,
-                        platform=platform,
-                        user_id=uid,
-                        person_id=pid,
-                        nickname=record["nickname"],
-                        prev_score=prev_score,
-                        new_score=new_score,
-                        kind="chat",
-                        reason=clean_reason,
-                        now=now,
-                    )
-                caps = self._update_caches(
-                    platform,
-                    uid,
-                    new_score,
-                    is_owner=is_owner,
-                    bot_id=message.bot_id,
-                    person_id=pid,
-                    identity=identity,
-                )
+                if desired_delta > 0:
+                    remaining_cap = max(0, self.config.daily_positive_cap - today_gain)
+                    effective_delta = min(desired_delta, remaining_cap)
+                else:
+                    effective_delta = desired_delta
+                new_score = clamp_score(prev_score + effective_delta, is_owner=is_owner)
+                new_today_gain = today_gain + max(0, new_score - prev_score)
 
-        blacklisted_now = (not is_owner) and prev_score > 0 and new_score == 0
-        if blacklisted_now:
-            await self._maybe_mute_zero(platform, uid, record["nickname"], person_id=pid)
-        return AffectionUpdate(
-            user_id=uid,
+            actual_delta = new_score - prev_score
+            changed = actual_delta != 0
+            updates: dict[str, Any] = {
+                "score": new_score,
+                "daily_day": today,
+                "today_positive_gain": new_today_gain,
+                "daily_first_day": next_first_day,
+                "last_reason": clean_reason if (changed or not existed) else record["last_reason"],
+                "last_delta": actual_delta if changed else record.get("last_delta", 0),
+                "updated_at": now,
+            }
+            if actual_delta < 0:
+                updates["last_negative_at"] = now
+                updates["last_recovery_day"] = ""
+            return _ScoreMutation(
+                new_score=new_score,
+                updates=updates,
+                persist=existed or not sandbox_mode or changed,
+                history_kind="chat" if changed else "",
+                history_reason=clean_reason,
+                reason=clean_reason,
+            )
+
+        tx = await self._mutate_score_tx(
             platform=platform,
-            previous_score=prev_score,
-            new_score=new_score,
-            delta=actual_delta,
-            tier=caps.tier,
-            tier_label=caps.tier_label,
-            level=caps.level,
+            user_id=uid,
+            nickname=message.sender_nickname,
+            now=now,
+            today=today,
             is_owner=is_owner,
-            changed=changed,
-            blacklisted_now=blacklisted_now,
-            farewell_message=self.config.farewell_message if blacklisted_now else None,
-            reason=clean_reason,
-            today_positive_gain=new_today_gain,
+            person_id=pid,
+            identity=identity,
+            mutate=_mutate,
+            bot_id=message.bot_id,
+        )
+        return await self._finalize_message_update(
+            tx, platform=platform, user_id=uid, is_owner=is_owner, person_id=pid, identity=identity
         )
 
     async def record_violation(
@@ -818,39 +1073,14 @@ class AffectionManager(_AffectionStorageMixin):
     ) -> AffectionUpdate:
         if kind not in VIOLATION_DELTAS:
             raise Rejected("invalid_affection_violation")
-        await self.initialize()
-        identity = await self._ensure_identity_ready()
+        identity, pid, is_owner, is_bot = await self._resolve_message_actor(message)
         platform, uid = message.platform, message.user_id
-        is_bot = self._is_known_bot(platform, uid, message.bot_id)
-        pid = (
-            await identity.resolve_person_id(
-                platform, uid, message.sender_nickname, create=True, source="auto"
-            )
-            if identity is not None and not is_bot
-            else None
-        )
-        is_owner = (pid == "owner") or self.is_owner_id(platform, uid)
         if not self.config.enabled or is_bot:
-            score = 120 if is_owner else self.config.initial_score
-            caps = capabilities_for_score(score, is_owner=is_owner)
-            return AffectionUpdate(
-                user_id=uid,
-                platform=platform,
-                previous_score=score,
-                new_score=score,
-                delta=0,
-                tier=caps.tier,
-                tier_label=caps.tier_label,
-                level=caps.level,
-                is_owner=is_owner,
-                changed=False,
-                reason=kind,
-                today_positive_gain=0,
-            )
+            return self._skipped_update(platform, uid, is_owner=is_owner, reason=kind)
 
+        now = float(self.clock())
+        today = self._today_str(now)
         if is_owner and self.config.decouple_safety_violations:
-            now = float(self.clock())
-            today = self._today_str(now)
             async with self.store.lock:
                 record, _ = await self._load_user_unlocked(
                     platform, uid, message.sender_nickname, today, person_id=pid
@@ -881,8 +1111,6 @@ class AffectionManager(_AffectionStorageMixin):
                 today_positive_gain=int(record["today_positive_gain"]),
             )
 
-        now = float(self.clock())
-        today = self._today_str(now)
         if self.config.decouple_safety_violations:
             raw_delta = (
                 self.config.violation_injection_delta
@@ -895,260 +1123,142 @@ class AffectionManager(_AffectionStorageMixin):
             self._person_key(pid) if pid is not None else self._legacy_user_key(platform, uid)
         )
         event_key = self.store.vault.digest("affection-violation", self.store.event_key(message))
-        blacklisted_now = False
 
-        async with self._lock:
-            async with self.store.transaction():
-                await self.store.db.execute(
-                    "DELETE FROM affection_events WHERE created<?", (now - 30 * 86400,)
-                )
-                cur = await self.store.db.execute(
-                    "INSERT OR IGNORE INTO affection_events"
-                    "(event_key,scope,user_key,kind,delta,created) VALUES (?,?,?,?,?,?)",
-                    (event_key, self.scope, user_key, kind, raw_delta, now),
-                )
-                record, _ = await self._load_user_unlocked(
-                    platform, uid, message.sender_nickname, today, person_id=pid
-                )
-                prev_score = int(record["score"])
-                if cur.rowcount != 1:
-                    caps = self._update_caches(
-                        platform,
-                        uid,
-                        prev_score,
-                        is_owner=is_owner,
-                        bot_id=message.bot_id,
-                        person_id=pid,
-                        identity=identity,
-                    )
-                    return AffectionUpdate(
-                        user_id=uid,
-                        platform=platform,
-                        previous_score=prev_score,
-                        new_score=prev_score,
-                        delta=0,
-                        tier=caps.tier,
-                        tier_label=caps.tier_label,
-                        level=caps.level,
-                        is_owner=is_owner,
-                        changed=False,
-                        reason=f"{kind}_duplicate",
-                        today_positive_gain=int(record["today_positive_gain"]),
-                    )
-                if is_owner:
-                    new_score = clamp_score(prev_score + raw_delta, is_owner=True)
-                elif self.config.decouple_safety_violations:
-                    floor = int(self.config.violation_affection_floor)
-                    if prev_score <= floor:
-                        new_score = prev_score
-                    else:
-                        new_score = max(floor, clamp_score(prev_score + raw_delta, is_owner=False))
-                else:
-                    new_score = clamp_score(prev_score + raw_delta, is_owner=False)
-                actual_delta = new_score - prev_score
-                updates: dict[str, Any] = {
-                    "score": new_score,
-                    "safety_strikes_total": int(record.get("safety_strikes_total", 0) or 0) + 1,
-                    "last_violation_at": now,
-                    "last_negative_at": now,
-                    "last_recovery_day": "",
-                    "updated_at": now,
-                }
-                if actual_delta != 0:
-                    updates["last_reason"] = kind
-                    updates["last_delta"] = actual_delta
-                record.update(updates)
-                await self._save_user_in_tx(
-                    platform, uid, record, bot_id=message.bot_id, person_id=pid
-                )
-                if actual_delta != 0:
-                    await self._append_history_in_tx(
-                        user_key=user_key,
-                        platform=platform,
-                        user_id=uid,
-                        person_id=pid,
-                        nickname=record["nickname"],
-                        prev_score=prev_score,
-                        new_score=new_score,
-                        kind="violation",
-                        reason=kind,
-                        now=now,
-                    )
-                elif self.config.decouple_safety_violations and not is_owner:
-                    await self._append_history_in_tx(
-                        user_key=user_key,
-                        platform=platform,
-                        user_id=uid,
-                        person_id=pid,
-                        nickname=record["nickname"],
-                        prev_score=prev_score,
-                        new_score=new_score,
-                        kind="violation",
-                        reason=f"{kind}_floored",
-                        now=now,
-                        allow_zero=True,
-                    )
-                caps = self._update_caches(
-                    platform,
-                    uid,
-                    new_score,
-                    is_owner=is_owner,
-                    bot_id=message.bot_id,
-                    person_id=pid,
-                    identity=identity,
-                )
+        async def _insert_violation_event() -> bool:
+            await self.store.db.execute(
+                "DELETE FROM affection_events WHERE created<?", (now - 30 * 86400,)
+            )
+            cur = await self.store.db.execute(
+                "INSERT OR IGNORE INTO affection_events"
+                "(event_key,scope,user_key,kind,delta,created) VALUES (?,?,?,?,?,?)",
+                (event_key, self.scope, user_key, kind, raw_delta, now),
+            )
+            return cur.rowcount == 1
 
-        blacklisted_now = (not is_owner) and prev_score > 0 and new_score == 0
-        if blacklisted_now:
-            await self._maybe_mute_zero(platform, uid, record["nickname"], person_id=pid)
-        return AffectionUpdate(
-            user_id=uid,
+        def _mutate(record: dict[str, Any], _existed: bool, is_fresh: bool) -> _ScoreMutation:
+            prev_score = int(record["score"])
+            if not is_fresh:
+                return _ScoreMutation(
+                    new_score=prev_score,
+                    persist=False,
+                    reason=f"{kind}_duplicate",
+                    early_exit=True,
+                )
+            if is_owner:
+                new_score = clamp_score(prev_score + raw_delta, is_owner=True)
+            elif self.config.decouple_safety_violations:
+                floor = int(self.config.violation_affection_floor)
+                new_score = (
+                    prev_score
+                    if prev_score <= floor
+                    else max(floor, clamp_score(prev_score + raw_delta, is_owner=False))
+                )
+            else:
+                new_score = clamp_score(prev_score + raw_delta, is_owner=False)
+            actual_delta = new_score - prev_score
+            updates: dict[str, Any] = {
+                "score": new_score,
+                "safety_strikes_total": int(record.get("safety_strikes_total", 0) or 0) + 1,
+                "last_violation_at": now,
+                "last_negative_at": now,
+                "last_recovery_day": "",
+                "updated_at": now,
+            }
+            if actual_delta != 0:
+                updates["last_reason"] = kind
+                updates["last_delta"] = actual_delta
+            floored_zero = (
+                actual_delta == 0 and self.config.decouple_safety_violations and not is_owner
+            )
+            return _ScoreMutation(
+                new_score=new_score,
+                updates=updates,
+                persist=True,
+                history_kind="violation" if (actual_delta != 0 or floored_zero) else "",
+                history_reason=kind if actual_delta != 0 else f"{kind}_floored",
+                allow_zero_history=floored_zero,
+                reason=kind,
+            )
+
+        tx = await self._mutate_score_tx(
             platform=platform,
-            previous_score=prev_score,
-            new_score=new_score,
-            delta=actual_delta,
-            tier=caps.tier,
-            tier_label=caps.tier_label,
-            level=caps.level,
+            user_id=uid,
+            nickname=message.sender_nickname,
+            now=now,
+            today=today,
             is_owner=is_owner,
-            changed=actual_delta != 0,
-            blacklisted_now=blacklisted_now,
-            farewell_message=self.config.farewell_message if blacklisted_now else None,
-            reason=kind,
-            today_positive_gain=int(record["today_positive_gain"]),
+            person_id=pid,
+            identity=identity,
+            mutate=_mutate,
+            bot_id=message.bot_id,
+            pre_tx=_insert_violation_event,
+        )
+        return await self._finalize_message_update(
+            tx, platform=platform, user_id=uid, is_owner=is_owner, person_id=pid, identity=identity
         )
 
     async def record_annoyance(self, message: Message, reason: str = "spam") -> AffectionUpdate:
-        await self.initialize()
-        identity = await self._ensure_identity_ready()
+        identity, pid, is_owner, is_bot = await self._resolve_message_actor(message)
         platform, uid = message.platform, message.user_id
-        is_bot = self._is_known_bot(platform, uid, message.bot_id)
-        pid = (
-            await identity.resolve_person_id(
-                platform, uid, message.sender_nickname, create=True, source="auto"
-            )
-            if identity is not None and not is_bot
-            else None
-        )
-        is_owner = (pid == "owner") or self.is_owner_id(platform, uid)
         clean_reason = _sanitize_reason(reason, self.s, default="spam")
         if not self.config.enabled or is_bot:
-            score = 120 if is_owner else self.config.initial_score
-            caps = capabilities_for_score(score, is_owner=is_owner)
-            return AffectionUpdate(
-                user_id=uid,
-                platform=platform,
-                previous_score=score,
-                new_score=score,
-                delta=0,
-                tier=caps.tier,
-                tier_label=caps.tier_label,
-                level=caps.level,
-                is_owner=is_owner,
-                changed=False,
-                reason=clean_reason,
-                today_positive_gain=0,
-            )
+            return self._skipped_update(platform, uid, is_owner=is_owner, reason=clean_reason)
 
         now = float(self.clock())
         today = self._today_str(now)
         user_key = (
             self._person_key(pid) if pid is not None else self._legacy_user_key(platform, uid)
         )
-        blacklisted_now = False
 
-        async with self._lock:
-            async with self.store.transaction():
-                record, _ = await self._load_user_unlocked(
-                    platform, uid, message.sender_nickname, today, person_id=pid
+        def _mutate(record: dict[str, Any], _existed: bool, _pre: Any) -> _ScoreMutation:
+            prev_score = int(record["score"])
+            last_at = max(
+                float(record.get("last_annoyance_at", 0.0) or 0.0),
+                self._annoyance_at.get(user_key, 0.0),
+            )
+            if now - last_at < ANNOYANCE_COOLDOWN_SECONDS:
+                return _ScoreMutation(
+                    new_score=prev_score,
+                    persist=False,
+                    reason=f"{clean_reason}_cooldown",
+                    early_exit=True,
                 )
-                prev_score = int(record["score"])
-                last_at = max(
-                    float(record.get("last_annoyance_at", 0.0) or 0.0),
-                    self._annoyance_at.get(user_key, 0.0),
-                )
-                if now - last_at < ANNOYANCE_COOLDOWN_SECONDS:
-                    caps = self._update_caches(
-                        platform,
-                        uid,
-                        prev_score,
-                        is_owner=is_owner,
-                        bot_id=message.bot_id,
-                        person_id=pid,
-                        identity=identity,
-                    )
-                    return AffectionUpdate(
-                        user_id=uid,
-                        platform=platform,
-                        previous_score=prev_score,
-                        new_score=prev_score,
-                        delta=0,
-                        tier=caps.tier,
-                        tier_label=caps.tier_label,
-                        level=caps.level,
-                        is_owner=is_owner,
-                        changed=False,
-                        reason=f"{clean_reason}_cooldown",
-                        today_positive_gain=int(record["today_positive_gain"]),
-                    )
-                new_score = clamp_score(prev_score + ANNOYANCE_DELTA, is_owner=is_owner)
-                actual_delta = new_score - prev_score
-                self._record_annoyance_ts(user_key, now)
-                updates: dict[str, Any] = {
-                    "score": new_score,
-                    "last_annoyance_at": now,
-                    "last_reason": clean_reason,
-                    "last_delta": actual_delta,
-                    "updated_at": now,
-                }
-                if actual_delta < 0:
-                    updates["last_negative_at"] = now
-                    updates["last_recovery_day"] = ""
-                record.update(updates)
-                await self._save_user_in_tx(
-                    platform, uid, record, bot_id=message.bot_id, person_id=pid
-                )
-                if actual_delta != 0:
-                    await self._append_history_in_tx(
-                        user_key=user_key,
-                        platform=platform,
-                        user_id=uid,
-                        person_id=pid,
-                        nickname=record["nickname"],
-                        prev_score=prev_score,
-                        new_score=new_score,
-                        kind="annoyance",
-                        reason=clean_reason,
-                        now=now,
-                    )
-                caps = self._update_caches(
-                    platform,
-                    uid,
-                    new_score,
-                    is_owner=is_owner,
-                    bot_id=message.bot_id,
-                    person_id=pid,
-                    identity=identity,
-                )
+            new_score = clamp_score(prev_score + ANNOYANCE_DELTA, is_owner=is_owner)
+            actual_delta = new_score - prev_score
+            self._record_annoyance_ts(user_key, now)
+            updates: dict[str, Any] = {
+                "score": new_score,
+                "last_annoyance_at": now,
+                "last_reason": clean_reason,
+                "last_delta": actual_delta,
+                "updated_at": now,
+            }
+            if actual_delta < 0:
+                updates["last_negative_at"] = now
+                updates["last_recovery_day"] = ""
+            return _ScoreMutation(
+                new_score=new_score,
+                updates=updates,
+                persist=True,
+                history_kind="annoyance" if actual_delta != 0 else "",
+                history_reason=clean_reason,
+                reason=clean_reason,
+            )
 
-        blacklisted_now = (not is_owner) and prev_score > 0 and new_score == 0
-        if blacklisted_now:
-            await self._maybe_mute_zero(platform, uid, record["nickname"], person_id=pid)
-        return AffectionUpdate(
-            user_id=uid,
+        tx = await self._mutate_score_tx(
             platform=platform,
-            previous_score=prev_score,
-            new_score=new_score,
-            delta=actual_delta,
-            tier=caps.tier,
-            tier_label=caps.tier_label,
-            level=caps.level,
+            user_id=uid,
+            nickname=message.sender_nickname,
+            now=now,
+            today=today,
             is_owner=is_owner,
-            changed=actual_delta != 0,
-            blacklisted_now=blacklisted_now,
-            farewell_message=self.config.farewell_message if blacklisted_now else None,
-            reason=clean_reason,
-            today_positive_gain=int(record["today_positive_gain"]),
+            person_id=pid,
+            identity=identity,
+            mutate=_mutate,
+            bot_id=message.bot_id,
+        )
+        return await self._finalize_message_update(
+            tx, platform=platform, user_id=uid, is_owner=is_owner, person_id=pid, identity=identity
         )
 
     async def _recover_unmuted_user(
@@ -1290,56 +1400,39 @@ class AffectionManager(_AffectionStorageMixin):
         today = self._today_str(now)
         clean_reason = _sanitize_reason(reason, self.s, default="admin_set")
 
-        violations_30d = 0
-        user_key = (
-            self._person_key(pid) if pid is not None else self._legacy_user_key(platform, uid)
+        def _mutate(record: dict[str, Any], _existed: bool, _pre: Any) -> _ScoreMutation:
+            prev_score = int(record["score"])
+            actual_delta = target_score - prev_score
+            updates: dict[str, Any] = {
+                "score": target_score,
+                "last_reason": clean_reason,
+                "last_delta": actual_delta,
+                "updated_at": now,
+            }
+            if actual_delta < 0:
+                updates["last_negative_at"] = now
+                updates["last_recovery_day"] = ""
+            return _ScoreMutation(
+                new_score=target_score,
+                updates=updates,
+                persist=True,
+                history_kind="admin" if actual_delta != 0 else "",
+                history_reason=clean_reason,
+                reason=clean_reason,
+            )
+
+        tx = await self._mutate_score_tx(
+            platform=platform,
+            user_id=uid,
+            nickname=nickname,
+            now=now,
+            today=today,
+            is_owner=is_owner,
+            person_id=pid,
+            identity=identity,
+            mutate=_mutate,
+            count_violations_30d=True,
         )
-        async with self._lock:
-            async with self.store.transaction():
-                record, _ = await self._load_user_unlocked(
-                    platform, uid, nickname, today, person_id=pid
-                )
-                prev_score = int(record["score"])
-                actual_delta = target_score - prev_score
-                updates: dict[str, Any] = {
-                    "score": target_score,
-                    "last_reason": clean_reason,
-                    "last_delta": actual_delta,
-                    "updated_at": now,
-                }
-                if actual_delta < 0:
-                    updates["last_negative_at"] = now
-                    updates["last_recovery_day"] = ""
-                record.update(updates)
-                await self._save_user_in_tx(platform, uid, record, person_id=pid)
-                if actual_delta != 0:
-                    await self._append_history_in_tx(
-                        user_key=user_key,
-                        platform=platform,
-                        user_id=uid,
-                        person_id=pid,
-                        nickname=record["nickname"],
-                        prev_score=prev_score,
-                        new_score=target_score,
-                        kind="admin",
-                        reason=clean_reason,
-                        now=now,
-                    )
-                if not is_owner:
-                    ev_row = await self.store.one(
-                        "SELECT COUNT(*) AS cnt FROM affection_events "
-                        "WHERE scope=? AND user_key=? AND created>=?",
-                        (self.scope, user_key, now - 30 * 86400),
-                    )
-                    violations_30d = int(ev_row["cnt"]) if ev_row else 0
-                self._update_caches(
-                    platform,
-                    uid,
-                    target_score,
-                    is_owner=is_owner,
-                    person_id=pid,
-                    identity=identity,
-                )
 
         mod = (
             moderation
@@ -1347,24 +1440,94 @@ class AffectionManager(_AffectionStorageMixin):
             else getattr(self.store.runtime, "moderation", None)
         )
         if not is_owner:
-            if identity is not None and pid is not None:
-                if target_score == 0:
-                    await identity.set_person_muted(
-                        pid, True, moderation=mod, source="ai_affection_zero"
-                    )
-                elif target_score > 0 and (
-                    identity.is_muted(platform, uid)
-                    or (platform == "onebot" and uid in set(self.s.muted_user_ids))
-                ):
-                    await identity.set_person_muted(pid, False, moderation=mod)
-            elif platform == "onebot" and mod is not None:
-                if target_score == 0:
-                    await self._maybe_mute_zero(platform, uid, record["nickname"], moderation=mod)
-                elif target_score > 0 and uid in set(self.s.muted_user_ids):
-                    if hasattr(mod, "set_muted"):
-                        await mod.set_muted(uid, False)
+            await self._sync_mute_after_admin_score(
+                platform,
+                uid,
+                tx.record["nickname"],
+                target_score,
+                person_id=pid,
+                identity=identity,
+                moderation=mod,
+            )
+        return self._build_profile_dict(tx.record, person_id=pid, violations_30d=tx.violations_30d)
 
-        return self._build_profile_dict(record, person_id=pid, violations_30d=violations_30d)
+    async def _sync_mute_after_admin_score(
+        self,
+        platform: str,
+        uid: str,
+        nickname: str,
+        target_score: int,
+        *,
+        person_id: str | None,
+        identity: Any,
+        moderation: Any,
+    ) -> None:
+        if identity is not None and person_id is not None:
+            if target_score == 0:
+                await identity.set_person_muted(
+                    person_id, True, moderation=moderation, source="ai_affection_zero"
+                )
+            elif target_score > 0 and (
+                identity.is_muted(platform, uid)
+                or (platform == "onebot" and uid in set(self.s.muted_user_ids))
+            ):
+                await identity.set_person_muted(person_id, False, moderation=moderation)
+        elif platform == "onebot" and moderation is not None:
+            if target_score == 0:
+                await self._maybe_mute_zero(platform, uid, nickname, moderation=moderation)
+            elif target_score > 0 and uid in set(self.s.muted_user_ids):
+                if hasattr(moderation, "set_muted"):
+                    await moderation.set_muted(uid, False)
+
+    def _clear_deleted_caches_unlocked(
+        self,
+        platform: str,
+        uid: str,
+        user_key: str,
+        *,
+        is_owner: bool,
+        person_id: str | None,
+        identity: Any,
+    ) -> None:
+        self._annoyance_at.pop(user_key, None)
+        if person_id is not None:
+            self._person_scores.pop(person_id, None)
+        if is_owner:
+            self._update_caches(
+                platform, uid, 120, is_owner=True, person_id=person_id, identity=identity
+            )
+            return
+        self._user_scores.pop(user_key, None)
+        if person_id is not None and identity is not None:
+            for plat, acc_uid in identity.linked_accounts_cached(person_id):
+                self._subject_multipliers.pop(self._subject(plat, acc_uid), None)
+        else:
+            self._subject_multipliers.pop(self._subject(platform, uid), None)
+
+    async def _sync_unmute_after_delete(
+        self,
+        platform: str,
+        uid: str,
+        *,
+        person_id: str | None,
+        identity: Any,
+        moderation: Any,
+    ) -> None:
+        if identity is not None and person_id is not None:
+            aff_muted = False
+            if moderation is not None and callable(getattr(moderation, "is_affection_muted", None)):
+                for plat, acc_uid in identity.linked_accounts_cached(person_id):
+                    if plat == "onebot" and await moderation.is_affection_muted(acc_uid):
+                        aff_muted = True
+                        break
+            if not aff_muted and hasattr(identity, "person_mute_source"):
+                aff_muted = (await identity.person_mute_source(person_id)) == "ai_affection_zero"
+            if aff_muted:
+                await identity.set_person_muted(person_id, False, moderation=moderation)
+        elif platform == "onebot" and moderation is not None:
+            is_aff_muted = getattr(moderation, "is_affection_muted", None)
+            if callable(is_aff_muted) and await is_aff_muted(uid):
+                await moderation.set_muted(uid, False)
 
     async def delete_user_score(
         self,
@@ -1403,17 +1566,11 @@ class AffectionManager(_AffectionStorageMixin):
                 if deleted and existing_row:
                     opened = self.store.vault.open("affection:" + user_key, existing_row["payload"])
                     if isinstance(opened, dict):
+                        default_score = 120 if is_owner else self.config.initial_score
                         prev_score = clamp_score(
-                            int(
-                                opened.get(
-                                    "score",
-                                    120 if is_owner else self.config.initial_score,
-                                )
-                            ),
-                            is_owner=is_owner,
+                            int(opened.get("score", default_score)), is_owner=is_owner
                         )
-                        reset_score = 120 if is_owner else self.config.initial_score
-                        if prev_score != reset_score:
+                        if prev_score != default_score:
                             await self._append_history_in_tx(
                                 user_key=user_key,
                                 platform=str(opened.get("platform", platform)),
@@ -1421,30 +1578,14 @@ class AffectionManager(_AffectionStorageMixin):
                                 person_id=pid,
                                 nickname=str(opened.get("nickname", "")),
                                 prev_score=prev_score,
-                                new_score=reset_score,
+                                new_score=default_score,
                                 kind="admin_reset",
                                 reason="admin_reset",
                                 now=now,
                             )
-            self._annoyance_at.pop(user_key, None)
-            if pid is not None:
-                self._person_scores.pop(pid, None)
-            if is_owner:
-                self._update_caches(
-                    platform,
-                    uid,
-                    120,
-                    is_owner=True,
-                    person_id=pid,
-                    identity=identity,
-                )
-            else:
-                self._user_scores.pop(user_key, None)
-                if pid is not None and identity is not None:
-                    for plat, acc_uid in identity.linked_accounts_cached(pid):
-                        self._subject_multipliers.pop(self._subject(plat, acc_uid), None)
-                else:
-                    self._subject_multipliers.pop(self._subject(platform, uid), None)
+            self._clear_deleted_caches_unlocked(
+                platform, uid, user_key, is_owner=is_owner, person_id=pid, identity=identity
+            )
 
         mod = (
             moderation
@@ -1452,21 +1593,9 @@ class AffectionManager(_AffectionStorageMixin):
             else getattr(self.store.runtime, "moderation", None)
         )
         if not is_owner:
-            if identity is not None and pid is not None:
-                aff_muted = False
-                if mod is not None and callable(getattr(mod, "is_affection_muted", None)):
-                    for plat, acc_uid in identity.linked_accounts_cached(pid):
-                        if plat == "onebot" and await mod.is_affection_muted(acc_uid):
-                            aff_muted = True
-                            break
-                if not aff_muted and hasattr(identity, "person_mute_source"):
-                    aff_muted = (await identity.person_mute_source(pid)) == "ai_affection_zero"
-                if aff_muted:
-                    await identity.set_person_muted(pid, False, moderation=mod)
-            elif platform == "onebot" and mod is not None:
-                is_aff_muted = getattr(mod, "is_affection_muted", None)
-                if callable(is_aff_muted) and await is_aff_muted(uid):
-                    await mod.set_muted(uid, False)
+            await self._sync_unmute_after_delete(
+                platform, uid, person_id=pid, identity=identity, moderation=mod
+            )
         return deleted
 
     async def set_config(self, value: AffectionConfig | None) -> dict[str, Any]:
@@ -1513,20 +1642,9 @@ class AffectionManager(_AffectionStorageMixin):
         score = int(record["score"])
         if score == 0 or score >= target:
             return None
-        is_muted = (plat == "onebot" and uid in muted_uids) or (
-            identity is not None
-            and (
-                identity.is_muted(plat, uid)
-                or (
-                    pid is not None
-                    and any(
-                        (p == "onebot" and u in muted_uids) or identity.is_muted(p, u)
-                        for p, u in identity.linked_accounts_cached(pid)
-                    )
-                )
-            )
-        )
-        if is_muted:
+        if self._is_currently_muted(
+            plat, uid, person_id=pid, identity=identity, muted_uids=muted_uids
+        ):
             return None
 
         last_neg = float(record.get("last_negative_at", 0.0) or 0.0)
@@ -1568,6 +1686,7 @@ class AffectionManager(_AffectionStorageMixin):
             )
 
         candidates: list[tuple[str, Any, dict[str, Any]]] = []
+        zero_unmuted: list[tuple[str, str, str, str | None]] = []
         for row in rows:
             user_key = str(row["user_key"])
             payload = row["payload"]
@@ -1585,78 +1704,84 @@ class AffectionManager(_AffectionStorageMixin):
                 is not None
             ):
                 candidates.append((user_key, payload, opened))
+            elif (
+                entry := self._zero_unmuted_entry(opened, identity=identity, muted_uids=muted_uids)
+            ) is not None:
+                zero_unmuted.append(entry)
 
-        if not candidates:
-            return 0
-
-        # Phase 2: open write tx only for rows qualifying for recovery, re-verifying against
-        # concurrent updates before writing.
         recovered_count = 0
-        async with self._lock:
-            if not self.config.enabled or self.config.cooldown_recovery_days <= 0:
-                return 0
-            cur_target = int(self.config.cooldown_recovery_target)
-            cur_days_sec = self.config.cooldown_recovery_days * 86400.0
-            cur_muted_uids = set(self.s.muted_user_ids)
-            async with self.store.transaction():
-                for user_key, orig_payload, orig_opened in candidates:
-                    fresh = await self.store.one(
-                        "SELECT payload FROM user_affection WHERE user_key=? AND scope=?",
-                        (user_key, self.scope),
-                    )
-                    if not fresh:
-                        continue
-                    fresh_payload = fresh["payload"]
-                    opened = (
-                        orig_opened
-                        if fresh_payload == orig_payload
-                        else self.store.vault.open("affection:" + user_key, fresh_payload)
-                    )
-                    checked = self._check_cooldown_candidate(
-                        opened,
-                        today=today,
-                        ref_now=ref_now,
-                        target=cur_target,
-                        days_sec=cur_days_sec,
-                        muted_uids=cur_muted_uids,
-                        identity=identity,
-                    )
-                    if checked is None:
-                        continue
-                    plat, uid, pid, record, score, new_score = checked
-                    delta = new_score - score
-                    record.update(
-                        score=new_score,
-                        last_recovery_day=today,
-                        last_reason="cooldown_recovery",
-                        last_delta=delta,
-                        updated_at=ref_now,
-                    )
-                    await self._save_user_in_tx(plat, uid, record, person_id=pid)
-                    saved_key = (
-                        self._person_key(pid)
-                        if pid is not None
-                        else self._legacy_user_key(plat, uid)
-                    )
-                    await self._append_history_in_tx(
-                        user_key=saved_key,
-                        platform=plat,
-                        user_id=uid,
-                        person_id=pid,
-                        nickname=record["nickname"],
-                        prev_score=score,
-                        new_score=new_score,
-                        kind="cooldown_recovery",
-                        reason="cooldown_recovery",
-                        now=ref_now,
-                    )
-                    self._update_caches(
-                        plat,
-                        uid,
-                        new_score,
-                        is_owner=False,
-                        person_id=pid,
-                        identity=identity,
-                    )
-                    recovered_count += 1
+        if candidates:
+            # Phase 2: open write tx only for rows qualifying for recovery, re-verifying against
+            # concurrent updates before writing.
+            async with self._lock:
+                if not self.config.enabled or self.config.cooldown_recovery_days <= 0:
+                    return 0
+                cur_target = int(self.config.cooldown_recovery_target)
+                cur_days_sec = self.config.cooldown_recovery_days * 86400.0
+                cur_muted_uids = set(self.s.muted_user_ids)
+                async with self.store.transaction():
+                    for user_key, orig_payload, orig_opened in candidates:
+                        fresh = await self.store.one(
+                            "SELECT payload FROM user_affection WHERE user_key=? AND scope=?",
+                            (user_key, self.scope),
+                        )
+                        if not fresh:
+                            continue
+                        fresh_payload = fresh["payload"]
+                        opened = (
+                            orig_opened
+                            if fresh_payload == orig_payload
+                            else self.store.vault.open("affection:" + user_key, fresh_payload)
+                        )
+                        checked = self._check_cooldown_candidate(
+                            opened,
+                            today=today,
+                            ref_now=ref_now,
+                            target=cur_target,
+                            days_sec=cur_days_sec,
+                            muted_uids=cur_muted_uids,
+                            identity=identity,
+                        )
+                        if checked is None:
+                            continue
+                        plat, uid, pid, record, score, new_score = checked
+                        delta = new_score - score
+                        record.update(
+                            score=new_score,
+                            last_recovery_day=today,
+                            last_reason="cooldown_recovery",
+                            last_delta=delta,
+                            updated_at=ref_now,
+                        )
+                        await self._save_user_in_tx(plat, uid, record, person_id=pid)
+                        saved_key = (
+                            self._person_key(pid)
+                            if pid is not None
+                            else self._legacy_user_key(plat, uid)
+                        )
+                        await self._append_history_in_tx(
+                            user_key=saved_key,
+                            platform=plat,
+                            user_id=uid,
+                            person_id=pid,
+                            nickname=record["nickname"],
+                            prev_score=score,
+                            new_score=new_score,
+                            kind="cooldown_recovery",
+                            reason="cooldown_recovery",
+                            now=ref_now,
+                        )
+                        self._update_caches(
+                            plat,
+                            uid,
+                            new_score,
+                            is_owner=False,
+                            person_id=pid,
+                            identity=identity,
+                        )
+                        recovered_count += 1
+
+        # Phase 3 (outside self._lock): self-heal any inconsistent score == 0 && !muted rows.
+        for plat, uid, nickname, pid in zero_unmuted:
+            await self._reconcile_zero_mute(plat, uid, nickname, person_id=pid, identity=identity)
         return recovered_count

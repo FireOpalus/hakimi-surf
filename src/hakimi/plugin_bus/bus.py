@@ -15,6 +15,7 @@ import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import anyio
@@ -91,6 +92,27 @@ log = logging.getLogger("hakimi")
 _IN_DOMAIN_DISPATCH: ContextVar[str | None] = ContextVar("hakimi_plugin_bus_domain", default=None)
 
 __all__ = ["PluginBus", "log"]
+
+
+@dataclass
+class _HandshakeResult:
+    plugin_id: str
+    cred: dict[str, Any]
+    initial_token_hash: str
+    hello_raw: dict[str, Any]
+    last_rx: float
+
+
+@dataclass
+class _MountedSession:
+    session: _PluginSession
+    ctx: PluginContext
+    persisted_chat_configs: list[tuple[str, RemoteChatConfig]]
+
+
+_FrameHandler = Callable[[_PluginSession, dict[str, Any]], Awaitable[None]]
+_StateQueueItem = tuple[_FrameHandler, dict[str, Any]]
+_DomainQueueItem = tuple[_FrameHandler, dict[str, Any], int]
 
 
 class PluginBus(
@@ -1200,45 +1222,62 @@ class PluginBus(
 
         return hello, scope_set, tuple(clean_platforms), tuple(clean_caps)
 
-    async def serve(
+    async def _reject_handshake(
+        self,
+        send: Callable[[str], Awaitable[None]],
+        send_lock: asyncio.Lock,
+        close: Callable[[int], Awaitable[None]],
+        *,
+        plugin_id: str,
+        reason: str,
+        log_reason: str | None = None,
+        record_rejected: bool = False,
+        send_error: bool = True,
+        close_code: int = 1008,
+    ) -> None:
+        log.warning(
+            "event=plugin_scope_rejected plugin=%s reason=%s",
+            plugin_id,
+            log_reason if log_reason is not None else reason,
+        )
+        if record_rejected and hasattr(self.service, "record"):
+            self.service.record("plugin_scope_rejected", emit_audit=False)
+        if send_error:
+            with contextlib.suppress(Exception):
+                await self._send_raw(send, send_lock, {"type": "error", "reason": reason})
+        with contextlib.suppress(Exception):
+            await close(close_code)
+
+    async def _handshake_and_auth(
         self,
         receive: Callable[[], Awaitable[str | bytes]],
         send: Callable[[str], Awaitable[None]],
         close: Callable[[int], Awaitable[None]],
         *,
-        source_ip: str,
         plugin_id: str,
-    ) -> None:
-        await self.initialize()
+        max_frame_bytes: int,
+        hs_lock: asyncio.Lock,
+    ) -> _HandshakeResult | None:
         try:
             pid = _validate_plugin_id(plugin_id)
             self._ensure_plugin_not_reserved(pid)
         except Rejected as exc:
-            log.warning("event=plugin_scope_rejected plugin=%s reason=%s", plugin_id, str(exc))
-            try:
-                await close(1008)
-            except Exception:
-                pass
-            return
+            await self._reject_handshake(
+                send, hs_lock, close, plugin_id=plugin_id, reason=str(exc), send_error=False
+            )
+            return None
 
         initial_loaded = await self._load_cred_with_hash(pid)
         if initial_loaded is None or not initial_loaded[0]["enabled"]:
-            log.warning("event=plugin_scope_rejected plugin=%s reason=unauthorized", pid)
-            try:
-                await close(1008)
-            except Exception:
-                pass
-            return
+            await self._reject_handshake(
+                send, hs_lock, close, plugin_id=pid, reason="unauthorized", send_error=False
+            )
+            return None
         cred, initial_token_hash = initial_loaded
 
-        max_frame_bytes = self._max_frame_bytes()
-        hs_lock = asyncio.Lock()
         loop = asyncio.get_running_loop()
         last_rx = loop.time()
-
-        # Phase 1: Wait for valid plugin.hello (allowing ping/pong during handshake).
-        hello_raw: dict[str, Any] | None = None
-        hs_deadline = loop.time() + self.handshake_timeout
+        hs_deadline = last_rx + self.handshake_timeout
         try:
             while True:
                 remaining = max(0.01, hs_deadline - loop.time())
@@ -1252,61 +1291,226 @@ class PluginBus(
                     continue
                 if ftype != "plugin.hello":
                     raise Rejected("plugin_scope_rejected")
-                hello_raw = frame
-                break
+                return _HandshakeResult(
+                    plugin_id=pid,
+                    cred=cred,
+                    initial_token_hash=initial_token_hash,
+                    hello_raw=frame,
+                    last_rx=last_rx,
+                )
         except asyncio.CancelledError:
             raise
         except (TimeoutError, Rejected) as exc:
             reason = "plugin_handshake_timeout" if isinstance(exc, TimeoutError) else str(exc)
-            log.warning("event=plugin_scope_rejected plugin=%s reason=%s", pid, reason)
-            try:
-                await self._send_raw(send, hs_lock, {"type": "error", "reason": reason})
-            except Exception:
-                pass
-            try:
-                await close(1008)
-            except Exception:
-                pass
-            return
+            await self._reject_handshake(send, hs_lock, close, plugin_id=pid, reason=reason)
+            return None
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 await close(1012)
-            except Exception:
-                pass
-            return
+            return None
 
-        # Phase 2: Validate credential, scope enforcement, and mount RemoteModuleProxy under fiber.
-        session: _PluginSession | None = None
-        ctx: PluginContext | None = None
+    def _register_session_cleanup(
+        self,
+        ctx: PluginContext,
+        session: _PluginSession,
+        ready_flag: list[bool],
+    ) -> None:
+        # Register LIFO cleanup effects (reverse execution order:
+        # 3rd registered -> runs 1st: cancel pending RPCs + mark in-flight deliveries uncertain
+        # 2nd registered -> runs 2nd: unregister proxy & refresh _thinking_scenes
+        # 1st registered -> runs 3rd: clear session entry, close WS, log disconnected)
+        async def _cleanup_session_and_close(sess: _PluginSession = session) -> None:
+            was_current = self._sessions.get(sess.plugin_id) is sess
+            if was_current:
+                self._sessions.pop(sess.plugin_id, None)
+            was_ready = ready_flag[0] or sess.ready
+            hook = self._get_domain_hook(sess.plugin_id)
+            if hook is not None and hook.on_session_close is not None:
+                hook.on_session_close(self, sess)
+            sess.domain_state.clear()
+            sess.ready = False
+            if not sess.closed:
+                sess.closed = True
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(2.0):
+                        await sess.close(sess.close_code)
+            if was_current and was_ready and sess.proxy is not None and sess.proxy.chat_platforms:
+                await self._notify_proactive_connection(sess.proxy.chat_platforms, False)
+            log.info("event=plugin_disconnected plugin=%s", sess.plugin_id)
+            if hasattr(self.service, "record"):
+                self.service.record("plugin_disconnected", emit_audit=False)
+
+        def _unregister_proxy(sess: _PluginSession = session) -> None:
+            modules = getattr(self.service, "modules", None)
+            if sess.proxy is not None:
+                for plat in sess.proxy.chat_platforms:
+                    unregister_platform_hooks(plat)
+            if modules is not None and sess.proxy is not None:
+                try:
+                    if modules.get(sess.plugin_id) is sess.proxy:
+                        modules.unregister(sess.plugin_id)
+                finally:
+                    self.s._thinking_scenes = modules.thinking_scenes
+
+        def _cancel_pending_rpcs(sess: _PluginSession = session) -> None:
+            sess.ready = False
+            sess.close_domain_waiters()
+            for pending in list(sess.pending.values()):
+                if pending.delivery_id is not None:
+                    self.uncertain_deliveries.append(pending.delivery_id)
+                if not pending.future.done():
+                    err = (
+                        "plugin_delivery_uncertain"
+                        if pending.delivery_id is not None
+                        else "plugin_disconnected"
+                    )
+                    pending.future.set_exception(Rejected(err))
+
+        ctx.effect(_cleanup_session_and_close)
+        ctx.effect(_unregister_proxy)
+        ctx.effect(_cancel_pending_rpcs)
+
+    async def _attach_chat_platform_hooks(
+        self,
+        proxy: RemoteModuleProxy,
+        chat_platforms: tuple[str, ...],
+    ) -> list[tuple[str, RemoteChatConfig]]:
+        persisted_chat_configs: list[tuple[str, RemoteChatConfig]] = []
+        for plat in chat_platforms:
+            try:
+                saved_cfg = await load_remote_chat_config(self.store, plat, settings=self.s)
+            except Exception:
+                saved_cfg = None
+            if saved_cfg is not None:
+                proxy.apply_remote_config(saved_cfg, platform=plat)
+                if isinstance(getattr(self.s, "group_policies", None), dict):
+                    for gid in saved_cfg.allowed_groups:
+                        self.s.group_policies.setdefault(f"{plat}:{gid}", "at_only")
+                persisted_chat_configs.append((plat, saved_cfg))
+        hooks = PlatformPolicyHooks(
+            authorize=lambda msg, settings, *, _bot_exempt=False, p=proxy: p.authorize_chat(
+                msg, settings, bot_exempt=_bot_exempt
+            ),
+            permits_export=lambda msg, consumer, p=proxy: p.permits_chat_export(msg, consumer),
+            permits_memory_mirror=lambda msg, settings, p=proxy: p.permits_memory_mirror(
+                msg, settings
+            ),
+            allowed_proactive=lambda msg, settings, p=proxy: p.allowed_proactive(msg, settings),
+        )
+        for plat in chat_platforms:
+            register_platform_hooks(plat, hooks)
+        return persisted_chat_configs
+
+    async def _build_and_register_proxy(
+        self,
+        session: _PluginSession,
+        hello: _PluginHelloFrame,
+        cred: dict[str, Any],
+        *,
+        scope_set: frozenset[str],
+        chat_platforms: tuple[str, ...],
+        capabilities: tuple[str, ...],
+    ) -> list[tuple[str, RemoteChatConfig]]:
+        pid = session.plugin_id
+        actions, action_timeouts = self._build_actions(session, hello.actions)
+        if hello.session_exit_action is not None:
+            exit_spec = next(
+                (spec for spec in actions if spec.name == hello.session_exit_action),
+                None,
+            )
+            if exit_spec is None or exit_spec.social:
+                raise Rejected("plugin_invalid_schema")
+            try:
+                exit_spec.arguments()
+            except (ValidationError, TypeError, ValueError):
+                raise Rejected("plugin_invalid_schema") from None
+        scenes = self._build_thinking_scenes(pid, hello.thinking_scenes)
+        saved_enabled = await self._load_module_switch(pid)
+        clean_disp = sanitize_sensor_text(clean_text(hello.display_name), self.s, max_tokens=32)[
+            :64
+        ]
+        clean_desc = sanitize_sensor_text(clean_text(hello.description), self.s, max_tokens=80)[
+            :240
+        ]
+        proxy = RemoteModuleProxy(
+            self.s,
+            self,
+            session,
+            plugin_id=pid,
+            display_name=clean_disp or cred["display_name"],
+            description=clean_desc,
+            node_region=cred["node_region"],
+            scopes=scope_set,
+            chat_platforms=chat_platforms,
+            thinking_scenes=scenes,
+            actions=actions,
+            capabilities=capabilities,
+            enabled=saved_enabled,
+            attention_level=hello.attention_level,
+            admin_panel=hello.admin_panel,
+            configuration_issue=hello.configuration_issue,
+            initial_status=hello.initial_status,
+            action_timeouts=action_timeouts,
+            session_exit_action=hello.session_exit_action,
+            voice_format=hello.voice_format,
+        )
+        session.proxy = proxy
+        modules = getattr(self.service, "modules", None)
+        if modules is not None:
+            modules.register(proxy)
+            self.s._thinking_scenes = modules.thinking_scenes
+        if "chat" in scope_set and chat_platforms:
+            return await self._attach_chat_platform_hooks(proxy, chat_platforms)
+        return []
+
+    async def _verify_mounted_credentials(
+        self,
+        pid: str,
+        initial_token_hash: str,
+        scope_set: frozenset[str],
+    ) -> None:
+        latest_loaded = await self._load_cred_with_hash(pid)
+        if latest_loaded is None or not latest_loaded[0]["enabled"]:
+            raise Rejected("plugin_disabled")
+        if not hmac.compare_digest(latest_loaded[1], initial_token_hash):
+            raise Rejected("plugin_token_rotated")
+        if not scope_set.issubset(set(latest_loaded[0]["allowed_scopes"])):
+            raise Rejected("plugin_scope_rejected")
+
+    async def _mount_session(
+        self,
+        handshake: _HandshakeResult,
+        *,
+        receive: Callable[[], Awaitable[str | bytes]],
+        send: Callable[[str], Awaitable[None]],
+        close: Callable[[int], Awaitable[None]],
+        source_ip: str,
+        hs_lock: asyncio.Lock,
+    ) -> _MountedSession | None:
+        pid = handshake.plugin_id
         async with self._connect_lock(pid):
             loaded = await self._load_cred_with_hash(pid)
             if loaded is None or not loaded[0]["enabled"]:
-                log.warning("event=plugin_scope_rejected plugin=%s reason=disabled", pid)
-                try:
-                    await self._send_raw(
-                        send, hs_lock, {"type": "error", "reason": "plugin_disabled"}
-                    )
-                except Exception:
-                    pass
-                try:
-                    await close(1008)
-                except Exception:
-                    pass
-                return
+                await self._reject_handshake(
+                    send,
+                    hs_lock,
+                    close,
+                    plugin_id=pid,
+                    reason="plugin_disabled",
+                    log_reason="disabled",
+                )
+                return None
             cred, current_token_hash = loaded
-            if not hmac.compare_digest(current_token_hash, initial_token_hash):
-                log.warning("event=plugin_scope_rejected plugin=%s reason=token_rotated", pid)
-                try:
-                    await self._send_raw(
-                        send, hs_lock, {"type": "error", "reason": "plugin_token_rotated"}
-                    )
-                except Exception:
-                    pass
-                try:
-                    await close(1008)
-                except Exception:
-                    pass
-                return
+            if not hmac.compare_digest(current_token_hash, handshake.initial_token_hash):
+                await self._reject_handshake(
+                    send,
+                    hs_lock,
+                    close,
+                    plugin_id=pid,
+                    reason="plugin_token_rotated",
+                    log_reason="token_rotated",
+                )
+                return None
 
             if pid in self._sessions:
                 await self._dispose_session(pid, close_code=1012)
@@ -1314,21 +1518,18 @@ class PluginBus(
             try:
                 self._ensure_plugin_not_reserved(pid)
                 hello, scope_set, chat_platforms, capabilities = self._validate_hello(
-                    hello_raw, cred, plugin_id=pid
+                    handshake.hello_raw, cred, plugin_id=pid
                 )
             except Rejected as exc:
-                log.warning("event=plugin_scope_rejected plugin=%s reason=%s", pid, str(exc))
-                if hasattr(self.service, "record"):
-                    self.service.record("plugin_scope_rejected", emit_audit=False)
-                try:
-                    await self._send_raw(send, hs_lock, {"type": "error", "reason": str(exc)})
-                except Exception:
-                    pass
-                try:
-                    await close(1008)
-                except Exception:
-                    pass
-                return
+                await self._reject_handshake(
+                    send,
+                    hs_lock,
+                    close,
+                    plugin_id=pid,
+                    reason=str(exc),
+                    record_rejected=True,
+                )
+                return None
 
             kernel = self._kernel()
             if f"remote:{pid}" in kernel.fibers():
@@ -1350,160 +1551,22 @@ class PluginBus(
                 last_seen_at=now,
                 event_subscriptions=frozenset(hello.event_subscriptions),
             )
-
-            became_ready = False
-            persisted_chat_configs: list[tuple[str, RemoteChatConfig]] = []
-
-            # Register LIFO cleanup effects (reverse execution order:
-            # 3rd registered -> runs 1st: cancel pending RPCs + mark in-flight deliveries uncertain
-            # 2nd registered -> runs 2nd: unregister proxy & refresh _thinking_scenes
-            # 1st registered -> runs 3rd: clear session entry, close WS, log disconnected)
-            async def _cleanup_session_and_close(sess: _PluginSession = session) -> None:
-                was_current = self._sessions.get(sess.plugin_id) is sess
-                if was_current:
-                    self._sessions.pop(sess.plugin_id, None)
-                was_ready = became_ready or sess.ready
-                hook = self._get_domain_hook(sess.plugin_id)
-                if hook is not None and hook.on_session_close is not None:
-                    hook.on_session_close(self, sess)
-                sess.domain_state.clear()
-                sess.ready = False
-                if not sess.closed:
-                    sess.closed = True
-                    try:
-                        async with asyncio.timeout(2.0):
-                            await sess.close(sess.close_code)
-                    except Exception:
-                        pass
-                if (
-                    was_current
-                    and was_ready
-                    and sess.proxy is not None
-                    and sess.proxy.chat_platforms
-                ):
-                    await self._notify_proactive_connection(sess.proxy.chat_platforms, False)
-                log.info("event=plugin_disconnected plugin=%s", sess.plugin_id)
-                if hasattr(self.service, "record"):
-                    self.service.record("plugin_disconnected", emit_audit=False)
-
-            def _unregister_proxy(sess: _PluginSession = session) -> None:
-                modules = getattr(self.service, "modules", None)
-                if sess.proxy is not None:
-                    for plat in sess.proxy.chat_platforms:
-                        unregister_platform_hooks(plat)
-                if modules is not None and sess.proxy is not None:
-                    try:
-                        if modules.get(sess.plugin_id) is sess.proxy:
-                            modules.unregister(sess.plugin_id)
-                    finally:
-                        self.s._thinking_scenes = modules.thinking_scenes
-
-            def _cancel_pending_rpcs(sess: _PluginSession = session) -> None:
-                sess.ready = False
-                sess.close_domain_waiters()
-                for pending in list(sess.pending.values()):
-                    if pending.delivery_id is not None:
-                        self.uncertain_deliveries.append(pending.delivery_id)
-                    if not pending.future.done():
-                        err = (
-                            "plugin_delivery_uncertain"
-                            if pending.delivery_id is not None
-                            else "plugin_disconnected"
-                        )
-                        pending.future.set_exception(Rejected(err))
-
-            ctx.effect(_cleanup_session_and_close)
-            ctx.effect(_unregister_proxy)
-            ctx.effect(_cancel_pending_rpcs)
+            ready_flag = [False]
+            self._register_session_cleanup(ctx, session, ready_flag)
 
             try:
-                actions, action_timeouts = self._build_actions(session, hello.actions)
-                if hello.session_exit_action is not None:
-                    exit_spec = next(
-                        (spec for spec in actions if spec.name == hello.session_exit_action),
-                        None,
-                    )
-                    if exit_spec is None or exit_spec.social:
-                        raise Rejected("plugin_invalid_schema")
-                    try:
-                        exit_spec.arguments()
-                    except (ValidationError, TypeError, ValueError):
-                        raise Rejected("plugin_invalid_schema") from None
-                scenes = self._build_thinking_scenes(pid, hello.thinking_scenes)
-                saved_enabled = await self._load_module_switch(pid)
-                clean_disp = sanitize_sensor_text(
-                    clean_text(hello.display_name), self.s, max_tokens=32
-                )[:64]
-                clean_desc = sanitize_sensor_text(
-                    clean_text(hello.description), self.s, max_tokens=80
-                )[:240]
-                modules = getattr(self.service, "modules", None)
-                proxy = RemoteModuleProxy(
-                    self.s,
-                    self,
+                persisted_chat_configs = await self._build_and_register_proxy(
                     session,
-                    plugin_id=pid,
-                    display_name=clean_disp or cred["display_name"],
-                    description=clean_desc,
-                    node_region=cred["node_region"],
-                    scopes=scope_set,
+                    hello,
+                    cred,
+                    scope_set=scope_set,
                     chat_platforms=chat_platforms,
-                    thinking_scenes=scenes,
-                    actions=actions,
                     capabilities=capabilities,
-                    enabled=saved_enabled,
-                    attention_level=hello.attention_level,
-                    admin_panel=hello.admin_panel,
-                    configuration_issue=hello.configuration_issue,
-                    initial_status=hello.initial_status,
-                    action_timeouts=action_timeouts,
-                    session_exit_action=hello.session_exit_action,
-                    voice_format=hello.voice_format,
                 )
-                session.proxy = proxy
-                if modules is not None:
-                    modules.register(proxy)
-                    self.s._thinking_scenes = modules.thinking_scenes
-                if "chat" in scope_set and chat_platforms:
-                    for plat in chat_platforms:
-                        try:
-                            saved_cfg = await load_remote_chat_config(
-                                self.store, plat, settings=self.s
-                            )
-                        except Exception:
-                            saved_cfg = None
-                        if saved_cfg is not None:
-                            proxy.apply_remote_config(saved_cfg, platform=plat)
-                            if isinstance(getattr(self.s, "group_policies", None), dict):
-                                for gid in saved_cfg.allowed_groups:
-                                    self.s.group_policies.setdefault(f"{plat}:{gid}", "at_only")
-                            persisted_chat_configs.append((plat, saved_cfg))
-                    hooks = PlatformPolicyHooks(
-                        authorize=lambda msg, settings, *, _bot_exempt=False, p=proxy: (
-                            p.authorize_chat(msg, settings, bot_exempt=_bot_exempt)
-                        ),
-                        permits_export=lambda msg, consumer, p=proxy: p.permits_chat_export(
-                            msg, consumer
-                        ),
-                        permits_memory_mirror=lambda msg, settings, p=proxy: (
-                            p.permits_memory_mirror(msg, settings)
-                        ),
-                        allowed_proactive=lambda msg, settings, p=proxy: p.allowed_proactive(
-                            msg, settings
-                        ),
-                    )
-                    for plat in chat_platforms:
-                        register_platform_hooks(plat, hooks)
-                latest_loaded = await self._load_cred_with_hash(pid)
-                if latest_loaded is None or not latest_loaded[0]["enabled"]:
-                    raise Rejected("plugin_disabled")
-                if not hmac.compare_digest(latest_loaded[1], initial_token_hash):
-                    raise Rejected("plugin_token_rotated")
-                if not scope_set.issubset(set(latest_loaded[0]["allowed_scopes"])):
-                    raise Rejected("plugin_scope_rejected")
+                await self._verify_mounted_credentials(pid, handshake.initial_token_hash, scope_set)
                 self._sessions[pid] = session
                 session.ready = True
-                became_ready = True
+                ready_flag[0] = True
                 proactive = getattr(self.service, "proactive", None)
                 if proactive is not None and getattr(proactive, "platform", None) in chat_platforms:
                     wakeup = getattr(proactive, "wakeup", None)
@@ -1520,8 +1583,16 @@ class PluginBus(
                 session.close_code = 1008
                 await self._send_frame(session, {"type": "error", "reason": reason})
                 await ctx.fiber.dispose()
-                return
+                return None
 
+            return _MountedSession(
+                session=session,
+                ctx=ctx,
+                persisted_chat_configs=persisted_chat_configs,
+            )
+
+    async def _send_session_welcome(self, session: _PluginSession) -> None:
+        pid = session.plugin_id
         enabled_now = session.proxy.enabled if session.proxy else True
         scopes_now = sorted(session.scopes)
         await self._send_frame(
@@ -1555,11 +1626,22 @@ class PluginBus(
                 {"type": "node.state", "connected": bool(nt.connected())},
             )
 
-        # Phase 3: Active message loop, 20s heartbeat, and 60s idle timeout on tracked fiber tasks.
-        # _reader() stays strictly non-blocking: control frames (ping/pong/rpc.result) resolve
-        # inline, ai.*/node.call spawn bounded subtasks, and stateful/domain frames execute in
-        # FIFO order on dedicated per-session bounded queues so reverse RPCs never deadlock.
-        domain_handlers: dict[str, Callable[[_PluginSession, dict[str, Any]], Awaitable[None]]] = {
+    def _session_dispatch_tables(
+        self,
+    ) -> tuple[dict[str, _FrameHandler], dict[str, _FrameHandler], dict[str, _FrameHandler]]:
+        direct_handlers: dict[str, _FrameHandler] = {
+            "ai.budget_check": self._handle_ai_budget_check,
+            "ai.screen": self._handle_ai_screen,
+            "ai.generate": self._handle_ai_generate,
+            "ai.video_analyze": self._handle_ai_video_analyze,
+            "node.call": self._handle_node_call,
+        }
+        state_handlers: dict[str, _FrameHandler] = {
+            "state.get": self._handle_state_get,
+            "state.set": self._handle_state_set,
+            "state.delete": self._handle_state_delete,
+        }
+        domain_handlers: dict[str, _FrameHandler] = {
             "world.event": self._handle_world_event,
             "chat.inbound": self._handle_chat_inbound,
             "owner.notify": self._handle_owner_notify,
@@ -1567,17 +1649,154 @@ class PluginBus(
             "world.activity": self._handle_world_activity,
             "world.reaction": self._handle_world_reaction,
         }
-        state_handlers: dict[str, Callable[[_PluginSession, dict[str, Any]], Awaitable[None]]] = {
-            "state.get": self._handle_state_get,
-            "state.set": self._handle_state_set,
-            "state.delete": self._handle_state_delete,
-        }
-        domain_queue: asyncio.Queue[
-            tuple[Callable[[_PluginSession, dict[str, Any]], Awaitable[None]], dict[str, Any], int]
-        ] = asyncio.Queue(maxsize=_MAX_DOMAIN_QUEUE_SIZE)
-        state_queue: asyncio.Queue[
-            tuple[Callable[[_PluginSession, dict[str, Any]], Awaitable[None]], dict[str, Any]]
-        ] = asyncio.Queue(maxsize=_MAX_STATE_QUEUE_SIZE)
+        return direct_handlers, state_handlers, domain_handlers
+
+    async def _send_backpressure_or_raise(
+        self,
+        session: _PluginSession,
+        frame: dict[str, Any],
+        *,
+        allow_reply: bool,
+    ) -> None:
+        req_id = frame.get("id")
+        if allow_reply and isinstance(req_id, str) and req_id.strip():
+            await self._send_frame(
+                session,
+                {
+                    "type": "kernel.result",
+                    "id": req_id,
+                    "ok": False,
+                    "error": "plugin_backpressure",
+                },
+            )
+            return
+        raise Rejected("plugin_backpressure")
+
+    async def _enqueue_state_frame(
+        self,
+        session: _PluginSession,
+        handler: _FrameHandler,
+        frame: dict[str, Any],
+        state_queue: asyncio.Queue[_StateQueueItem],
+    ) -> None:
+        try:
+            state_queue.put_nowait((handler, frame))
+        except asyncio.QueueFull:
+            await self._send_backpressure_or_raise(session, frame, allow_reply=True)
+
+    async def _enqueue_domain_frame(
+        self,
+        session: _PluginSession,
+        ftype: str,
+        frame: dict[str, Any],
+        domain_handlers: dict[str, _FrameHandler],
+        domain_queue: asyncio.Queue[_DomainQueueItem],
+    ) -> None:
+        queued_handler = domain_handlers.get(ftype)
+        reply_on_bp = False
+        if queued_handler is None:
+            ext_spec = self._resolve_domain_frame_spec(ftype)
+            if ext_spec is None:
+                raise Rejected("plugin_unknown_frame")
+            if (
+                ext_spec.owner_plugin_id is not None
+                and session.plugin_id != ext_spec.owner_plugin_id
+            ):
+                raise Rejected("plugin_scope_rejected")
+
+            async def _invoke_hook(
+                sess: _PluginSession,
+                payload: dict[str, Any],
+                _handler: Callable[
+                    [Any, _PluginSession, dict[str, Any]], Awaitable[None]
+                ] = ext_spec.handler,
+            ) -> None:
+                await _handler(self, sess, payload)
+
+            queued_handler = _invoke_hook
+            reply_on_bp = ext_spec.reply_on_backpressure
+
+        next_seq = session.domain_enqueued_seq + 1
+        try:
+            domain_queue.put_nowait((queued_handler, frame, next_seq))
+        except asyncio.QueueFull:
+            await self._send_backpressure_or_raise(session, frame, allow_reply=reply_on_bp)
+        else:
+            session.domain_enqueued_seq = next_seq
+
+    async def _dispatch_session_frame(
+        self,
+        session: _PluginSession,
+        frame: dict[str, Any],
+        *,
+        direct_handlers: dict[str, _FrameHandler],
+        state_handlers: dict[str, _FrameHandler],
+        domain_handlers: dict[str, _FrameHandler],
+        state_queue: asyncio.Queue[_StateQueueItem],
+        domain_queue: asyncio.Queue[_DomainQueueItem],
+    ) -> None:
+        ftype = frame.get("type")
+        if ftype == "pong":
+            return
+        if ftype == "ping":
+            pong: dict[str, Any] = {"type": "pong", "ts": self.clock()}
+            if isinstance(frame.get("id"), str):
+                pong["id"] = frame["id"]
+            await self._send_frame(session, pong)
+            return
+        if ftype == "rpc.result":
+            req_id = frame.get("id")
+            pending = session.pending.get(req_id) if isinstance(req_id, str) else None
+            if pending is not None and not pending.future.done():
+                pending.barrier_seq = session.domain_enqueued_seq
+                pending.future.set_result(frame)
+            return
+        if not isinstance(ftype, str):
+            raise Rejected("plugin_unknown_frame")
+        direct = direct_handlers.get(ftype)
+        if direct is not None:
+            await direct(session, frame)
+            return
+        state_handler = state_handlers.get(ftype)
+        if state_handler is not None:
+            await self._enqueue_state_frame(session, state_handler, frame, state_queue)
+            return
+        await self._enqueue_domain_frame(session, ftype, frame, domain_handlers, domain_queue)
+
+    async def _handle_session_rejection(self, session: _PluginSession, code: str) -> None:
+        pid = session.plugin_id
+        if code == "plugin_scope_rejected":
+            log.warning("event=plugin_scope_rejected plugin=%s reason=frame_scope", pid)
+            if hasattr(self.service, "record"):
+                self.service.record("plugin_scope_rejected", emit_audit=False)
+            session.close_code = 1008
+        elif code in {"plugin_invalid_schema", "plugin_invalid_json", "plugin_frame_too_large"}:
+            log.warning("event=plugin_scope_rejected plugin=%s reason=%s", pid, code)
+            session.close_code = 1008
+        else:
+            session.close_code = 1012
+        await self._send_frame(session, {"type": "error", "reason": code})
+
+    async def _run_session_loop(
+        self,
+        mounted: _MountedSession,
+        *,
+        last_rx: float,
+        max_frame_bytes: int,
+    ) -> None:
+        # Phase 3: Active message loop, 20s heartbeat, and 60s idle timeout on tracked fiber tasks.
+        # _reader() stays strictly non-blocking: control frames (ping/pong/rpc.result) resolve
+        # inline, ai.*/node.call spawn bounded subtasks, and stateful/domain frames execute in
+        # FIFO order on dedicated per-session bounded queues so reverse RPCs never deadlock.
+        session = mounted.session
+        ctx = mounted.ctx
+        pid = session.plugin_id
+        loop = asyncio.get_running_loop()
+        direct_handlers, state_handlers, domain_handlers = self._session_dispatch_tables()
+        domain_queue: asyncio.Queue[_DomainQueueItem] = asyncio.Queue(
+            maxsize=_MAX_DOMAIN_QUEUE_SIZE
+        )
+        state_queue: asyncio.Queue[_StateQueueItem] = asyncio.Queue(maxsize=_MAX_STATE_QUEUE_SIZE)
 
         async def _drain_domain_queue() -> None:
             token = _IN_DOMAIN_DISPATCH.set(pid)
@@ -1603,7 +1822,7 @@ class PluginBus(
                 remaining = max(0.01, self.idle_timeout - (loop.time() - last_rx))
                 try:
                     async with asyncio.timeout(remaining):
-                        raw = await receive()
+                        raw = await session.receive()
                 except TimeoutError:
                     if (loop.time() - last_rx) >= self.idle_timeout:
                         session.close_code = 1000
@@ -1612,93 +1831,15 @@ class PluginBus(
                 last_rx = loop.time()
                 session.last_seen_at = self.clock()
                 frame = decode_ws_json_frame(raw, max_frame_bytes, error_prefix="plugin")
-                ftype = frame.get("type")
-                if ftype == "ping":
-                    pong: dict[str, Any] = {"type": "pong", "ts": self.clock()}
-                    if isinstance(frame.get("id"), str):
-                        pong["id"] = frame["id"]
-                    await self._send_frame(session, pong)
-                elif ftype == "pong":
-                    continue
-                elif ftype == "rpc.result":
-                    req_id = frame.get("id")
-                    pending = session.pending.get(req_id) if isinstance(req_id, str) else None
-                    if pending is not None and not pending.future.done():
-                        pending.barrier_seq = session.domain_enqueued_seq
-                        pending.future.set_result(frame)
-                elif ftype == "ai.budget_check":
-                    await self._handle_ai_budget_check(session, frame)
-                elif ftype == "ai.screen":
-                    await self._handle_ai_screen(session, frame)
-                elif ftype == "ai.generate":
-                    await self._handle_ai_generate(session, frame)
-                elif ftype == "ai.video_analyze":
-                    await self._handle_ai_video_analyze(session, frame)
-                elif ftype == "node.call":
-                    await self._handle_node_call(session, frame)
-                elif isinstance(ftype, str) and ftype in state_handlers:
-                    try:
-                        state_queue.put_nowait((state_handlers[ftype], frame))
-                    except asyncio.QueueFull:
-                        req_id = frame.get("id")
-                        if isinstance(req_id, str) and req_id.strip():
-                            await self._send_frame(
-                                session,
-                                {
-                                    "type": "kernel.result",
-                                    "id": req_id,
-                                    "ok": False,
-                                    "error": "plugin_backpressure",
-                                },
-                            )
-                        else:
-                            raise Rejected("plugin_backpressure") from None
-                elif isinstance(ftype, str) and (
-                    ftype in domain_handlers
-                    or (ext_spec := self._resolve_domain_frame_spec(ftype)) is not None
-                ):
-                    if ftype in domain_handlers:
-                        queued_handler = domain_handlers[ftype]
-                        reply_on_bp = False
-                    else:
-                        if (
-                            ext_spec.owner_plugin_id is not None
-                            and session.plugin_id != ext_spec.owner_plugin_id
-                        ):
-                            raise Rejected("plugin_scope_rejected")
-
-                        async def _invoke_hook(
-                            sess: _PluginSession,
-                            payload: dict[str, Any],
-                            _handler: Callable[
-                                [Any, _PluginSession, dict[str, Any]], Awaitable[None]
-                            ] = ext_spec.handler,
-                        ) -> None:
-                            await _handler(self, sess, payload)
-
-                        queued_handler = _invoke_hook
-                        reply_on_bp = ext_spec.reply_on_backpressure
-                    next_seq = session.domain_enqueued_seq + 1
-                    try:
-                        domain_queue.put_nowait((queued_handler, frame, next_seq))
-                    except asyncio.QueueFull:
-                        req_id = frame.get("id")
-                        if reply_on_bp and isinstance(req_id, str) and req_id.strip():
-                            await self._send_frame(
-                                session,
-                                {
-                                    "type": "kernel.result",
-                                    "id": req_id,
-                                    "ok": False,
-                                    "error": "plugin_backpressure",
-                                },
-                            )
-                        else:
-                            raise Rejected("plugin_backpressure") from None
-                    else:
-                        session.domain_enqueued_seq = next_seq
-                else:
-                    raise Rejected("plugin_unknown_frame")
+                await self._dispatch_session_frame(
+                    session,
+                    frame,
+                    direct_handlers=direct_handlers,
+                    state_handlers=state_handlers,
+                    domain_handlers=domain_handlers,
+                    state_queue=state_queue,
+                    domain_queue=domain_queue,
+                )
 
         async def _heartbeat() -> None:
             while True:
@@ -1709,9 +1850,9 @@ class PluginBus(
         domain_task = ctx.spawn(_drain_domain_queue(), name=f"plugin-domain:{pid}")
         state_task = ctx.spawn(_drain_state_queue(), name=f"plugin-state:{pid}")
         heartbeat_task = ctx.spawn(_heartbeat(), name=f"plugin-heartbeat:{pid}")
-        if persisted_chat_configs:
+        if mounted.persisted_chat_configs:
             ctx.spawn(
-                self._push_persisted_chat_configs(session, persisted_chat_configs),
+                self._push_persisted_chat_configs(session, mounted.persisted_chat_configs),
                 name=f"plugin-config-sync:{pid}",
             )
         try:
@@ -1725,24 +1866,50 @@ class PluginBus(
         except asyncio.CancelledError:
             raise
         except Rejected as exc:
-            code = str(exc)
-            if code == "plugin_scope_rejected":
-                log.warning("event=plugin_scope_rejected plugin=%s reason=frame_scope", pid)
-                if hasattr(self.service, "record"):
-                    self.service.record("plugin_scope_rejected", emit_audit=False)
-                session.close_code = 1008
-            elif code in {"plugin_invalid_schema", "plugin_invalid_json", "plugin_frame_too_large"}:
-                log.warning("event=plugin_scope_rejected plugin=%s reason=%s", pid, code)
-                session.close_code = 1008
-            else:
-                session.close_code = 1012
-            await self._send_frame(session, {"type": "error", "reason": code})
+            await self._handle_session_rejection(session, str(exc))
         except Exception:
             session.close_code = 1012
         finally:
             with anyio.CancelScope(shield=True):
-                try:
+                with contextlib.suppress(Exception):
                     await self._touch_last_seen(pid, session.last_seen_at)
-                except Exception:
-                    pass
                 await ctx.fiber.dispose()
+
+    async def serve(
+        self,
+        receive: Callable[[], Awaitable[str | bytes]],
+        send: Callable[[str], Awaitable[None]],
+        close: Callable[[int], Awaitable[None]],
+        *,
+        source_ip: str,
+        plugin_id: str,
+    ) -> None:
+        await self.initialize()
+        max_frame_bytes = self._max_frame_bytes()
+        hs_lock = asyncio.Lock()
+        handshake = await self._handshake_and_auth(
+            receive,
+            send,
+            close,
+            plugin_id=plugin_id,
+            max_frame_bytes=max_frame_bytes,
+            hs_lock=hs_lock,
+        )
+        if handshake is None:
+            return
+        mounted = await self._mount_session(
+            handshake,
+            receive=receive,
+            send=send,
+            close=close,
+            source_ip=source_ip,
+            hs_lock=hs_lock,
+        )
+        if mounted is None:
+            return
+        await self._send_session_welcome(mounted.session)
+        await self._run_session_loop(
+            mounted,
+            last_rx=handshake.last_rx,
+            max_frame_bytes=max_frame_bytes,
+        )

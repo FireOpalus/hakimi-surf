@@ -1,3 +1,7 @@
+((App)=>{
+const {$,text,el,pill,usd,money,lifeFmt,table,button,dirtyRegistry,trackDirty,markDirty,clearDirty,onLogout,bindFormSubmit,zoneLabel}=App.core;
+const api=(...a)=>App.core.api(...a),busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDialog=(...a)=>App.core.confirmDialog(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
+
 const dmStatus={pending:'等待投递',sent:'已发送并处理记忆',delivered:'已确认发送，等待记忆写入',uncertain:'发送结果不确定，不重发',expired:'已过期',skipped:'已跳过',failed:'生成未完成',queued:'已排队',generating:'生成中',cancelled:'已取消',not_queued:'未入队'};
 const deliveryStages={generating:'生成中',generated:'已生成',queued:'已入队',awaiting_qq:'等待 QQ 上线',awaiting_channel:'等待投递通道上线',submitting:'等待平台回执',confirmed:'平台已确认',expired:'已过期',generation_uncertain:'生成结果待核实',uncertain:'回执待核实',failed:'生成失败',cancelled:'已取消'};
 const dmKindLabels={companion:'日常陪伴',digest:'每日汇报',alert:'异常告警',test:'通路验证'};
@@ -5,17 +9,17 @@ const dmKindLabels={companion:'日常陪伴',digest:'每日汇报',alert:'异常
 let activeProactiveBase='proactive';
 async function proactive(){
   let d=await api('proactive');
-  if(!token)return;
+  if(!App.core.token)return;
   let base='proactive';
   if(d&&d.assigned===false){
     try{
       const mods=await api('life/modules');
-      if(!token)return;
+      if(!App.core.token)return;
       const ownerMod=Array.isArray(mods)?mods.find(m=>m&&m.owner_delivery===true):null;
       if(ownerMod&&ownerMod.id){
         const modBase='life/modules/'+encodeURIComponent(ownerMod.id)+'/owner-delivery';
         const alt=await api(modBase);
-        if(!token)return;
+        if(!App.core.token)return;
         if(alt&&alt.assigned!==false&&(alt.platform||alt.budget)){
           d=alt;
           base=modBase;
@@ -57,11 +61,6 @@ for(const [id,action] of [['dm-test','test'],['dm-now','digest']]){
 
 const lifeIntentStatus={pending:'待触发',executing:'执行中',done:'已完成',gated_skip:'门控跳过',expired:'已过期',uncertain:'结果不确定'};
 const lifeIntentVariant={pending:'warn',executing:'paid',done:'ok',gated_skip:'muted',expired:'muted',uncertain:'err'};
-function lifeFmt(t,tz){
-  if(!t)return '—';
-  try{return new Intl.DateTimeFormat('zh-CN',{timeZone:tz||'Asia/Shanghai',dateStyle:'short',timeStyle:'short'}).format(new Date(t*1000));}
-  catch{return dateTime(t);}
-}
 function lifeSummaryJson(obj){
   if(obj===null||obj===undefined)return '—';
   if(typeof obj==='string')return obj.length>72?obj.slice(0,72)+'…':(obj||'—');
@@ -267,8 +266,8 @@ function renderLife(d){
 }
 async function life(){
   const [d,rest]=await Promise.all([api('life/overview'),api('life/rest-hours')]);
-  if(!token)return;
-  renderRestHours(rest);renderLife(d);
+  if(!App.core.token)return;
+  App.views.renderRestHours?.(rest);renderLife(d);
 }
 for(const id of ['refresh-life','refresh-rest-hours']){
   $(id).addEventListener('click',e=>busy(e.target,async()=>{
@@ -276,52 +275,46 @@ for(const id of ['refresh-life','refresh-rest-hours']){
     await life();
   }));
 }
-$('life-world-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('life-world-save'),async()=>{
-    const mod=$('life-world-module').value.trim();
-    const mood=$('life-world-mood').value.trim();
-    const energy=Number($('life-world-energy').value);
-    const boredom=Number($('life-world-boredom').value);
-    if(!mod)throw Error('current_module 不能为空');
-    if(!mood)throw Error('mood 不能为空');
-    if(!Number.isFinite(energy)||energy<0||energy>100||!Number.isInteger(energy*10))throw Error('精力范围为 0～100，最多一位小数');
-    if(!Number.isInteger(boredom)||boredom<0||boredom>100)throw Error('无聊度须为 0～100 的整数');
-    const next=await api('life/world','PUT',{current_module:mod,focus_level:$('life-world-focus').value,mood,energy,boredom});
-    renderLife(next);
-    notice('世界状态已更新（Attention Lock：'+((next.world_state&&next.world_state.proactive_suspended)?'已锁定':'已释放')+'）');
-  });
+bindFormSubmit('life-world-form','life-world-save',async()=>{
+  const mod=$('life-world-module').value.trim();
+  const mood=$('life-world-mood').value.trim();
+  const energy=Number($('life-world-energy').value);
+  const boredom=Number($('life-world-boredom').value);
+  if(!mod)throw Error('current_module 不能为空');
+  if(!mood)throw Error('mood 不能为空');
+  if(!Number.isFinite(energy)||energy<0||energy>100||!Number.isInteger(energy*10))throw Error('精力范围为 0～100，最多一位小数');
+  if(!Number.isInteger(boredom)||boredom<0||boredom>100)throw Error('无聊度须为 0～100 的整数');
+  const next=await api('life/world','PUT',{current_module:mod,focus_level:$('life-world-focus').value,mood,energy,boredom});
+  renderLife(next);
+  notice('世界状态已更新（Attention Lock：'+((next.world_state&&next.world_state.proactive_suspended)?'已锁定':'已释放')+'）');
 });
-$('life-config-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('life-save-config'),async()=>{
-    const intVal=(id,min,max,label)=>{const v=Number($(id).value);if(!Number.isInteger(v)||v<min||v>max)throw Error(label+'须为 '+min+'～'+max+' 的整数');return v;};
-    const pMin=intVal('life-planner-min',30,720,'活跃规划最小间隔');
-    const pMax=intVal('life-planner-max',60,720,'活跃规划最大间隔');
-    if(pMin>pMax)throw Error('活跃规划最小间隔不能大于最大间隔');
-    const sMin=intVal('life-sleep-min',120,960,'夜间休眠最小间隔');
-    const sMax=intVal('life-sleep-max',180,960,'夜间休眠最大间隔');
-    if(sMin>sMax)throw Error('夜间休眠最小间隔不能大于最大间隔');
-    if($('rest-start').value===$('rest-end').value)throw Error('起床与入睡时间须不同');
-    const restHours=$('rest-start').value+'-'+$('rest-end').value;
-    const payload={
-      enabled:$('life-enabled').checked,
-      quiet_hours:restHours,
-      planner_min_minutes:pMin,
-      planner_max_minutes:pMax,
-      sleep_min_minutes:sMin,
-      sleep_max_minutes:sMax,
-      max_proactive_per_day:intVal('life-max-daily',0,30,'自主活动共用每日上限'),
-    };
-    const rest={enabled:$('rest-enabled').checked,day_rest_enabled:$('rest-day-enabled').checked,allow_owner_private:$('rest-owner-private').checked,rest_hours:restHours};
-    const next=await api('life/rhythm','PUT',{schedule:payload,rest});
-    renderRestHours(next.rest);renderLife(next.world);notice('作息与调度已保存');
-  });
+bindFormSubmit('life-config-form','life-save-config',async()=>{
+  const intVal=(id,min,max,label)=>{const v=Number($(id).value);if(!Number.isInteger(v)||v<min||v>max)throw Error(label+'须为 '+min+'～'+max+' 的整数');return v;};
+  const pMin=intVal('life-planner-min',30,720,'活跃规划最小间隔');
+  const pMax=intVal('life-planner-max',60,720,'活跃规划最大间隔');
+  if(pMin>pMax)throw Error('活跃规划最小间隔不能大于最大间隔');
+  const sMin=intVal('life-sleep-min',120,960,'夜间休眠最小间隔');
+  const sMax=intVal('life-sleep-max',180,960,'夜间休眠最大间隔');
+  if(sMin>sMax)throw Error('夜间休眠最小间隔不能大于最大间隔');
+  if($('rest-start').value===$('rest-end').value)throw Error('起床与入睡时间须不同');
+  const restHours=$('rest-start').value+'-'+$('rest-end').value;
+  const payload={
+    enabled:$('life-enabled').checked,
+    quiet_hours:restHours,
+    planner_min_minutes:pMin,
+    planner_max_minutes:pMax,
+    sleep_min_minutes:sMin,
+    sleep_max_minutes:sMax,
+    max_proactive_per_day:intVal('life-max-daily',0,30,'自主活动共用每日上限'),
+  };
+  const rest={enabled:$('rest-enabled').checked,day_rest_enabled:$('rest-day-enabled').checked,allow_owner_private:$('rest-owner-private').checked,rest_hours:restHours};
+  const next=await api('life/rhythm','PUT',{schedule:payload,rest});
+  App.views.renderRestHours?.(next.rest);renderLife(next.world);notice('作息与调度已保存');
 });
 $('life-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复默认作息与规划间隔？',{danger:true,confirmLabel:'恢复默认'})))return;
   const next=await api('life/rhythm','DELETE');
-  renderRestHours(next.rest);renderLife(next.world);notice('已恢复默认作息与调度');
+  App.views.renderRestHours?.(next.rest);renderLife(next.world);notice('已恢复默认作息与调度');
 }));
 $('life-plan-now').addEventListener('click',e=>busy(e.target,async()=>{
   notice('正在规划今日行程…');
@@ -340,28 +333,25 @@ $('refresh-social-schedule').addEventListener('click',e=>busy(e.target,async()=>
   const detail=await api('life/modules/social_presence');
   renderSocialSchedule(detail.scheduling?.values||{},detail);
 }));
-$('social-schedule-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('social-schedule-save'),async()=>{
-    const intVal=(id,min,max,label)=>{
-      const raw=String($(id).value??'').trim();
-      if(!raw)throw Error(label+'须为 '+min+'～'+max+' 的整数');
-      const v=Number(raw);
-      if(!Number.isInteger(v)||v<min||v>max)throw Error(label+'须为 '+min+'～'+max+' 的整数');
-      return v;
-    };
-    const payload={
-      owner_delivery_enabled:$('social-owner-delivery').checked,
-      owner_dms_unlimited:$('social-owner-unlimited').checked,
-      group_cooldown_seconds:intVal('social-group-cooldown',300,86400,'群聊主动冷却（秒）'),
-      group_active_window_seconds:intVal('social-group-window',60,7200,'群聊活跃观察窗口（秒）'),
-      group_min_recent_messages:intVal('social-group-min-msgs',1,50,'群聊最少有效消息数'),
-      desktop_active_suppress_seconds:intVal('social-desktop-suppress',300,86400,'桌面活跃抑制窗口（秒）'),
-    };
-    const next=await api('life/modules/social_presence/schedule','PUT',payload);
-    renderSocialSchedule(next.scheduling?.values||{},next);
-    notice('共享社交主动排程已保存');
-  });
+bindFormSubmit('social-schedule-form','social-schedule-save',async()=>{
+  const intVal=(id,min,max,label)=>{
+    const raw=String($(id).value??'').trim();
+    if(!raw)throw Error(label+'须为 '+min+'～'+max+' 的整数');
+    const v=Number(raw);
+    if(!Number.isInteger(v)||v<min||v>max)throw Error(label+'须为 '+min+'～'+max+' 的整数');
+    return v;
+  };
+  const payload={
+    owner_delivery_enabled:$('social-owner-delivery').checked,
+    owner_dms_unlimited:$('social-owner-unlimited').checked,
+    group_cooldown_seconds:intVal('social-group-cooldown',300,86400,'群聊主动冷却（秒）'),
+    group_active_window_seconds:intVal('social-group-window',60,7200,'群聊活跃观察窗口（秒）'),
+    group_min_recent_messages:intVal('social-group-min-msgs',1,50,'群聊最少有效消息数'),
+    desktop_active_suppress_seconds:intVal('social-desktop-suppress',300,86400,'桌面活跃抑制窗口（秒）'),
+  };
+  const next=await api('life/modules/social_presence/schedule','PUT',payload);
+  renderSocialSchedule(next.scheduling?.values||{},next);
+  notice('共享社交主动排程已保存');
 });
 $('social-schedule-reset').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复默认共享社交主动排程？',{danger:true,confirmLabel:'恢复默认'})))return;
@@ -388,7 +378,7 @@ function renderMinecraft(mc){
     const row=el('div');row.append(el('dt',name),el('dd',value));return row;
   }));
   const position=Array.isArray(mc.pos)?mc.pos.join(', '):mc.pos;
-  text('life-mc-status','维度 '+(mc.dimension||'—')+' · 坐标 '+(position||'—')+' · 生命 / 饱食 '+(mc.health??'—')+' / '+(mc.food??'—')+' · 更新 '+lifeFmt(mc.updated_at,displayZone));
+  text('life-mc-status','维度 '+(mc.dimension||'—')+' · 坐标 '+(position||'—')+' · 生命 / 饱食 '+(mc.health??'—')+' / '+(mc.food??'—')+' · 更新 '+lifeFmt(mc.updated_at,App.core.displayZone));
   const planParts=[];
   if(mc.session_intent)planParts.push('会话意图：'+mc.session_intent);
   if(mc.active_plan)planParts.push('连贯计划：'+mc.active_plan);
@@ -401,7 +391,7 @@ function renderMinecraft(mc){
   }):[pill('暂无已记录路标','muted')]));
   const logs=Array.isArray(mc.action_log)?mc.action_log.slice().reverse():[];
   table('mc-action-log',['时间','触发','动作','执行结果','理由 / 公屏'],logs.map(item=>[
-    lifeFmt(item.ts,displayZone),
+    lifeFmt(item.ts,App.core.displayZone),
     item.trigger||'—',
     item.action||'—',
     item.outcome||'—',
@@ -418,24 +408,18 @@ async function sendMcGoal(actionType,topic='',message=''){
   const summary=res?.result?.summary||res?.result?.reason||res?.status||'ok';
   notice('MC 指令 ['+actionType+']：'+(res?.status==='ok'?'成功':'不可用')+' · '+summary,res?.status!=='ok');
 }
-$('life-mc-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('life-mc-build'),async()=>{
-    const topic=$('life-mc-topic').value.trim();
-    if(!topic)throw Error('请输入建造或活动目标');
-    await sendMcGoal('build_plan',topic);
-    $('life-mc-topic').value='';
-  });
+bindFormSubmit('life-mc-form','life-mc-build',async()=>{
+  const topic=$('life-mc-topic').value.trim();
+  if(!topic)throw Error('请输入建造或活动目标');
+  await sendMcGoal('build_plan',topic);
+  $('life-mc-topic').value='';
 });
-$('life-mc-chat-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('life-mc-chat-btn'),async()=>{
-    const msg=$('life-mc-chat-msg').value.trim();
-    if(!msg)throw Error('请输入公屏发言内容');
-    if(msg.startsWith('/'))throw Error('禁止在公屏发送以 / 开头的斜杠指令');
-    await sendMcGoal('chat','',msg);
-    $('life-mc-chat-msg').value='';
-  });
+bindFormSubmit('life-mc-chat-form','life-mc-chat-btn',async()=>{
+  const msg=$('life-mc-chat-msg').value.trim();
+  if(!msg)throw Error('请输入公屏发言内容');
+  if(msg.startsWith('/'))throw Error('禁止在公屏发送以 / 开头的斜杠指令');
+  await sendMcGoal('chat','',msg);
+  $('life-mc-chat-msg').value='';
 });
 $('life-mc-connect').addEventListener('click',e=>busy(e.target,()=>sendMcGoal('connect')));
 $('life-mc-disconnect').addEventListener('click',e=>busy(e.target,()=>sendMcGoal('disconnect')));
@@ -467,25 +451,22 @@ function renderEventLedger(d){
 }
 async function eventLedger(){
   const d=await api('life/ledger');
-  if(!token)return;
+  if(!App.core.token)return;
   renderEventLedger(d);
 }
 $('refresh-event-ledger').addEventListener('click',e=>busy(e.target,eventLedger));
-$('life-ledger-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('life-ledger-submit'),async()=>{
-    const summary=$('life-ledger-summary').value.trim();
-    const target=$('life-ledger-target').value.trim();
-    const dueMins=Number($('life-ledger-due').value);
-    if(!summary)throw Error('请填写待办摘要');
-    if(!Number.isInteger(dueMins)||dueMins<0||dueMins>43200)throw Error('延后生效分钟须为 0～43200 的整数');
-    const next=await api('life/ledger','POST',{summary,target_module:target,due_in_minutes:dueMins,visibility:$('life-ledger-vis').value});
-    $('life-ledger-summary').value='';
-    $('life-ledger-target').value='';
-    $('life-ledger-due').value='0';
-    renderEventLedger(next);
-    notice('待办事件已加密送入账本');
-  });
+bindFormSubmit('life-ledger-form','life-ledger-submit',async()=>{
+  const summary=$('life-ledger-summary').value.trim();
+  const target=$('life-ledger-target').value.trim();
+  const dueMins=Number($('life-ledger-due').value);
+  if(!summary)throw Error('请填写待办摘要');
+  if(!Number.isInteger(dueMins)||dueMins<0||dueMins>43200)throw Error('延后生效分钟须为 0～43200 的整数');
+  const next=await api('life/ledger','POST',{summary,target_module:target,due_in_minutes:dueMins,visibility:$('life-ledger-vis').value});
+  $('life-ledger-summary').value='';
+  $('life-ledger-target').value='';
+  $('life-ledger-due').value='0';
+  renderEventLedger(next);
+  notice('待办事件已加密送入账本');
 });
 
 let ttsPreviewUrl='';
@@ -628,7 +609,7 @@ let vcFetchGen=0,vcGwFetchGen=0;
 async function voiceGatewayConfig(){
   const gwGen=++vcGwFetchGen;
   const d=await api('life/voice-companion/gateway');
-  if(!token||gwGen!==vcGwFetchGen)return;
+  if(!App.core.token||gwGen!==vcGwFetchGen)return;
   renderVoiceGatewayConfig(d);
 }
 $('vc-gw-refresh').addEventListener('click',e=>busy(e.target,async()=>{
@@ -658,57 +639,54 @@ $('vc-gw-test').addEventListener('click',e=>busy(e.target,async()=>{
   renderTtsPreview(r);
   notice('TTS 实测成功：'+r.bytes+' 字节 · '+r.duration_ms+' ms（耗时 '+r.latency_ms+' ms）');
 }));
-$('vc-gw-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('vc-gw-save'),async()=>{
-    const rawGs=$('vc-gw-brz-guidance').value.trim();
-    const payload={
-      stt_provider:$('vc-gw-stt-provider').value,
-      tts_provider:$('vc-gw-tts-provider').value,
-      tts_speed:Number($('vc-gw-tts-speed').value||'1.05'),
-      tts_buffer_mode:$('vc-gw-tts-buffer-mode').value,
-      tts_streaming:$('vc-gw-tts-streaming').checked,
-      breezeblue_api_key:$('vc-gw-brz-key').value.trim(),
-      clear_breezeblue_api_key:$('vc-gw-brz-clear').checked,
-      breezeblue_base_url:$('vc-gw-brz-url').value.trim()||'https://api.breeze.blue',
-      breezeblue_voice_id:$('vc-gw-brz-voice').value.trim(),
-      breezeblue_model_id:$('vc-gw-brz-model').value.trim()||'breeze-tts-2',
-      breezeblue_language_code:$('vc-gw-brz-lang').value.trim(),
-      breezeblue_guidance_scale:rawGs?Number(rawGs):null,
-      breezeblue_instructions:$('vc-gw-brz-instructions').value.trim(),
-      fish_api_key:$('vc-gw-fish-key').value.trim(),
-      clear_fish_api_key:$('vc-gw-fish-clear').checked,
-      fish_base_url:$('vc-gw-fish-url').value.trim()||'https://api.fish.audio',
-      fish_reference_id:$('vc-gw-fish-ref').value.trim(),
-      fish_model:$('vc-gw-fish-model').value.trim(),
-      fish_latency:$('vc-gw-fish-latency').value,
-      fish_asr_language:$('vc-gw-fish-asr-lang').value.trim(),
-      siliconflow_api_key:$('vc-gw-sf-key').value.trim(),
-      clear_siliconflow_api_key:$('vc-gw-sf-clear').checked,
-      siliconflow_base_url:$('vc-gw-sf-url').value.trim()||'https://api.siliconflow.cn/v1',
-      siliconflow_stt_model:$('vc-gw-sf-stt-model').value.trim(),
-      siliconflow_tts_model:$('vc-gw-sf-tts-model').value.trim(),
-      siliconflow_tts_voice:$('vc-gw-sf-tts-voice').value.trim(),
-      openai_stt_api_key:$('vc-gw-oai-key').value.trim(),
-      clear_openai_stt_api_key:$('vc-gw-oai-clear').checked,
-      openai_stt_base_url:$('vc-gw-oai-url').value.trim()||'https://api.groq.com/openai/v1',
-      openai_stt_model:$('vc-gw-oai-model').value.trim(),
-      edge_tts_voice:$('vc-gw-edge-voice').value.trim()||'zh-CN-XiaoyiNeural',
-    };
-    vcGwFetchGen++;
-    const next=await api('life/voice-companion/gateway','PUT',payload);
-    if(!token)return;
-    ['vc-gw-brz-key','vc-gw-fish-key','vc-gw-sf-key','vc-gw-oai-key'].forEach(id=>{$(id).value='';});
-    ['vc-gw-brz-clear','vc-gw-fish-clear','vc-gw-sf-clear','vc-gw-oai-clear'].forEach(id=>{$(id).checked=false;});
-    renderVoiceGatewayConfig(next);
-    notice('语音网关 API 配置已保存并实时热切换');
-  });
+bindFormSubmit('vc-gw-form','vc-gw-save',async()=>{
+  const rawGs=$('vc-gw-brz-guidance').value.trim();
+  const payload={
+    stt_provider:$('vc-gw-stt-provider').value,
+    tts_provider:$('vc-gw-tts-provider').value,
+    tts_speed:Number($('vc-gw-tts-speed').value||'1.05'),
+    tts_buffer_mode:$('vc-gw-tts-buffer-mode').value,
+    tts_streaming:$('vc-gw-tts-streaming').checked,
+    breezeblue_api_key:$('vc-gw-brz-key').value.trim(),
+    clear_breezeblue_api_key:$('vc-gw-brz-clear').checked,
+    breezeblue_base_url:$('vc-gw-brz-url').value.trim()||'https://api.breeze.blue',
+    breezeblue_voice_id:$('vc-gw-brz-voice').value.trim(),
+    breezeblue_model_id:$('vc-gw-brz-model').value.trim()||'breeze-tts-2',
+    breezeblue_language_code:$('vc-gw-brz-lang').value.trim(),
+    breezeblue_guidance_scale:rawGs?Number(rawGs):null,
+    breezeblue_instructions:$('vc-gw-brz-instructions').value.trim(),
+    fish_api_key:$('vc-gw-fish-key').value.trim(),
+    clear_fish_api_key:$('vc-gw-fish-clear').checked,
+    fish_base_url:$('vc-gw-fish-url').value.trim()||'https://api.fish.audio',
+    fish_reference_id:$('vc-gw-fish-ref').value.trim(),
+    fish_model:$('vc-gw-fish-model').value.trim(),
+    fish_latency:$('vc-gw-fish-latency').value,
+    fish_asr_language:$('vc-gw-fish-asr-lang').value.trim(),
+    siliconflow_api_key:$('vc-gw-sf-key').value.trim(),
+    clear_siliconflow_api_key:$('vc-gw-sf-clear').checked,
+    siliconflow_base_url:$('vc-gw-sf-url').value.trim()||'https://api.siliconflow.cn/v1',
+    siliconflow_stt_model:$('vc-gw-sf-stt-model').value.trim(),
+    siliconflow_tts_model:$('vc-gw-sf-tts-model').value.trim(),
+    siliconflow_tts_voice:$('vc-gw-sf-tts-voice').value.trim(),
+    openai_stt_api_key:$('vc-gw-oai-key').value.trim(),
+    clear_openai_stt_api_key:$('vc-gw-oai-clear').checked,
+    openai_stt_base_url:$('vc-gw-oai-url').value.trim()||'https://api.groq.com/openai/v1',
+    openai_stt_model:$('vc-gw-oai-model').value.trim(),
+    edge_tts_voice:$('vc-gw-edge-voice').value.trim()||'zh-CN-XiaoyiNeural',
+  };
+  vcGwFetchGen++;
+  const next=await api('life/voice-companion/gateway','PUT',payload);
+  if(!App.core.token)return;
+  ['vc-gw-brz-key','vc-gw-fish-key','vc-gw-sf-key','vc-gw-oai-key'].forEach(id=>{$(id).value='';});
+  ['vc-gw-brz-clear','vc-gw-fish-clear','vc-gw-sf-clear','vc-gw-oai-clear'].forEach(id=>{$(id).checked=false;});
+  renderVoiceGatewayConfig(next);
+  notice('语音网关 API 配置已保存并实时热切换');
 });
 $('vc-gw-reset').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('清除后台语音网关 API 覆盖，恢复网关 .env 默认配置？',{danger:true,confirmLabel:'恢复默认'})))return;
   vcGwFetchGen++;
   const next=await api('life/voice-companion/gateway','DELETE');
-  if(!token)return;
+  if(!App.core.token)return;
   ['vc-gw-brz-key','vc-gw-fish-key','vc-gw-sf-key','vc-gw-oai-key'].forEach(id=>{$(id).value='';});
   ['vc-gw-brz-clear','vc-gw-fish-clear','vc-gw-sf-clear','vc-gw-oai-clear'].forEach(id=>{$(id).checked=false;});
   renderVoiceGatewayConfig(next);
@@ -721,17 +699,17 @@ async function voiceCompanion(){
     text('vc-gw-state','正在异步读取语音网关状态…');
   }
   api('life/voice-companion/gateway').then(gw=>{
-    if(!token||gwGen!==vcGwFetchGen)return;
+    if(!App.core.token||gwGen!==vcGwFetchGen)return;
     renderVoiceGatewayConfig(gw,{preserveForm:Boolean(dirtyRegistry.get($('vc-gw-form'))?.dirty)});
   }).catch(err=>{
-    if(!token||gwGen!==vcGwFetchGen||err?.name==='AbortError')return;
+    if(!App.core.token||gwGen!==vcGwFetchGen||err?.name==='AbortError')return;
     renderVoiceGatewayConfig(
       {configured:false,reachable:false,error:err?.message||'unavailable'},
       {preserveForm:Boolean(dirtyRegistry.get($('vc-gw-form'))?.dirty)}
     );
   });
   const vc=await api('life/voice-companion');
-  if(!token||vcGen!==vcFetchGen)return;
+  if(!App.core.token||vcGen!==vcFetchGen)return;
   renderVoiceCompanion(vc);
 }
 $('refresh-vc').addEventListener('click',e=>busy(e.target,async()=>{
@@ -743,18 +721,15 @@ $('vc-disconnect').addEventListener('click',e=>busy(e.target,async()=>{
   const next=await api('life/voice-companion/disconnect','POST');
   renderVoiceCompanion(next);notice('已断开当前语音伴随连接');
 }));
-$('vc-config-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('vc-save'),async()=>{
-    const payload={
-      enabled:$('vc-enabled').checked,
-      use_screen_watch:$('vc-use-screen-watch').checked,
-      save_recap_to_ledger:$('vc-save-recap').checked,
-      tts_style_hint:$('vc-style-hint').value.trim()
-    };
-    const next=await api('life/voice-companion','PUT',payload);
-    renderVoiceCompanion(next);notice('语音伴随配置已保存');
-  });
+bindFormSubmit('vc-config-form','vc-save',async()=>{
+  const payload={
+    enabled:$('vc-enabled').checked,
+    use_screen_watch:$('vc-use-screen-watch').checked,
+    save_recap_to_ledger:$('vc-save-recap').checked,
+    tts_style_hint:$('vc-style-hint').value.trim()
+  };
+  const next=await api('life/voice-companion','PUT',payload);
+  renderVoiceCompanion(next);notice('语音伴随配置已保存');
 });
 $('vc-reset').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复语音伴随默认配置？',{danger:true,confirmLabel:'恢复默认'})))return;
@@ -796,7 +771,7 @@ function renderScreenWatch(d){
 }
 async function screenWatch(){
   const d=await api('life/screen-watch');
-  if(!token)return;
+  if(!App.core.token)return;
   renderScreenWatch(d);
 }
 $('refresh-sw').addEventListener('click',e=>busy(e.target,async()=>{
@@ -812,26 +787,23 @@ $('sw-disconnect').addEventListener('click',e=>busy(e.target,async()=>{
   const next=await api('life/screen-watch/disconnect','POST');
   renderScreenWatch(next);notice('已断开当前看屏连接并销毁缓存');
 }));
-$('sw-config-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('sw-save'),async()=>{
-    const pulse=Number($('sw-pulse-interval').value);
-    const frames=Number($('sw-max-frames').value);
-    const ttl=Number($('sw-frame-ttl').value);
-    if(!Number.isInteger(pulse)||pulse<10||pulse>300)throw Error('主动吐槽最小间隔须为 10～300 秒的整数');
-    if(!Number.isInteger(frames)||frames<1||frames>2)throw Error('单次最多提供截图须为 1 或 2');
-    if(!Number.isInteger(ttl)||ttl<5||ttl>60)throw Error('内存帧保质期 TTL 须为 5～60 秒的整数');
-    const payload={
-      enabled:$('sw-enabled').checked,
-      proactive_commentary_enabled:$('sw-proactive').checked,
-      min_pulse_interval_seconds:pulse,
-      max_frames_per_query:frames,
-      frame_ttl_seconds:ttl,
-      deliver_to_qq_when_no_voice:$('sw-qq-fallback').checked
-    };
-    const next=await api('life/screen-watch','PUT',payload);
-    renderScreenWatch(next);notice('屏幕伴看配置已保存');
-  });
+bindFormSubmit('sw-config-form','sw-save',async()=>{
+  const pulse=Number($('sw-pulse-interval').value);
+  const frames=Number($('sw-max-frames').value);
+  const ttl=Number($('sw-frame-ttl').value);
+  if(!Number.isInteger(pulse)||pulse<10||pulse>300)throw Error('主动吐槽最小间隔须为 10～300 秒的整数');
+  if(!Number.isInteger(frames)||frames<1||frames>2)throw Error('单次最多提供截图须为 1 或 2');
+  if(!Number.isInteger(ttl)||ttl<5||ttl>60)throw Error('内存帧保质期 TTL 须为 5～60 秒的整数');
+  const payload={
+    enabled:$('sw-enabled').checked,
+    proactive_commentary_enabled:$('sw-proactive').checked,
+    min_pulse_interval_seconds:pulse,
+    max_frames_per_query:frames,
+    frame_ttl_seconds:ttl,
+    deliver_to_qq_when_no_voice:$('sw-qq-fallback').checked
+  };
+  const next=await api('life/screen-watch','PUT',payload);
+  renderScreenWatch(next);notice('屏幕伴看配置已保存');
 });
 $('sw-reset').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复屏幕伴看默认配置？',{danger:true,confirmLabel:'恢复默认'})))return;
@@ -859,3 +831,18 @@ onLogout(()=>{
   ['vc-gw-brz-key-state','vc-gw-fish-key-state','vc-gw-sf-key-state','vc-gw-oai-key-state'].forEach(id=>text(id,'未读取'));
   for(const id of ['life-world-save','life-save-config','life-reset-config','life-plan-now','life-gatekeeper-now','social-schedule-save','social-schedule-reset','life-mc-build','life-mc-connect','life-mc-disconnect','life-mc-chat-btn','life-mc-status-btn','life-mc-idle','life-mc-pause','life-mc-resume','vc-disconnect','vc-save','vc-reset','vc-gw-save','vc-gw-reset','vc-gw-test','vc-gw-brz-fetch-voices','sw-clear','sw-disconnect','sw-save','sw-reset'])$(id).disabled=true;
 });
+
+Object.defineProperties(App.views,{
+  activeProactiveBase:{get:()=>activeProactiveBase,set:v=>{activeProactiveBase=v;},enumerable:true}
+});
+
+Object.assign(App.views,{
+  dmStatus,deliveryStages,proactive,renderWorldObservation,renderSocialSchedule,renderLife,life,
+  mcControls,renderMinecraft,renderEventLedger,eventLedger,renderVoiceCompanion,
+  renderVoiceGatewayConfig,voiceGatewayConfig,voiceCompanion,renderScreenWatch,screenWatch
+});
+
+Object.assign(App.actions,{
+  sendMcGoal,clearTtsPreview,renderTtsPreview,syncVoiceGatewayFolds
+});
+})(App);

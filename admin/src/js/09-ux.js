@@ -1,4 +1,8 @@
 // ==================== 09 · 体验增强：页内分区导航、吸底保存条、字段提示与说明折叠 ====================
+((App)=>{
+const {$,text,el,dirtyRegistry,onDirtyChange,openEnclosingDetails,runDiscardHandlers,onLogout}=App.core;
+const busy=(...a)=>App.core.busy(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
+
 const prefersReducedMotion=()=>Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
 /* ---------- 页内分区导航（长页面锚点条；带 data-section-group 的页面切换为二级分组） ---------- */
@@ -100,28 +104,12 @@ function revealSectionFor(heading){
 }
 
 /* ---------- 吸底保存条：当前页有未保存表单时浮出，就近保存或放弃 ---------- */
-var discardHandlers;
-function registerDiscardHandler(formOrId,fn){
-  const form=typeof formOrId==='string'?$(formOrId):formOrId;
-  if(!form||typeof fn!=='function')return;
-  if(!discardHandlers)discardHandlers=new WeakMap();
-  discardHandlers.set(form,fn);
-}
-function runDiscardHandlers(formsOrTabId){
-  if(!discardHandlers)return;
-  const forms=typeof formsOrTabId==='string'
-    ?[...dirtyRegistry.values()].filter(entry=>entry.tabId===formsOrTabId).map(entry=>entry.form)
-    :(Array.isArray(formsOrTabId)?formsOrTabId:[formsOrTabId]);
-  for(const form of forms){
-    const fn=discardHandlers.get(form);
-    if(fn){try{fn(form);}catch{}}
-  }
-}
 let saveBarSignature='';
 function renderSaveBar(){
   const bar=$('save-bar');
-  const entries=token?[...dirtyRegistry.values()].filter(entry=>entry.dirty&&entry.tabId===tab):[];
-  const signature=tab+'|'+entries.map(entry=>entry.label).join('|');
+  const curTab=App.core.tab;
+  const entries=App.core.token?[...dirtyRegistry.values()].filter(entry=>entry.dirty&&entry.tabId===curTab):[];
+  const signature=curTab+'|'+entries.map(entry=>entry.label).join('|');
   if(signature===saveBarSignature&&bar.hidden===!entries.length)return;
   saveBarSignature=signature;
   if(!entries.length){
@@ -135,7 +123,7 @@ function renderSaveBar(){
   discard.addEventListener('click',async()=>{
     if(discard.disabled)return;
     discard.disabled=true;
-    const activeTab=tab;
+    const activeTab=App.core.tab;
     const forms=entries.map(entry=>entry.form);
     let ok=false;
     try{ok=await confirmDiscardTabChanges(activeTab,'重新载入本页');}
@@ -143,7 +131,7 @@ function renderSaveBar(){
     if(!ok)return;
     for(const form of forms)if(typeof form.reset==='function')form.reset();
     runDiscardHandlers(forms);
-    await busy(null,()=>refreshTab(activeTab));
+    await busy(null,()=>App.actions.refreshTab(activeTab));
   });
   const saves=entries.map(entry=>{
     const submit=entry.form.querySelector('button[type=submit]');
@@ -280,3 +268,7 @@ if('MutationObserver' in window){
     labelObserver.observe(form,{childList:true,subtree:true});
   }
 }
+
+Object.assign(App.views,{SECTION_GROUP_LABELS,sectionNavs});
+Object.assign(App.actions,{buildSectionNav,revealSectionFor,renderSaveBar,enhanceLabel,enhanceLabels,foldLongHelp});
+})(App);

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import time
@@ -11,7 +10,6 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hakimi_plugin_sdk import PluginRpcError
 from hakimi_plugin_sdk.bili_common import (
@@ -23,7 +21,6 @@ from hakimi_plugin_sdk.bili_common import (
     FESTIVAL_PATH_RE,
     LIVE_API_ORIGIN,
     MID_RE,
-    PUBLIC_USER_AGENT,
     SHORT_LINK_HOSTS,
     URL_RE,
     clean_bili_text,
@@ -33,30 +30,29 @@ from hakimi_plugin_sdk.bili_common import (
     extract_video_ref,
     validate_short_link,
 )
+from hakimi_plugin_sdk.bili_http import (
+    CIRCUIT_BREAK_SECONDS,
+    LIVE_API_PATHS,
+    PLUGIN_NODE_TRANSPORT_ERRORS,
+    PUBLIC_API_PATHS,
+    PUBLIC_DEFAULT_HEADERS,
+    SPACE_FEED_PATH,
+    VIEW_PATH,
+    BiliPublicProtocolMixin,
+    PublicVideo,
+    extract_video_tags,
+    optional_non_negative_int,
+    parse_public_video,
+    parse_space_updates,
+)
+from hakimi_plugin_sdk.http_utils import bounded_json as _sdk_bounded_json
 
 log = logging.getLogger("hakimi_plugin_bilibili")
 
 _BVID_FULL_RE = BVID_RE
 _FESTIVAL_PATH_RE = FESTIVAL_PATH_RE
-
-PUBLIC_API_PATHS = frozenset({"/x/web-interface/view", "/x/polymer/web-dynamic/v1/feed/space"})
-LIVE_API_PATHS = frozenset({"/room/v1/Room/get_info"})
-
-NODE_TRANSPORT_ERRORS = frozenset(
-    {
-        "node_disconnected",
-        "node_not_dispatched",
-        "node_rpc_timeout",
-        "node_unavailable",
-        "plugin_disconnected",
-        "plugin_rpc_timeout",
-    }
-)
-CIRCUIT_BREAK_SECONDS = 900.0
-_DEFAULT_HEADERS = {
-    "User-Agent": PUBLIC_USER_AGENT,
-    "Referer": "https://www.bilibili.com/",
-}
+NODE_TRANSPORT_ERRORS = PLUGIN_NODE_TRANSPORT_ERRORS
+_DEFAULT_HEADERS = PUBLIC_DEFAULT_HEADERS
 
 
 class BiliClientError(PluginRpcError):
@@ -71,6 +67,8 @@ clean_text = clean_bili_text
 _extract_url_video_ref = extract_url_video_ref
 _extract_url_bvid = extract_url_bvid
 _is_valid_short_link = validate_short_link
+_optional_non_negative_int = optional_non_negative_int
+_extract_tags = extract_video_tags
 
 
 async def bounded_json(
@@ -82,20 +80,14 @@ async def bounded_json(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Stream one JSON object response up to `max_bytes` without following redirects."""
-    kwargs.setdefault("follow_redirects", False)
-    async with http.stream(method, url, **kwargs) as response:
-        if 300 <= response.status_code < 400:
-            raise BiliClientError("redirect_not_allowed")
-        response.raise_for_status()
-        body = bytearray()
-        async for chunk in response.aiter_bytes():
-            body.extend(chunk)
-            if len(body) > max_bytes:
-                raise BiliClientError("upstream_body_too_large")
-    obj = json.loads(body)
-    if not isinstance(obj, dict):
-        raise BiliClientError("upstream_invalid_shape")
-    return obj
+    return await _sdk_bounded_json(
+        http,
+        method,
+        url,
+        max_bytes=max_bytes,
+        error_cls=BiliClientError,
+        **kwargs,
+    )
 
 
 __all__ = [
@@ -122,54 +114,12 @@ __all__ = [
 ]
 
 
-def _optional_non_negative_int(value: Any) -> int | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if value >= 0 else None
-    if isinstance(value, float) and math.isfinite(value) and value >= 0:
-        return int(value)
-    return None
-
-
-def _extract_tags(data: dict[str, Any]) -> list[str]:
-    raw_tags = data.get("tags")
-    tags: list[str] = []
-    if isinstance(raw_tags, list):
-        for item in raw_tags[:10]:
-            label = (
-                clean_text(str(item.get("tag_name", "")))
-                if isinstance(item, dict)
-                else clean_text(str(item))
-            )
-            if label and label not in tags:
-                tags.append(label[:32])
-    elif isinstance(data.get("tname"), str):
-        tname = clean_text(data["tname"])[:32]
-        if tname:
-            tags.append(tname)
-    return tags
-
-
-class PublicVideo(BaseModel):
-    """Validated public Bilibili video metadata payload."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    bvid: str = Field(pattern=rf"^{BVID}$")
-    mid: str = Field(pattern=r"^[1-9][0-9]{0,19}$")
-    title: str = Field(max_length=200)
-    description: str = Field(max_length=2000)
-    author: str = Field(max_length=100)
-    published_at: int = 0
-    duration: int | None = None
-    views: int | None = None
-    likes: int | None = None
-    tags: list[str] = Field(default_factory=list)
-
-
-class BiliPublicClient:
+class BiliPublicClient(BiliPublicProtocolMixin):
     """Anonymous, read-only public Bilibili metadata client with CN node delegation."""
+
+    _error_cls = BiliClientError
+    _rpc_error_types = (PluginRpcError, TimeoutError, OSError)
+    _transport_errors = NODE_TRANSPORT_ERRORS
 
     def __init__(
         self,
@@ -243,10 +193,27 @@ class BiliPublicClient:
     def set_module_enabled(self, enabled: bool) -> None:
         self.module_enabled = bool(enabled)
 
+    def _public_clock(self) -> float:
+        return self.clock()
+
+    def _public_logger(self) -> logging.Logger:
+        return log
+
+    def _public_allowed_paths(self, *, live: bool) -> frozenset[str]:
+        return LIVE_API_PATHS if live else PUBLIC_API_PATHS
+
+    def _public_short_headers(self) -> dict[str, str]:
+        return {"User-Agent": _DEFAULT_HEADERS["User-Agent"]}
+
     def _is_module_enabled(self) -> bool:
-        if callable(self.module_enabled):
-            return bool(self.module_enabled())
-        return bool(self.module_enabled)
+        return (
+            bool(self.module_enabled())
+            if callable(self.module_enabled)
+            else bool(self.module_enabled)
+        )
+
+    def _is_bilibili_enabled(self) -> bool:
+        return self.bilibili_enabled
 
     def _can_delegate(self) -> bool:
         return bool(
@@ -254,6 +221,15 @@ class BiliPublicClient:
             and self.node_connected
             and self.node_bili_delegate_enabled
         )
+
+    def _fallback_local(self) -> bool:
+        return self.node_bili_fallback_local
+
+    async def _node_call(self, action: str, params: dict[str, Any]) -> Any:
+        return await self.plugin_client.node_call(action, params)
+
+    async def _fetch_json(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+        return await bounded_json(self.http, method, url, **kwargs)
 
     async def _pace_locked(self) -> None:
         now = self.clock()
@@ -266,92 +242,12 @@ class BiliPublicClient:
         self.last_request = self.clock()
         self._has_requested = True
 
-    def _extract_error_code(self, exc: BaseException) -> tuple[str, str]:
+    def _extract_error(self, exc: BaseException) -> tuple[str, str]:
         if isinstance(exc, PluginRpcError):
             return exc.code, getattr(exc, "detail", "") or exc.message
         return str(exc) or type(exc).__name__, ""
 
-    async def _get(
-        self,
-        path: str,
-        params: dict[str, str],
-        cache_key: str,
-        ttl: int,
-        *,
-        live: bool = False,
-    ) -> dict[str, Any]:
-        allowed_paths = LIVE_API_PATHS if live else PUBLIC_API_PATHS
-        if path not in allowed_paths:
-            raise BiliClientError("bili_endpoint_forbidden")
-        if not self._is_module_enabled():
-            raise BiliClientError("module_disabled")
-        if not self.bilibili_enabled:
-            raise BiliClientError("bilibili_disabled")
-
-        async with self.lock:
-            now = self.clock()
-            if self.blocked_until > now:
-                raise BiliClientError("bilibili_circuit_open")
-            cached = self.cache.get(cache_key)
-            if cached and cached[0] > now:
-                return cached[1]
-            await self._pace_locked()
-
-            try:
-                result: dict[str, Any] | None = None
-                if self._can_delegate():
-                    try:
-                        raw_res = await self.plugin_client.node_call(
-                            "bili.public_get",
-                            {"path": path, "params": params, "live": live},
-                        )
-                        result = raw_res if isinstance(raw_res, dict) else None
-                    except (PluginRpcError, TimeoutError, OSError) as exc:
-                        code, detail = self._extract_error_code(exc)
-                        if code in NODE_TRANSPORT_ERRORS and self.node_bili_fallback_local:
-                            result = None
-                        else:
-                            if "412" in f"{code}:{detail}":
-                                log.warning("event=bilibili_http_412")
-                            elif "403" in f"{code}:{detail}":
-                                log.warning("event=bilibili_http_403")
-                            elif "429" in f"{code}:{detail}":
-                                log.warning("event=bilibili_http_429")
-                            raise BiliClientError("bilibili_unavailable") from None
-
-                if result is None:
-                    origin = LIVE_API_ORIGIN if live else API_ORIGIN
-                    result = await bounded_json(
-                        self.http,
-                        "GET",
-                        origin + path,
-                        params=params,
-                        headers=dict(_DEFAULT_HEADERS),
-                    )
-
-                code = result.get("code") if isinstance(result, dict) else None
-                if isinstance(code, bool) or code != 0 or not isinstance(result.get("data"), dict):
-                    if not isinstance(code, bool) and code in {-412, -352}:
-                        log.warning("event=bilibili_http_412")
-                    raise BiliClientError("bilibili_unavailable")
-            except BiliClientError as exc:
-                if exc.code in {"module_disabled", "bilibili_disabled", "bilibili_circuit_open"}:
-                    raise
-                self.blocked_until = self.clock() + CIRCUIT_BREAK_SECONDS
-                raise BiliClientError("bilibili_unavailable") from None
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code in {403, 412, 429}:
-                    log.warning("event=bilibili_http_%d", exc.response.status_code)
-                self.blocked_until = self.clock() + CIRCUIT_BREAK_SECONDS
-                raise BiliClientError("bilibili_unavailable") from None
-            except Exception:
-                self.blocked_until = self.clock() + CIRCUIT_BREAK_SECONDS
-                raise BiliClientError("bilibili_unavailable") from None
-
-            if len(self.cache) >= 128:
-                self.cache.pop(next(iter(self.cache)))
-            self.cache[cache_key] = (self.clock() + ttl, result["data"])
-            return result["data"]
+    _extract_error_code = _extract_error
 
     async def resolve_short(self, url: str) -> str | None:
         """Resolve only a strict HTTPS short link header without following redirects."""
@@ -362,143 +258,20 @@ class BiliPublicClient:
         host = _is_valid_short_link(url)
         if host is None:
             raise BiliClientError("invalid_bilibili_short_link")
-
-        async with self.lock:
-            if self.blocked_until > self.clock():
-                raise BiliClientError("bilibili_circuit_open")
-            await self._pace_locked()
-
-            location: str | None = None
-            if host == "b23.tv" and self._can_delegate():
-                try:
-                    resp = await self.plugin_client.node_call("bili.resolve_short", {"url": url})
-                except (PluginRpcError, TimeoutError, OSError) as exc:
-                    code, _ = self._extract_error_code(exc)
-                    if code in NODE_TRANSPORT_ERRORS and self.node_bili_fallback_local:
-                        resp = None
-                    else:
-                        self.blocked_until = self.clock() + CIRCUIT_BREAK_SECONDS
-                        raise BiliClientError("bilibili_short_link_unavailable") from None
-                except Exception:
-                    self.blocked_until = self.clock() + CIRCUIT_BREAK_SECONDS
-                    raise BiliClientError("bilibili_short_link_unavailable") from None
-
-                if resp is not None:
-                    if not isinstance(resp, dict):
-                        self.blocked_until = self.clock() + CIRCUIT_BREAK_SECONDS
-                        raise BiliClientError("bilibili_short_link_unavailable")
-                    location = str(resp.get("location") or "")
-
-            if location is None:
-                try:
-                    async with self.http.stream(
-                        "GET",
-                        url,
-                        headers={"User-Agent": _DEFAULT_HEADERS["User-Agent"]},
-                        follow_redirects=False,
-                    ) as response:
-                        if response.status_code not in {301, 302, 303, 307, 308}:
-                            self.blocked_until = self.clock() + CIRCUIT_BREAK_SECONDS
-                            raise BiliClientError("bilibili_short_link_unavailable")
-                        location = response.headers.get("location", "")
-                except BiliClientError:
-                    raise
-                except Exception:
-                    self.blocked_until = self.clock() + CIRCUIT_BREAK_SECONDS
-                    raise BiliClientError("bilibili_short_link_unavailable") from None
-
-            bvid = _extract_url_bvid(location.strip())
-            if not bvid:
-                raise BiliClientError("bilibili_short_link_target_forbidden")
-            return bvid
+        return await self._resolve_short_locked(
+            url, allow_delegate=host == "b23.tv" and self._can_delegate()
+        )
 
     async def video(self, bvid: str) -> dict[str, Any]:
         """Fetch and normalize public metadata for one Bilibili video."""
         if not isinstance(bvid, str) or not BVID_RE.fullmatch(bvid):
             raise BiliClientError("invalid_bvid")
-        data = await self._get("/x/web-interface/view", {"bvid": bvid}, bvid, 600)
-        try:
-            if data["bvid"] != bvid:
-                raise ValueError("bvid_mismatch")
-            owner = data["owner"]
-            raw_pub = data.get("pubdate", 0)
-            if isinstance(raw_pub, bool):
-                raise ValueError("invalid_pubdate")
-            stat = data.get("stat") if isinstance(data.get("stat"), dict) else {}
-            video = PublicVideo(
-                bvid=bvid,
-                mid=str(owner["mid"]),
-                title=clean_text(str(data["title"]))[:200],
-                description=clean_text(str(data.get("desc", "")))[:2000],
-                author=clean_text(str(owner["name"]))[:100],
-                published_at=int(raw_pub),
-                duration=_optional_non_negative_int(data.get("duration")),
-                views=_optional_non_negative_int(stat.get("view", data.get("views"))),
-                likes=_optional_non_negative_int(stat.get("like", data.get("likes"))),
-                tags=_extract_tags(data),
-            )
-            return video.model_dump()
-        except (KeyError, TypeError, ValueError, ValidationError):
-            raise BiliClientError("bilibili_schema_changed") from None
+        data = await self._get(VIEW_PATH, {"bvid": bvid}, bvid, 600)
+        return parse_public_video(bvid, data, error_cls=BiliClientError)
 
     async def updates(self, mid: str) -> list[dict[str, Any]]:
         """Fetch recent archive uploads for a creator MID."""
         if not isinstance(mid, str) or not MID_RE.fullmatch(mid):
             raise BiliClientError("invalid_mid")
-        data = await self._get(
-            "/x/polymer/web-dynamic/v1/feed/space", {"host_mid": mid}, "up:" + mid, 600
-        )
-        items = data.get("items")
-        if not isinstance(items, list):
-            raise BiliClientError("bilibili_schema_changed")
-        videos: dict[str, PublicVideo] = {}
-        try:
-            for item in items[:50]:
-                if not isinstance(item, dict) or item.get("type") != "DYNAMIC_TYPE_AV":
-                    continue
-                modules = item["modules"]
-                author = modules["module_author"]
-                major = modules["module_dynamic"]["major"]
-                if str(author["mid"]) != mid or major.get("type") != "MAJOR_TYPE_ARCHIVE":
-                    continue
-                archive = major["archive"]
-                pub_ts = author["pub_ts"]
-                if isinstance(pub_ts, bool):
-                    raise ValueError("invalid_pub_ts")
-                video = PublicVideo(
-                    bvid=archive["bvid"],
-                    mid=mid,
-                    title=clean_text(str(archive["title"]))[:200],
-                    description=clean_text(str(archive.get("desc", "")))[:2000],
-                    author=clean_text(str(author["name"]))[:100],
-                    published_at=int(pub_ts),
-                    duration=_optional_non_negative_int(
-                        archive.get("duration", archive.get("duration_text"))
-                    ),
-                )
-                videos[video.bvid] = video
-        except (KeyError, TypeError, ValueError, ValidationError):
-            raise BiliClientError("bilibili_schema_changed") from None
-        ordered = sorted(videos.values(), key=lambda v: v.published_at, reverse=True)
-        return [v.model_dump() for v in ordered]
-
-    async def live_info(self, room_id: str) -> dict[str, Any]:
-        """Fetch sanitized live room status for one numeric room ID."""
-        if not isinstance(room_id, str) or not MID_RE.fullmatch(room_id):
-            raise BiliClientError("invalid_room_id")
-        data = await self._get(
-            "/room/v1/Room/get_info", {"room_id": room_id}, "live:" + room_id, 60, live=True
-        )
-        status = data.get("live_status")
-        if isinstance(status, bool) or status not in {0, 1, 2}:
-            raise BiliClientError("invalid_live_status")
-        return {
-            "room_id": room_id,
-            "live_status": status,
-            "title": clean_text(str(data.get("title", "")))[:120],
-            "area": clean_text(str(data.get("area_name", "")))[:40],
-        }
-
-    async def live_status(self, room_id: str) -> int:
-        """Return integer live_status (0=offline, 1=live, 2=round)."""
-        return int((await self.live_info(room_id))["live_status"])
+        data = await self._get(SPACE_FEED_PATH, {"host_mid": mid}, "up:" + mid, 600)
+        return parse_space_updates(mid, data, error_cls=BiliClientError)

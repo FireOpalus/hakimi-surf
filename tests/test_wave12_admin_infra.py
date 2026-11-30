@@ -232,38 +232,29 @@ def test_songs_and_voice_companion_non_blocking_js_runtime():
     all_ids = sorted(set(collector.ids))
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
-    media_js = (ADMIN_DIR / "src" / "js" / "07-media-bili.js").read_text(encoding="utf-8")
+    songs_storage_js = (ADMIN_DIR / "src" / "js" / "07b-songs-storage.js").read_text(
+        encoding="utf-8"
+    )
+    songs_lib_js = (ADMIN_DIR / "src" / "js" / "07c-songs-library.js").read_text(encoding="utf-8")
     life_js = (ADMIN_DIR / "src" / "js" / "05-life-companion.js").read_text(encoding="utf-8")
-
-    song_start = media_js.index("let songGeneration=0")
-    song_end = media_js.index("$('song-inbox-upload').addEventListener")
-    songs_slice = media_js[song_start:song_end]
-
-    vc_start = life_js.index("function renderVoiceCompanion(d)")
-    vc_end = life_js.index("$('refresh-vc').addEventListener")
-    vc_slice = life_js[vc_start:vc_end]
 
     harness = f"""
     {load_admin_dom_harness(all_ids)}
-    const cfgSourceLabels = {{ sqlite: 'SQLite', env: '.env', default: '默认' }};
-    function lifeFmt(v){{ return String(v || ''); }}
-    function syncVoiceGatewayFolds(){{}}
-    function renderTtsPreview(){{}}
-    function clearTtsPreview(){{}}
 
     {core_js}
-    token = 'test-token';
-    confirmDialog = async () => true;
+    const {{ $, dirtyRegistry, markDirty, clearDirty }} = App.core;
+    App.core.token = 'test-token';
+    App.core.confirmDialog = async () => true;
     const pendingTasks = [];
-    const origBusy = busy;
-    busy = (btn, fn) => {{
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
       const p = origBusy(btn, fn);
       pendingTasks.push(p);
       return p;
     }};
 
     const deferred = {{}};
-    api = (path, method='GET', data) => {{
+    App.core.api = (path, method='GET', data) => {{
       if (method === 'PUT' && path === 'life/voice-companion/gateway') {{
         return Promise.resolve({{
           configured: true,
@@ -290,14 +281,13 @@ def test_songs_and_voice_companion_non_blocking_js_runtime():
       }});
     }};
 
-    {songs_slice}
-    {vc_slice}
-    trackDirty('vc-gw-form', '语音网关 API 配置');
-    trackDirty('song-storage-form', '歌单云盘目录');
+    {songs_storage_js}
+    {songs_lib_js}
+    {life_js}
 
     (async () => {{
       // 1. #songs renders song list immediately when api('songs') resolves while Drive is pending.
-      const pSongs = songs();
+      const pSongs = App.views.songs();
       assert(deferred['songs'].length === 1, 'songs API must start');
       assert(deferred['songs/storage'].length === 1, 'songs/storage must start async');
       assert(deferred['songs/inbox'].length === 1, 'songs/inbox must start async');
@@ -348,7 +338,7 @@ def test_songs_and_voice_companion_non_blocking_js_runtime():
       );
 
       // 1b. Saving song-storage-form invalidates a still-in-flight initial GET songs/storage.
-      const pSongs2 = songs();
+      const pSongs2 = App.views.songs();
       deferred['songs'].shift().resolve({{ items: [], drive_configured: true }});
       await pSongs2;
       const staleStorageGet = deferred['songs/storage'].shift();
@@ -380,7 +370,7 @@ def test_songs_and_voice_companion_non_blocking_js_runtime():
 
       // 2. #voice-companion renders immediately when life/voice-companion resolves while gateway
       //    is still pending, then updates gateway card asynchronously.
-      const pVc = voiceCompanion();
+      const pVc = App.views.voiceCompanion();
       assert(deferred['life/voice-companion'].length === 1, 'vc API must start');
       assert(deferred['life/voice-companion/gateway'].length === 1, 'gw API must start async');
 
@@ -432,7 +422,7 @@ def test_songs_and_voice_companion_non_blocking_js_runtime():
 
       // 2b. Saving vc-gw-form (PUT) bumps vcGwFetchGen so a stale in-flight GET cannot overwrite.
       clearDirty('vc-gw-form');
-      const pVc2 = voiceCompanion();
+      const pVc2 = App.views.voiceCompanion();
       deferred['life/voice-companion'].shift().resolve({{
         online: true, adapter_id: 'desktop', source: 'sqlite', config: {{}}, sessions: []
       }});
@@ -484,10 +474,7 @@ def test_ledger_balance_reuse_per_tab_abort_polling_guard_and_hash_login_runtime
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     ledger_js = (ADMIN_DIR / "src" / "js" / "02-overview-ledger.js").read_text(encoding="utf-8")
-    shell_js = (ADMIN_DIR / "src" / "js" / "08-modules-shell.js").read_text(encoding="utf-8")
-    nav_start = shell_js.index("const panelLoads=new WeakMap();")
-    nav_end = shell_js.index("$('logout').addEventListener('click',logout);")
-    nav_login_js = shell_js[nav_start:nav_end]
+    shell_js = (ADMIN_DIR / "src" / "js" / "08c-shell.js").read_text(encoding="utf-8")
 
     harness = f"""
     {load_admin_dom_harness(all_ids)}
@@ -497,19 +484,15 @@ def test_ledger_balance_reuse_per_tab_abort_polling_guard_and_hash_login_runtime
       () => {{ intervalFn = null; }}
     );
     location.hash = '#ledger';
-    function previewWakeWindow(){{}}
-    function lifeFmt(v){{ return String(v||''); }}
-    function showNotebookAvailability(){{}}
-    function stampDashboard(){{}}
-    function providerBadge(p){{ return String(p||''); }}
 
     {core_js}
+    const {{ $, activeRequestSignal, abortTabRequests, logout }} = App.core;
 
     // Verify activeRequestSignal splits GET (tabRequests) vs write (sessionRequests).
     const initialTabSig = activeRequestSignal('GET');
     const initialSessSig = activeRequestSignal('PUT');
-    assert(initialTabSig === tabRequests.signal, 'GET must bind to tabRequests');
-    assert(initialSessSig === sessionRequests.signal, 'PUT must bind to sessionRequests');
+    assert(initialTabSig === App.core.tabRequests.signal, 'GET must bind to tabRequests');
+    assert(initialSessSig === App.core.sessionRequests.signal, 'PUT must bind to sessionRequests');
     abortTabRequests();
     assert(initialTabSig.aborted === true, 'abortTabRequests must abort GET signal');
     assert(initialSessSig.aborted === false, 'abortTabRequests must NOT abort session signal');
@@ -550,7 +533,7 @@ def test_ledger_balance_reuse_per_tab_abort_polling_guard_and_hash_login_runtime
     }};
 
     const pendingTabLoads = {{}};
-    api = (path, method='GET', data) => {{
+    App.core.api = (path, method='GET', data) => {{
       const sig = activeRequestSignal(method);
       apiCalls.push({{ path, method, sig }});
       if (path === 'global/overview' || path === 'global/dashboard') {{
@@ -586,35 +569,30 @@ def test_ledger_balance_reuse_per_tab_abort_polling_guard_and_hash_login_runtime
     }};
 
     {ledger_js}
+    {shell_js}
 
-    // Minimal shell wiring for navigate() + login-form + polling guard tests.
-    const sections = new Map([
-      ['overview', {{ workspace: 'core', title: '总览' }}],
-      ['ledger', {{ workspace: 'core', title: '账本' }}],
-      ['logs', {{ workspace: 'core', title: '日志' }}]
-    ]);
-    function closeNavigation(){{}}
-    function selectTab(k){{ tab = k; }}
-    function syncHash(k){{ location.hash = '#' + k; }}
-    function revealSectionFor(){{}}
-    const tabLoaders = {{
-      overview: () => dashboard(),
-      ledger: () => ledger(),
-      logs: () => new Promise((resolve, reject) => {{
-        const sig = activeRequestSignal('GET');
-        (pendingTabLoads.logs ||= []).push({{ resolve, reject, sig }});
-      }})
-    }};
-    function refreshTab(k=tab){{ return tabLoaders[k](); }}
+    // Seed minimal shell sections & test spies for navigate() + login-form + polling guard tests.
+    for (const [k, meta] of [
+      ['overview', {{ workspace: 'core', title: '总览', button: new MockNode('button') }}],
+      ['ledger', {{ workspace: 'core', title: '账本', button: new MockNode('button') }}],
+      ['logs', {{ workspace: 'core', title: '日志', button: new MockNode('button') }}]
+    ]) {{
+      App.actions.sections.set(k, meta);
+    }}
+    App.actions.closeNavigation = () => {{}};
+    App.actions.selectTab = k => {{ App.core.tab = k; }};
+    App.actions.syncHash = k => {{ location.hash = '#' + k; }};
+    App.actions.tabLoaders.logs = () => new Promise((resolve, reject) => {{
+      const sig = activeRequestSignal('GET');
+      (pendingTabLoads.logs ||= []).push({{ resolve, reject, sig }});
+    }});
     let logsCalls = 0;
     let resolvePoll = null;
-    function logs(){{
+    App.views.logs = () => {{
       logsCalls++;
       return new Promise(resolve => {{ resolvePoll = resolve; }});
-    }}
-    function decisionAudit(){{ return Promise.resolve(); }}
-
-    {nav_login_js}
+    }};
+    App.views.decisionAudit = () => Promise.resolve();
 
     function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
     async function flush() {{ for (let i = 0; i < 10; i++) await Promise.resolve(); }}
@@ -652,19 +630,19 @@ def test_ledger_balance_reuse_per_tab_abort_polling_guard_and_hash_login_runtime
       );
 
       // 2. Tab switch aborts previous tab's in-flight GET signal; rapid A->B->A starts fresh load.
-      const pLogs1 = navigate('logs');
+      const pLogs1 = App.actions.navigate('logs');
       assert(pendingTabLoads.logs.length === 1, 'logs load 1 started');
       const sigLogs1 = pendingTabLoads.logs[0].sig;
       assert(sigLogs1.aborted === false, 'logs 1 signal initially live');
 
-      const pOv = navigate('overview');
+      const pOv = App.actions.navigate('overview');
       assert(sigLogs1.aborted === true, 'switching to overview must abort logs 1 GET signal');
       pendingTabLoads.logs[0].reject(new DOMException('aborted', 'AbortError'));
       await pLogs1;
       await pOv;
 
       // 3. 15s polling guard prevents overlapping requests while previous poll is in-flight.
-      tab = 'logs';
+      App.core.tab = 'logs';
       assert(typeof intervalFn === 'function', 'login must register polling interval');
       logsCalls = 0;
       intervalFn();
@@ -749,7 +727,7 @@ def test_mutation_observer_scoped_to_forms_not_body_js_runtime():
     assert(staticLabel.textContent.includes('初始额度 USD'), 'static label main text');
     const hints1 = staticLabel.children.filter(c => c.className === 'field-hint');
     assert(hints1.length === 1 && hints1[0].textContent === 'initial_usd', 'static hint mismatch');
-    enhanceLabels(formA);
+    App.actions.enhanceLabels(formA);
     const hints2 = staticLabel.children.filter(c => c.className === 'field-hint');
     assert(hints2.length === 1, 'enhanceLabels must be idempotent');
 
@@ -759,7 +737,7 @@ def test_mutation_observer_scoped_to_forms_not_body_js_runtime():
     const dynInput = new MockNode('input');
     dynLabel.append('显示名称（display_name）', dynInput);
     dynForm.append(dynLabel);
-    enhanceLabels(dynForm);
+    App.actions.enhanceLabels(dynForm);
     const dynHints = dynLabel.children.filter(c => c.className === 'field-hint');
     assert(
       dynHints.length === 1 && dynHints[0].textContent === 'display_name',

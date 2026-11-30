@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
 import hashlib
-import inspect
 import json
 import logging
 import math
@@ -16,7 +14,6 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -61,9 +58,23 @@ from hakimi_plugin_sdk.bili_common import (
 from hakimi_plugin_sdk.bili_common import (
     wbi_sign as _common_wbi_sign,
 )
+from hakimi_plugin_sdk.bili_http import (
+    CDN_DECOUPLED_RISK_HTTP_STATUSES,
+    PLUGIN_ACCOUNT_POLICY,
+    SILENT_PATROL_FAILURE_REASONS,
+    BiliAccountProtocolMixin,
+    build_account_status,
+    build_watched_event_payload,
+    format_surfed_entry,
+    format_watched_lookup,
+    mask_account_mid,
+    merge_credentials,
+    normalize_cover_url,
+    parse_patrol_selection,
+    strip_legacy_policy_fields,
+)
 
 from .client import (
-    NODE_TRANSPORT_ERRORS,
     BiliClientError,
     BiliPublicClient,
     bounded_json,
@@ -84,7 +95,8 @@ _PUBLIC_DEGRADE_ERRORS = PUBLIC_DEGRADE_ERRORS
 # HTTP 403/567 edge/CDN errors are intentionally excluded from 12h risk cooldown
 # (see test_cdn_errors_decoupled_from_12h_cooldown); HTTP 401 on authenticated API
 # calls maps to `bili_cookie_expired` alongside JSON code -101.
-_RISK_HTTP_STATUSES: frozenset[int] = frozenset({412, 429})
+_RISK_HTTP_STATUSES = CDN_DECOUPLED_RISK_HTTP_STATUSES
+_normalize_cover_url = normalize_cover_url
 
 
 def wbi_sign(
@@ -199,22 +211,6 @@ def learning_source_label(mode: str, material_scope: str) -> str:
     return "公开简介评论摘要"
 
 
-def _normalize_cover_url(raw_pic: Any) -> str | None:
-    """Normalize a Bilibili cover URL from `http://` or `//` to `https://` and validate it."""
-    if not isinstance(raw_pic, str):
-        return None
-    candidate = raw_pic.strip()
-    if not candidate:
-        return None
-    if candidate.startswith("//"):
-        candidate = "https:" + candidate
-    elif candidate[:7].lower() == "http://":
-        candidate = "https://" + candidate[7:]
-    if ".." in candidate or not COVER_URL_RE.fullmatch(candidate):
-        return None
-    return candidate
-
-
 def _private_priority_visible(
     meta: dict[str, Any] | None, *, session_scope: str, now: float
 ) -> tuple[bool, bool]:
@@ -237,8 +233,13 @@ def _private_priority_visible(
     return True, False
 
 
-class BiliPatrolEngine:
+class BiliPatrolEngine(BiliAccountProtocolMixin):
     """Autonomous Bilibili patrol, WBI/SPI session manager, and KV persistence engine."""
+
+    _error_cls = BiliClientError
+    _rpc_error_types = (PluginRpcError, TimeoutError, OSError)
+    _cover_thumb_error_types = (PluginRpcError, TimeoutError, ValueError)
+    _account_policy = PLUGIN_ACCOUNT_POLICY
 
     def __init__(
         self,
@@ -318,9 +319,11 @@ class BiliPatrolEngine:
             await self.http.aclose()
 
     def _is_module_enabled(self) -> bool:
-        if callable(self.module_enabled):
-            return bool(self.module_enabled())
-        return bool(self.module_enabled)
+        return (
+            bool(self.module_enabled())
+            if callable(self.module_enabled)
+            else bool(self.module_enabled)
+        )
 
     def _client_connected(self) -> bool:
         return self.client is not None and bool(getattr(self.client, "connected", True))
@@ -329,6 +332,32 @@ class BiliPatrolEngine:
         return bool(
             self.client is not None and self.node_connected and self.node_bili_delegate_enabled
         )
+
+    def _fallback_local(self) -> bool:
+        return self.node_bili_fallback_local
+
+    def _has_prior_request(self) -> bool:
+        return bool(self._has_requested or self.last_request > 0)
+
+    def _mark_requested(self) -> None:
+        self.last_request = time.monotonic()
+        self._has_requested = True
+
+    def _max_context_bytes(self) -> int:
+        return self.max_context_bytes
+
+    def _extract_error(self, exc: BaseException) -> tuple[str, str]:
+        if isinstance(exc, PluginRpcError):
+            return exc.code, getattr(exc, "detail", "") or exc.message
+        return str(exc) or type(exc).__name__, ""
+
+    _extract_rpc_error = _extract_error
+
+    async def _node_call(self, action: str, params: dict[str, Any]) -> Any:
+        return await self.client.node_call(action, params)
+
+    async def _fetch_json(self, method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+        return await bounded_json(self.http, method, url, **kwargs)
 
     def set_node_connected(self, connected: bool) -> None:
         self.node_connected = bool(connected)
@@ -343,9 +372,6 @@ class BiliPatrolEngine:
     def _secrets(self) -> list[str]:
         return [v for v in self.creds.values() if v]
 
-    def local(self, now: float | None = None) -> datetime:
-        return datetime.fromtimestamp(self.clock() if now is None else now, self.zone)
-
     def _device_fingerprint(self) -> str:
         raw = json.dumps(
             ["bili-device-credentials", *(self.creds[key] for key in CREDENTIAL_KEYS[:-1])],
@@ -353,11 +379,6 @@ class BiliPatrolEngine:
             separators=(",", ":"),
         ).encode()
         return hashlib.sha256(raw).hexdigest()
-
-    def _extract_rpc_error(self, exc: BaseException) -> tuple[str, str]:
-        if isinstance(exc, PluginRpcError):
-            return exc.code, getattr(exc, "detail", "") or exc.message
-        return str(exc) or type(exc).__name__, ""
 
     def patrol_unavailable(self) -> str | None:
         """Return unavailability code matching built-in BilibiliSurfModule semantics."""
@@ -378,7 +399,7 @@ class BiliPatrolEngine:
             "backend": "local",
             "cn_delegate": bool(self.node_connected and self.node_bili_delegate_enabled),
             "node_connected": bool(self.node_connected),
-            "account_mask": ("…" + self.account["mid"][-4:]) if self.account else None,
+            "account_mask": mask_account_mid(self.account),
             "cooldown_until": self.blocked_until,
             "last_error": self.last_error,
         }
@@ -704,10 +725,7 @@ class BiliPatrolEngine:
 
             raw_policy = await self.client.state_get("policy")
             if isinstance(raw_policy, dict):
-                cleaned_policy = {
-                    k: v for k, v in raw_policy.items() if k not in {"times", "jitter_minutes"}
-                }
-                self.policy = BiliPolicy.model_validate(cleaned_policy)
+                self.policy = BiliPolicy.model_validate(strip_legacy_policy_fields(raw_policy))
                 self.overridden = True
             else:
                 self.policy = self.env_policy
@@ -751,38 +769,6 @@ class BiliPatrolEngine:
 
             self._initialized = True
 
-    def _ensure_current(self, *, epoch: int | None = None, allow_cooldown: bool = False) -> None:
-        if not self._is_module_enabled():
-            raise BiliClientError("module_disabled")
-        if not allow_cooldown and self.blocked_until > self.clock():
-            raise BiliClientError("bili_account_cooling_down")
-        if epoch is not None and epoch != self.credentials_epoch:
-            raise BiliClientError("bili_settings_changed")
-        public = self.public_read_context.get()
-        if public is not None and public[0] != self.credentials_epoch:
-            raise BiliClientError("bili_settings_changed")
-        context = self.patrol_context.get()
-        if context is not None and (
-            not self.policy.enabled or context != (self.policy_epoch, self.credentials_epoch)
-        ):
-            raise BiliClientError("bili_settings_changed")
-
-    async def _ensure_request_current(self) -> None:
-        self._ensure_current()
-        public = self.public_read_context.get()
-        if public is not None and public[1] is not None:
-            try:
-                result = public[1]()
-                if inspect.isawaitable(result):
-                    result = await result
-                if result is False:
-                    raise BiliClientError("bili_request_revoked")
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                raise BiliClientError("bili_request_revoked") from None
-        self._ensure_current()
-
     async def set_policy(self, value_or_none: BiliPolicy | dict[str, Any] | None) -> dict[str, Any]:
         """Persist or reset autonomous patrol policy in encrypted KV."""
         async with self.policy_lock:
@@ -811,11 +797,7 @@ class BiliPatrolEngine:
             else CredentialUpdate.model_validate(update_dict)
         )
         async with self.policy_lock, self.network_lock:
-            value = (
-                {key: "" for key in CREDENTIAL_KEYS}
-                if update.clear
-                else {key: getattr(update, key) or self.creds[key] for key in CREDENTIAL_KEYS}
-            )
+            value = merge_credentials(self.creds, update)
             await self.client.state_set("credentials", {"creds": value, "source": "sqlite"})
             self.checked_at = None
             self.account = None
@@ -825,26 +807,6 @@ class BiliPatrolEngine:
             self.credentials_epoch += 1
         await self._push_runtime_status()
         return await self.status()
-
-    async def _pace_request(self) -> None:
-        if self._has_requested or self.last_request > 0:
-            delay = max(0.0, self.rng.uniform(2, 6) - (time.monotonic() - self.last_request))
-            if delay > 0:
-                await self.sleep(delay)
-        await self._ensure_request_current()
-        self.last_request = time.monotonic()
-        self._has_requested = True
-
-    def _headers(self, *, subtitle: bool = False) -> dict[str, str]:
-        return {
-            "Referer": "https://www.bilibili.com/",
-            "User-Agent": USER_AGENT,
-            "Cookie": ""
-            if subtitle
-            else "; ".join(
-                COOKIE_NAMES[key] + "=" + value for key, value in self.creds.items() if value
-            ),
-        }
 
     async def _risk(self, reason: str) -> None:
         self.blocked_until = self.clock() + RISK_COOLDOWN_SECONDS
@@ -872,53 +834,6 @@ class BiliPatrolEngine:
             pass
         return {"cooldown_until": self.blocked_until, "last_error": self.last_error}
 
-    async def _delegated_bili_request(
-        self,
-        path: str,
-        params: dict[str, Any] | None = None,
-        *,
-        post: dict[str, Any] | None = None,
-        subtitle: bool = False,
-        cookies: dict[str, str],
-    ) -> dict[str, Any] | None:
-        try:
-            res = await self.client.node_call(
-                "bili.request",
-                {
-                    "method": "POST" if post is not None else "GET",
-                    "path": path,
-                    "params": params or {},
-                    "post": post,
-                    "subtitle": bool(subtitle),
-                    "cookies": cookies,
-                },
-            )
-        except (PluginRpcError, TimeoutError, OSError) as exc:
-            code, detail = self._extract_rpc_error(exc)
-            if code in NODE_TRANSPORT_ERRORS:
-                if (
-                    post is None
-                    or code in {"node_disconnected", "node_not_dispatched", "plugin_disconnected"}
-                ) and self.node_bili_fallback_local:
-                    return None
-                raise BiliClientError("bili_account_unavailable") from None
-            if code == "bili_http_status" or code.startswith("bili_http_status"):
-                combined = f"{code}:{detail}"
-                if not subtitle:
-                    if re.search(r"(?<!\d)(412|429)(?!\d)", combined):
-                        await self._risk("bili_account_risk")
-                    elif cookies.get("sessdata") and re.search(r"(?<!\d)401(?!\d)", combined):
-                        await self._risk("bili_cookie_expired")
-                raise BiliClientError("bili_account_unavailable") from None
-            raise BiliClientError("bili_account_unavailable") from None
-        except Exception:
-            raise BiliClientError("bili_account_unavailable") from None
-
-        envelope = res.get("envelope") if isinstance(res, dict) else None
-        if not isinstance(envelope, dict):
-            raise BiliClientError("bili_account_unavailable")
-        return envelope
-
     async def _ensure_buvid4_locked(self) -> None:
         """Best-effort SPI `buvid4` lookup under network_lock, persisted before HTTP call."""
         if self.creds["buvid4"] or not (self.creds["sessdata"] and self.creds["bili_jct"]):
@@ -935,56 +850,7 @@ class BiliPatrolEngine:
         await self._save_account_state()
         await self._pace_request()
 
-        status, value = "unavailable", ""
-        obj: dict[str, Any] | None = None
-        try:
-            if self._can_delegate():
-                obj = await self._delegated_bili_request(
-                    SPI_PATH,
-                    cookies={k: v for k, v in self.creds.items() if v},
-                )
-            if obj is None:
-                obj = await bounded_json(
-                    self.http,
-                    "GET",
-                    API_ORIGIN + SPI_PATH,
-                    headers=self._headers(),
-                    max_bytes=16384,
-                    timeout=5,
-                )
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code in _RISK_HTTP_STATUSES:
-                await self._risk("bili_account_risk")
-            obj = None
-        except BiliClientError as exc:
-            if exc.code in {"bili_account_risk", "bili_cookie_expired"}:
-                raise
-            obj = None
-        except (httpx.HTTPError, ValueError, RecursionError):
-            obj = None
-        finally:
-            self.last_request = time.monotonic()
-            self._has_requested = True
-
-        await self._ensure_request_current()
-        if obj is not None:
-            code = obj.get("code")
-            if has_voucher(obj) or code in (-101, -352, -412):
-                await self._risk("bili_cookie_expired" if code == -101 else "bili_account_risk")
-            data = obj.get("data")
-            if (
-                isinstance(code, int)
-                and not isinstance(code, bool)
-                and code == 0
-                and isinstance(data, dict)
-            ):
-                try:
-                    value = validate_cookie(data.get("b_4", ""))
-                except ValueError:
-                    value = ""
-                if value:
-                    status = "ready"
-
+        status, value = await self._fetch_spi_buvid4()
         if value:
             updated = {**self.creds, "buvid4": value}
             await self.client.state_set("credentials", {"creds": updated, "source": "sqlite"})
@@ -995,167 +861,11 @@ class BiliPatrolEngine:
 
     async def ensure_buvid4(self, guard: Callable[[], Any] | None = None) -> dict[str, str]:
         """Refresh `buvid4` if missing and return current Bilibili cookie dictionary."""
-
-        async def valid() -> None:
-            await self._ensure_request_current()
-            if guard is not None:
-                res = guard()
-                if inspect.isawaitable(res):
-                    res = await res
-                if res is False:
-                    raise BiliClientError("bili_request_revoked")
-            await self._ensure_request_current()
-
-        await valid()
-        async with self.network_lock:
-            await valid()
-            await self._ensure_buvid4_locked()
-            await valid()
-            return dict(self.creds)
-
-    async def _request(
-        self,
-        path: str,
-        params: dict[str, Any] | None = None,
-        *,
-        post: dict[str, Any] | None = None,
-        subtitle: bool = False,
-    ) -> dict[str, Any]:
-        public = self.public_read_context.get() is not None
-        if public and (post is not None or (not subtitle and path not in PUBLIC_READ_PATHS)):
-            raise BiliClientError("bili_public_read_only")
-        if subtitle:
-            if post is not None:
-                raise BiliClientError("bili_subtitle_host_forbidden")
-            _validate_subtitle_url(path)
-        elif path not in (POST_PATHS if post is not None else GET_PATHS):
-            raise BiliClientError("bili_endpoint_forbidden")
-
-        await self._ensure_request_current()
-        async with self.network_lock:
-            await self._ensure_request_current()
-            if not self.creds["sessdata"] and not public:
-                raise BiliClientError("bili_credentials_missing")
-            if not subtitle:
-                await self._ensure_buvid4_locked()
-            await self._pace_request()
-            headers = self._headers(subtitle=subtitle)
-            url = path if subtitle else API_ORIGIN + path
-            try:
-                obj: dict[str, Any] | None = None
-                if self._can_delegate():
-                    req_cookies = (
-                        {}
-                        if (subtitle or (public and not self.creds["sessdata"]))
-                        else {k: v for k, v in self.creds.items() if v}
-                    )
-                    obj = await self._delegated_bili_request(
-                        path,
-                        params,
-                        post=post,
-                        subtitle=subtitle,
-                        cookies=req_cookies,
-                    )
-                if obj is None:
-                    obj = await bounded_json(
-                        self.http,
-                        "POST" if post is not None else "GET",
-                        url,
-                        params=params,
-                        headers=headers,
-                        data=post,
-                        max_bytes=524288,
-                    )
-            except httpx.HTTPStatusError as exc:
-                if not subtitle:
-                    if exc.response.status_code in _RISK_HTTP_STATUSES:
-                        await self._risk("bili_account_risk")
-                    elif not public and exc.response.status_code == 401:
-                        await self._risk("bili_cookie_expired")
-                raise BiliClientError("bili_account_unavailable") from None
-            except BiliClientError:
-                raise
-            except (httpx.HTTPError, ValueError):
-                raise BiliClientError("bili_account_unavailable") from None
-            finally:
-                self.last_request = time.monotonic()
-                self._has_requested = True
-
-            if subtitle:
-                await self._ensure_request_current()
-                return obj
-
-            anonymous_nav = False
-            if (
-                public
-                and not self.creds["sessdata"]
-                and post is None
-                and path == "/x/web-interface/nav"
-                and obj.get("code") == -101
-                and isinstance(obj.get("data"), dict)
-                and obj["data"].get("isLogin") is False
-                and not has_voucher(obj)
-            ):
-                try:
-                    wbi_keys(obj["data"])
-                    anonymous_nav = True
-                except (BiliClientError, AttributeError, TypeError, ValueError):
-                    pass
-            if has_voucher(obj) or (obj.get("code") in {-101, -352, -412} and not anonymous_nav):
-                await self._risk(
-                    "bili_cookie_expired" if obj.get("code") == -101 else "bili_account_risk"
-                )
-            await self._ensure_request_current()
-            if obj.get("code") != 0 and not anonymous_nav:
-                raise BiliClientError("bili_account_upstream_error")
-            data = obj.get("data")
-            return data if isinstance(data, dict) else {}
-
-    async def fetch_cover_thumbnail(self, cover_url: str) -> dict[str, Any] | None:
-        """Fetch a bounded JPEG cover thumbnail via CN node when online."""
-        if (
-            not self._is_module_enabled()
-            or not isinstance(cover_url, str)
-            or ".." in cover_url
-            or not COVER_URL_RE.fullmatch(cover_url)
-            or not self._can_delegate()
-        ):
-            return None
-        try:
-            res = await self.client.node_call("bili.cover_thumb", {"url": cover_url})
-        except (PluginRpcError, TimeoutError, ValueError):
-            return None
-        if not isinstance(res, dict) or res.get("mime_type") != "image/jpeg":
-            return None
-        n_bytes = res.get("bytes")
-        data_b64 = res.get("data_b64")
-        if (
-            isinstance(n_bytes, bool)
-            or not isinstance(n_bytes, int)
-            or not (1 <= n_bytes <= MAX_COVER_THUMB_BYTES)
-            or not isinstance(data_b64, str)
-            or not data_b64
-        ):
-            return None
-        try:
-            raw = base64.b64decode(data_b64, validate=True)
-        except ValueError:
-            return None
-        if not (1 <= len(raw) <= MAX_COVER_THUMB_BYTES):
-            return None
-        return dict(res)
+        return await self._guarded_credentials_snapshot(guard=guard)
 
     async def nav(self) -> dict[str, str]:
         """Validate account session via `/x/web-interface/nav` and refresh WBI keys."""
-        epoch = self.credentials_epoch
-        data = await self._request("/x/web-interface/nav")
-        self._ensure_current(epoch=epoch)
-        if data.get("isLogin") is not True:
-            await self._risk("bili_cookie_expired")
-        mid = str(data.get("mid", ""))
-        if not re.fullmatch("[1-9][0-9]{0,19}", mid):
-            raise BiliClientError("bili_account_schema_changed")
-        keys = wbi_keys(data)
+        epoch, mid, keys = await self._fetch_nav_identity()
         async with self.policy_lock:
             self._ensure_current(epoch=epoch)
             self.keys = keys
@@ -1185,208 +895,7 @@ class BiliPatrolEngine:
                 blocked.add(bv)
         return blocked
 
-    async def candidates(self) -> list[dict[str, Any]]:
-        """Collect deduplicated candidate videos from home feed and subscribed dynamic feed."""
-        self._ensure_current()
-        feed = await self._request(
-            "/x/web-interface/wbi/index/top/feed/rcmd",
-            wbi_sign(
-                {
-                    "ps": 12,
-                    "fresh_idx": 1,
-                    "fresh_type": 4,
-                    "feed_version": "V8",
-                    "homepage_ver": 1,
-                    "version": 1,
-                },
-                self.keys,
-                self.clock(),
-            ),
-        )
-        dynamic = await self._request(
-            "/x/polymer/web-dynamic/v1/feed/all", {"type": "video", "platform": "web"}
-        )
-        found: dict[str, dict[str, Any]] = {}
-        for row in (feed.get("item") or [])[:10]:
-            if not isinstance(row, dict) or row.get("goto") != "av":
-                continue
-            bv = row.get("bvid", "")
-            if not isinstance(bv, str) or not re.fullmatch(BVID, bv):
-                continue
-            found[bv] = {
-                "bvid": bv,
-                "title": clean_text(str(row.get("title", "")))[:120],
-                "up": clean_text(str((row.get("owner") or {}).get("name", "")))[:50],
-                "category": clean_text(str(row.get("tname", "")))[:30],
-                "tags": [],
-            }
-        for row in (dynamic.get("items") or [])[:5]:
-            if not isinstance(row, dict) or row.get("type") != "DYNAMIC_TYPE_AV":
-                continue
-            modules = row.get("modules") or {}
-            dynamic_mod = modules.get("module_dynamic") or {}
-            archive = (dynamic_mod.get("major") or {}).get("archive") or {}
-            bv = archive.get("bvid", "")
-            if not isinstance(bv, str) or not re.fullmatch(BVID, bv):
-                continue
-            found[bv] = {
-                "bvid": bv,
-                "title": clean_text(str(archive.get("title", "")))[:120],
-                "up": clean_text(str((modules.get("module_author") or {}).get("name", "")))[:50],
-                "category": "关注动态",
-                "tags": [],
-            }
-        seen = self._blocked_candidates(list(found), self.clock())
-        return [v for k, v in found.items() if k not in seen][:15]
-
-    async def material(self, bvid: str) -> tuple[int, dict[str, Any]]:
-        """Collect bounded public video metadata, WBI subtitles, and hot comments."""
-        self._ensure_current()
-        if not isinstance(bvid, str) or not re.fullmatch(BVID, bvid):
-            raise BiliClientError("invalid_bvid")
-        info = await self._request("/x/web-interface/view", {"bvid": bvid})
-        if info.get("bvid") != bvid:
-            raise BiliClientError("bili_video_mismatch")
-        aid, cid = info.get("aid"), info.get("cid")
-        if any(isinstance(x, bool) or not isinstance(x, int) or x <= 0 for x in (aid, cid)):
-            raise BiliClientError("bili_video_schema_changed")
-        assert isinstance(aid, int)
-        assert isinstance(cid, int)
-        duration = video_duration(info.get("duration"))
-        cover_url = _normalize_cover_url(info.get("pic"))
-        transcript, complete, subtitle_status = "", False, "missing"
-        subtitles: list[Any] = []
-        try:
-            player = await self._request(
-                "/x/player/wbi/v2",
-                wbi_sign({"bvid": bvid, "cid": cid}, self.keys, self.clock()),
-            )
-            subtitles = (player.get("subtitle") or {}).get("subtitles") or []
-        except BiliClientError as exc:
-            if self.patrol_context.get() is not None or exc.code not in {
-                "bili_account_unavailable",
-                "bili_account_upstream_error",
-            }:
-                raise
-            subtitles, subtitle_status = [], "unavailable"
-
-        if subtitles:
-            sub = next(
-                (s for s in subtitles if str(s.get("lan", "")).startswith(("zh", "ai-zh"))),
-                subtitles[0],
-            )
-            url = str(sub.get("subtitle_url", ""))
-            url = "https:" + url if url.startswith("//") else url
-            _validate_subtitle_url(url)
-            try:
-                body = await self._request(url, subtitle=True)
-                transcript, complete, subtitle_status = subtitle_text(body, duration)
-            except BiliClientError as exc:
-                if self.patrol_context.get() is not None or exc.code not in {
-                    "bili_account_unavailable",
-                    "bili_account_upstream_error",
-                    "upstream_body_too_large",
-                }:
-                    raise
-                subtitle_status = "unavailable"
-
-        comments: list[str] = []
-        try:
-            replies = await self._request(
-                "/x/v2/reply", {"type": 1, "oid": aid, "sort": 1, "ps": 5, "pn": 1}
-            )
-            raw_replies: list[Any] = []
-            top_reply = (replies.get("upper") or {}).get("top")
-            if isinstance(top_reply, dict):
-                raw_replies.append(top_reply)
-            raw_replies.extend((replies.get("hots") or replies.get("replies") or [])[:5])
-            seen_comments: set[str] = set()
-            for r in raw_replies:
-                if not isinstance(r, dict):
-                    continue
-                msg = clean_text(str((r.get("content") or {}).get("message", "")))[:250].strip()
-                if msg and msg not in seen_comments:
-                    seen_comments.add(msg)
-                    comments.append(msg)
-                if len(comments) >= 5:
-                    break
-        except BiliClientError as exc:
-            if exc.code not in {"bili_account_unavailable", "bili_account_upstream_error"}:
-                raise
-
-        result_mat: dict[str, Any] = {
-            "bvid": bvid,
-            "cid": cid,
-            "title": clean_text(str(info.get("title", "")))[:150],
-            "description": clean_text(str(info.get("desc", "")))[:1500],
-            "duration": duration,
-            "subtitle_excerpt": transcript,
-            "subtitle_complete": complete,
-            "subtitle_status": subtitle_status,
-            "hot_comments_unverified": comments,
-            "material_scope": (
-                "full_subtitle"
-                if complete
-                else "partial_subtitle"
-                if transcript
-                else "metadata_only"
-            ),
-        }
-        if cover_url is not None:
-            result_mat["cover_url"] = cover_url
-        return aid, result_mat
-
-    async def public_material(
-        self, video_dict: dict[str, Any] | Any, guard: Callable[[], Any] | None = None
-    ) -> dict[str, Any]:
-        """Read one validated public video without enabling autonomous account patrol."""
-        if isinstance(video_dict, dict):
-            bvid = str(video_dict.get("bvid") or "")
-            title = str(video_dict.get("title") or "")
-            description = str(video_dict.get("description") or "")
-        else:
-            bvid = str(getattr(video_dict, "bvid", "") or "")
-            title = str(getattr(video_dict, "title", "") or "")
-            description = str(getattr(video_dict, "description", "") or "")
-
-        if not re.fullmatch(BVID, bvid):
-            raise BiliClientError("invalid_bvid")
-
-        fallback: dict[str, Any] = {
-            "bvid": bvid,
-            "title": clean_text(title)[:150],
-            "description": clean_text(description)[:1500],
-            "duration": None,
-            "subtitle_excerpt": "",
-            "subtitle_complete": False,
-            "subtitle_status": "unavailable",
-            "hot_comments_unverified": [],
-            "material_scope": "metadata_only",
-        }
-        token = self.public_read_context.set((self.credentials_epoch, guard))
-        try:
-            await self._ensure_request_current()
-            if self.creds["sessdata"]:
-                await self.nav()
-            else:
-                data = await self._request("/x/web-interface/nav")
-                await self._ensure_request_current()
-                self.keys = wbi_keys(data)
-            _, material = await self.material(bvid)
-            await self._ensure_request_current()
-            return material
-        except BiliClientError as exc:
-            if exc.code not in _PUBLIC_DEGRADE_ERRORS:
-                raise
-            await self._ensure_request_current()
-            fallback["material_error"] = exc.code
-            return fallback
-        except (KeyError, TypeError, ValueError, AttributeError):
-            await self._ensure_request_current()
-            fallback["material_error"] = "bili_public_schema_changed"
-            return fallback
-        finally:
-            self.public_read_context.reset(token)
+    _get_blocked_candidates = _blocked_candidates
 
     def _actions_for_day(self, day: str) -> int:
         return sum(1 for item in self.actions_log if item.get("day") == day)
@@ -1396,116 +905,55 @@ class BiliPatrolEngine:
             item.get("bvid") == bvid and item.get("kind") == kind for item in self.actions_log
         )
 
-    async def _interaction(self, bvid: str, aid: int, pick: Pick, epoch: int) -> None:
-        for kind, requested, path, data in (
-            ("like", pick.like, "/x/web-interface/archive/like", {"aid": aid, "like": 1}),
-            ("favorite", pick.favorite, "/x/v3/fav/resource/deal", {"rid": aid, "type": 2}),
-        ):
-            async with self.policy_lock:
-                self._ensure_current(epoch=epoch)
-                cfg = self.policy
-                if (
-                    not cfg.enabled
-                    or not requested
-                    or not getattr(cfg, "allow_" + kind)
-                    or epoch != self.credentials_epoch
-                ):
-                    continue
-                if not self.creds["bili_jct"]:
-                    raise BiliClientError("bili_csrf_missing")
-                budget = await self.client.ai_budget_check("patrol")
-                if budget.get("hard_stop"):
-                    raise BiliClientError("budget_hard_stop")
-                day = self.local().date().isoformat()
-                if self._actions_for_day(day) >= cfg.daily_action_limit:
-                    return
-                if kind == "like":
-                    relation = await self._request(
-                        "/x/web-interface/archive/relation", {"bvid": bvid}
-                    )
-                    if relation.get("like"):
-                        continue
-                if kind == "favorite":
-                    if not self.account or not self.account.get("mid"):
-                        raise BiliClientError("bili_account_schema_changed")
-                    folders = await self._request(
-                        "/x/v3/fav/folder/created/list-all",
-                        {"up_mid": self.account["mid"], "type": 2, "rid": aid},
-                    )
-                    if not any(
-                        str(f.get("id")) == cfg.favorite_folder_id
-                        for f in (folders.get("list") or [])
-                    ):
-                        raise BiliClientError("bili_favorite_folder_not_owned")
-                    data["add_media_ids"] = cfg.favorite_folder_id
-                    data["del_media_ids"] = ""
+    async def _is_patrol_hard_stopped(self) -> bool:
+        return bool((await self.client.ai_budget_check("patrol")).get("hard_stop"))
 
-                if self._has_action(bvid, kind):
-                    continue
-                if self._actions_for_day(day) >= cfg.daily_action_limit:
-                    return
+    async def _count_day_actions(self, day: str) -> int:
+        return self._actions_for_day(day)
 
-                entry = {
-                    "day": day,
-                    "bvid": bvid,
-                    "kind": kind,
-                    "status": "sending",
-                    "created": self.clock(),
-                }
-                self.actions_log.insert(0, entry)
-                await self._save_actions_log()
+    async def _begin_interaction_action(
+        self, bvid: str, kind: str, daily_limit: int
+    ) -> tuple[str, Any]:
+        day = self.local().date().isoformat()
+        if self._has_action(bvid, kind):
+            return "skip", None
+        if self._actions_for_day(day) >= daily_limit:
+            return "limit", None
+        entry = {
+            "day": day,
+            "bvid": bvid,
+            "kind": kind,
+            "status": "sending",
+            "created": self.clock(),
+        }
+        self.actions_log.insert(0, entry)
+        await self._save_actions_log()
+        return "ok", entry
 
-                post_data = {**data, "csrf": self.creds["bili_jct"]}
-                try:
-                    await self._request(path, post=post_data)
-                except BaseException:
-                    entry["status"] = "uncertain"
-                    await self._save_actions_log()
-                    raise
-
-                entry["status"] = "done"
-                await self._save_actions_log()
-
-                idx_item = self.watched_index.get("items", {}).get(bvid)
-                if idx_item is not None:
-                    acts = list(idx_item.get("actions") or [])
-                    if kind not in acts:
-                        acts.append(kind)
-                        idx_item["actions"] = sorted(acts)
-                    await self._save_watched_index()
-
-                doc = self._watched_cache.get(bvid)
-                if doc is None:
-                    doc = await self.client.state_get(f"watched.{bvid}")
-                if isinstance(doc, dict):
-                    doc_acts = list(doc.get("actions") or [])
-                    if kind not in doc_acts:
-                        doc_acts.append(kind)
-                        doc["actions"] = sorted(doc_acts)
-                    self._watched_cache[bvid] = doc
-                    await self.client.state_set(f"watched.{bvid}", doc)
-
-    def _bounded(self, payload: dict[str, Any]) -> dict[str, Any]:
-        def wire_len(obj: dict[str, Any]) -> int:
-            return len(json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-
-        if wire_len(payload) > self.max_context_bytes:
-            for key in ("subtitle_excerpt", "description"):
-                if key in payload and isinstance(payload[key], str):
-                    if key == "subtitle_excerpt" and len(payload[key]) > 500:
-                        payload["subtitle_complete"] = False
-                        payload["subtitle_status"] = "truncated"
-                        payload["material_scope"] = "partial_subtitle"
-                    payload[key] = payload[key][:500]
-            if "hot_comments_unverified" in payload and isinstance(
-                payload["hot_comments_unverified"], list
-            ):
-                payload["hot_comments_unverified"] = payload["hot_comments_unverified"][:1]
-        if wire_len(payload) > self.max_context_bytes and "memory_preferences" in payload:
-            payload.pop("memory_preferences", None)
-        if wire_len(payload) > self.max_context_bytes:
-            raise BiliClientError("context_too_large")
-        return payload
+    async def _finish_interaction_action(
+        self, token: Any, bvid: str, kind: str, status: str
+    ) -> None:
+        token["status"] = status
+        await self._save_actions_log()
+        if status != "done":
+            return
+        idx_item = self.watched_index.get("items", {}).get(bvid)
+        if idx_item is not None:
+            acts = list(idx_item.get("actions") or [])
+            if kind not in acts:
+                acts.append(kind)
+                idx_item["actions"] = sorted(acts)
+            await self._save_watched_index()
+        doc = self._watched_cache.get(bvid)
+        if doc is None:
+            doc = await self.client.state_get(f"watched.{bvid}")
+        if isinstance(doc, dict):
+            doc_acts = list(doc.get("actions") or [])
+            if kind not in doc_acts:
+                doc_acts.append(kind)
+                doc["actions"] = sorted(doc_acts)
+            self._watched_cache[bvid] = doc
+            await self.client.state_set(f"watched.{bvid}", doc)
 
     def _actions_by_bvid(self, bvids: list[str]) -> dict[str, list[str]]:
         wanted = set(bvids)
@@ -1571,16 +1019,9 @@ class BiliPatrolEngine:
             if not notes:
                 continue
             created = float(doc.get("created") or item.get("created") or 0.0)
-            entry: dict[str, Any] = {
-                "bvid": bv,
-                "watched_at": datetime.fromtimestamp(created, self.zone).strftime("%m-%d %H:%M"),
-                "notes": notes,
-            }
             doc_acts = [str(a) for a in (doc.get("actions") or [])]
             acts = sorted(set([*doc_acts, *actions_map.get(bv, [])]))
-            if acts:
-                entry["actions"] = acts
-            results.append(entry)
+            results.append(format_surfed_entry(bv, created, notes, acts, self.zone))
         return results
 
     async def lookup_watched(
@@ -1621,12 +1062,7 @@ class BiliPatrolEngine:
         notes = _truncate_text(raw_summary, min(1200, max(1, int(limit))))
         if not notes:
             return None
-        return {
-            "already_watched_in_patrol": True,
-            "watched_at": datetime.fromtimestamp(created, self.zone).strftime("%Y-%m-%d %H:%M"),
-            "actions_taken": merged_actions,
-            "prior_patrol_notes": notes,
-        }
+        return format_watched_lookup(created, notes, merged_actions, self.zone)
 
     def _history_counts(self) -> dict[str, int]:
         done = 0
@@ -1664,40 +1100,33 @@ class BiliPatrolEngine:
             key=lambda r: float(r.get("created") or 0.0),
             reverse=True,
         )[:10]
-        actions_today = self._actions_for_day(day)
-        watched = self._history_counts()
-        uncertain_actions = sum(1 for act in self.actions_log if act.get("status") == "uncertain")
-        return {
-            "config": self.policy.model_dump(),
-            "source": "sqlite" if self.overridden else "env",
-            "environment": self.env_policy.model_dump(),
-            "credentials": {key: bool(value) for key, value in self.creds.items()},
-            "credential_source": self.creds_source,
-            "buvid4_autofill": {
-                "status": (
-                    "configured"
-                    if self.creds["buvid4"]
-                    else str(self.buvid4_device.get("status") or "not_attempted")
-                    if self.buvid4_device
-                    else "not_attempted"
-                ),
-                "attempted_at": (
-                    self.buvid4_device.get("attempted_at") if self.buvid4_device else None
-                ),
-            },
-            "account_mask": ("…" + self.account["mid"][-4:]) if self.account else None,
-            "checked_at": self.checked_at,
-            "cooldown_until": self.blocked_until,
-            "last_error": self.last_error,
-            "recent_runs": runs,
-            "actions_today": actions_today,
-            "watched_count": watched["done"],
-            "watch_history_counts": watched,
-            "uncertain_actions": uncertain_actions,
-            "scheduler": "life_engine",
-            "timezone": self.timezone,
-            "heartbeat_supported": False,
-        }
+        buvid4_status = (
+            str(self.buvid4_device.get("status") or "not_attempted")
+            if self.buvid4_device
+            else "not_attempted"
+        )
+        return build_account_status(
+            policy=self.policy,
+            overridden=self.overridden,
+            env_policy=self.env_policy,
+            creds=self.creds,
+            creds_source=self.creds_source,
+            buvid4_status=buvid4_status,
+            buvid4_attempted_at=self.buvid4_device.get("attempted_at")
+            if self.buvid4_device
+            else None,
+            account=self.account,
+            checked_at=self.checked_at,
+            cooldown_until=self.blocked_until,
+            last_error=self.last_error,
+            recent_runs=runs,
+            actions_today=self._actions_for_day(day),
+            watched_counts=self._history_counts(),
+            uncertain_actions=sum(
+                1 for act in self.actions_log if act.get("status") == "uncertain"
+            ),
+            timezone=self.timezone,
+        )
 
     async def _claim_bvid(self, bvid: str, run_id: str, now: float) -> bool:
         async with self.state_lock:
@@ -1811,15 +1240,7 @@ class BiliPatrolEngine:
         if self.run_lock.locked():
             return {"status": "busy"}
         async with self.run_lock:
-            if not self._is_module_enabled():
-                raise BiliClientError("module_disabled")
-            if not self.policy.enabled:
-                raise BiliClientError("bili_autonomous_disabled")
-            if not self.creds.get("sessdata"):
-                raise BiliClientError("bili_credentials_missing")
-            if self.blocked_until > self.clock():
-                raise BiliClientError("bili_account_cooling_down")
-            await self._check_patrol_budget()
+            await self._ensure_patrol_preflight()
 
             day = self.local().date().isoformat()
             effective_slot = slot or ("manual-" + key)
@@ -1891,13 +1312,9 @@ class BiliPatrolEngine:
                 self._ensure_current()
                 raw = await self.client.ai_generate("bili_selection", payload, budget_lane="patrol")
                 self._ensure_current()
-                selection = Selection.model_validate(json.loads(raw))
-                allowed = {v["bvid"] for v in candidates}
-                seen: set[str] = set()
-                for pick in selection.selected:
-                    if pick.bvid not in allowed or pick.bvid in seen:
-                        raise BiliClientError("bili_invalid_selection")
-                    seen.add(pick.bvid)
+                selection = parse_patrol_selection(
+                    raw, {v["bvid"] for v in candidates}, error_cls=BiliClientError
+                )
 
                 picks = selection.selected[:2]
                 for idx, pick in enumerate(picks):
@@ -1996,25 +1413,19 @@ class BiliPatrolEngine:
                         item["has_summary"] = True
                         await self._save_watched_index()
 
+                    event_payload = build_watched_event_payload(
+                        bvid=pick.bvid,
+                        learning_seconds=learned_at - learning_start,
+                        private_first=private_first,
+                        owner_private=owner_private,
+                        audience=audience,
+                        title=title_str,
+                        summary=summary,
+                    )
                     if private_first:
-                        event_payload: dict[str, Any] = {
-                            "bvid": pick.bvid,
-                            "learning_seconds": max(0.0, learned_at - learning_start),
-                            "activity_kind": "video_learning",
-                            "private_first": True,
-                            "owner_private": owner_private,
-                            "audience": audience,
-                        }
                         report_text: str | None = text if owner_private else None
                         mood_nick: str | None = None
                     else:
-                        event_payload = {
-                            "bvid": pick.bvid,
-                            "learning_seconds": max(0.0, learned_at - learning_start),
-                            "activity_kind": "video_learning",
-                            "title": title_str[:80],
-                            "summary": summary[:140],
-                        }
                         report_text = text
                         mood_nick = (
                             selection.mood_longnick.strip()
@@ -2051,13 +1462,7 @@ class BiliPatrolEngine:
                     reason = exc.code
                 else:
                     reason = "bili_patrol_failed"
-                if reason not in {
-                    "gemini_unavailable",
-                    "gemini_circuit_open",
-                    "budget_hard_stop",
-                    "budget_exhausted",
-                    "budget_circuit_open",
-                }:
+                if reason not in SILENT_PATROL_FAILURE_REASONS:
                     log.info("event=bili_account_failed reason=%s", reason)
             finally:
                 self.patrol_context.reset(token)

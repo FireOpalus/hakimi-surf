@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import os
-import signal
 import time
 from datetime import datetime
 from ipaddress import IPv4Address
@@ -22,6 +20,9 @@ from hakimi_plugin_sdk import (
     HakimiPluginClient,
     PluginRpcError,
     PluginRuntimeConfig,
+    bounded_json,
+    resolve_plugin_connection_env,
+    run_plugin_main,
 )
 
 log = logging.getLogger("hakimi_plugin_weather")
@@ -128,19 +129,14 @@ async def _bounded_json(
     max_bytes: int = 65_536,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    async with http.stream(method, url, **kwargs) as response:
-        if 300 <= response.status_code < 400:
-            raise _WeatherLookupError("redirect_not_allowed")
-        response.raise_for_status()
-        body = bytearray()
-        async for chunk in response.aiter_bytes():
-            body.extend(chunk)
-            if len(body) > max_bytes:
-                raise _WeatherLookupError("upstream_body_too_large")
-    obj = json.loads(body)
-    if not isinstance(obj, dict):
-        raise _WeatherLookupError("upstream_invalid_shape")
-    return obj
+    return await bounded_json(
+        http,
+        method,
+        url,
+        max_bytes=max_bytes,
+        error_cls=_WeatherLookupError,
+        **kwargs,
+    )
 
 
 def _place_from_row(
@@ -551,12 +547,9 @@ class WeatherPlugin:
 
 def build_weather_plugin_from_env(**overrides: Any) -> WeatherPlugin:
     """Create a WeatherPlugin instance from environment variables."""
-    ws_url = os.getenv("HAKIMI_PLUGIN_WS_URL") or "ws://127.0.0.1:12141/ws/plugin"
-    token = (
-        os.getenv("HAKIMI_PLUGIN_WEATHER_TOKEN") or os.getenv("HAKIMI_PLUGIN_TOKEN") or ""
-    ).strip()
-    if not token and "token" not in overrides:
-        raise RuntimeError("HAKIMI_PLUGIN_WEATHER_TOKEN (or HAKIMI_PLUGIN_TOKEN) is required")
+    ws_url, token = resolve_plugin_connection_env(
+        "HAKIMI_PLUGIN_WEATHER_TOKEN", overrides=overrides
+    )
     kwargs: dict[str, Any] = {
         "ws_url": ws_url,
         "token": token,
@@ -570,26 +563,7 @@ def build_weather_plugin_from_env(**overrides: Any) -> WeatherPlugin:
 
 async def main() -> None:
     """Async CLI entrypoint for the weather remote plugin container."""
-    logging.basicConfig(
-        level=os.getenv("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    plugin = build_weather_plugin_from_env()
-    loop = asyncio.get_running_loop()
-
-    def _handle_signal() -> None:
-        asyncio.create_task(plugin.client.stop())
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, _handle_signal)
-        except NotImplementedError:
-            pass
-
-    try:
-        await plugin.client.run_forever()
-    finally:
-        await plugin.close()
+    await run_plugin_main(build_weather_plugin_from_env)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,26 @@ if TYPE_CHECKING:
 
 _RESERVED_DELIVERY_RPCS = _RESERVED_CONTROL_RPCS
 
+_GOAL_ENVELOPE_KEYS = frozenset(
+    {
+        "id",
+        "action_name",
+        "action_type",
+        "origin",
+        "target_module",
+        "target_scope",
+        "now",
+        "mood",
+        "gate_condition",
+        "intent_note",
+        "source_module",
+        "source_event_id",
+        "dedupe_key",
+        "execute_after",
+        "expire_at",
+    }
+)
+
 
 def _is_valid_image_magic(raw: bytes) -> bool:
     if raw.startswith(b"\xff\xd8\xff"):
@@ -684,6 +704,102 @@ class RemoteModuleProxy(BaseModule):
         msg_id = res.get("message_id") if isinstance(res, dict) else res
         return confirmed_message_id(msg_id)
 
+    def _base_delivery_target(
+        self,
+        message: Message,
+        *,
+        reply_to: str | None = None,
+        include_reply_to: bool = True,
+    ) -> dict[str, Any]:
+        target: dict[str, Any] = {
+            "platform": message.platform,
+            "bot_id": message.bot_id,
+            "kind": message.kind,
+            "conversation_id": message.conversation_id,
+            "user_id": message.user_id,
+        }
+        if include_reply_to:
+            target["reply_to"] = (
+                reply_to.strip()
+                if self.supports_reply_anchor and isinstance(reply_to, str) and reply_to.strip()
+                else None
+            )
+        return target
+
+    async def _deliver_binary_payload(
+        self,
+        *,
+        method: str,
+        base_payload: dict[str, Any],
+        raw_bytes: bytes,
+        inline_field: str,
+        inline_hard_cap: int,
+        inline_timeout: float,
+        supports_blob: bool,
+        too_large_error: str,
+        blob_mime_type: str,
+        blob_filename: str,
+        blob_req_cap: int,
+        before_send: Any = None,
+    ) -> str:
+        max_frame_bytes = self._bus._max_frame_bytes()
+        inline_cap = _inline_precheck_max_bytes(max_frame_bytes, hard_cap=inline_hard_cap)
+        if len(raw_bytes) <= inline_cap:
+            inline_payload = {
+                **base_payload,
+                inline_field: base64.b64encode(raw_bytes).decode("ascii"),
+            }
+            probe = json.dumps(
+                {
+                    "type": "rpc.request",
+                    "id": "0" * 32,
+                    "method": method,
+                    "params": {"delivery_id": "0" * 32, **inline_payload},
+                },
+                ensure_ascii=False,
+                allow_nan=False,
+            )
+            if len(probe.encode("utf-8")) <= max_frame_bytes:
+                return await self._deliver_rpc(
+                    method,
+                    inline_payload,
+                    before_send=before_send,
+                    timeout=inline_timeout,
+                )
+
+        if not supports_blob:
+            raise Rejected(too_large_error)
+        if not self._session.ready or self._session.closed:
+            raise Rejected("plugin_disconnected")
+
+        upload_timeout = max(self._bus.rpc_timeout, 60.0 if len(raw_bytes) > 512_000 else 30.0)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + upload_timeout
+        blob_desc, uploaded_transfer_id = await self._bus._prepare_request_blob(
+            self._session,
+            raw_bytes,
+            rpc_params={"delivery_id": "0" * 32, **base_payload},
+            blob_mime_type=blob_mime_type,
+            blob_filename=blob_filename,
+            req_cap=blob_req_cap,
+            deadline=deadline,
+        )
+        blob_payload = {**base_payload, BLOB_FIELD: blob_desc}
+        try:
+            rem = max(5.0, deadline - loop.time())
+            return await self._deliver_rpc(
+                method,
+                blob_payload,
+                before_send=before_send,
+                timeout=rem,
+            )
+        except Exception:
+            if uploaded_transfer_id is not None:
+                await self._bus._best_effort_release_blob(
+                    self._session, transfer_id=uploaded_transfer_id
+                )
+            raise
+
     async def send_chat(
         self,
         message: Message,
@@ -696,21 +812,11 @@ class RemoteModuleProxy(BaseModule):
             raise Rejected("delivery_not_authorized")
         if not self.enabled:
             raise Rejected("module_disabled")
-        effective_reply_to = (
-            reply_to.strip()
-            if self.supports_reply_anchor and isinstance(reply_to, str) and reply_to.strip()
-            else None
-        )
         return await self._deliver_rpc(
             "delivery.send",
             {
-                "platform": message.platform,
-                "bot_id": message.bot_id,
-                "kind": message.kind,
-                "conversation_id": message.conversation_id,
-                "user_id": message.user_id,
+                **self._base_delivery_target(message, reply_to=reply_to),
                 "text": text,
-                "reply_to": effective_reply_to,
             },
             before_send=before_send,
         )
@@ -748,90 +854,32 @@ class RemoteModuleProxy(BaseModule):
             if isinstance(title, str) and title.strip()
             else None
         )
-        effective_reply_to = (
-            reply_to.strip()
-            if self.supports_reply_anchor and isinstance(reply_to, str) and reply_to.strip()
-            else None
-        )
         base_payload: dict[str, Any] = {
-            "platform": message.platform,
-            "bot_id": message.bot_id,
-            "kind": message.kind,
-            "conversation_id": message.conversation_id,
-            "user_id": message.user_id,
+            **self._base_delivery_target(message, reply_to=reply_to),
             "format": fmt,
             "mime_type": mime_type,
             "duration_ms": duration_ms,
-            "reply_to": effective_reply_to,
             "kind_hint": "song" if clean_title is not None else "voice",
         }
         if clean_title is not None:
             base_payload["title"] = clean_title
 
-        voice_inline_cap = _inline_precheck_max_bytes(
-            self._bus._max_frame_bytes(), hard_cap=_MAX_VOICE_AUDIO_BYTES
-        )
-        if len(raw_audio) <= voice_inline_cap:
-            inline_payload = {
-                **base_payload,
-                "audio_b64": base64.b64encode(raw_audio).decode("ascii"),
-            }
-            probe = json.dumps(
-                {
-                    "type": "rpc.request",
-                    "id": "0" * 32,
-                    "method": "delivery.send_voice",
-                    "params": {"delivery_id": "0" * 32, **inline_payload},
-                },
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            if len(probe.encode("utf-8")) <= self._bus._max_frame_bytes():
-                inline_timeout = max(
-                    self._bus.rpc_timeout,
-                    60.0 if clean_title is not None else 30.0,
-                )
-                return await self._deliver_rpc(
-                    "delivery.send_voice",
-                    inline_payload,
-                    before_send=before_send,
-                    timeout=inline_timeout,
-                )
-
-        if not self.supports_voice_blob:
-            raise Rejected("voice_payload_too_large")
-        if not self._session.ready or self._session.closed:
-            raise Rejected("plugin_disconnected")
-
-        upload_timeout = max(self._bus.rpc_timeout, 60.0 if len(raw_audio) > 512_000 else 30.0)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + upload_timeout
         ext = "ogg" if fmt == "ogg_opus" else fmt
         blob_filename = f"{clean_title}.{ext}" if clean_title else f"voice.{ext}"
-        blob_desc, uploaded_transfer_id = await self._bus._prepare_request_blob(
-            self._session,
-            raw_audio,
-            rpc_params={"delivery_id": "0" * 32, **base_payload},
+        return await self._deliver_binary_payload(
+            method="delivery.send_voice",
+            base_payload=base_payload,
+            raw_bytes=raw_audio,
+            inline_field="audio_b64",
+            inline_hard_cap=_MAX_VOICE_AUDIO_BYTES,
+            inline_timeout=max(self._bus.rpc_timeout, 60.0 if clean_title is not None else 30.0),
+            supports_blob=self.supports_voice_blob,
+            too_large_error="voice_payload_too_large",
             blob_mime_type=mime_type,
             blob_filename=blob_filename,
-            req_cap=_MAX_PLUGIN_AUDIO_BLOB_BYTES,
-            deadline=deadline,
+            blob_req_cap=_MAX_PLUGIN_AUDIO_BLOB_BYTES,
+            before_send=before_send,
         )
-        blob_payload = {**base_payload, BLOB_FIELD: blob_desc}
-        try:
-            rem = max(5.0, deadline - loop.time())
-            return await self._deliver_rpc(
-                "delivery.send_voice",
-                blob_payload,
-                before_send=before_send,
-                timeout=rem,
-            )
-        except Exception:
-            if uploaded_transfer_id is not None:
-                await self._bus._best_effort_release_blob(
-                    self._session, transfer_id=uploaded_transfer_id
-                )
-            raise
 
     async def send_media(
         self,
@@ -868,81 +916,26 @@ class RemoteModuleProxy(BaseModule):
         clean_filename = sanitize_blob_meta_str(
             filename, max_len=160, default="media.png", is_filename=True
         )
-        effective_reply_to = (
-            reply_to.strip()
-            if self.supports_reply_anchor and isinstance(reply_to, str) and reply_to.strip()
-            else None
-        )
         base_payload: dict[str, Any] = {
-            "platform": message.platform,
-            "bot_id": message.bot_id,
-            "kind": message.kind,
-            "conversation_id": message.conversation_id,
-            "user_id": message.user_id,
+            **self._base_delivery_target(message, reply_to=reply_to),
             "media_kind": kind,
             "mime_type": clean_mime,
             "filename": clean_filename,
-            "reply_to": effective_reply_to,
         }
-
-        media_inline_cap = _inline_precheck_max_bytes(
-            self._bus._max_frame_bytes(), hard_cap=_MAX_MEDIA_IMAGE_BYTES
-        )
-        if len(raw_media) <= media_inline_cap:
-            inline_payload = {
-                **base_payload,
-                "media_b64": base64.b64encode(raw_media).decode("ascii"),
-            }
-            probe = json.dumps(
-                {
-                    "type": "rpc.request",
-                    "id": "0" * 32,
-                    "method": "delivery.send_media",
-                    "params": {"delivery_id": "0" * 32, **inline_payload},
-                },
-                ensure_ascii=False,
-                allow_nan=False,
-            )
-            if len(probe.encode("utf-8")) <= self._bus._max_frame_bytes():
-                return await self._deliver_rpc(
-                    "delivery.send_media",
-                    inline_payload,
-                    before_send=before_send,
-                    timeout=max(self._bus.rpc_timeout, 30.0),
-                )
-
-        if not self.supports_media_blob:
-            raise Rejected("media_payload_too_large")
-        if not self._session.ready or self._session.closed:
-            raise Rejected("plugin_disconnected")
-
-        upload_timeout = max(self._bus.rpc_timeout, 60.0 if len(raw_media) > 512_000 else 30.0)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + upload_timeout
-        blob_desc, uploaded_transfer_id = await self._bus._prepare_request_blob(
-            self._session,
-            raw_media,
-            rpc_params={"delivery_id": "0" * 32, **base_payload},
+        return await self._deliver_binary_payload(
+            method="delivery.send_media",
+            base_payload=base_payload,
+            raw_bytes=raw_media,
+            inline_field="media_b64",
+            inline_hard_cap=_MAX_MEDIA_IMAGE_BYTES,
+            inline_timeout=max(self._bus.rpc_timeout, 30.0),
+            supports_blob=self.supports_media_blob,
+            too_large_error="media_payload_too_large",
             blob_mime_type=clean_mime,
             blob_filename=clean_filename,
-            req_cap=_MAX_MEDIA_IMAGE_BYTES,
-            deadline=deadline,
+            blob_req_cap=_MAX_MEDIA_IMAGE_BYTES,
+            before_send=before_send,
         )
-        blob_payload = {**base_payload, BLOB_FIELD: blob_desc}
-        try:
-            rem = max(5.0, deadline - loop.time())
-            return await self._deliver_rpc(
-                "delivery.send_media",
-                blob_payload,
-                before_send=before_send,
-                timeout=rem,
-            )
-        except Exception:
-            if uploaded_transfer_id is not None:
-                await self._bus._best_effort_release_blob(
-                    self._session, transfer_id=uploaded_transfer_id
-                )
-            raise
 
     async def send_emoji_like(
         self,
@@ -980,11 +973,7 @@ class RemoteModuleProxy(BaseModule):
                 self._session,
                 "delivery.react",
                 {
-                    "platform": message.platform,
-                    "bot_id": message.bot_id,
-                    "kind": message.kind,
-                    "conversation_id": message.conversation_id,
-                    "user_id": message.user_id,
+                    **self._base_delivery_target(message, include_reply_to=False),
                     "message_id": target_id,
                     "emoji_id": clean_emoji_id,
                     "emoji": clean_emoji,
@@ -1016,13 +1005,7 @@ class RemoteModuleProxy(BaseModule):
             await self._bus._rpc(
                 self._session,
                 "delivery.typing",
-                {
-                    "platform": message.platform,
-                    "bot_id": message.bot_id,
-                    "kind": message.kind,
-                    "conversation_id": message.conversation_id,
-                    "user_id": message.user_id,
-                },
+                self._base_delivery_target(message, include_reply_to=False),
                 timeout=min(self._bus.rpc_timeout, 2.0),
             )
         except asyncio.CancelledError:
@@ -1031,40 +1014,12 @@ class RemoteModuleProxy(BaseModule):
             return None
         return None
 
-    async def call_custom_rpc(
+    async def _invoke_custom_rpc(
         self,
         method: str,
-        params: dict[str, Any] | None = None,
-        timeout: float = 15.0,  # noqa: ASYNC109
-    ) -> dict[str, Any]:
-        if (
-            not isinstance(method, str)
-            or not _CUSTOM_RPC_RE.fullmatch(method)
-            or method in _RESERVED_DELIVERY_RPCS
-        ):
-            raise Rejected("plugin_invalid_method")
-        if params is None:
-            params = {}
-        if not isinstance(params, dict):
-            raise Rejected("plugin_invalid_params")
-        resp = await self._bus._rpc(self._session, method, params, timeout=timeout)
-        if not resp.get("ok", False):
-            raw_err = str(resp.get("error") or "")
-            code = raw_err if _CODE_RE.fullmatch(raw_err) else "plugin_rpc_failed"
-            raise Rejected(code)
-        raw_res = resp.get("result") if "result" in resp else resp.get("data")
-        if raw_res is None:
-            return {}
-        if isinstance(raw_res, dict):
-            return _sanitize_payload(raw_res, self.settings)
-        return {"value": _sanitize_payload(raw_res, self.settings)}
-
-    async def call_raw_rpc(
-        self,
-        method: str,
-        params: dict[str, Any] | None = None,
+        params: dict[str, Any] | None,
         *,
-        timeout: float = 15.0,  # noqa: ASYNC109
+        timeout: float,  # noqa: ASYNC109
     ) -> Any:
         if (
             not isinstance(method, str)
@@ -1081,7 +1036,29 @@ class RemoteModuleProxy(BaseModule):
             raw_err = str(resp.get("error") or "")
             code = raw_err if _CODE_RE.fullmatch(raw_err) else "plugin_rpc_failed"
             raise Rejected(code)
-        raw_res = resp.get("result") if "result" in resp else resp.get("data")
+        return resp.get("result") if "result" in resp else resp.get("data")
+
+    async def call_custom_rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        timeout: float = 15.0,  # noqa: ASYNC109
+    ) -> dict[str, Any]:
+        raw_res = await self._invoke_custom_rpc(method, params, timeout=timeout)
+        if raw_res is None:
+            return {}
+        if isinstance(raw_res, dict):
+            return _sanitize_payload(raw_res, self.settings)
+        return {"value": _sanitize_payload(raw_res, self.settings)}
+
+    async def call_raw_rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 15.0,  # noqa: ASYNC109
+    ) -> Any:
+        raw_res = await self._invoke_custom_rpc(method, params, timeout=timeout)
         return _scrub_json_secrets(raw_res, self._bus._all_secrets())
 
     def local_activity(
@@ -1167,80 +1144,141 @@ class RemoteModuleProxy(BaseModule):
             entry = await bw.lookup_watched(bvid, limit=1200)
         return "bili-account:" + bvid, entry["prior_patrol_notes"] if entry else ""
 
-    async def dispatch_goal(self, ticket: dict[str, Any]) -> GoalResult:
-        if not self.enabled:
-            return GoalResult(ok=False, module_id=self.module_id, reason="module_disabled")
-        if not self._session.ready or self._session.closed:
-            return GoalResult(
-                ok=False,
-                module_id=self.module_id,
-                reason="plugin_disconnected",
-                summary=sanitize_sensor_text(
-                    self._last_sensor_summary, self.settings, max_tokens=90
-                ),
-            )
-        if not isinstance(ticket, dict):
-            return GoalResult(ok=False, module_id=self.module_id, reason="invalid_action_arguments")
+    def _resolve_goal_action(self, ticket: dict[str, Any]) -> tuple[str, Action | None] | None:
         action_name = str(ticket.get("action_name") or "").strip()
-        action_type = str(ticket.get("action_type") or "").strip()
-        matched_spec: Action | None = None
         if action_name:
-            matched_spec = next((a for a in self._actions if a.name == action_name), None)
-        elif action_type:
-            if "." in action_type:
-                action_name = action_type
-                matched_spec = next((a for a in self._actions if a.name == action_name), None)
-            else:
-                for spec in self._actions:
-                    if any(
-                        alias[0] == self.module_id and alias[1] == action_type
-                        for alias in spec.aliases
-                    ):
-                        matched_spec = spec
-                        action_name = spec.name
-                        break
-                if not action_name:
-                    for spec in self._actions:
-                        if spec.name.endswith("." + action_type):
-                            matched_spec = spec
-                            action_name = spec.name
-                            break
-                if not action_name:
-                    prefix = "mc" if self.module_id == "minecraft" else self.module_id
-                    action_name = f"{prefix}.{action_type}"
-        else:
-            return GoalResult(ok=False, module_id=self.module_id, reason="invalid_action_arguments")
+            return action_name, next((a for a in self._actions if a.name == action_name), None)
+        action_type = str(ticket.get("action_type") or "").strip()
+        if not action_type:
+            return None
+        if "." in action_type:
+            return action_type, next((a for a in self._actions if a.name == action_type), None)
+        for spec in self._actions:
+            if any(
+                alias[0] == self.module_id and alias[1] == action_type for alias in spec.aliases
+            ):
+                return spec.name, spec
+        for spec in self._actions:
+            if spec.name.endswith("." + action_type):
+                return spec.name, spec
+        prefix = "mc" if self.module_id == "minecraft" else self.module_id
+        return f"{prefix}.{action_type}", None
 
+    @staticmethod
+    def _extract_goal_arguments(
+        ticket: dict[str, Any], matched_spec: Action | None
+    ) -> dict[str, Any]:
         if isinstance(ticket.get("arguments"), dict):
-            args_dict = dict(ticket["arguments"])
-        elif matched_spec is not None and matched_spec.arguments is not NoArgs:
-            args_dict = {
+            return dict(ticket["arguments"])
+        if matched_spec is not None and matched_spec.arguments is not NoArgs:
+            return {
                 k: ticket[k]
                 for k in matched_spec.arguments.model_fields
                 if k in ticket and ticket[k] is not None
             }
-        else:
-            envelope_keys = {
-                "id",
-                "action_name",
-                "action_type",
-                "origin",
-                "target_module",
-                "target_scope",
-                "now",
-                "mood",
-                "gate_condition",
-                "intent_note",
-                "source_module",
-                "source_event_id",
-                "dedupe_key",
-                "execute_after",
-                "expire_at",
-            }
-            args_dict = {
-                k: v for k, v in ticket.items() if k not in envelope_keys and v is not None
-            }
+        return {k: v for k, v in ticket.items() if k not in _GOAL_ENVELOPE_KEYS and v is not None}
 
+    def _goal_result(
+        self,
+        *,
+        ok: bool,
+        raw_summary: Any = "",
+        raw_artifacts: Any = None,
+        raw_reason: Any = None,
+    ) -> GoalResult:
+        summary = sanitize_sensor_text(str(raw_summary or ""), self.settings, max_tokens=90)
+        artifacts = (
+            _sanitize_payload(raw_artifacts, self.settings)
+            if isinstance(raw_artifacts, dict)
+            else {}
+        )
+        reason = (
+            sanitize_sensor_text(str(raw_reason), self.settings, max_tokens=20)
+            if raw_reason is not None
+            else None
+        )
+        return GoalResult(
+            ok=ok,
+            module_id=self.module_id,
+            summary=summary,
+            artifacts=artifacts,
+            reason=reason,
+        )
+
+    def _parse_goal_result(self, resp: dict[str, Any]) -> GoalResult:
+        if "result" in resp and resp["result"] is not None:
+            raw_res: Any = resp["result"]
+        elif "data" in resp and resp["data"] is not None:
+            raw_res = resp["data"]
+        elif any(k in resp for k in ("status", "reason", "details", "summary", "artifacts")):
+            raw_res = {k: v for k, v in resp.items() if k not in {"type", "id", "ok"}}
+        else:
+            raw_res = resp.get("result")
+
+        if not isinstance(raw_res, dict):
+            return self._goal_result(
+                ok=True,
+                raw_summary=str(raw_res) if raw_res is not None else self._last_sensor_summary,
+            )
+
+        details = raw_res.get("details")
+        inner = details.get("result") if isinstance(details, dict) else None
+        if isinstance(inner, dict) and "ok" in inner:
+            ok = bool(inner.get("ok")) and raw_res.get("status", "done") == "done"
+            raw_reason = inner.get("reason")
+            if raw_reason is None and not ok:
+                raw_reason = raw_res.get("reason")
+            return self._goal_result(
+                ok=ok,
+                raw_summary=inner.get("summary") or "",
+                raw_artifacts=inner.get("artifacts"),
+                raw_reason=raw_reason,
+            )
+
+        if "status" in raw_res:
+            ok = raw_res.get("status") == "done"
+            det = details if isinstance(details, dict) else {}
+            raw_art = (
+                det["artifacts"]
+                if isinstance(det.get("artifacts"), dict)
+                else {k: v for k, v in det.items() if k != "summary"}
+            )
+            raw_reason = raw_res.get("reason")
+            effective_reason = (
+                raw_reason
+                if raw_reason is not None and (not ok or str(raw_reason) != "ok")
+                else None
+            )
+            return self._goal_result(
+                ok=ok,
+                raw_summary=det.get("summary") or raw_res.get("summary") or "",
+                raw_artifacts=raw_art,
+                raw_reason=effective_reason,
+            )
+
+        return self._goal_result(
+            ok=bool(raw_res.get("ok", True)),
+            raw_summary=raw_res.get("summary") or "",
+            raw_artifacts=raw_res.get("artifacts"),
+            raw_reason=raw_res.get("reason"),
+        )
+
+    async def dispatch_goal(self, ticket: dict[str, Any]) -> GoalResult:
+        if not self.enabled:
+            return GoalResult(ok=False, module_id=self.module_id, reason="module_disabled")
+        if not self._session.ready or self._session.closed:
+            return self._goal_result(
+                ok=False,
+                raw_summary=self._last_sensor_summary,
+                raw_reason="plugin_disconnected",
+            )
+        if not isinstance(ticket, dict):
+            return GoalResult(ok=False, module_id=self.module_id, reason="invalid_action_arguments")
+        resolved = self._resolve_goal_action(ticket)
+        if resolved is None:
+            return GoalResult(ok=False, module_id=self.module_id, reason="invalid_action_arguments")
+        action_name, matched_spec = resolved
+        args_dict = self._extract_goal_arguments(ticket, matched_spec)
         try:
             resp = await self._bus._rpc(
                 self._session,
@@ -1255,124 +1293,21 @@ class RemoteModuleProxy(BaseModule):
                 timeout=self._action_timeouts.get(action_name),
             )
         except Rejected as exc:
-            return GoalResult(
+            reason = sanitize_sensor_text(str(exc), self.settings, max_tokens=20)
+            return self._goal_result(
                 ok=False,
-                module_id=self.module_id,
-                reason=sanitize_sensor_text(str(exc), self.settings, max_tokens=20)
-                or "plugin_rpc_failed",
-                summary=sanitize_sensor_text(
-                    self._last_sensor_summary, self.settings, max_tokens=90
-                ),
+                raw_summary=self._last_sensor_summary,
+                raw_reason=reason or "plugin_rpc_failed",
             )
         if not resp.get("ok", False):
             raw_err = str(resp.get("error") or "")
             code = raw_err if _CODE_RE.fullmatch(raw_err) else "plugin_action_failed"
-            return GoalResult(
+            return self._goal_result(
                 ok=False,
-                module_id=self.module_id,
-                reason=code,
-                summary=sanitize_sensor_text(
-                    self._last_sensor_summary, self.settings, max_tokens=90
-                ),
+                raw_summary=self._last_sensor_summary,
+                raw_reason=code,
             )
-
-        raw_res: Any
-        if "result" in resp and resp["result"] is not None:
-            raw_res = resp["result"]
-        elif "data" in resp and resp["data"] is not None:
-            raw_res = resp["data"]
-        elif any(k in resp for k in ("status", "reason", "details", "summary", "artifacts")):
-            raw_res = {k: v for k, v in resp.items() if k not in {"type", "id", "ok"}}
-        else:
-            raw_res = resp.get("result")
-
-        if not isinstance(raw_res, dict):
-            return GoalResult(
-                ok=True,
-                module_id=self.module_id,
-                summary=sanitize_sensor_text(
-                    str(raw_res) if raw_res is not None else self._last_sensor_summary,
-                    self.settings,
-                    max_tokens=90,
-                ),
-            )
-
-        details = raw_res.get("details")
-        inner = details.get("result") if isinstance(details, dict) else None
-        if isinstance(inner, dict) and "ok" in inner:
-            ok = bool(inner.get("ok")) and raw_res.get("status", "done") == "done"
-            summary = sanitize_sensor_text(
-                str(inner.get("summary") or ""), self.settings, max_tokens=90
-            )
-            raw_art = inner.get("artifacts")
-            artifacts = (
-                _sanitize_payload(raw_art, self.settings) if isinstance(raw_art, dict) else {}
-            )
-            raw_reason = inner.get("reason")
-            if raw_reason is None and not ok:
-                raw_reason = raw_res.get("reason")
-            reason = (
-                sanitize_sensor_text(str(raw_reason), self.settings, max_tokens=20)
-                if raw_reason is not None
-                else None
-            )
-            return GoalResult(
-                ok=ok,
-                module_id=self.module_id,
-                summary=summary,
-                artifacts=artifacts,
-                reason=reason,
-            )
-
-        if "status" in raw_res:
-            ok = raw_res.get("status") == "done"
-            det = details if isinstance(details, dict) else {}
-            summary = sanitize_sensor_text(
-                str(det.get("summary") or raw_res.get("summary") or ""),
-                self.settings,
-                max_tokens=90,
-            )
-            raw_art = (
-                det["artifacts"]
-                if isinstance(det.get("artifacts"), dict)
-                else {k: v for k, v in det.items() if k != "summary"}
-            )
-            artifacts = (
-                _sanitize_payload(raw_art, self.settings) if isinstance(raw_art, dict) else {}
-            )
-            raw_reason = raw_res.get("reason")
-            reason = (
-                sanitize_sensor_text(str(raw_reason), self.settings, max_tokens=20)
-                if raw_reason is not None and (not ok or str(raw_reason) != "ok")
-                else None
-            )
-            return GoalResult(
-                ok=ok,
-                module_id=self.module_id,
-                summary=summary,
-                artifacts=artifacts,
-                reason=reason,
-            )
-
-        ok = bool(raw_res.get("ok", True))
-        summary = sanitize_sensor_text(
-            str(raw_res.get("summary") or ""), self.settings, max_tokens=90
-        )
-        raw_art = raw_res.get("artifacts")
-        artifacts = _sanitize_payload(raw_art, self.settings) if isinstance(raw_art, dict) else {}
-        raw_reason = raw_res.get("reason")
-        reason = (
-            sanitize_sensor_text(str(raw_reason), self.settings, max_tokens=20)
-            if raw_reason is not None
-            else None
-        )
-        return GoalResult(
-            ok=ok,
-            module_id=self.module_id,
-            summary=summary,
-            artifacts=artifacts,
-            reason=reason,
-        )
+        return self._parse_goal_result(resp)
 
     async def on_switch(self, service: Any) -> None:
         if (

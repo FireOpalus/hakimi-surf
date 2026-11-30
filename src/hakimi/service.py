@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import random
 import re
@@ -73,10 +72,23 @@ from .modules.bilibili import Bilibili
 from .modules.longnick import Longnick
 from .node_transport import NodeTransport
 from .outbound_actions import normalize_emoji_like
+from .outgoing import resolve_platform_voice_capability
 from .output_links import filter_reply_links
 from .plugin_kernel import PluginKernel
 from .public_memory import PublicMemory
 from .roaming_logger import PatrolDiary, redact_public_summary
+from .runtime_services import (
+    Prunable,
+    clear_queue_wakeup,
+    close_optional,
+    event_field,
+    has_attr,
+    opt_attr,
+    service_life_engine,
+    service_plugin_bus,
+    signal_queue_wakeup,
+    wait_queue_or_sleep,
+)
 from .security import Rejected, authorize, configured_secrets, safe_output
 from .service_delivery import _ServiceDeliveryMixin
 from .service_owner_actions import (
@@ -96,6 +108,7 @@ from .social import chat_module
 from .social_presence import SocialPresenceModule
 from .store import Store
 from .system_modules import SystemResources, install_system_modules
+from .vector_codec import supports_kwarg
 from .work_usage import model_work
 from .world_experience import NON_MILESTONE_MC_ACTIONS, SOCIAL_LOW
 from .world_state import WorldStateManager
@@ -105,21 +118,7 @@ log = logging.getLogger("hakimi")
 _MC_COORDS_RE = re.compile(r"\(\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\)")
 _MC_COUNT_RE = re.compile(r"\s*[x×]\s*\d+\b", re.IGNORECASE)
 _TOPIC_STRIP_CHARS = " :：-—_()[]【】《》\"'“”‘’"
-
-
-def _supports_kwarg(fn: Any, name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    return any(
-        p.kind == inspect.Parameter.VAR_KEYWORD
-        or (
-            p.name == name
-            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        )
-        for p in sig.parameters.values()
-    )
+_supports_kwarg = supports_kwarg
 
 
 def _clean_mc_topic_target(raw: str) -> str:
@@ -192,16 +191,14 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         self.s, self.store, self.ai, self.sender = settings, store, gateway, sender
         if (
             gateway is not None
-            and getattr(gateway, "_owned", True) is False
-            and getattr(gateway, "_owned_embeddings", False) is True
+            and opt_attr(gateway, "_owned", True) is False
+            and opt_attr(gateway, "_owned_embeddings", False) is True
         ):
             self.embedder = None
         else:
-            self.embedder = getattr(gateway, "embeddings", None) or getattr(
-                gateway, "embedder", None
-            )
+            self.embedder = opt_attr(gateway, "embeddings") or opt_attr(gateway, "embedder")
         # Older composition roots supplied their shared HTTP client on the sender.
-        self.http = http if http is not None else getattr(sender, "http", None)
+        self.http = http if http is not None else opt_attr(sender, "http")
         self.node_transport = (
             node_transport if node_transport is not None else NodeTransport(settings)
         )
@@ -209,7 +206,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             self.bili = RemoteBiliClient(self)
         else:
             self.bili = bili
-            if node_transport is not None or getattr(self.bili, "node_transport", None) is None:
+            if node_transport is not None or opt_attr(self.bili, "node_transport") is None:
                 self.bili.node_transport = self.node_transport
         self.sessions = SessionManager(settings, store)
         self.sessions.embedder = self.embedder
@@ -220,15 +217,12 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         self.preview_slots = asyncio.Semaphore(4)
         self.background_tasks = set()
         self.bot_guard = store.bot_guard
-        self.images = image_loader or ImageLoader(
-            settings, transport=getattr(sender, "onebot", None)
-        )
-        self.audios = audio_loader or AudioLoader(
-            settings, transport=getattr(sender, "onebot", None)
-        )
-        self.files = FileReader(settings, store, transport=getattr(sender, "onebot", None))
+        onebot_transport = opt_attr(sender, "onebot")
+        self.images = image_loader or ImageLoader(settings, transport=onebot_transport)
+        self.audios = audio_loader or AudioLoader(settings, transport=onebot_transport)
+        self.files = FileReader(settings, store, transport=onebot_transport)
         self.context_resolver = MessageContextResolver(
-            settings, getattr(sender, "onebot", None), lookup=self.lookup_received
+            settings, onebot_transport, lookup=self.lookup_received
         )
         self.ingress_scheduler = SessionScheduler()
         self.dialogue_scheduler = SessionScheduler()
@@ -270,7 +264,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 self,
                 notebook=notebook,
                 diary=diary,
-                drive=drive if drive is not None else getattr(diary, "drive", None),
+                drive=drive if drive is not None else opt_attr(diary, "drive"),
             ),
         )
         # Existing chat and maintenance callers use these handles. Workers come from the registry.
@@ -303,13 +297,13 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         self.owner_memory = self.modules.systems["memory_hub"].owner_memory
         self.compressor = self.modules.systems["memory_compressor"].compressor
         if self.embedder is not None:
-            if hasattr(self.cloud_memory, "embedder"):
+            if has_attr(self.cloud_memory, "embedder"):
                 self.cloud_memory.embedder = self.embedder
-            if hasattr(self.compressor, "_embedder") and self.compressor._embedder is None:
+            if has_attr(self.compressor, "_embedder") and self.compressor._embedder is None:
                 self.compressor._embedder = self.embedder
             if (
-                hasattr(self.sessions, "dual")
-                and getattr(self.sessions.dual, "_embedder", None) is None
+                has_attr(self.sessions, "dual")
+                and opt_attr(self.sessions.dual, "_embedder") is None
             ):
                 self.sessions.dual._embedder = self.embedder
         self.memes = self.modules.systems["meme_library"].library
@@ -319,7 +313,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         self.audios.plugin_bus = self.plugin_bus
         self.files.plugin_bus = self.plugin_bus
         self.songs.plugin_bus = self.plugin_bus
-        if getattr(store.runtime, "web_search", None) is not None:
+        if store.runtime.web_search is not None:
             store.runtime.web_search.plugin_bus = self.plugin_bus
         text_card.configure_remote_bridge(self.plugin_bus)
         store.runtime.identity = self.identity
@@ -349,9 +343,9 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             or self.modules.get("minecraft") is None
             or self.modules.get("bilibili_surf") is None
         ):
-            if getattr(self.node_transport, "on_event", None) is None:
+            if opt_attr(self.node_transport, "on_event") is None:
                 self.node_transport.on_event = self._relay_node_event
-            if getattr(self.node_transport, "on_state", None) is None:
+            if opt_attr(self.node_transport, "on_state") is None:
                 self.node_transport.on_state = self._relay_node_state
         settings._thinking_scenes = self.modules.thinking_scenes
         self.commands = build_default_command_registry()
@@ -369,39 +363,29 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         return self.modules.get("weather")
 
     async def _broadcast_world_event(self, event: Any) -> None:
-        payload = (
-            event.get("payload") if isinstance(event, dict) else getattr(event, "payload", None)
-        )
+        payload = event_field(event, "payload")
         if isinstance(payload, dict) and (
             payload.get("private_first") or payload.get("owner_private")
         ):
             return
-        if pb := getattr(self, "plugin_bus", None):
+        if pb := service_plugin_bus(self):
             await pb.broadcast_world_event(event)
 
     def _on_public_world_event_resonance(self, event: Any) -> None:
         """Non-blocking tracked background trigger from public world events into ShareResonance."""
-        resonance = getattr(self, "share_resonance", None)
-        engine = getattr(self, "life_engine", None)
+        resonance = self.share_resonance
+        engine = service_life_engine(self)
         if resonance is None or engine is None:
             return
-        cfg = getattr(engine, "config", None)
-        if cfg is None or not cfg.enabled or not getattr(cfg, "resonance_enabled", True):
+        cfg = opt_attr(engine, "config")
+        if cfg is None or not cfg.enabled or not opt_attr(cfg, "resonance_enabled", True):
             return
-        if isinstance(event, dict):
-            payload = event.get("payload")
-            source = str(event.get("source_module") or "")
-            event_type = str(event.get("event_type") or "")
-            importance = str(event.get("importance") or "normal")
-            created_at = event.get("created_at")
-            event_id = str(event.get("id") or "")
-        else:
-            payload = getattr(event, "payload", None)
-            source = str(getattr(event, "source_module", "") or "")
-            event_type = str(getattr(event, "event_type", "") or "")
-            importance = str(getattr(event, "importance", "normal") or "normal")
-            created_at = getattr(event, "created_at", None)
-            event_id = str(getattr(event, "id", "") or "")
+        payload = event_field(event, "payload")
+        source = str(event_field(event, "source_module", "") or "")
+        event_type = str(event_field(event, "event_type", "") or "")
+        importance = str(event_field(event, "importance", "normal") or "normal")
+        created_at = event_field(event, "created_at")
+        event_id = str(event_field(event, "id", "") or "")
 
         # Strict privacy filter: private/scoped events NEVER enter public resonance probing.
         if not isinstance(payload, dict):
@@ -475,7 +459,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                         ("source_event_id", event_id),
                         ("ttl_seconds", ttl_seconds),
                     ):
-                        if _supports_kwarg(on_exp, kw_name):
+                        if supports_kwarg(on_exp, kw_name):
                             extra_kwargs[kw_name] = kw_val
                     await on_exp(
                         source=source or "world",
@@ -505,13 +489,13 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         event_name = frame.get("event")
         if not isinstance(event_name, str) or not event_name.startswith("mc."):
             return "ignored"
-        pb = getattr(self, "plugin_bus", None)
+        pb = service_plugin_bus(self)
         if pb is None:
             return "ignored"
         mc_mod = self.modules.get("minecraft")
         if mc_mod is None or not mc_mod.enabled:
             return "ignored"
-        sessions = getattr(pb, "_sessions", None)
+        sessions = opt_attr(pb, "_sessions")
         if isinstance(sessions, dict):
             mc_sess = sessions.get("minecraft")
             if (
@@ -525,12 +509,12 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         return "accepted"
 
     async def _relay_node_state(self, connected: bool) -> None:
-        if pb := getattr(self, "plugin_bus", None):
+        if pb := service_plugin_bus(self):
             await pb.relay_node_state(connected)
 
     def refresh_secrets(self) -> None:
         refreshed = configured_secrets(self.s)
-        if isinstance(getattr(self, "secrets", None), list):
+        if isinstance(self.secrets, list):
             self.secrets[:] = refreshed
         else:
             self.secrets = refreshed
@@ -644,7 +628,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 self.hot.recall(message, ref)
                 self.store.groups.recall(message, ref)
                 await self.sessions.invalidate_chains(message, recalled_event_id=ref)
-                prefix_runtime = getattr(self.ai, "prefix_runtime", None)
+                prefix_runtime = opt_attr(self.ai, "prefix_runtime")
                 if prefix_runtime is not None:
                     prefix_runtime.invalidate_chain(
                         self.store.vault.digest(
@@ -672,9 +656,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                             )
                             cancelled_outbox = True
                 if cancelled_outbox:
-                    wakeup = getattr(self.store, "job_wakeup", None)
-                    if wakeup is not None:
-                        wakeup.set()
+                    signal_queue_wakeup(self.store, "job_wakeup")
                 return "recalled"
             return await self.accept(message)
         return await self.accept(onebot_message(payload, self.s))
@@ -697,7 +679,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 return "ignored"
         if (
             message is not None
-            and getattr(self, "identity", None) is not None
+            and self.identity is not None
             and self.identity.is_muted(message.platform, message.user_id)
         ):
             self.counters["ignored"] += 1
@@ -772,7 +754,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             if not authorize(message, self.s) or (
                 message.kind == "group"
                 and not message.addressed
-                and hasattr(self, "world_state")
+                and self.world_state is not None
                 and (
                     self.world_state.proactive_suspended()
                     or await self.world_state.experience.battery(message, time.time()) < SOCIAL_LOW
@@ -806,12 +788,10 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         if (
             result == "limited"
             and self.store.runtime.affection.config.enabled
-            and getattr(self.store.runtime.affection.config, "penalize_rate_limit", False) is True
+            and opt_attr(self.store.runtime.affection.config, "penalize_rate_limit", False) is True
             and not self.bot_guard.known_bot(message)
             and not self.store.runtime.affection.is_owner_id(message.platform, message.user_id)
-            and (
-                message.platform in {"onebot", "qq"} or getattr(self, "identity", None) is not None
-            )
+            and (message.platform in {"onebot", "qq"} or self.identity is not None)
         ):
             update = await self.store.runtime.affection.record_annoyance(message, "rate_limit")
             if update.blacklisted_now:
@@ -850,45 +830,27 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        if engine := getattr(self, "life_engine", None):
-            await engine.close()
-        await self.compressor.close()
-        await self.bili_watcher.close()
-        close_nt = getattr(self.node_transport, "close", None)
-        if close_nt is not None:
-            res = close_nt()
-            if inspect.isawaitable(res):
-                await res
-        if kernel := getattr(self, "kernel", None):
-            await kernel.dispose_all()
-        if pb := getattr(self, "plugin_bus", None):
+        await close_optional(service_life_engine(self))
+        await close_optional(self.compressor)
+        await close_optional(self.bili_watcher)
+        await close_optional(self.node_transport)
+        if self.kernel is not None:
+            await self.kernel.dispose_all()
+        pb = service_plugin_bus(self)
+        if pb is not None:
             if text_card._get_bridge_state()[0] is pb:
                 text_card.configure_remote_bridge(None)
             await pb.close()
-        if sw := getattr(self, "screen_watch", None):
-            await sw.close()
-        if vc := getattr(self, "voice_companion", None):
-            await vc.close()
-        if cc := getattr(self, "colab_compute", None):
-            await cc.close()
-        if songs := getattr(self, "songs", None):
-            if (sd := getattr(songs, "drive", None)) is not None and hasattr(sd, "close"):
-                await sd.close()
-        if mh := getattr(self, "memory_hub", None):
-            if hasattr(mh, "close"):
-                close_mh = mh.close()
-                if inspect.isawaitable(close_mh):
-                    await close_mh
-        if om := getattr(self, "owner_memory", None):
-            if hasattr(om, "close"):
-                close_om = om.close()
-                if inspect.isawaitable(close_om):
-                    await close_om
-        if cm := getattr(self, "cloud_memory", None):
-            if hasattr(cm, "close"):
-                close_cm = cm.close()
-                if inspect.isawaitable(close_cm):
-                    await close_cm
+        for resource in (
+            self.screen_watch,
+            self.voice_companion,
+            self.colab_compute,
+            opt_attr(self.songs, "drive"),
+            self.memory_hub,
+            self.owner_memory,
+            self.cloud_memory,
+        ):
+            await close_optional(resource)
 
     async def command(self, message: Message) -> str | None:
         return await self.commands.dispatch(self, message)
@@ -914,15 +876,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         return safe_output(text, self.secrets, limit=self.s.send_max_chars)
 
     def platform_voice_capability(self, message: Message) -> tuple[bool, str]:
-        if message.platform == "onebot":
-            return (hasattr(self.sender, "send_voice"), "mp3")
-        if message.platform == "qq":
-            return (False, "")
-        module = chat_module(self.s, message.platform)
-        return (
-            bool(module and getattr(module, "supports_voice", False)),
-            str(getattr(module, "preferred_voice_format", "ogg_opus") or "ogg_opus"),
-        )
+        return resolve_platform_voice_capability(self, message, allow_service_override=False)
 
     @staticmethod
     def _pick_lurk_emoji(members: list[Message]) -> str | None:
@@ -952,10 +906,9 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         if bypass_mute_user_id and str(bypass_mute_user_id).strip():
             bypass_ids.add(str(bypass_mute_user_id).strip())
         can_bypass = candidate.user_id in bypass_ids and not self.bot_guard.known_bot(candidate)
-        identity = getattr(self, "identity", None)
         if (
-            identity is not None
-            and identity.is_muted(candidate.platform, candidate.user_id)
+            self.identity is not None
+            and self.identity.is_muted(candidate.platform, candidate.user_id)
             and not can_bypass
         ):
             return False
@@ -994,14 +947,14 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         )
 
     def _is_explicit_song_request(self, *texts: str) -> bool:
-        songs = getattr(self, "songs", None)
+        songs = self.songs
         if songs is None:
             return False
-        checker = getattr(songs, "explicit_song_request", None)
+        checker = opt_attr(songs, "explicit_song_request")
         if callable(checker):
             return bool(checker(*texts))
         mod = sys.modules.get(type(songs).__module__)
-        mod_checker = getattr(mod, "explicit_song_request", None) if mod is not None else None
+        mod_checker = opt_attr(mod, "explicit_song_request")
         if callable(mod_checker):
             return bool(mod_checker(*texts))
         return False
@@ -1208,16 +1161,12 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
     async def worker(self):
         while True:
             try:
-                wakeup = getattr(self.store, "job_wakeup", None)
-                if wakeup is not None:
-                    wakeup.clear()
+                clear_queue_wakeup(self.store, "job_wakeup")
                 job = await self.store.claim()
                 if job:
                     await self.process(job)
-                elif hasattr(self.store, "wait_for_job"):
-                    await self.store.wait_for_job()
                 else:
-                    await asyncio.sleep(0.25)
+                    await wait_queue_or_sleep(self.store, "wait_for_job", fallback_seconds=0.25)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1271,7 +1220,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             try:
                 info = (
                     await self.bili.live_info(room["room_id"])
-                    if hasattr(self.bili, "live_info")
+                    if has_attr(self.bili, "live_info")
                     else {
                         "room_id": room["room_id"],
                         "live_status": await self.bili.live_status(room["room_id"]),
@@ -1364,15 +1313,15 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             video_retention_days=retention_days,
             aux_retention_days=aux_retention_days,
         )
-        if hasattr(self, "world_state") and hasattr(self.world_state, "prune"):
+        if isinstance(self.world_state, Prunable):
             summary["world_state"] = await self.world_state.prune(
                 now=ts, retention_days=retention_days, milestone_days=milestone_days
             )
-        planner = getattr(getattr(self, "life_engine", None), "planner", None)
-        journal = getattr(planner, "journal", None)
-        if journal is not None and hasattr(journal, "prune"):
+        planner = opt_attr(service_life_engine(self), "planner")
+        journal = opt_attr(planner, "journal")
+        if isinstance(journal, Prunable):
             summary["planning_journal"] = await journal.prune(now=ts, retention_days=retention_days)
-        if hasattr(self, "world_state") and hasattr(self.world_state, "experience"):
+        if self.world_state is not None and has_attr(self.world_state, "experience"):
             await self.world_state.experience.prune(ts, confirmed_retention_days=aux_retention_days)
         summary["wal_checkpoint"] = await self.store.wal_checkpoint("TRUNCATE")
         return summary
@@ -1392,16 +1341,16 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             "backfill_owner": 0,
             "backfill_cloud": 0,
         }
-        resonance = getattr(self, "share_resonance", None)
-        engine = getattr(self, "life_engine", None)
+        resonance = self.share_resonance
+        engine = service_life_engine(self)
         res_enabled = bool(
             engine is not None
-            and getattr(engine.config, "enabled", True)
-            and getattr(engine.config, "resonance_enabled", True)
+            and opt_attr(engine.config, "enabled", True)
+            and opt_attr(engine.config, "resonance_enabled", True)
         )
         if (
             resonance is not None
-            and getattr(resonance, "ready", False)
+            and opt_attr(resonance, "ready", False)
             and (force or (ts - self._last_resonance_due_at) >= 300.0)
         ):
             self._last_resonance_due_at = ts
@@ -1415,23 +1364,21 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             except Exception:
                 self.record("share_resonance_maintenance_error", emit_audit=False)
 
-        embedder = getattr(self, "embedder", None)
+        embedder = self.embedder
         if (
             embedder is not None
-            and getattr(self.s, "embedding_enabled", True)
+            and opt_attr(self.s, "embedding_enabled", True)
             and (force or (ts - self._last_embed_backfill_at) >= 900.0)
         ):
             self._last_embed_backfill_at = ts
-            owner_mem = getattr(self, "owner_memory", None)
+            owner_mem = self.owner_memory
             owner_mem_ready = bool(
                 owner_mem is not None
-                and getattr(owner_mem, "ready", getattr(owner_mem, "_initialized", False))
+                and opt_attr(owner_mem, "ready", opt_attr(owner_mem, "_initialized", False))
             )
-            if (comp := getattr(self, "compressor", None)) is not None and hasattr(
-                comp, "run_backfill_pass"
-            ):
+            if self.compressor is not None and has_attr(self.compressor, "run_backfill_pass"):
                 try:
-                    bf = await comp.run_backfill_pass(
+                    bf = await self.compressor.run_backfill_pass(
                         owner_memory=owner_mem if owner_mem_ready else None,
                         session_limit=6,
                         owner_limit=8,
@@ -1452,11 +1399,11 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 except Exception:
                     self.record("embedding_backfill_error", emit_audit=False)
 
-            cloud_mem = getattr(self, "cloud_memory", None)
+            cloud_mem = self.cloud_memory
             if (
                 cloud_mem is not None
-                and getattr(self.s, "enable_antigravity_memory", False)
-                and hasattr(cloud_mem, "sync_embeddings")
+                and opt_attr(self.s, "enable_antigravity_memory", False)
+                and has_attr(cloud_mem, "sync_embeddings")
             ):
                 try:
                     summary["backfill_cloud"] = int(
@@ -1490,16 +1437,16 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                     raise
                 except Exception:
                     self.record("retention_maintenance_error", emit_audit=False)
-            if hasattr(self.ai, "cleanup_video_files"):
+            if has_attr(self.ai, "cleanup_video_files"):
                 try:
                     await self.ai.cleanup_video_files()
                 except Exception:
                     self.record("video_file_cleanup_pending")
             now = time.time()
-            aff = getattr(self.store.runtime, "affection", None)
+            aff = opt_attr(self.store.runtime, "affection")
             if (
                 aff is not None
-                and hasattr(aff, "run_cooldown_recovery")
+                and has_attr(aff, "run_cooldown_recovery")
                 and now - self._last_aff_recovery_at >= 600
             ):
                 self._last_aff_recovery_at = now

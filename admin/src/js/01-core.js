@@ -1,3 +1,5 @@
+const App={core:{},views:{},actions:{}};
+((App)=>{
 let token='',tab='overview',session=null,timer=null;
 let sessionRequests=new AbortController();
 let tabRequests=new AbortController();
@@ -10,6 +12,8 @@ function activeRequestSignal(method='GET'){
 }
 let displayZone='Asia/Shanghai';
 const zoneLabel=zone=>zone==='Asia/Shanghai'?'北京时间':zone;
+const regionName=code=>({CN:'境内节点',KR:'境外节点'})[code]||code;
+const cfgSourceLabels={admin:'SQLite 热配置',sqlite:'SQLite 热配置',env:'.env 默认值',none:'未配置'};
 const $=id=>document.getElementById(id);
 const text=(id,value)=>{$(id).textContent=String(value??'');};
 const el=(tag,value,cls)=>{
@@ -38,6 +42,21 @@ const selectOption=(value,label)=>{
   option.value=value;
   return option;
 };
+function formatPlatformBadge(platform){
+  const p=String(platform||'onebot').toLowerCase();
+  if(p==='onebot')return pill('QQ','paid');
+  if(p==='qq')return pill('QQ 官方','vertex');
+  if(p==='telegram')return pill('Telegram','tg');
+  if(p==='discord')return pill('Discord','vertex');
+  return pill(p,'muted');
+}
+function parseBotThreshold(raw,optional=false){
+  const s=String(raw??'').trim();
+  if(!s&&optional)return null;
+  const n=Number(s);
+  if(!Number.isFinite(n)||n<.01||n>1)throw Error('Bot 回复阈值须为 0.01～1.00');
+  return n;
+}
 const usd=(value,digits=4)=>{
   if(value===null||value===undefined||value==='')return '—';
   const n=Number(value);
@@ -52,6 +71,11 @@ function money(amount,digits=6){
 }
 function dateTime(t){
   return t?new Date(t*1000).toLocaleString('zh-CN',{timeZone:displayZone,hour12:false}):'—';
+}
+function lifeFmt(t,tz){
+  if(!t)return '—';
+  try{return new Intl.DateTimeFormat('zh-CN',{timeZone:tz||'Asia/Shanghai',dateStyle:'short',timeStyle:'short'}).format(new Date(t*1000));}
+  catch{return dateTime(t);}
 }
 function debounceFn(fn,ms=150){
   let handle=null;
@@ -207,7 +231,22 @@ function promptDialog(title,opts={}){
 
 const dirtyRegistry=new Map();
 const dirtyListeners=[];
+const discardHandlers=new WeakMap();
 function onDirtyChange(fn){dirtyListeners.push(fn);}
+function registerDiscardHandler(formOrId,fn){
+  const form=typeof formOrId==='string'?$(formOrId):formOrId;
+  if(!form||typeof fn!=='function')return;
+  discardHandlers.set(form,fn);
+}
+function runDiscardHandlers(formsOrTabId){
+  const forms=typeof formsOrTabId==='string'
+    ?[...dirtyRegistry.values()].filter(entry=>entry.tabId===formsOrTabId).map(entry=>entry.form)
+    :(Array.isArray(formsOrTabId)?formsOrTabId:[formsOrTabId]);
+  for(const form of forms){
+    const fn=discardHandlers.get(form);
+    if(fn){try{fn(form);}catch{}}
+  }
+}
 function openEnclosingDetails(node){
   for(let p=node?.parentElement;p;p=p.parentElement){
     if(p.tagName==='DETAILS')p.open=true;
@@ -307,7 +346,7 @@ function isTabDirty(tabId=tab){
 async function confirmDiscardTabChanges(tabId=tab,actionLabel='离开当前页面'){
   const labels=dirtyFormsForTab(tabId);
   if(!labels.length)return true;
-  const ok=await confirmDialog(
+  const ok=await App.core.confirmDialog(
     '当前页面的「'+labels.join('、')+'」有尚未保存的修改。确定要'+actionLabel+'并放弃修改吗？',
     {title:'放弃未保存的修改？',danger:true,confirmLabel:'放弃修改',cancelLabel:'继续编辑'}
   );
@@ -319,7 +358,7 @@ const logoutHooks=[];
 function onLogout(fn){logoutHooks.push(fn);}
 
 async function api(path,method='GET',data){
-  const signal=activeRequestSignal(method);
+  const signal=App.core.activeRequestSignal(method);
   const r=await fetch('/admin/api/'+path,{
     method,signal,
     headers:{Authorization:'Bearer '+token,...(data===undefined?{}:{'Content-Type':'application/json'})},
@@ -330,7 +369,7 @@ async function api(path,method='GET',data){
   try{value=await r.json();}catch(e){if(signal.aborted)throw e;throw Error('服务器未返回有效 JSON');}
   if(signal.aborted)throw new DOMException('请求已取消','AbortError');
   if(!r.ok){
-    if(r.status===401||r.status===403)logout();
+    if(r.status===401||r.status===403)App.core.logout();
     const hints={
       invalid_admin_input:'输入参数无效，请检查填写内容。',
       module_disabled:'模块已关闭，可在模块详情中开启。',
@@ -363,7 +402,7 @@ async function api(path,method='GET',data){
 }
 
 async function apiRaw(path,method='GET',body,opts={}){
-  const signal=opts.signal||activeRequestSignal(method);
+  const signal=opts.signal||App.core.activeRequestSignal(method);
   const url=path.startsWith('/admin/api/')?path:('/admin/api/'+path);
   const contentType=opts.contentType||(body?(body.type||'application/octet-stream'):'');
   const headers={Authorization:'Bearer '+token,...(contentType?{'Content-Type':contentType}:{}),...(opts.extraHeaders||{})};
@@ -371,7 +410,7 @@ async function apiRaw(path,method='GET',body,opts={}){
   if(signal.aborted)throw new DOMException('请求已取消','AbortError');
   if(!r.ok){
     let detail='HTTP '+r.status;try{detail=(await r.json()).detail||detail;}catch{}
-    if(!signal.aborted&&(r.status===401||r.status===403))logout();
+    if(!signal.aborted&&(r.status===401||r.status===403))App.core.logout();
     throw Error(opts.mapError?opts.mapError(detail):detail);
   }
   return r;
@@ -379,14 +418,30 @@ async function apiRaw(path,method='GET',body,opts={}){
 
 async function busy(btn,fn){
   if(btn){btn.disabled=true;btn.setAttribute('aria-busy','true');}
-  try{await fn();}catch(e){if(e.name!=='AbortError')notice(e.message,true);}
+  try{await fn();}catch(e){if(e.name!=='AbortError')App.core.notice(e.message,true);}
   finally{if(btn){btn.disabled=false;btn.removeAttribute('aria-busy');}}
+}
+
+function bindFormSubmit(formOrId,btnOrHandler,maybeHandler){
+  const form=typeof formOrId==='string'?$(formOrId):formOrId;
+  if(!form)return null;
+  const hasBtn=typeof btnOrHandler!=='function';
+  const btnOrId=hasBtn?btnOrHandler:null;
+  const handler=hasBtn?maybeHandler:btnOrHandler;
+  if(typeof handler!=='function')return null;
+  const listener=e=>{
+    e.preventDefault();
+    const btn=typeof btnOrId==='string'?$(btnOrId):(btnOrId||e.submitter);
+    return App.core.busy(btn,()=>handler(e,form,btn));
+  };
+  form.addEventListener('submit',listener);
+  return listener;
 }
 
 function button(label,fn,cls='secondary'){
   const b=el('button',label,cls);
   b.type='button';
-  b.addEventListener('click',()=>busy(b,fn));
+  b.addEventListener('click',()=>App.core.busy(b,fn));
   return b;
 }
 
@@ -425,7 +480,7 @@ async function loadJsonFileInto(fileInput,textarea){
   textarea.value=raw;
   textarea.dispatchEvent(new Event('input',{bubbles:true}));
   fileInput.value='';
-  notice('已读取 JSON 文件：'+file.name);
+  App.core.notice('已读取 JSON 文件：'+file.name);
 }
 
 function logout(){
@@ -474,3 +529,26 @@ function logout(){
   }
   $('token').focus();
 }
+
+Object.defineProperties(App.core,{
+  token:{get:()=>token,set:v=>{token=v;},enumerable:true},
+  tab:{get:()=>tab,set:v=>{tab=v;},enumerable:true},
+  session:{get:()=>session,set:v=>{session=v;},enumerable:true},
+  timer:{get:()=>timer,set:v=>{timer=v;},enumerable:true},
+  displayZone:{get:()=>displayZone,set:v=>{displayZone=v;},enumerable:true},
+  sessionRequests:{get:()=>sessionRequests,set:v=>{sessionRequests=v;},enumerable:true},
+  tabRequests:{get:()=>tabRequests,set:v=>{tabRequests=v;},enumerable:true}
+});
+
+Object.assign(App.core,{
+  abortTabRequests,activeRequestSignal,zoneLabel,regionName,cfgSourceLabels,
+  $,text,el,pill,pillRow,selectOption,formatPlatformBadge,parseBotThreshold,
+  usd,money,dateTime,lifeFmt,debounceFn,
+  hideNotice,clearNoticeStack,notice,confirmDialog,promptDialog,
+  dirtyRegistry,dirtyListeners,onDirtyChange,registerDiscardHandler,runDiscardHandlers,
+  openEnclosingDetails,updatePageDirtyBadge,trackDirty,markDirty,clearDirty,
+  clearTabDirty,clearAllDirty,dirtyFormsForTab,isTabDirty,confirmDiscardTabChanges,
+  logoutHooks,onLogout,api,apiRaw,busy,bindFormSubmit,button,table,kpiCard,
+  loadJsonFileInto,logout
+});
+})(App);

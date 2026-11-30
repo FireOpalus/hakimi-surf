@@ -186,23 +186,23 @@ def test_admin_social_ui_js_runtime() -> None:
     socialForm.append(rowStub);
 
     {core_js}
-    token = 'test-token';
-    function renderRestHours(){{}}
+    const {{ $, logoutHooks }} = App.core;
+    App.core.token = 'test-token';
 
     const calls = [];
     const pendingTasks = [];
-    const origBusy = busy;
-    busy = (btn, fn) => {{
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
       const p = origBusy(btn, fn);
       pendingTasks.push(p);
       return p;
     }};
 
     let nextConfirm = true;
-    confirmDialog = async () => nextConfirm;
+    App.core.confirmDialog = async () => nextConfirm;
     let nextProactivePayload = {{ assigned: false }};
 
-    api = async (path, method='GET', data) => {{
+    App.core.api = async (path, method='GET', data) => {{
       calls.push({{ path, method, data }});
       if (path === 'proactive') return nextProactivePayload;
       if (path === 'life/modules/social_presence' && method === 'GET') {{
@@ -253,6 +253,7 @@ def test_admin_social_ui_js_runtime() -> None:
     {life_js}
 
     (async () => {{
+      const {{ proactive, renderLife }} = App.views;
       // 1. proactive() handles assigned=false
       nextProactivePayload = {{ assigned: false }};
       await proactive();
@@ -787,19 +788,19 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
     }});
     // Nest tg-groups-list inside tg-config-form to verify bubbling isolation of inline selects.
     byId.get('tg-config-form').append(byId.get('tg-groups-list'));
-    function diagnosticCell(v){{ return String(v||''); }}
 
     {core_js}
-    token = 'test-token';
+    const {{ $, dirtyRegistry }} = App.core;
+    App.core.token = 'test-token';
     const pendingTasks = [];
-    const origBusy = busy;
-    busy = (btn, fn) => {{
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
       const p = origBusy(btn, fn);
       pendingTasks.push(p);
       return p;
     }};
     let nextConfirm = true;
-    confirmDialog = async () => nextConfirm;
+    App.core.confirmDialog = async () => nextConfirm;
 
     const calls = [];
     let currentGroups = [
@@ -840,7 +841,7 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       }}
     }};
 
-    api = async (path, method='GET', data) => {{
+    App.core.api = async (path, method='GET', data) => {{
       calls.push({{ path, method, data }});
       if (path === 'groups' && method === 'GET') return currentGroups;
       if (path === 'groups' && method === 'PUT') return {{ status: 'saved' }};
@@ -933,6 +934,9 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
     {adm_js}
 
     (async () => {{
+      const {{
+        groups, telegramSocialConfig, admission, sessions, openSession, renderTelegramSocialConfig
+      }} = App.views;
       // 1. groups() renders ONLY QQ groups in #groups and excludes Telegram groups
       await groups();
       const grpTxt = $('groups').textContent;
@@ -1018,12 +1022,18 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       $('tg-group-input').value = 'not-a-number';
       $('tg-add-group').dispatch('click');
       assert($('notice-text').textContent.includes('Telegram 群号'), 'invalid group notice');
-      assert(tgSocialDraft.allowed_groups.length === 1, 'invalid group must not be added');
+      assert(
+        App.views.tgSocialDraft.allowed_groups.length === 1,
+        'invalid group must not be added'
+      );
 
       // 4. Add a new draft TG group -> shows unsaved hint until saved, then gets inline selects
       $('tg-group-input').value = '-1009988776655';
       $('tg-add-group').dispatch('click');
-      assert(tgSocialDraft.allowed_groups.includes('-1009988776655'), 'new group not added');
+      assert(
+        App.views.tgSocialDraft.allowed_groups.includes('-1009988776655'),
+        'new group not added'
+      );
       assert(
         $('tg-groups-list').textContent.includes('保存后可调触发策略与活跃度'),
         'unsaved draft group must show save-first hint'
@@ -1127,7 +1137,7 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       assert($('tg-memory-mirror').checked === false, 'reset must turn mirror off');
 
       // 8. Saved TG group absent from lastGroupsItems does not duplicate on consecutive mode edits
-      lastGroupsItems = [{{ platform: 'onebot', group_id: '40000', mode: 'at_only' }}];
+      App.views.lastGroupsItems = [{{ platform: 'onebot', group_id: '40000', mode: 'at_only' }}];
       currentTgCfg = {{
         ...currentTgCfg,
         config: {{ ...currentTgCfg.config, allowed_groups: ['-1007777'], proactive_groups: [] }}
@@ -1143,7 +1153,7 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       uncachedMode.value = 'muted';
       uncachedMode.dispatch('change');
       await Promise.all(pendingTasks.splice(0));
-      const cachedTgEntries = lastGroupsItems.filter(
+      const cachedTgEntries = App.views.lastGroupsItems.filter(
         g => g.platform === 'telegram' && g.group_id === '-1007777'
       );
       assert(
@@ -1160,11 +1170,14 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       );
 
       // 10. Logout clears Telegram UI state, caches, and disables buttons
-      for (const fn of logoutHooks) fn();
+      for (const fn of App.core.logoutHooks) fn();
       assert($('tg-save-config').disabled === true, 'logout must disable tg-save-config');
       assert($('tg-reset-config').disabled === true, 'logout must disable tg-reset-config');
       assert($('tg-groups-list').children.length === 0, 'logout must clear tg-groups-list');
-      assert(lastGroupsItems.length === 0 && lastFilterData === null, 'logout must clear caches');
+      assert(
+        App.views.lastGroupsItems.length === 0 && App.views.lastFilterData === null,
+        'logout must clear caches'
+      );
 
       if (typeof print === 'function') print('TG_SOCIAL_UI_OK');
       else console.log('TG_SOCIAL_UI_OK');
@@ -1192,18 +1205,9 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
 
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     routing_js = (ADMIN_DIR / "src" / "js" / "03-routing-reply.js").read_text(encoding="utf-8")
-    shell_js = (ADMIN_DIR / "src" / "js" / "08-modules-shell.js").read_text(encoding="utf-8")
+    modules_js = (ADMIN_DIR / "src" / "js" / "08a-modules.js").read_text(encoding="utf-8")
+    shell_js = (ADMIN_DIR / "src" / "js" / "08c-shell.js").read_text(encoding="utf-8")
     ux_js = (ADMIN_DIR / "src" / "js" / "09-ux.js").read_text(encoding="utf-8")
-
-    # Slice 08-modules-shell.js helpers: module tools, registerPluginPage, telegramTab,
-    # moduleDirectory, navigation, and login-form.
-    tools_start = shell_js.index("function renderModuleActions(")
-    tools_end = shell_js.index("const colabErrorLabels=")
-    tools_slice = shell_js[tools_start:tools_end]
-
-    nav_start = shell_js.index("const panelLoads=new WeakMap();")
-    nav_end = shell_js.index("$('logout').addEventListener('click',logout);")
-    nav_slice = shell_js[nav_start:nav_end]
 
     harness = f"""
     {load_admin_dom_harness(collector.ids)}
@@ -1240,8 +1244,16 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
     const platNavGroup = byId.get('platform-nav-group');
     const qqGrp = new MockNode('div');
     qqGrp.dataset.module = 'qq_social';
+    const qqTabBtn = new MockNode('button');
+    qqTabBtn.setAttribute('role', 'tab');
+    qqTabBtn.dataset.tab = 'qq';
+    qqGrp.append(qqTabBtn);
     const tgGrp = new MockNode('div');
     tgGrp.dataset.module = 'telegram';
+    const tgTabBtn = new MockNode('button');
+    tgTabBtn.setAttribute('role', 'tab');
+    tgTabBtn.dataset.tab = 'telegram';
+    tgGrp.append(tgTabBtn);
     platNavGroup.append(qqGrp, tgGrp);
     modulesNav.append(platNavGroup);
 
@@ -1258,34 +1270,13 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
     thinkingAllSel.selectedOptions = [optMed];
 
     location.hash = '#plugin-song_finder';
-    function parseBotThreshold(v){{ return Number(v); }}
-    function updateConnection(){{}}
-    function renderMinecraft(){{}}
-    function showWeatherLocation(){{}}
-    const mcControls = [];
-    const regionName = c => c;
-    const modulePage = new Map([['qq_social', 'qq'], ['telegram', 'telegram']]);
-    const pluginPages = new Map();
-    const sections = new Map([
-      ['overview', {{ workspace: 'core', title: '运行概览', button: new MockNode('button') }}],
-      [
-        'telegram',
-        {{ workspace: 'modules', module: 'telegram', title: 'Telegram 社交',
-          button: new MockNode('button') }}
-      ],
-      ['thinking', {{ workspace: 'core', title: '模型与思考', button: new MockNode('button') }}]
-    ]);
-    const tabButtons = [];
-    const finderEntries = [];
-    const sectionLocation = s => s.title;
-    function closeNavigation(){{}}
-    function selectTab(k){{ tab = k; updatePageDirtyBadge(); }}
-    function syncHash(k){{ location.hash = '#' + k; }}
-    function revealSectionFor(){{}}
-    let cachedProvidersOverview = null;
 
     {core_js}
-    confirmDialog = async () => true;
+    const {{
+      $, activeRequestSignal, abortTabRequests, dirtyRegistry, markDirty, isTabDirty,
+      hideNotice, updatePageDirtyBadge
+    }} = App.core;
+    App.core.confirmDialog = async () => true;
 
     const apiCalls = [];
     let tgOnline = false;
@@ -1299,11 +1290,11 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
     const dashboardCalls = [];
     const rawDeferred = [];
     let deferRawModules = false;
-    async function telegramSocialConfig(){{ telegramConfigCalls++; }}
-    async function groups(){{ groupsCalls++; }}
-    async function fetchOverviewPayload(){{ return {{ ok: true }}; }}
-    async function dashboard(data, opts={{}}){{ dashboardCalls.push({{ data, opts }}); }}
-    apiRaw = (path, method='GET', body, opts={{}}) => {{
+    App.views.telegramSocialConfig = async () => {{ telegramConfigCalls++; }};
+    App.views.groups = async () => {{ groupsCalls++; }};
+    App.actions.fetchOverviewPayload = async () => ({{ ok: true }});
+    App.views.dashboard = async (data, opts={{}}) => {{ dashboardCalls.push({{ data, opts }}); }};
+    App.core.apiRaw = (path, method='GET', body, opts={{}}) => {{
       const sig = opts.signal || activeRequestSignal(method);
       apiCalls.push({{ path, method, raw: true, sig }});
       if (path === 'life/modules' && deferRawModules) {{
@@ -1321,7 +1312,7 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
       return Promise.resolve({{ json: async () => ({{}}) }});
     }};
 
-    api = async (path, method='GET', data) => {{
+    App.core.api = async (path, method='GET', data) => {{
       apiCalls.push({{ path, method, data }});
       if (path === 'life/modules') return listedModules;
       if (path === 'life/modules/telegram') {{
@@ -1383,19 +1374,32 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
       return {{}};
     }};
 
-    const tabLoaders = {{
-      overview: () => Promise.resolve(),
-      thinking: () => Promise.all([thinking(), generationCaps()])
-    }};
-    function refreshTab(k=tab){{ return tabLoaders[k](); }}
-
-    {ux_js}
     {routing_js}
-    {tools_slice}
-    tabLoaders.telegram = telegramTab;
-    {nav_slice}
+    {modules_js}
+    {shell_js}
+    {ux_js}
+
+    // Seed minimal shell sections & test spies for navigate() + login-form tests.
+    const {{
+      sections, tabButtons, finderEntries, pluginPages, navigate, loadModule
+    }} = App.actions;
+    sections.set('overview', {{
+      workspace: 'core', title: '运行概览', button: new MockNode('button')
+    }});
+    sections.set('telegram', {{
+      workspace: 'modules', module: 'telegram', title: 'Telegram 社交',
+      button: new MockNode('button')
+    }});
+    sections.set('thinking', {{
+      workspace: 'core', title: '模型与思考', button: new MockNode('button')
+    }});
+    App.actions.closeNavigation = () => {{}};
+    App.actions.selectTab = k => {{ App.core.tab = k; updatePageDirtyBadge(); }};
+    App.actions.syncHash = k => {{ location.hash = '#' + k; }};
+    App.actions.tabLoaders.overview = () => Promise.resolve();
 
     (async () => {{
+      const {{ SECTION_GROUP_LABELS, moduleDirectory, thinkingChanged }} = App.views;
       // 1. SECTION_GROUP_LABELS includes #songs secondary tab keys
       assert(SECTION_GROUP_LABELS.song_list === '歌单与试听', 'song_list label');
       assert(SECTION_GROUP_LABELS.song_inbox === '找歌与收件箱', 'song_inbox label');
@@ -1407,7 +1411,10 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
       location.hash = '#plugin-song_finder';
       $('login-form').dispatch('submit');
       await flush();
-      assert(tab === 'plugin-song_finder', 'must land on plugin-song_finder, got ' + tab);
+      assert(
+        App.core.tab === 'plugin-song_finder',
+        'must land on plugin-song_finder, got ' + App.core.tab
+      );
       assert(sections.has('plugin-song_finder'), 'song_finder registered');
       assert(sections.has('plugin-web_tools'), 'web_tools registered');
       assert(sections.has('plugin-doc_render'), 'doc_render registered');
@@ -1467,27 +1474,30 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
 
       // 5. #thinking dirty state & save-bar discard resets sceneEdits + thinkingDirty cleanly
       await navigate('thinking');
-      sceneEdits.set('chat', 'high');
+      App.views.sceneEdits.set('chat', 'high');
       thinkingChanged();
-      assert(thinkingDirty === true && sceneEdits.size === 1, 'thinking must be dirty');
+      assert(
+        App.views.thinkingDirty === true && App.views.sceneEdits.size === 1,
+        'thinking must be dirty'
+      );
       assert($('save-bar').hidden === false, 'save-bar must appear for dirty #thinking');
       const discardBtn = walk($('save-bar-actions')).find(n => n.textContent === '放弃修改');
       assert(Boolean(discardBtn), 'save-bar must render discard button');
       discardBtn.dispatch('click');
       await flush();
-      assert(thinkingDirty === false, 'discard must clear thinkingDirty');
-      assert(sceneEdits.size === 0, 'discard must clear sceneEdits');
+      assert(App.views.thinkingDirty === false, 'discard must clear thinkingDirty');
+      assert(App.views.sceneEdits.size === 0, 'discard must clear sceneEdits');
       assert($('thinking-edit-state').textContent === '', 'discard must clear edit-state text');
       assert($('save-bar').hidden === true, 'save-bar must hide after discard');
 
       // 6. #refresh-thinking uses confirmDiscardTabChanges('thinking', ...) for entire tab
       markDirty('gen-caps-form');
       let confirmCount = 0;
-      const origConfirm = confirmDialog;
-      confirmDialog = async () => {{ confirmCount++; return true; }};
+      const origConfirm = App.core.confirmDialog;
+      App.core.confirmDialog = async () => {{ confirmCount++; return true; }};
       $('refresh-thinking').dispatch('click');
       await flush();
-      confirmDialog = origConfirm;
+      App.core.confirmDialog = origConfirm;
       assert(confirmCount === 1, '#refresh-thinking must confirm dirty #gen-caps-form too');
       assert(isTabDirty('thinking') === false, '#refresh-thinking must clear tab dirty state');
 
@@ -1502,11 +1512,11 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
       $('token').value = 'valid-token';
       $('login-form').dispatch('submit');
       await flush();
-      assert(tab === 'overview', 'static login must land on overview');
+      assert(App.core.tab === 'overview', 'static login must land on overview');
       assert(rawDeferred.length === 1, 'static login must start background apiRaw pre-warm');
       const prewarmReq = rawDeferred.shift();
       assert(
-        prewarmReq.sig === sessionRequests.signal,
+        prewarmReq.sig === App.core.sessionRequests.signal,
         'background pre-warm must bind to sessionRequests.signal'
       );
       abortTabRequests();
@@ -1524,9 +1534,9 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
       assert(rawDeferred.length === 1, 'expected in-flight moduleDirectory request');
       const leakReq = rawDeferred.shift();
       const prevBtnCount = tabButtons.length;
-      token = '';
-      sessionRequests.abort();
-      sessionRequests = new AbortController();
+      App.core.token = '';
+      App.core.sessionRequests.abort();
+      App.core.sessionRequests = new AbortController();
       // Even if a stale promise resolves after logout, guard must prevent DOM/registry writes.
       leakReq.resolve(listedModules);
       await pendingLeak.catch(() => {{}});
@@ -1546,7 +1556,7 @@ def test_admin_social_arch_plugins_telegram_offline_and_discard_js_runtime() -> 
       $('token').value = 'valid-token';
       $('login-form').dispatch('submit');
       await flush();
-      assert(tab === 'overview', 'offline #plugin-* deep link must fall back to overview');
+      assert(App.core.tab === 'overview', 'offline #plugin-* deep link must fall back to overview');
       assert(location.hash === '#overview', 'offline #plugin-* must sync hash to #overview');
       assert(
         dashboardCalls.length === 2

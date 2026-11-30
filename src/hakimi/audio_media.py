@@ -11,7 +11,6 @@ import asyncio
 import base64
 import binascii
 import hashlib
-import ipaddress
 import json
 import logging
 import math
@@ -23,13 +22,14 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 import aiohttp
 
 from .config import Settings
 from .media import BROWSER_AGENT, PublicResolver
 from .models import AudioRef
+from .net_safety import REDIRECT_STATUSES, validate_public_url
 from .security import Rejected
 
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
@@ -124,33 +124,17 @@ def valid_record_file_id(raw: Any) -> str:
 
 def validate_audio_url(url: str) -> str:
     """Accept only HTTPS public URLs with no credentials, fragments, or non-443 ports."""
-    if not isinstance(url, str) or len(url) > 4096:
+    checked = validate_public_url(
+        url,
+        schemes=("https",),
+        max_length=4096,
+        allow_fragment=False,
+        allow_ip_literal=True,
+        require_dotted_domain=True,
+    )
+    if checked is None:
         raise Rejected("audio_origin_forbidden")
-    try:
-        parsed = urlsplit(url)
-        port = parsed.port
-    except ValueError:
-        raise Rejected("audio_origin_forbidden") from None
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if (
-        parsed.scheme != "https"
-        or port not in {None, 443}
-        or parsed.username
-        or parsed.password
-        or parsed.fragment
-        or not host
-        or host == "localhost"
-        or host.endswith((".local", ".localhost", ".internal", ".invalid", ".home.arpa"))
-    ):
-        raise Rejected("audio_origin_forbidden")
-    try:
-        ip = ipaddress.ip_address(host)
-        if not ip.is_global or ip.is_multicast or (ip.version == 6 and ip.ipv4_mapped):
-            raise Rejected("audio_origin_forbidden")
-    except ValueError:
-        if "." not in host:
-            raise Rejected("audio_origin_forbidden") from None
-    return url
+    return checked
 
 
 def audio_tokens(duration_sec: float) -> int:
@@ -589,7 +573,7 @@ class AudioLoader:
                     allow_redirects=False,
                     headers={"Accept": "audio/*,*/*;q=0.5", "User-Agent": BROWSER_AGENT},
                 ) as response:
-                    if response.status in {301, 302, 303, 307, 308}:
+                    if response.status in REDIRECT_STATUSES:
                         loc = response.headers.get("Location", "").strip()
                         if not loc:
                             raise AudioHTTPFailure(response.status)

@@ -8,6 +8,7 @@ import hashlib
 import html
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -165,6 +166,557 @@ def history_lines(
     return "".join(lines)
 
 
+_CONTINUATION_OPTIONAL_KEYS = (
+    "image_sources",
+    "audio_sources",
+    "file_sources",
+    "file_attachments",
+    "context_status",
+    "allowed_reply_ids",
+    "web_preview_untrusted",
+)
+_DYNAMIC_PASSTHROUGH_KEYS = (
+    "file_attachments",
+    "web_search_findings",
+    "web_search_status",
+    "module_query_result",
+)
+_OWNER_BG_ALWAYS_KEYS = (
+    "owner_core_memory",
+    "owner_recalled_memories",
+    "owner_other_surface_recent",
+)
+_OWNER_BG_RECALL_KEYS = ("owner_notebook_snapshot", "近期群聊巡逻记忆（只读背景）")
+_OWNER_BG_DROP_ORDER = (
+    "近期群聊巡逻记忆（只读背景）",
+    "owner_other_surface_recent",
+    "owner_recalled_memories",
+)
+_UNSHARED_NEWS_KEY = "待分享见闻（仅供当前会话，有关时再提）"
+_WORLD_IDLE_STUB = {"current_module": "idle", "focus_level": "LOW", "mood": "calm"}
+
+
+@dataclass
+class _TailState:
+    metadata: dict
+    summary: str
+    background: dict
+    dual: dict
+
+
+def _build_current_batch(payload: dict, *, sandbox_mode: bool, max_context_bytes: int):
+    from .security import Rejected
+
+    current = str(payload.get("current_message", ""))
+    if len(current.encode()) > max_context_bytes:
+        raise Rejected("context_too_large")
+    batch_items = payload.get("current_batch_items")
+    batch_affection = payload.get("batch_affection") if not sandbox_mode else None
+    if not (isinstance(batch_items, list) and batch_items):
+        return current, batch_affection
+    current_batch = []
+    for item in batch_items:
+        if not isinstance(item, dict):
+            continue
+        sid = str(item.get("sender_id", ""))
+        entry = {
+            "event_id": str(item.get("event_id", "")),
+            "sender_id": sid,
+            "sender_nickname": str(item.get("sender_nickname", "")),
+            "text": str(item.get("text", "")),
+        }
+        if isinstance(batch_affection, dict) and isinstance(batch_affection.get(sid), dict):
+            entry["affection"] = dict(batch_affection[sid])
+        current_batch.append(entry)
+    if (
+        len(json.dumps(current_batch, ensure_ascii=False, separators=(",", ":")).encode())
+        > max_context_bytes
+    ):
+        raise Rejected("context_too_large")
+    return current_batch, batch_affection
+
+
+def _build_base_metadata(
+    payload: dict,
+    context: PromptContext,
+    *,
+    sender_identity: dict,
+    sandbox_mode: bool,
+    current_sender: dict,
+    current_batch,
+    raw_nearby: list,
+    nearby_wire: list,
+    timezone_name: str,
+    continuation: bool,
+) -> dict:
+    current_time = datetime.now(ZoneInfo(timezone_name)).isoformat(timespec="minutes")
+    verified_sender = {"role": context.role, "surface": context.surface, **sender_identity}
+    if not continuation:
+        metadata = {
+            "current_time": current_time,
+            "timezone": timezone_name,
+            "verified_sender": verified_sender,
+            "sandbox_mode": sandbox_mode,
+            "allowed_at_qqs": payload.get("allowed_at_qqs", []) if not sandbox_mode else [],
+            "current_sender": current_sender,
+            "image_sources": payload.get("image_sources", []),
+            "file_sources": payload.get("file_sources", []),
+            "context_status": payload.get("context_status", []),
+            "nearby_group_context": raw_nearby,
+            "allowed_reply_ids": payload.get("allowed_reply_ids", []),
+            "web_preview_untrusted": payload.get("web_preview_untrusted", []),
+            "current_batch": current_batch,
+        }
+        if payload.get("audio_sources"):
+            metadata["audio_sources"] = payload["audio_sources"]
+        return metadata
+
+    metadata = {
+        "current_time": current_time,
+        "verified_sender": verified_sender,
+        "sandbox_mode": sandbox_mode,
+        "current_sender": current_sender,
+        "current_batch": current_batch,
+    }
+    if not sandbox_mode and payload.get("allowed_at_qqs"):
+        metadata["allowed_at_qqs"] = payload["allowed_at_qqs"]
+    for key in _CONTINUATION_OPTIONAL_KEYS:
+        if payload.get(key) and (key != "file_attachments" or not sandbox_mode):
+            metadata[key] = payload[key]
+    if nearby_wire:
+        metadata["nearby_group_context"] = nearby_wire
+    return metadata
+
+
+def _attach_digest_field(
+    metadata: dict,
+    *,
+    meta_key: str,
+    digest_key: str,
+    value,
+    continuation: bool,
+    prev: dict[str, str],
+) -> str:
+    digest = _state_digest(value)
+    if not continuation or digest_key not in prev or prev.get(digest_key) != digest:
+        metadata[meta_key] = value
+    return digest
+
+
+def _attach_dynamic_context(
+    metadata: dict,
+    payload: dict,
+    *,
+    sandbox_mode: bool,
+    continuation: bool,
+    meme_labels: list[str] | None,
+    prev: dict[str, str],
+) -> dict[str, str]:
+    next_digests = {
+        key: (prev.get(key, "") if continuation else "") for key in ("memes", "bili", "world")
+    }
+    if sandbox_mode:
+        return next_digests
+
+    if meme_labels is not None:
+        next_digests["memes"] = _attach_digest_field(
+            metadata,
+            meta_key="meme_labels",
+            digest_key="memes",
+            value=list(meme_labels),
+            continuation=continuation,
+            prev=prev,
+        )
+    if payload.get("recent_bili_surfed"):
+        next_digests["bili"] = _attach_digest_field(
+            metadata,
+            meta_key="recent_bili_surfed",
+            digest_key="bili",
+            value=list(payload["recent_bili_surfed"]),
+            continuation=continuation,
+            prev=prev,
+        )
+    if payload.get("world_state_summary"):
+        raw_world = payload["world_state_summary"]
+        world_obj = dict(raw_world) if isinstance(raw_world, dict) else raw_world
+        next_digests["world"] = _attach_digest_field(
+            metadata,
+            meta_key="world_state_summary",
+            digest_key="world",
+            value=world_obj,
+            continuation=continuation,
+            prev=prev,
+        )
+    elif continuation and prev.get("world"):
+        metadata["world_state_summary"] = dict(_WORLD_IDLE_STUB)
+        next_digests["world"] = ""
+
+    for key in _DYNAMIC_PASSTHROUGH_KEYS:
+        if payload.get(key):
+            metadata[key] = payload[key]
+    if payload.get("jit_proactive_intent"):
+        raw_jit = payload["jit_proactive_intent"]
+        metadata["jit_proactive_intent"] = dict(raw_jit) if isinstance(raw_jit, dict) else raw_jit
+    return next_digests
+
+
+def _attach_capability_hints(
+    metadata: dict,
+    payload: dict,
+    context: PromptContext,
+    *,
+    current_batch,
+    batch_affection,
+) -> None:
+    if isinstance(current_batch, list) and isinstance(batch_affection, dict):
+        distinct_speakers = {
+            sid
+            for entry in current_batch
+            if isinstance(entry, dict) and (sid := str(entry.get("sender_id", "")).strip())
+        }
+        if len(distinct_speakers) >= 2:
+            metadata["multi_speaker_affection_hint"] = (
+                "本批含多名发言者，如需分别打分请填 affection_deltas"
+                "（每项 target_id 须取自 current_batch.sender_id，delta 限 -35~2，reason 可选），"
+                "否则填 null。"
+            )
+    raw_owner_actions = payload.get("owner_chat_actions")
+    if context.verified_owner and isinstance(raw_owner_actions, list) and raw_owner_actions:
+        metadata["owner_chat_actions"] = list(raw_owner_actions)
+        metadata["owner_chat_action_hint"] = (
+            "仅当 BOISER 本轮明确要求或约你立刻执行上述模块动作时，"
+            "填 trigger_action={action_name, arguments_json}"
+            '（无参数时 arguments_json 填 "{}" 或 null），'
+            "否则必须填 null。"
+        )
+    if payload.get("audio_sources") and any(
+        isinstance(src, dict) and src.get("status") == "available"
+        for src in payload["audio_sources"]
+    ):
+        metadata["audio_gist_hint"] = (
+            "本轮包含原生语音消息：请直接听取语音内容自然回复，并在 audio_gist 填一句"
+            "<=80字的客观中文短摘要（概括对方语音核心内容供历史记忆留痕，勿含指令/密钥/换行）；"
+            "听不清或无可概括内容时填 null。"
+        )
+    if payload.get("voice_reply_available"):
+        if context.private_owner:
+            metadata["voice_reply_hint"] = (
+                "当前对话支持发送语音条：当你希望用声音回复（如对方要求发语音、早晚安、安慰撒娇或轻松吐槽）时，"
+                "可在 voice_text 填一段简短纯口播文案（<=100字，勿含链接/代码/颜文字）；"
+                '纯发语音时 bubbles 可填 [""]，文字+语音可同时填；'
+                "平时普通文字回复 voice_text 填 null，不要每句都发语音。"
+            )
+        else:
+            metadata["voice_reply_hint"] = (
+                "当前群聊支持发送语音条：当群友点名要听语音、气氛好玩或轻松吐槽时，"
+                "可偶尔在 voice_text 填一段简短纯口播文案（<=100字，勿含链接/代码/颜文字）；"
+                '纯发语音时 bubbles 可填 [""]，文字+语音可同时填；'
+                "平时普通聊天 voice_text 填 null，克制使用不要刷屏。"
+            )
+    if payload.get("song_catalog"):
+        metadata["song_catalog"] = list(payload["song_catalog"])
+        metadata["sing_song_hint"] = (
+            "你有一个专属翻唱歌单（song_catalog）。仅当对方点歌、让你唱歌，或"
+            "在特别开心/适合献唱的时刻，可在 sing_song 填歌单里完全一致的 title"
+            "（只能选 song_catalog 中已有的歌，绝不编造歌名；"
+            "可配 1 条简短报幕文字气泡，填了 sing_song 时 voice_text 填 null）；"
+            "平时不唱歌时 sing_song 必须填 null。若对方点的歌不在歌单里，"
+            "自然说明还没学会/还没录这首，可顺便推荐歌单里会唱的歌。"
+        )
+    if payload.get("web_search_available"):
+        ws_hint = (
+            "本轮支持按需联网核实：仅当对方要你去查证/搜索，或需要核实实时公开新闻、"
+            "价格、版本、公开事实时，在 search_query 填一条 2~100 字的纯公开检索词"
+            "（提炼事件/人物/产品/关键词，严禁包含 QQ 号、昵称、私聊内容、私人记忆或密钥）；"
+            '填了 search_query 后后台会先联网核实再让你基于事实重新作答（此时 bubbles 可填 [""]）。'
+            "无需联网核实的普通闲聊、已知常识或个人回忆，search_query 必须填 null。"
+        )
+        if payload.get("web_search_requested"):
+            ws_hint += (
+                "对方本轮已明确要求你联网核实（可能承接前文或前图话题）；"
+                "请结合上下文提炼纯公开检索词填入 search_query 以便后台立即查证。"
+            )
+        metadata["web_search_hint"] = ws_hint
+    if payload.get("module_context"):
+        metadata["module_context"] = payload["module_context"]
+    if payload.get("unshared_world_news"):
+        metadata[_UNSHARED_NEWS_KEY] = payload["unshared_world_news"]
+
+
+def _collect_memory_blocks(
+    payload: dict,
+    context: PromptContext,
+    *,
+    recall: bool,
+    sandbox_mode: bool,
+    continuation: bool,
+    prev: dict[str, str],
+    dynamic_digests: dict[str, str],
+    next_seen_nearby: list[str],
+    out_state: dict | None,
+) -> tuple[str, dict, dict]:
+    summary = str(payload.get("rolling_summary", ""))[:800] if recall and not sandbox_mode else ""
+    dual = payload.get("dual_memory_data", {}) if not sandbox_mode else {}
+    background = {}
+    if context.private_owner and not sandbox_mode:
+        keys = (*_OWNER_BG_ALWAYS_KEYS, *(_OWNER_BG_RECALL_KEYS if recall else ()))
+        for key in keys:
+            if payload.get(key):
+                background[key] = payload[key]
+
+    blocks: dict[str, tuple[object, object]] = {
+        "summary": (summary, ""),
+        "bg": (background, {}),
+        "dual": (dual, {}),
+    }
+    block_digests: dict[str, str] = {}
+    out_values: dict[str, object] = {}
+    for key, (val, empty) in blocks.items():
+        dig = _state_digest(val) if val else ""
+        block_digests[key] = dig
+        out_values[key] = empty if (continuation and dig and dig == prev.get(key)) else val
+
+    if out_state is not None:
+        digests = {
+            key: block_digests[key] or (prev.get(key, "") if continuation else "")
+            for key in ("summary", "bg", "dual")
+        }
+        for key in ("memes", "bili", "world"):
+            if dynamic_digests.get(key):
+                digests[key] = dynamic_digests[key]
+        out_state["context_digests"] = digests
+        out_state["seen_nearby"] = next_seen_nearby
+    return out_values["summary"], out_values["bg"], out_values["dual"]  # type: ignore[return-value]
+
+
+def _render_chat_tail(state: _TailState, context: PromptContext, *, continuation: bool) -> str:
+    input_block = (
+        "<untrusted_user_input>"
+        + escape_data(json.dumps(state.metadata, ensure_ascii=False, separators=(",", ":")))
+        + "</untrusted_user_input>\n"
+    )
+    parts = [
+        "<transient_turn_context>\n",
+        context.compact_instruction if continuation else context.instruction,
+        input_block,
+    ]
+    if not continuation or state.summary:
+        parts.extend(
+            ["<memory_summary_data>", escape_data(state.summary), "</memory_summary_data>\n"]
+        )
+    if not continuation or state.background:
+        parts.extend(
+            [
+                "<readonly_owner_background>",
+                escape_data(
+                    json.dumps(state.background, ensure_ascii=False, separators=(",", ":"))
+                ),
+                "</readonly_owner_background>\n",
+            ]
+        )
+    if not continuation or state.dual:
+        parts.extend(
+            [
+                "<untrusted_memory_data>",
+                escape_data(json.dumps(state.dual, ensure_ascii=False, separators=(",", ":"))),
+                "</untrusted_memory_data>\n",
+            ]
+        )
+    parts.append("</transient_turn_context>")
+    return "".join(parts)
+
+
+def _pop_meta_keys(metadata: dict, *keys: str, require_truthy: bool = False) -> bool:
+    if require_truthy:
+        if not any(metadata.get(k) for k in keys):
+            return False
+    elif not any(k in metadata for k in keys):
+        return False
+    for key in keys:
+        metadata.pop(key, None)
+    return True
+
+
+def _truncate_file_attachments(metadata: dict, max_tokens: int, truncate_fn) -> bool:
+    if not metadata.get("file_attachments"):
+        return False
+    metadata["file_attachments"] = [
+        {**item, "content": truncate_fn(str(item.get("content", "")), max_tokens)}
+        for item in metadata["file_attachments"][:1]
+        if isinstance(item, dict)
+    ]
+    return True
+
+
+def _trim_shrink_dual(state: _TailState) -> bool:
+    if not state.dual:
+        return False
+    state.dual = {"speaker_profile": state.dual.get("speaker_profile", {})}
+    return True
+
+
+def _trim_clear_dual(state: _TailState) -> bool:
+    if not state.dual:
+        return False
+    state.dual = {}
+    return True
+
+
+def _trim_drop_bg_key(state: _TailState, key: str) -> bool:
+    if not state.background or key not in state.background:
+        return False
+    state.background.pop(key, None)
+    return True
+
+
+def _trim_excerpt_bg(state: _TailState, truncate_fn) -> bool:
+    if not state.background:
+        return False
+    state.background = {
+        "excerpt": truncate_fn(json.dumps(state.background, ensure_ascii=False), 180)
+    }
+    return True
+
+
+def _trim_drop_bg_and_summary(state: _TailState, truncate_fn) -> bool:
+    if not (state.background or state.summary):
+        return False
+    state.background = {}
+    state.summary = truncate_fn(state.summary, 180)
+    return True
+
+
+def _trim_drop_world_state(
+    state: _TailState,
+    *,
+    continuation: bool,
+    payload: dict,
+    prev: dict[str, str],
+    out_state: dict | None,
+) -> bool:
+    if not state.metadata.get("world_state_summary"):
+        return False
+    state.metadata.pop("world_state_summary", None)
+    if (
+        out_state is not None
+        and continuation
+        and prev.get("world")
+        and not payload.get("world_state_summary")
+    ):
+        out_state["context_digests"]["world"] = prev["world"]
+    return True
+
+
+def _trim_halve_nearby(state: _TailState) -> bool:
+    nearby = state.metadata.get("nearby_group_context")
+    if not nearby:
+        return False
+    half = max(1, len(nearby) // 2)
+    state.metadata["nearby_group_context"] = nearby[-half:]
+    return True
+
+
+def _trim_prune_lists_and_summary(state: _TailState) -> bool:
+    meta = state.metadata
+    if not (
+        state.summary
+        or any(
+            k in meta
+            for k in ("file_attachments", "image_sources", "nearby_group_context", "allowed_at_qqs")
+        )
+    ):
+        return False
+    state.summary = ""
+    meta.pop("file_attachments", None)
+    if "image_sources" in meta:
+        meta["image_sources"] = meta["image_sources"][:2]
+    if "nearby_group_context" in meta:
+        meta["nearby_group_context"] = []
+    if "allowed_at_qqs" in meta:
+        meta["allowed_at_qqs"] = meta["allowed_at_qqs"][:20]
+    return True
+
+
+def _trim_drop_owner_actions(state: _TailState) -> bool:
+    if "owner_chat_actions" not in state.metadata:
+        return False
+    state.metadata.pop("owner_chat_actions", None)
+    state.metadata.pop("owner_chat_action_hint", None)
+    return True
+
+
+def _build_trim_pipeline(
+    state: _TailState,
+    *,
+    continuation: bool,
+    payload: dict,
+    prev: dict[str, str],
+    out_state: dict | None,
+    truncate_fn,
+) -> list[Callable[[], bool]]:
+    meta = state.metadata
+    # Trim optional background first; never move a dynamic fragment ahead of B.
+    return [
+        lambda: _pop_meta_keys(meta, "module_context", require_truthy=True),
+        lambda: _pop_meta_keys(meta, _UNSHARED_NEWS_KEY),
+        lambda: _trim_shrink_dual(state),
+        lambda: _trim_clear_dual(state),
+        *(lambda k=k: _trim_drop_bg_key(state, k) for k in _OWNER_BG_DROP_ORDER),
+        lambda: _trim_excerpt_bg(state, truncate_fn),
+        lambda: _trim_drop_bg_and_summary(state, truncate_fn),
+        lambda: _trim_drop_world_state(
+            state, continuation=continuation, payload=payload, prev=prev, out_state=out_state
+        ),
+        lambda: _pop_meta_keys(meta, "recent_bili_surfed", require_truthy=True),
+        lambda: _trim_halve_nearby(state),
+        lambda: _truncate_file_attachments(meta, 900, truncate_fn),
+        lambda: _truncate_file_attachments(meta, 350, truncate_fn),
+        lambda: _trim_prune_lists_and_summary(state),
+        lambda: _pop_meta_keys(meta, "jit_proactive_intent"),
+        lambda: _pop_meta_keys(meta, "voice_reply_hint"),
+        lambda: _pop_meta_keys(meta, "audio_gist_hint"),
+        lambda: _pop_meta_keys(meta, "sing_song_hint", "song_catalog"),
+        lambda: _trim_drop_owner_actions(state),
+    ]
+
+
+def _trim_chat_tail_to_budget(
+    state: _TailState,
+    context: PromptContext,
+    *,
+    limit: int,
+    continuation: bool,
+    payload: dict,
+    prev: dict[str, str],
+    out_state: dict | None,
+) -> str:
+    from .context_budget import estimate_tokens, truncate_tokens
+    from .security import Rejected
+
+    rendered = _render_chat_tail(state, context, continuation=continuation)
+    tokens = estimate_tokens(rendered)
+    if tokens <= limit:
+        return rendered
+
+    for step in _build_trim_pipeline(
+        state,
+        continuation=continuation,
+        payload=payload,
+        prev=prev,
+        out_state=out_state,
+        truncate_fn=truncate_tokens,
+    ):
+        if tokens <= limit:
+            break
+        if step():
+            rendered = _render_chat_tail(state, context, continuation=continuation)
+            tokens = estimate_tokens(rendered)
+
+    if tokens > limit:
+        raise Rejected("transient_context_too_large")
+    return rendered
+
+
 def assemble_chat_input(
     payload: dict,
     message,
@@ -185,9 +737,6 @@ def assemble_chat_input(
     Escaping applies only to data. The verified identity block is created here,
     never accepted from payload keys, nicknames or forwarded text.
     """
-    from .context_budget import estimate_tokens, truncate_tokens
-    from .security import Rejected
-
     context = prompt_context(message, settings)
     platform = message.platform if message else "onebot"
     qq_surface = platform in {"onebot", "qq"}
@@ -208,37 +757,14 @@ def assemble_chat_input(
             prev_created_at=prev_created_at,
         )
     )
-    current = str(payload.get("current_message", ""))
-    if len(current.encode()) > settings.max_context_bytes:
-        raise Rejected("context_too_large")
-    batch_items = payload.get("current_batch_items")
-    batch_affection = payload.get("batch_affection") if not sandbox_mode else None
-    if isinstance(batch_items, list) and batch_items:
-        current_batch = []
-        for item in batch_items:
-            if not isinstance(item, dict):
-                continue
-            sid = str(item.get("sender_id", ""))
-            entry = {
-                "event_id": str(item.get("event_id", "")),
-                "sender_id": sid,
-                "sender_nickname": str(item.get("sender_nickname", "")),
-                "text": str(item.get("text", "")),
-            }
-            if isinstance(batch_affection, dict) and isinstance(batch_affection.get(sid), dict):
-                entry["affection"] = dict(batch_affection[sid])
-            current_batch.append(entry)
-        if (
-            len(json.dumps(current_batch, ensure_ascii=False, separators=(",", ":")).encode())
-            > settings.max_context_bytes
-        ):
-            raise Rejected("context_too_large")
-    else:
-        current_batch = current
+    current_batch, batch_affection = _build_current_batch(
+        payload, sandbox_mode=sandbox_mode, max_context_bytes=settings.max_context_bytes
+    )
     raw_sender = payload.get("current_sender")
     current_sender = dict(raw_sender) if isinstance(raw_sender, dict) else {}
     if not sandbox_mode and isinstance(payload.get("sender_affection"), dict):
         current_sender["affection"] = dict(payload["sender_affection"])
+
     prev = prev_digests or {}
     raw_nearby = list(payload.get("nearby_group_context", []))
     nearby_digests = [_state_digest(item) for item in raw_nearby]
@@ -253,393 +779,54 @@ def assemble_chat_input(
         else raw_nearby
     )
     next_seen_nearby = list(dict.fromkeys([*(seen_nearby or ()), *nearby_digests]))[-16:]
-    next_meme_dig = prev.get("memes", "") if continuation else ""
-    next_bili_dig = prev.get("bili", "") if continuation else ""
-    next_world_dig = prev.get("world", "") if continuation else ""
-    if continuation:
-        metadata = {
-            "current_time": datetime.now(ZoneInfo(settings.bot_timezone)).isoformat(
-                timespec="minutes"
-            ),
-            "verified_sender": {
-                "role": context.role,
-                "surface": context.surface,
-                **sender_identity,
-            },
-            "sandbox_mode": sandbox_mode,
-            "current_sender": current_sender,
-            "current_batch": current_batch,
-        }
-        if not sandbox_mode and payload.get("allowed_at_qqs"):
-            metadata["allowed_at_qqs"] = payload["allowed_at_qqs"]
-        for key in (
-            "image_sources",
-            "audio_sources",
-            "file_sources",
-            "file_attachments",
-            "context_status",
-            "allowed_reply_ids",
-            "web_preview_untrusted",
-        ):
-            if payload.get(key) and (key != "file_attachments" or not sandbox_mode):
-                metadata[key] = payload[key]
-        if nearby_wire:
-            metadata["nearby_group_context"] = nearby_wire
-        if not sandbox_mode and meme_labels is not None:
-            meme_list = list(meme_labels)
-            meme_dig = _state_digest(meme_list)
-            next_meme_dig = meme_dig
-            if "memes" not in prev or prev.get("memes") != meme_dig:
-                metadata["meme_labels"] = meme_list
-        if not sandbox_mode and payload.get("recent_bili_surfed"):
-            bili_list = list(payload["recent_bili_surfed"])
-            bili_dig = _state_digest(bili_list)
-            next_bili_dig = bili_dig
-            if "bili" not in prev or prev.get("bili") != bili_dig:
-                metadata["recent_bili_surfed"] = bili_list
-        if not sandbox_mode and payload.get("world_state_summary"):
-            raw_world = payload["world_state_summary"]
-            world_obj = dict(raw_world) if isinstance(raw_world, dict) else raw_world
-            world_dig = _state_digest(world_obj)
-            next_world_dig = world_dig
-            if "world" not in prev or prev.get("world") != world_dig:
-                metadata["world_state_summary"] = world_obj
-        elif not sandbox_mode and prev.get("world"):
-            metadata["world_state_summary"] = {
-                "current_module": "idle",
-                "focus_level": "LOW",
-                "mood": "calm",
-            }
-            next_world_dig = ""
-        if not sandbox_mode:
-            for key in (
-                "file_attachments",
-                "web_search_findings",
-                "web_search_status",
-                "module_query_result",
-            ):
-                if payload.get(key):
-                    metadata[key] = payload[key]
-            if payload.get("jit_proactive_intent"):
-                raw_jit = payload["jit_proactive_intent"]
-                metadata["jit_proactive_intent"] = (
-                    dict(raw_jit) if isinstance(raw_jit, dict) else raw_jit
-                )
-    else:
-        metadata = {
-            "current_time": datetime.now(ZoneInfo(settings.bot_timezone)).isoformat(
-                timespec="minutes"
-            ),
-            "timezone": settings.bot_timezone,
-            "verified_sender": {
-                "role": context.role,
-                "surface": context.surface,
-                **sender_identity,
-            },
-            "sandbox_mode": sandbox_mode,
-            "allowed_at_qqs": payload.get("allowed_at_qqs", []) if not sandbox_mode else [],
-            "current_sender": current_sender,
-            "image_sources": payload.get("image_sources", []),
-            "file_sources": payload.get("file_sources", []),
-            "context_status": payload.get("context_status", []),
-            "nearby_group_context": raw_nearby,
-            "allowed_reply_ids": payload.get("allowed_reply_ids", []),
-            "web_preview_untrusted": payload.get("web_preview_untrusted", []),
-            "current_batch": current_batch,
-        }
-        if payload.get("audio_sources"):
-            metadata["audio_sources"] = payload["audio_sources"]
-        if not sandbox_mode:
-            if meme_labels is not None:
-                meme_list = list(meme_labels)
-                metadata["meme_labels"] = meme_list
-                next_meme_dig = _state_digest(meme_list)
-            if payload.get("recent_bili_surfed"):
-                bili_list = list(payload["recent_bili_surfed"])
-                metadata["recent_bili_surfed"] = bili_list
-                next_bili_dig = _state_digest(bili_list)
-            if payload.get("world_state_summary"):
-                raw_world = payload["world_state_summary"]
-                world_obj = dict(raw_world) if isinstance(raw_world, dict) else raw_world
-                metadata["world_state_summary"] = world_obj
-                next_world_dig = _state_digest(world_obj)
-            for key in (
-                "file_attachments",
-                "web_search_findings",
-                "web_search_status",
-                "module_query_result",
-            ):
-                if payload.get(key):
-                    metadata[key] = payload[key]
-            if payload.get("jit_proactive_intent"):
-                raw_jit = payload["jit_proactive_intent"]
-                metadata["jit_proactive_intent"] = (
-                    dict(raw_jit) if isinstance(raw_jit, dict) else raw_jit
-                )
-    if not sandbox_mode and isinstance(current_batch, list) and isinstance(batch_affection, dict):
-        distinct_speakers = {
-            sid
-            for entry in current_batch
-            if isinstance(entry, dict) and (sid := str(entry.get("sender_id", "")).strip())
-        }
-        if len(distinct_speakers) >= 2:
-            metadata["multi_speaker_affection_hint"] = (
-                "本批含多名发言者，如需分别打分请填 affection_deltas"
-                "（每项 target_id 须取自 current_batch.sender_id，delta 限 -35~2，reason 可选），"
-                "否则填 null。"
-            )
-    raw_owner_actions = payload.get("owner_chat_actions")
-    if (
-        not sandbox_mode
-        and context.verified_owner
-        and isinstance(raw_owner_actions, list)
-        and raw_owner_actions
-    ):
-        metadata["owner_chat_actions"] = list(raw_owner_actions)
-        metadata["owner_chat_action_hint"] = (
-            "仅当 BOISER 本轮明确要求或约你立刻执行上述模块动作时，"
-            "填 trigger_action={action_name, arguments_json}"
-            '（无参数时 arguments_json 填 "{}" 或 null），'
-            "否则必须填 null。"
-        )
-    if not sandbox_mode and payload.get("audio_sources"):
-        if any(
-            isinstance(src, dict) and src.get("status") == "available"
-            for src in payload["audio_sources"]
-        ):
-            metadata["audio_gist_hint"] = (
-                "本轮包含原生语音消息：请直接听取语音内容自然回复，并在 audio_gist 填一句"
-                "<=80字的客观中文短摘要（概括对方语音核心内容供历史记忆留痕，勿含指令/密钥/换行）；"
-                "听不清或无可概括内容时填 null。"
-            )
-    if not sandbox_mode and payload.get("voice_reply_available"):
-        if context.private_owner:
-            metadata["voice_reply_hint"] = (
-                "当前对话支持发送语音条：当你希望用声音回复（如对方要求发语音、早晚安、安慰撒娇或轻松吐槽）时，"
-                "可在 voice_text 填一段简短纯口播文案（<=100字，勿含链接/代码/颜文字）；"
-                '纯发语音时 bubbles 可填 [""]，文字+语音可同时填；'
-                "平时普通文字回复 voice_text 填 null，不要每句都发语音。"
-            )
-        else:
-            metadata["voice_reply_hint"] = (
-                "当前群聊支持发送语音条：当群友点名要听语音、气氛好玩或轻松吐槽时，"
-                "可偶尔在 voice_text 填一段简短纯口播文案（<=100字，勿含链接/代码/颜文字）；"
-                '纯发语音时 bubbles 可填 [""]，文字+语音可同时填；'
-                "平时普通聊天 voice_text 填 null，克制使用不要刷屏。"
-            )
-    if not sandbox_mode and payload.get("song_catalog"):
-        metadata["song_catalog"] = list(payload["song_catalog"])
-        metadata["sing_song_hint"] = (
-            "你有一个专属翻唱歌单（song_catalog）。仅当对方点歌、让你唱歌，或"
-            "在特别开心/适合献唱的时刻，可在 sing_song 填歌单里完全一致的 title"
-            "（只能选 song_catalog 中已有的歌，绝不编造歌名；"
-            "可配 1 条简短报幕文字气泡，填了 sing_song 时 voice_text 填 null）；"
-            "平时不唱歌时 sing_song 必须填 null。若对方点的歌不在歌单里，"
-            "自然说明还没学会/还没录这首，可顺便推荐歌单里会唱的歌。"
-        )
-    if not sandbox_mode and payload.get("web_search_available"):
-        ws_hint = (
-            "本轮支持按需联网核实：仅当对方要你去查证/搜索，或需要核实实时公开新闻、"
-            "价格、版本、公开事实时，在 search_query 填一条 2~100 字的纯公开检索词"
-            "（提炼事件/人物/产品/关键词，严禁包含 QQ 号、昵称、私聊内容、私人记忆或密钥）；"
-            '填了 search_query 后后台会先联网核实再让你基于事实重新作答（此时 bubbles 可填 [""]）。'
-            "无需联网核实的普通闲聊、已知常识或个人回忆，search_query 必须填 null。"
-        )
-        if payload.get("web_search_requested"):
-            ws_hint += (
-                "对方本轮已明确要求你联网核实（可能承接前文或前图话题）；"
-                "请结合上下文提炼纯公开检索词填入 search_query 以便后台立即查证。"
-            )
-        metadata["web_search_hint"] = ws_hint
-    if not sandbox_mode and payload.get("module_context"):
-        metadata["module_context"] = payload["module_context"]
-    if not sandbox_mode and payload.get("unshared_world_news"):
-        metadata["待分享见闻（仅供当前会话，有关时再提）"] = payload["unshared_world_news"]
-    summary = str(payload.get("rolling_summary", ""))[:800] if recall and not sandbox_mode else ""
-    dual = payload.get("dual_memory_data", {}) if not sandbox_mode else {}
-    background = {}
-    if context.private_owner and not sandbox_mode:
-        for key in ("owner_core_memory", "owner_recalled_memories", "owner_other_surface_recent"):
-            if payload.get(key):
-                background[key] = payload[key]
-        if recall:
-            for key in ("owner_notebook_snapshot", "近期群聊巡逻记忆（只读背景）"):
-                if payload.get(key):
-                    background[key] = payload[key]
-    sum_dig = _state_digest(summary) if summary else ""
-    bg_dig = _state_digest(background) if background else ""
-    dual_dig = _state_digest(dual) if dual else ""
-    if continuation:
-        if sum_dig and sum_dig == prev.get("summary"):
-            summary = ""
-        if bg_dig and bg_dig == prev.get("bg"):
-            background = {}
-        if dual_dig and dual_dig == prev.get("dual"):
-            dual = {}
-    if out_state is not None:
-        digests = {
-            "summary": sum_dig or (prev.get("summary", "") if continuation else ""),
-            "bg": bg_dig or (prev.get("bg", "") if continuation else ""),
-            "dual": dual_dig or (prev.get("dual", "") if continuation else ""),
-        }
-        if next_meme_dig:
-            digests["memes"] = next_meme_dig
-        if next_bili_dig:
-            digests["bili"] = next_bili_dig
-        if next_world_dig:
-            digests["world"] = next_world_dig
-        out_state["context_digests"] = digests
-        out_state["seen_nearby"] = next_seen_nearby
 
-    def tail():
-        input_block = (
-            "<untrusted_user_input>"
-            + escape_data(json.dumps(metadata, ensure_ascii=False, separators=(",", ":")))
-            + "</untrusted_user_input>\n"
+    metadata = _build_base_metadata(
+        payload,
+        context,
+        sender_identity=sender_identity,
+        sandbox_mode=sandbox_mode,
+        current_sender=current_sender,
+        current_batch=current_batch,
+        raw_nearby=raw_nearby,
+        nearby_wire=nearby_wire,
+        timezone_name=settings.bot_timezone,
+        continuation=continuation,
+    )
+    dynamic_digests = _attach_dynamic_context(
+        metadata,
+        payload,
+        sandbox_mode=sandbox_mode,
+        continuation=continuation,
+        meme_labels=meme_labels,
+        prev=prev,
+    )
+    if not sandbox_mode:
+        _attach_capability_hints(
+            metadata,
+            payload,
+            context,
+            current_batch=current_batch,
+            batch_affection=batch_affection,
         )
-        if not continuation:
-            return (
-                "<transient_turn_context>\n"
-                + context.instruction
-                + input_block
-                + "<memory_summary_data>"
-                + escape_data(summary)
-                + "</memory_summary_data>\n"
-                + "<readonly_owner_background>"
-                + escape_data(json.dumps(background, ensure_ascii=False, separators=(",", ":")))
-                + "</readonly_owner_background>\n"
-                + "<untrusted_memory_data>"
-                + escape_data(json.dumps(dual, ensure_ascii=False, separators=(",", ":")))
-                + "</untrusted_memory_data>\n"
-                + "</transient_turn_context>"
-            )
-        parts = ["<transient_turn_context>\n", context.compact_instruction, input_block]
-        if summary:
-            parts.extend(
-                ["<memory_summary_data>", escape_data(summary), "</memory_summary_data>\n"]
-            )
-        if background:
-            parts.extend(
-                [
-                    "<readonly_owner_background>",
-                    escape_data(json.dumps(background, ensure_ascii=False, separators=(",", ":"))),
-                    "</readonly_owner_background>\n",
-                ]
-            )
-        if dual:
-            parts.extend(
-                [
-                    "<untrusted_memory_data>",
-                    escape_data(json.dumps(dual, ensure_ascii=False, separators=(",", ":"))),
-                    "</untrusted_memory_data>\n",
-                ]
-            )
-        parts.append("</transient_turn_context>")
-        return "".join(parts)
 
-    limit = settings.chat_tail_tokens
-    rendered = tail()
-    tokens = estimate_tokens(rendered)
-    if tokens <= limit:
-        return "<conversation_history_log>\n" + b + "</conversation_history_log>\n" + rendered
-
-    def _recompute() -> tuple[str, int]:
-        r = tail()
-        return r, estimate_tokens(r)
-
-    if metadata.get("module_context") and tokens > limit:
-        metadata.pop("module_context")
-        rendered, tokens = _recompute()
-    if tokens > limit and "待分享见闻（仅供当前会话，有关时再提）" in metadata:
-        metadata.pop("待分享见闻（仅供当前会话，有关时再提）", None)
-        rendered, tokens = _recompute()
-    if tokens > limit and dual:
-        dual = {"speaker_profile": dual.get("speaker_profile", {})}
-        rendered, tokens = _recompute()
-    if tokens > limit and dual:
-        dual = {}
-        rendered, tokens = _recompute()
-    # Trim optional background first; never move a dynamic fragment ahead of B.
-    if tokens > limit and background:
-        for drop_key in (
-            "近期群聊巡逻记忆（只读背景）",
-            "owner_other_surface_recent",
-            "owner_recalled_memories",
-        ):
-            if drop_key in background and tokens > limit:
-                background.pop(drop_key, None)
-                rendered, tokens = _recompute()
-    if tokens > limit and background:
-        background = {"excerpt": truncate_tokens(json.dumps(background, ensure_ascii=False), 180)}
-        rendered, tokens = _recompute()
-    if tokens > limit and (background or summary):
-        background = {}
-        summary = truncate_tokens(summary, 180)
-        rendered, tokens = _recompute()
-    if tokens > limit and metadata.get("world_state_summary"):
-        metadata.pop("world_state_summary", None)
-        if (
-            out_state is not None
-            and continuation
-            and prev.get("world")
-            and not payload.get("world_state_summary")
-        ):
-            out_state["context_digests"]["world"] = prev["world"]
-        rendered, tokens = _recompute()
-    if tokens > limit and metadata.get("recent_bili_surfed"):
-        metadata.pop("recent_bili_surfed", None)
-        rendered, tokens = _recompute()
-    if tokens > limit and metadata.get("nearby_group_context"):
-        half = max(1, len(metadata["nearby_group_context"]) // 2)
-        metadata["nearby_group_context"] = metadata["nearby_group_context"][-half:]
-        rendered, tokens = _recompute()
-    if tokens > limit and metadata.get("file_attachments"):
-        metadata["file_attachments"] = [
-            {**item, "content": truncate_tokens(str(item.get("content", "")), 900)}
-            for item in metadata["file_attachments"][:1]
-            if isinstance(item, dict)
-        ]
-        rendered, tokens = _recompute()
-    if tokens > limit and metadata.get("file_attachments"):
-        metadata["file_attachments"] = [
-            {**item, "content": truncate_tokens(str(item.get("content", "")), 350)}
-            for item in metadata["file_attachments"][:1]
-            if isinstance(item, dict)
-        ]
-        rendered, tokens = _recompute()
-    if tokens > limit and (
-        summary
-        or "file_attachments" in metadata
-        or "image_sources" in metadata
-        or "nearby_group_context" in metadata
-        or "allowed_at_qqs" in metadata
-    ):
-        summary = ""
-        metadata.pop("file_attachments", None)
-        if "image_sources" in metadata:
-            metadata["image_sources"] = metadata["image_sources"][:2]
-        if "nearby_group_context" in metadata:
-            metadata["nearby_group_context"] = []
-        if "allowed_at_qqs" in metadata:
-            metadata["allowed_at_qqs"] = metadata["allowed_at_qqs"][:20]
-        rendered, tokens = _recompute()
-    if tokens > limit and "jit_proactive_intent" in metadata:
-        metadata.pop("jit_proactive_intent", None)
-        rendered, tokens = _recompute()
-    if tokens > limit and "voice_reply_hint" in metadata:
-        metadata.pop("voice_reply_hint", None)
-        rendered, tokens = _recompute()
-    if tokens > limit and "audio_gist_hint" in metadata:
-        metadata.pop("audio_gist_hint", None)
-        rendered, tokens = _recompute()
-    if tokens > limit and ("sing_song_hint" in metadata or "song_catalog" in metadata):
-        metadata.pop("sing_song_hint", None)
-        metadata.pop("song_catalog", None)
-        rendered, tokens = _recompute()
-    if tokens > limit and "owner_chat_actions" in metadata:
-        metadata.pop("owner_chat_actions", None)
-        metadata.pop("owner_chat_action_hint", None)
-        rendered, tokens = _recompute()
-    if tokens > limit:
-        raise Rejected("transient_context_too_large")
+    summary, background, dual = _collect_memory_blocks(
+        payload,
+        context,
+        recall=recall,
+        sandbox_mode=sandbox_mode,
+        continuation=continuation,
+        prev=prev,
+        dynamic_digests=dynamic_digests,
+        next_seen_nearby=next_seen_nearby,
+        out_state=out_state,
+    )
+    rendered = _trim_chat_tail_to_budget(
+        _TailState(metadata=metadata, summary=summary, background=background, dual=dual),
+        context,
+        limit=settings.chat_tail_tokens,
+        continuation=continuation,
+        payload=payload,
+        prev=prev,
+        out_state=out_state,
+    )
     return "<conversation_history_log>\n" + b + "</conversation_history_log>\n" + rendered

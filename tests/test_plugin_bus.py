@@ -1477,3 +1477,71 @@ async def test_domain_bridge_group_alias_classification_and_authorize_chat(plugi
 
     await sock.close(1000)
     await asyncio.wait_for(runner, 2.0)
+
+
+async def test_proxy_deduped_custom_and_raw_rpc_parity(plugin_env):
+    """call_custom_rpc and call_raw_rpc share validation/errors while keeping distinct scrubbing."""
+    _, svc, bus, _, _ = plugin_env
+    await bus.create_plugin("rpc_plug", "RPC Parity", ["sensors"])
+
+    sock = _PluginSocket()
+    runner = asyncio.create_task(
+        bus.serve(
+            sock.receive,
+            sock.send,
+            sock.close,
+            source_ip="127.0.0.1",
+            plugin_id="rpc_plug",
+        )
+    )
+    await sock.push(
+        {
+            "type": "plugin.hello",
+            "protocol_version": 1,
+            "display_name": "RPC Parity",
+            "scopes": ["sensors"],
+        }
+    )
+    await sock.recv_until(lambda m: m["type"] == "plugin.ready")
+    proxy = svc.modules.get("rpc_plug")
+    assert isinstance(proxy, RemoteModuleProxy)
+
+    # Validation errors are identical on both entrypoints
+    for call_fn in (proxy.call_custom_rpc, proxy.call_raw_rpc):
+        with pytest.raises(Rejected, match="plugin_invalid_method"):
+            await call_fn("delivery.send", {})
+        with pytest.raises(Rejected, match="plugin_invalid_params"):
+            await call_fn("demo.echo", ["not-a-dict"])  # type: ignore[arg-type]
+
+    secret = svc.s.gemini_api_key.get_secret_value()
+
+    async def responder():
+        req1 = (await sock.recv_until(lambda m: m.get("type") == "rpc.request"))[-1]
+        await sock.push(
+            {"type": "rpc.result", "id": req1["id"], "ok": True, "result": f"val:{secret}"}
+        )
+        req2 = (await sock.recv_until(lambda m: m.get("type") == "rpc.request"))[-1]
+        await sock.push(
+            {"type": "rpc.result", "id": req2["id"], "ok": True, "result": ["raw", secret]}
+        )
+        req3 = (await sock.recv_until(lambda m: m.get("type") == "rpc.request"))[-1]
+        await sock.push(
+            {"type": "rpc.result", "id": req3["id"], "ok": False, "error": "custom_boom"}
+        )
+
+    bg = asyncio.create_task(responder())
+    try:
+        sanitized = await proxy.call_custom_rpc("demo.echo", {"k": 1})
+        assert isinstance(sanitized, dict) and "value" in sanitized
+        assert secret not in str(sanitized["value"])
+
+        raw = await proxy.call_raw_rpc("demo.echo", {"k": 2})
+        assert isinstance(raw, list) and raw[0] == "raw"
+        assert secret not in raw[1]
+
+        with pytest.raises(Rejected, match="custom_boom"):
+            await proxy.call_raw_rpc("demo.fail")
+    finally:
+        await bg
+        await sock.close(1000)
+        await asyncio.wait_for(runner, 2.0)

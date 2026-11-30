@@ -6,19 +6,32 @@ import asyncio
 import random
 import re
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
+from typing import Any
 
 from .bot_server import is_persona_owner
 from .memes import explicit_meme_request
 from .models import Message
 from .modules.adapters import farewell_send_bypass
+from .outbound_actions import valid_receipt
 from .outgoing import (
-    PRE_DISPATCH_REJECTED,
+    classify_delivery_rejection,
+    deliver_actions,
+    extract_farewell_bypass_ids,
     is_affection_muted_only,
+    numeric_reply_to_id,
     platform_supports_quick_ack,
-    safe_delivery_detail,
     send_module_chat,
     send_platform_meme,
+    verify_farewell_bypass_users,
+)
+from .runtime_services import (
+    clear_queue_wakeup,
+    has_attr,
+    opt_attr,
+    service_proactive,
+    wait_queue_or_sleep,
 )
 from .security import Rejected, authorize
 from .session_manager import session_epoch
@@ -57,7 +70,7 @@ class _ServiceDeliveryMixin:
                 return tag
         target_text = target.text or ""
         lowered = target_text.lower()
-        owner_qq = str(getattr(self.s, "owner_qq_id", "") or "").strip()
+        owner_qq = str(self.s.owner_qq_id or "").strip()
         mentions_owner = (
             ("boiser" in lowered)
             or ("主人" in target_text)
@@ -79,7 +92,7 @@ class _ServiceDeliveryMixin:
         self, message: Message, members: list[Message], actions
     ) -> tuple[Message, int, str]:
         target = message
-        raw_delta = getattr(actions, "affection_delta", 0)
+        raw_delta = opt_attr(actions, "affection_delta", 0)
         delta = 0 if isinstance(raw_delta, bool) else int(raw_delta or 0)
         if len(members) > 1:
             if actions.anchor.reply_id:
@@ -104,49 +117,56 @@ class _ServiceDeliveryMixin:
         reason = self._classify_affection_reason(target, delta)
         return target, delta, reason
 
+    def _parse_explicit_affection_deltas(
+        self, message: Message, members: list[Message], raw_deltas: Any
+    ) -> list[tuple[Message, int, str]]:
+        member_by_uid: dict[str, Message] = {
+            m.user_id: m for m in members if not self.bot_guard.known_bot(m)
+        }
+        if not self.bot_guard.known_bot(message) and message.user_id not in member_by_uid:
+            member_by_uid[message.user_id] = message
+        has_non_owner = any(
+            not is_persona_owner(m, self.s)
+            for m in (members or [message])
+            if not self.bot_guard.known_bot(m)
+        )
+        results: list[tuple[Message, int, str]] = []
+        for item in raw_deltas:
+            if isinstance(item, dict):
+                tid = str(item.get("target_id") or "").strip()
+                raw_d = item.get("delta", 0)
+                raw_reason = item.get("reason")
+            else:
+                tid = str(opt_attr(item, "target_id", "") or "").strip()
+                raw_d = opt_attr(item, "delta", 0)
+                raw_reason = opt_attr(item, "reason")
+            target = member_by_uid.get(tid)
+            if target is None:
+                continue
+            delta = 0 if isinstance(raw_d, bool) else int(raw_d or 0)
+            if delta == 0:
+                continue
+            if is_persona_owner(target, self.s) and delta < 0 and has_non_owner:
+                continue
+            results.append(
+                (target, delta, self._classify_affection_reason(target, delta, raw_reason))
+            )
+        return results
+
     def _select_affection_targets(
         self, message: Message, members: list[Message], actions
     ) -> list[tuple[Message, int, str]]:
-        raw_deltas = getattr(actions, "affection_deltas", None)
+        raw_deltas = opt_attr(actions, "affection_deltas")
         if raw_deltas:
-            member_by_uid: dict[str, Message] = {}
-            for m in members:
-                if not self.bot_guard.known_bot(m):
-                    member_by_uid[m.user_id] = m
-            if not self.bot_guard.known_bot(message) and message.user_id not in member_by_uid:
-                member_by_uid[message.user_id] = message
-            has_non_owner = any(
-                not is_persona_owner(m, self.s)
-                for m in (members or [message])
-                if not self.bot_guard.known_bot(m)
-            )
-            results: list[tuple[Message, int, str]] = []
-            for item in raw_deltas:
-                if isinstance(item, dict):
-                    tid = str(item.get("target_id") or "").strip()
-                    raw_d = item.get("delta", 0)
-                    raw_reason = item.get("reason")
-                else:
-                    tid = str(getattr(item, "target_id", "") or "").strip()
-                    raw_d = getattr(item, "delta", 0)
-                    raw_reason = getattr(item, "reason", None)
-                t = member_by_uid.get(tid)
-                if t is None:
-                    continue
-                d = 0 if isinstance(raw_d, bool) else int(raw_d or 0)
-                if d == 0:
-                    continue
-                if is_persona_owner(t, self.s) and d < 0 and has_non_owner:
-                    continue
-                results.append((t, d, self._classify_affection_reason(t, d, raw_reason)))
-            if results:
-                return results
+            explicit = self._parse_explicit_affection_deltas(message, members, raw_deltas)
+            if explicit:
+                return explicit
         non_owner_uids = {
             m.user_id
             for m in members
             if not is_persona_owner(m, self.s) and not self.bot_guard.known_bot(m)
         }
-        raw_single_delta = getattr(actions, "affection_delta", 0)
+        raw_single_delta = opt_attr(actions, "affection_delta", 0)
         single_delta = 0 if isinstance(raw_single_delta, bool) else int(raw_single_delta or 0)
         if (
             len(members) > 1
@@ -162,11 +182,10 @@ class _ServiceDeliveryMixin:
 
     async def _alert_affection_blacklisted(self, message: Message, update) -> None:
         self.record("affection_blacklisted")
-        proactive = getattr(self, "proactive", None)
-        alert_fn = getattr(proactive, "alert", None) if proactive is not None else None
+        alert_fn = opt_attr(service_proactive(self), "alert")
         if not callable(alert_fn):
             return
-        nick = self.moderation.nickname(message.sender_nickname or getattr(update, "nickname", ""))
+        nick = self.moderation.nickname(message.sender_nickname or opt_attr(update, "nickname", ""))
         code = f"affection_zero_{message.platform}_{message.user_id}"
         recovery = self.store.runtime.affection.config.unmute_recovery_score
         hint = (
@@ -229,6 +248,32 @@ class _ServiceDeliveryMixin:
         if audit_id:
             await self.store.runtime.filters.update_audit(audit_id, "queued")
 
+    async def _dispatch_quick_ack(
+        self,
+        message: Message,
+        phrase: str,
+        valid: Callable[[], Awaitable[bool]],
+    ) -> dict[str, Any] | None:
+        if message.platform == "onebot":
+            return await self.sender.quick_ack(message, phrase, before_send=valid)
+        module = chat_module(self.s, message.platform)
+        if module is None:
+            return None
+
+        async def still_valid() -> bool:
+            return await valid() and authorize(message, self.s)
+
+        async with asyncio.timeout(0.9):
+            if not await still_valid():
+                return None
+            return await send_module_chat(
+                module,
+                message,
+                self.output(phrase),
+                reply_to=numeric_reply_to_id(message),
+                before_send=still_valid,
+            )
+
     async def quick_ack(self, job, message, guard):
         if not platform_supports_quick_ack(self, message):
             return
@@ -244,7 +289,7 @@ class _ServiceDeliveryMixin:
                     (job["scope"], time.time()),
                 )
 
-            async def valid():
+            async def valid() -> bool:
                 try:
                     await guard()
                     active = self.store.groups.active.get(job["scope"])
@@ -261,34 +306,7 @@ class _ServiceDeliveryMixin:
                 if message.kind == "private" and is_persona_owner(message, self.s)
                 else ("稍等我捋一下", "等下，我看眼细节", "让我想想怎么讲", "稍等，我看下上下文")
             )
-            phrase = random.choice(phrases)
-            if message.platform == "onebot":
-                receipt = await self.sender.quick_ack(message, phrase, before_send=valid)
-            else:
-                module = chat_module(self.s, message.platform)
-                if module is None or not getattr(module, "supports_quick_ack", False):
-                    return
-                reply_to = (
-                    message.event_id
-                    if message.kind == "group"
-                    and isinstance(message.event_id, str)
-                    and re.fullmatch(r"-?[0-9]{1,30}", message.event_id)
-                    else None
-                )
-
-                async def still_valid():
-                    return await valid() and authorize(message, self.s)
-
-                async with asyncio.timeout(0.9):
-                    if not await still_valid():
-                        return
-                    receipt = await send_module_chat(
-                        module,
-                        message,
-                        self.output(phrase),
-                        reply_to=reply_to,
-                        before_send=still_valid,
-                    )
+            receipt = await self._dispatch_quick_ack(message, random.choice(phrases), valid)
             if receipt:
                 await self.store.runtime.attention.record_sent(message, receipt)
         except Exception:
@@ -308,267 +326,239 @@ class _ServiceDeliveryMixin:
         ):
             return await self._deliver_reply(reply)
 
-    async def _deliver_reply(self, reply) -> bool:
-        reply_actions = reply.get("actions") or {}
-        message = Message.model_validate(reply["message"])
-        farewell_bypass = bool(reply_actions.get("farewell_bypass_mute")) and (
-            await is_affection_muted_only(self, message)
-        )
-        raw_bypass_ids = {
-            str(u).strip()
-            for u in (reply_actions.get("farewell_bypass_user_ids") or [])
-            if isinstance(u, str) and str(u).strip()
-        }
-        if reply_actions.get("farewell_bypass_mute"):
-            raw_bypass_ids.add(message.user_id)
-        if reply_actions and not (
-            bool(reply_actions.get("farewell_bypass_mute"))
-            and "bubbles" not in reply_actions
-            and reply.get("text")
+    def _build_legacy_delivery_validator(
+        self,
+        reply: dict[str, Any],
+        message: Message,
+        participants: list[Message],
+        delivery_epoch: int,
+        raw_bypass_ids: set[str],
+    ) -> Callable[[], Awaitable[bool]]:
+        members = participants or [message]
+
+        async def valid_after_delay() -> bool:
+            if not chat_module(self.s, message.platform):
+                return False
+            async with self.store.lock:
+                row = await self.store.one("SELECT status FROM outbox WHERE id=?", (reply["id"],))
+            if not row or row[0] != "sending":
+                return False
+            if (
+                not reply["proactive"]
+                and time.time() - message.created_at > self.s.event_ttl_seconds
+            ):
+                return False
+            if any(
+                self.hot.recalled(m) or any(self.hot.recalled(m, ref) for ref in m.reply_ids)
+                for m in members
+            ):
+                return False
+            if not await self.bot_guard.may_process(message, reply["id"]):
+                return False
+            _, bypass_uids = await verify_farewell_bypass_users(
+                self, [message, *members], raw_bypass_ids
+            )
+            return (
+                await session_epoch(self.sessions, message) == delivery_epoch
+            ) and self.batch_authorized(message, members, bypass_mute_user_ids=bypass_uids)
+
+        return valid_after_delay
+
+    def _build_at_target_resolver(
+        self, reply: dict[str, Any], message: Message
+    ) -> Callable[[], Awaitable[set[str]]]:
+        async def current_at_targets() -> set[str]:
+            targets = set(reply.get("allowed_at_qqs", []))
+            for target in list(targets & self.s.bot_qq_ids):
+                if not await self.bot_guard.allowed_reply_target(message, target):
+                    targets.discard(target)
+            return targets - {
+                self.s.onebot_self_id,
+                "all",
+                "0",
+                *(self.s.muted_user_ids or set()),
+            }
+
+        return current_at_targets
+
+    async def _dispatch_legacy_text(
+        self,
+        reply: dict[str, Any],
+        message: Message,
+        *,
+        valid_after_delay: Callable[[], Awaitable[bool]],
+        current_at_targets: Callable[[], Awaitable[set[str]]],
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Dispatch text on legacy outbox path; return ``(receipt, cancelled_unauthorized)``."""
+        if message.platform not in {"onebot", "qq"}:
+            module = chat_module(self.s, message.platform)
+            has_body = bool(reply["text"]) or bool(
+                reply.get("meme_eligible") and reply.get("meme_tag")
+            )
+            if reply["proactive"] or not module or not has_body or not await valid_after_delay():
+                return None, True
+            if not reply["text"]:
+                return None, False
+            receipt = await send_module_chat(
+                module,
+                message,
+                self.output(reply["text"]),
+                reply_to=numeric_reply_to_id(message),
+                before_send=valid_after_delay,
+            )
+            return receipt, False
+
+        if (
+            reply.get("segments")
+            and any(seg["type"] == "at" for seg in reply["segments"])
+            and has_attr(self.sender, "send_segments")
         ):
-            from .outgoing import deliver_actions
+            receipt = await self.sender.send_segments(
+                message,
+                reply["segments"],
+                targets=current_at_targets,
+                before_send=valid_after_delay,
+            )
+            return receipt, False
 
-            return await deliver_actions(self, reply)
-        status = "sent"
-        detail = ""
-        text_confirmed = False
+        if reply["text"]:
+            receipt = await self.sender.send(
+                message,
+                self.output(reply["text"]),
+                reply["proactive"],
+                before_send=valid_after_delay,
+            )
+            return receipt, False
+
+        return None, False
+
+    async def _confirm_legacy_text_receipt(
+        self,
+        reply: dict[str, Any],
+        message: Message,
+        receipt: dict[str, Any],
+        delivery_epoch: int,
+    ) -> bool:
+        retained_text = reply["text"]
+        if not reply["proactive"] and self.world_state.experience.ready:
+            async with self.store.transaction():
+                await self.world_state.experience.confirmed_tx(
+                    message, reply["id"], self.world_state.clock(), [retained_text]
+                )
+        await self.sessions.reply(
+            message, retained_text, reply["id"], expected_epoch=delivery_epoch
+        )
+
+        async def remember_sent() -> None:
+            if await self.store.runtime.attention.record_sent(message, receipt):
+                await self.store.runtime.filters.remember_group(
+                    message.model_copy(
+                        update={
+                            "event_id": "sent:" + str(receipt["message_id"]),
+                            "user_id": message.bot_id,
+                            "text": "[哈基米已回复] " + self.output(retained_text),
+                            "created_at": time.time(),
+                        }
+                    )
+                )
+
+        return bool(
+            await self.sessions.receive_outgoing(
+                message,
+                receipt["message_id"],
+                retained_text,
+                expected_epoch=delivery_epoch,
+                on_confirmed=remember_sent,
+            )
+        )
+
+    async def _deliver_legacy_meme(
+        self,
+        reply: dict[str, Any],
+        message: Message,
+        participants: list[Message],
+        delivery_epoch: int,
+        *,
+        text_confirmed: bool,
+        valid_after_delay: Callable[[], Awaitable[bool]],
+    ) -> bool:
+        if not (
+            reply.get("meme_eligible") and not reply["proactive"] and await valid_after_delay()
+        ):
+            return False
+        force_meme = explicit_meme_request(*(m.text for m in participants), message.text)
+        allowed = await self.memes.reserve_reply(
+            self.store.session_scope(message),
+            reply["id"],
+            reply.get("meme_tag"),
+            force=force_meme,
+        )
+        if not allowed:
+            return False
         image_confirmed = False
-        participants = [Message.model_validate(m) for m in reply.get("participants", [])]
-        for original in participants or [message]:
-            if self.bot_guard.known_bot(original):
-                await self.bot_guard.prepare(original)
-        delivery_epoch = await session_epoch(self.sessions, message)
-        if "session_epoch" in reply and delivery_epoch != reply["session_epoch"]:
-            await self.store.finish_reply(reply["id"], "cancelled")
-            await self._finish_delivery_audit(reply, "cancelled", "epoch_changed")
-            return True
-        if not await self.bot_guard.may_process(message, reply["id"]):
-            await self.store.finish_reply(reply["id"], "blocked")
-            await self._finish_delivery_audit(reply, "blocked", "bot_cooldown")
-            return True
         try:
-            with farewell_send_bypass(message) if farewell_bypass else nullcontext():
-                await self.bot_guard.extend_cooldown(message, reply["id"], before_send=True)
+            await self._sleep(0.6)
+            data = await self.memes.get_base64(reply["meme_tag"])
 
-                async def valid_after_delay():
-                    if not chat_module(self.s, message.platform):
-                        return False
-                    async with self.store.lock:
-                        row = await self.store.one(
-                            "SELECT status FROM outbox WHERE id=?", (reply["id"],)
-                        )
-                    if not row or row[0] != "sending":
-                        return False
-                    if (
-                        not reply["proactive"]
-                        and time.time() - message.created_at > self.s.event_ttl_seconds
-                    ):
-                        return False
-                    if any(
-                        self.hot.recalled(m)
-                        or any(self.hot.recalled(m, ref) for ref in m.reply_ids)
-                        for m in participants or [message]
-                    ):
-                        return False
-                    if not await self.bot_guard.may_process(message, reply["id"]):
-                        return False
-                    bypass_uids: set[str] = set()
-                    if raw_bypass_ids:
-                        for candidate in [message, *(participants or [message])]:
-                            if (
-                                candidate.user_id in raw_bypass_ids
-                                and candidate.user_id not in bypass_uids
-                                and await is_affection_muted_only(self, candidate)
-                            ):
-                                bypass_uids.add(candidate.user_id)
-                    return (
-                        await session_epoch(self.sessions, message) == delivery_epoch
-                    ) and self.batch_authorized(
-                        message,
-                        participants or [message],
-                        bypass_mute_user_ids=bypass_uids,
+            async def image_still_allowed() -> bool:
+                return (
+                    await valid_after_delay()
+                    and await self.memes.get_base64(reply["meme_tag"]) == data
+                )
+
+            if not (data and await image_still_allowed()):
+                return False
+            image_receipt = await send_platform_meme(
+                self, message, data, before_send=image_still_allowed
+            )
+            image_confirmed = True  # Sender requires a valid OneBot message_id.
+            if not text_confirmed and self.world_state.experience.ready:
+                async with self.store.transaction():
+                    await self.world_state.experience.spend_chat_tx(
+                        reply["id"], self.world_state.clock()
                     )
-
-                receipt = None
-                image_confirmed = False
-
-                async def current_at_targets():
-                    targets = set(reply.get("allowed_at_qqs", []))
-                    for target in list(targets & self.s.bot_qq_ids):
-                        if not await self.bot_guard.allowed_reply_target(message, target):
-                            targets.discard(target)
-                    return targets - {
-                        self.s.onebot_self_id,
-                        "all",
-                        "0",
-                        *getattr(self.s, "muted_user_ids", set()),
-                    }
-
-                if message.platform not in {"onebot", "qq"}:
-                    module = chat_module(self.s, message.platform)
-                    if (
-                        reply["proactive"]
-                        or not module
-                        or (
-                            not reply["text"]
-                            and not (reply.get("meme_eligible") and reply.get("meme_tag"))
-                        )
-                        or not await valid_after_delay()
-                    ):
-                        await self.store.finish_reply(reply["id"], "cancelled")
-                        await self._finish_delivery_audit(reply, "cancelled", "unauthorized")
-                        return True
-                    if reply["text"]:
-                        reply_to = (
-                            message.event_id
-                            if message.kind == "group"
-                            and isinstance(message.event_id, str)
-                            and re.fullmatch(r"-?[0-9]{1,30}", message.event_id)
-                            else None
-                        )
-                        receipt = await send_module_chat(
-                            module,
-                            message,
-                            self.output(reply["text"]),
-                            reply_to=reply_to,
-                            before_send=valid_after_delay,
-                        )
-                elif (
-                    reply.get("segments")
-                    and any(s["type"] == "at" for s in reply["segments"])
-                    and hasattr(self.sender, "send_segments")
-                ):
-                    receipt = await self.sender.send_segments(
-                        message,
-                        reply["segments"],
-                        targets=current_at_targets,
-                        before_send=valid_after_delay,
-                    )
-                elif reply["text"]:
-                    receipt = await self.sender.send(
-                        message,
-                        self.output(reply["text"]),
-                        reply["proactive"],
-                        before_send=valid_after_delay,
-                    )
-            if receipt is not None or reply["text"]:
-                from .outbound_actions import valid_receipt
-
-                if not valid_receipt(receipt, platform=message.platform):
-                    raise Rejected("onebot_send_unconfirmed")
-                text_confirmed = True
-            if text_confirmed:
-                retained_text = reply["text"]
-                if not reply["proactive"] and self.world_state.experience.ready:
-                    async with self.store.transaction():
-                        await self.world_state.experience.confirmed_tx(
-                            message, reply["id"], self.world_state.clock(), [retained_text]
-                        )
+            meme_marker = "[本地表情：" + reply["meme_tag"] + "]"
+            await self.sessions.receive_outgoing(
+                message,
+                image_receipt["message_id"],
+                meme_marker,
+                expected_epoch=delivery_epoch,
+                on_confirmed=lambda: self.store.runtime.attention.record_sent(
+                    message, image_receipt
+                ),
+            )
+            if not reply["text"]:
                 await self.sessions.reply(
-                    message, retained_text, reply["id"], expected_epoch=delivery_epoch
-                )
-
-                async def remember_sent():
-                    if await self.store.runtime.attention.record_sent(message, receipt):
-                        await self.store.runtime.filters.remember_group(
-                            message.model_copy(
-                                update={
-                                    "event_id": "sent:" + str(receipt["message_id"]),
-                                    "user_id": message.bot_id,
-                                    "text": "[哈基米已回复] " + self.output(retained_text),
-                                    "created_at": time.time(),
-                                }
-                            )
-                        )
-
-                retained = await self.sessions.receive_outgoing(
                     message,
-                    receipt["message_id"],
-                    retained_text,
-                    expected_epoch=delivery_epoch,
-                    on_confirmed=remember_sent,
-                )
-                if not retained:
-                    await self.store.finish_reply(reply["id"], "cancelled")
-                    await self._finish_delivery_audit(reply, "cancelled", "epoch_changed")
-                    return True
-            if reply.get("meme_eligible") and not reply["proactive"] and await valid_after_delay():
-                force_meme = explicit_meme_request(*(m.text for m in participants), message.text)
-                allowed = await self.memes.reserve_reply(
-                    self.store.session_scope(message),
+                    meme_marker,
                     reply["id"],
-                    reply.get("meme_tag"),
-                    force=force_meme,
+                    expected_epoch=delivery_epoch,
                 )
-                if allowed:
-                    try:
-                        await self._sleep(0.6)
-                        data = await self.memes.get_base64(reply["meme_tag"])
-
-                        async def image_still_allowed():
-                            return (
-                                await valid_after_delay()
-                                and await self.memes.get_base64(reply["meme_tag"]) == data
-                            )
-
-                        if data and await image_still_allowed():
-                            image_receipt = await send_platform_meme(
-                                self, message, data, before_send=image_still_allowed
-                            )
-                            image_confirmed = True  # Sender requires a valid OneBot message_id.
-                            if not text_confirmed and self.world_state.experience.ready:
-                                async with self.store.transaction():
-                                    await self.world_state.experience.spend_chat_tx(
-                                        reply["id"], self.world_state.clock()
-                                    )
-                            await self.sessions.receive_outgoing(
-                                message,
-                                image_receipt["message_id"],
-                                "[本地表情：" + reply["meme_tag"] + "]",
-                                expected_epoch=delivery_epoch,
-                                on_confirmed=lambda: self.store.runtime.attention.record_sent(
-                                    message, image_receipt
-                                ),
-                            )
-                            if image_confirmed and not reply["text"]:
-                                await self.sessions.reply(
-                                    message,
-                                    "[本地表情：" + reply["meme_tag"] + "]",
-                                    reply["id"],
-                                    expected_epoch=delivery_epoch,
-                                )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        self.record("meme_send_failed")
-            if not text_confirmed and not image_confirmed:
-                status = "cancelled"
         except asyncio.CancelledError:
-            # Leave 'sending': startup recovery will mark it uncertain without resending.
             raise
-        except Rejected as exc:
-            code = str(exc).strip()
-            if code == "reply_invalidated":
-                status, detail = "cancelled", "reply_invalidated"
-            elif code in PRE_DISPATCH_REJECTED and not text_confirmed and not image_confirmed:
-                status, detail = "failed", code
-            else:
-                status, detail = "uncertain", safe_delivery_detail(exc)
-                self.record("delivery_uncertain")
         except Exception:
-            status, detail = "uncertain", "delivery_uncertain"
-            self.record("delivery_uncertain")
+            self.record("meme_send_failed")
+        return image_confirmed
+
+    async def _finalize_legacy_delivery(
+        self,
+        reply: dict[str, Any],
+        message: Message,
+        participants: list[Message],
+        delivery_epoch: int,
+        *,
+        status: str,
+        detail: str,
+        text_confirmed: bool,
+    ) -> bool:
         await self.bot_guard.extend_cooldown(message, reply["id"])
         if not await self.store.finish_reply(reply["id"], status):
             await self._finish_delivery_audit(reply, "cancelled", "session_reset")
             return True  # A reset cancelled this delivery while the transport awaited its ACK.
         await self._finish_delivery_audit(reply, status, detail)
-        if (
-            status == "sent"
-            and text_confirmed
-            and not reply["proactive"]
-            and message.kind == "group"
-        ):
+        if status != "sent" or reply["proactive"]:
+            return True
+        if text_confirmed and message.kind == "group":
             await self.public_memory.record(
                 reply["id"],
                 message,
@@ -576,9 +566,9 @@ class _ServiceDeliveryMixin:
                 reply["text"],
                 expected_epoch=delivery_epoch,
             )
-        if status == "sent" and text_confirmed and not reply["proactive"] and self.diary:
+        if text_confirmed and self.diary:
             await self.diary.bot_reply(reply["id"], message, reply["text"])
-        if status == "sent" and not reply["proactive"] and "session_epoch" in reply:
+        if "session_epoch" in reply:
             if reply.get("consumed_image_events"):
                 await self.store.groups.mark_images_consumed(
                     message, reply["consumed_image_events"]
@@ -590,19 +580,114 @@ class _ServiceDeliveryMixin:
             self.compressor.schedule(message)
         return True
 
+    async def _deliver_reply(self, reply) -> bool:
+        reply_actions = reply.get("actions") or {}
+        message = Message.model_validate(reply["message"])
+        is_legacy_farewell_only = (
+            bool(reply_actions.get("farewell_bypass_mute"))
+            and "bubbles" not in reply_actions
+            and bool(reply.get("text"))
+        )
+        if reply_actions and not is_legacy_farewell_only:
+            return await deliver_actions(self, reply)
+
+        farewell_bypass = bool(reply_actions.get("farewell_bypass_mute")) and (
+            await is_affection_muted_only(self, message)
+        )
+        raw_bypass_ids = extract_farewell_bypass_ids(reply_actions, message)
+        participants = [Message.model_validate(m) for m in reply.get("participants", [])]
+        for original in participants or [message]:
+            if self.bot_guard.known_bot(original):
+                await self.bot_guard.prepare(original)
+
+        delivery_epoch = await session_epoch(self.sessions, message)
+        if "session_epoch" in reply and delivery_epoch != reply["session_epoch"]:
+            await self.store.finish_reply(reply["id"], "cancelled")
+            await self._finish_delivery_audit(reply, "cancelled", "epoch_changed")
+            return True
+        if not await self.bot_guard.may_process(message, reply["id"]):
+            await self.store.finish_reply(reply["id"], "blocked")
+            await self._finish_delivery_audit(reply, "blocked", "bot_cooldown")
+            return True
+
+        status, detail = "sent", ""
+        text_confirmed = False
+        image_confirmed = False
+        valid_after_delay = self._build_legacy_delivery_validator(
+            reply, message, participants, delivery_epoch, raw_bypass_ids
+        )
+        current_at_targets = self._build_at_target_resolver(reply, message)
+
+        try:
+            with farewell_send_bypass(message) if farewell_bypass else nullcontext():
+                await self.bot_guard.extend_cooldown(message, reply["id"], before_send=True)
+                receipt, cancelled_unauth = await self._dispatch_legacy_text(
+                    reply,
+                    message,
+                    valid_after_delay=valid_after_delay,
+                    current_at_targets=current_at_targets,
+                )
+            if cancelled_unauth:
+                await self.store.finish_reply(reply["id"], "cancelled")
+                await self._finish_delivery_audit(reply, "cancelled", "unauthorized")
+                return True
+            if receipt is not None or reply["text"]:
+                if not valid_receipt(receipt, platform=message.platform):
+                    raise Rejected("onebot_send_unconfirmed")
+                text_confirmed = True
+            if text_confirmed:
+                assert receipt is not None
+                retained = await self._confirm_legacy_text_receipt(
+                    reply, message, receipt, delivery_epoch
+                )
+                if not retained:
+                    await self.store.finish_reply(reply["id"], "cancelled")
+                    await self._finish_delivery_audit(reply, "cancelled", "epoch_changed")
+                    return True
+            image_confirmed = await self._deliver_legacy_meme(
+                reply,
+                message,
+                participants,
+                delivery_epoch,
+                text_confirmed=text_confirmed,
+                valid_after_delay=valid_after_delay,
+            )
+            if not text_confirmed and not image_confirmed:
+                status = "cancelled"
+        except asyncio.CancelledError:
+            # Leave 'sending': startup recovery will mark it uncertain without resending.
+            raise
+        except Rejected as exc:
+            status, detail, uncertain = classify_delivery_rejection(
+                exc, has_confirmed=(text_confirmed or image_confirmed)
+            )
+            if uncertain:
+                self.record("delivery_uncertain")
+        except Exception:
+            status, detail = "uncertain", "delivery_uncertain"
+            self.record("delivery_uncertain")
+
+        return await self._finalize_legacy_delivery(
+            reply,
+            message,
+            participants,
+            delivery_epoch,
+            status=status,
+            detail=detail,
+            text_confirmed=text_confirmed,
+        )
+
     async def delivery(self):
         while True:
             try:
-                wakeup = getattr(self.store, "reply_wakeup", None)
-                if wakeup is not None:
-                    wakeup.clear()
+                clear_queue_wakeup(self.store, "reply_wakeup")
                 sent = await self.deliver_once()
                 if sent:
                     await self._sleep(2)
-                elif hasattr(self.store, "wait_for_reply"):
-                    await self.store.wait_for_reply()
                 else:
-                    await self._sleep(0.25)
+                    await wait_queue_or_sleep(
+                        self.store, "wait_for_reply", sleep_fn=self._sleep, fallback_seconds=0.25
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:

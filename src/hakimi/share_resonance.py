@@ -40,6 +40,7 @@ from .social import (
 )
 from .social_policy import DEFAULT_GROUP_COOLDOWN_SECONDS, SocialProactivePolicy
 from .social_speak import resolve_social_message
+from .vector_codec import supports_kwarg
 from .world_experience import ENGAGEMENT_SOCIAL_RECOVERY, SOCIAL_LOW
 from .world_state import _check_no_prewritten_speech
 
@@ -231,19 +232,7 @@ def _zone(tz_name: str) -> ZoneInfo:
         return ZoneInfo("UTC")
 
 
-def _supports_kwarg(fn: Any, name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    return any(
-        p.kind == inspect.Parameter.VAR_KEYWORD
-        or (
-            p.name == name
-            and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        )
-        for p in sig.parameters.values()
-    )
+_supports_kwarg = supports_kwarg
 
 
 def _clamp01(value: Any, default: float = 0.0) -> float:
@@ -483,7 +472,7 @@ class ShareResonanceEngine:
             ("subject", subject),
             ("purpose", "share_resonance"),
         ):
-            if _supports_kwarg(fn, k):
+            if supports_kwarg(fn, k):
                 kwargs[k] = v
         try:
             res = fn(query_text, **kwargs)
@@ -598,11 +587,11 @@ class ShareResonanceEngine:
         if not callable(fn):
             return []
         kwargs: dict[str, Any] = {}
-        if _supports_kwarg(fn, "limit"):
+        if supports_kwarg(fn, "limit"):
             kwargs["limit"] = limit
-        if _supports_kwarg(fn, "now"):
+        if supports_kwarg(fn, "now"):
             kwargs["now"] = now
-        if message is not None and _supports_kwarg(fn, "message"):
+        if message is not None and supports_kwarg(fn, "message"):
             kwargs["message"] = message
         try:
             if inspect.iscoroutinefunction(fn):

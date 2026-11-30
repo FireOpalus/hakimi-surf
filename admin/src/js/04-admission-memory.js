@@ -1,16 +1,12 @@
-function formatPlatformBadge(platform){
-  const p=String(platform||'onebot').toLowerCase();
-  if(p==='onebot')return pill('QQ','paid');
-  if(p==='qq')return pill('QQ 官方','vertex');
-  if(p==='telegram')return pill('Telegram','tg');
-  if(p==='discord')return pill('Discord','vertex');
-  return pill(p,'muted');
-}
+((App)=>{
+const {$,text,el,pill,dateTime,table,button,trackDirty,markDirty,clearDirty,registerDiscardHandler,onLogout,bindFormSubmit,formatPlatformBadge,parseBotThreshold}=App.core;
+const api=(...a)=>App.core.api(...a),busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDialog=(...a)=>App.core.confirmDialog(...a),promptDialog=(...a)=>App.core.promptDialog(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
+
 let lastGroupsItems=[];
 let lastFilterData=null;
 async function groups(){
   const [items,filterData]=await Promise.all([api('groups'),api('filter')]);
-  if(!token)return;
+  if(!App.core.token)return;
   lastGroupsItems=Array.isArray(items)?items:[];
   lastFilterData=filterData||null;
   const qqItems=lastGroupsItems.filter(g=>['onebot','qq'].includes(String(g.platform||'onebot').toLowerCase()));
@@ -268,10 +264,10 @@ function renderTelegramSocialConfig(d){
 async function telegramSocialConfig(){
   try{
     const d=await api('social-chat/telegram/config');
-    if(!token)return;
+    if(!App.core.token)return;
     renderTelegramSocialConfig(d);
   }catch(err){
-    if(err?.name==='AbortError'||!token)return;
+    if(err?.name==='AbortError'||!App.core.token)return;
     tgSocialState=null;
     tgSocialDraft=normalizeTgDraft(null);
     $('tg-status-pills').replaceChildren(pill('暂不可用','muted'));
@@ -323,27 +319,24 @@ $('tg-memory-mirror').addEventListener('change',()=>{
 $('tg-refresh').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('telegram','刷新 Telegram 配置')))return;
   resetTgDraft();
-  if(typeof telegramTab==='function')await telegramTab();
+  if(typeof App.views.telegramTab==='function')await App.views.telegramTab();
   else await Promise.all([telegramSocialConfig(),groups()]);
   notice('已刷新 Telegram 渠道状态与群策略');
 }));
-$('tg-config-form').addEventListener('submit',e=>{
-  e.preventDefault();
-  busy($('tg-save-config'),async()=>{
-    const draft=normalizeTgDraft({
-      ...(tgSocialDraft||{}),
-      private_mode:$('tg-private-mode').value,
-      memory_mirror_enabled:$('tg-memory-mirror').checked
-    });
-    const res=await api('social-chat/telegram/config','PUT',draft);
-    renderTelegramSocialConfig(res);
-    await groups();
-    notice(res?.pushed
-      ?'Telegram 配置已保存并实时热推送至在线插件，群策略列表已更新'
-      :(res?.online===false
-        ?'Telegram 配置已保存至后台（插件离线，重连后自动下发），群策略列表已更新'
-        :'Telegram 配置已保存，群策略列表已更新'));
+bindFormSubmit('tg-config-form','tg-save-config',async()=>{
+  const draft=normalizeTgDraft({
+    ...(tgSocialDraft||{}),
+    private_mode:$('tg-private-mode').value,
+    memory_mirror_enabled:$('tg-memory-mirror').checked
   });
+  const res=await api('social-chat/telegram/config','PUT',draft);
+  renderTelegramSocialConfig(res);
+  await groups();
+  notice(res?.pushed
+    ?'Telegram 配置已保存并实时热推送至在线插件，群策略列表已更新'
+    :(res?.online===false
+      ?'Telegram 配置已保存至后台（插件离线，重连后自动下发），群策略列表已更新'
+      :'Telegram 配置已保存，群策略列表已更新'));
 });
 $('tg-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('移除后台保存的 Telegram 渠道覆盖配置，恢复为环境变量（.env）默认值？',{danger:true,confirmLabel:'恢复 .env 默认'})))return;
@@ -355,7 +348,6 @@ $('tg-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
     :'已恢复 Telegram .env 默认配置（插件重连后自动同步）');
 }));
 
-function parseBotThreshold(raw,optional=false){const s=String(raw??'').trim();if(!s&&optional)return null;const n=Number(s);if(!Number.isFinite(n)||n<.01||n>1)throw Error('Bot 回复阈值须为 0.01～1.00');return n;}
 function botThresholdLabel(custom,effective){const val=Number(effective??0.85);return (val>=1?'1.00（完全屏蔽）':val.toFixed(2))+(custom!=null?' · 专属覆盖':' · 跟随全局');}
 function botThresholdControl(uid,custom,effective,after){
   const wrap=el('div',undefined,'row'),inp=el('input');
@@ -378,7 +370,7 @@ let admissionState=null;
 const admissionLists=[['allowed_groups','admission-groups','QQ群号'],['allowed_users','admission-users','好友 QQ']];
 async function admission(){
   const [d,botRows]=await Promise.all([api('admission'),api('bots').catch(err=>{if(err?.name==='AbortError')throw err;return[];})]);
-  if(!token)return;
+  if(!App.core.token)return;
   admissionState=d;const c=d.config;
   const botGroupsById=new Map((Array.isArray(botRows)?botRows:[]).map(b=>[String(b.user_id),Array.isArray(b.groups)?b.groups:[]]));
   $('admission-private-mode').value=c.private_mode;
@@ -410,10 +402,10 @@ $('refresh-admission').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('admission','刷新名单')))return;
   await admission();
 }));
-$('admission-bot-threshold-form').addEventListener('submit',e=>{e.preventDefault();busy(e.submitter,async()=>{const v=parseBotThreshold($('admission-bot-threshold').value);await api('bots/thresholds','PUT',{bot_reply_threshold:v});await admission();notice('默认 Bot 回复阈值已保存为 '+v.toFixed(2));});});
+bindFormSubmit('admission-bot-threshold-form',async()=>{const v=parseBotThreshold($('admission-bot-threshold').value);await api('bots/thresholds','PUT',{bot_reply_threshold:v});await admission();notice('默认 Bot 回复阈值已保存为 '+v.toFixed(2));});
 $('admission-bot-hardblock').addEventListener('click',e=>busy(e.target,async()=>{await api('bots/thresholds','PUT',{bot_reply_threshold:1});await admission();notice('默认 Bot 回复阈值已设为 1.00（0 Token 完全屏蔽）');}));
 for(const [form,input,key] of [['admission-groups-form','admission-group-id','allowed_groups'],['admission-users-form','admission-user-id','allowed_users'],['admission-bots-form','admission-bot-id','ignored_bot_ids']]){
-  $(form).addEventListener('submit',e=>{e.preventDefault();busy(e.submitter,async()=>{
+  bindFormSubmit(form,async()=>{
     const id=$(input).value.trim();
     if(!/^[1-9][0-9]{0,19}$/.test(id))throw Error('请填写不含前导零的纯数字 QQ / 群号');
     if(admissionState?.config[key].includes(id))throw Error('该号码已在名单中，请勿重复添加');
@@ -423,7 +415,7 @@ for(const [form,input,key] of [['admission-groups-form','admission-group-id','al
     $(input).value='';
     await admission();
     notice('名单已保存，立即生效');
-  });});
+  });
 }
 $('admission-private-mode').addEventListener('change',e=>busy(e.target,async()=>{const mode=e.target.value;const current=(await api('admission')).config;await api('admission','PUT',{...current,private_mode:mode});await admission();notice('私聊准入模式已更新');}));
 $('reset-admission').addEventListener('click',e=>busy(e.target,async()=>{
@@ -433,7 +425,7 @@ $('reset-admission').addEventListener('click',e=>busy(e.target,async()=>{
 
 const compressionFields={group:['messages','chars','keep','min_chars','max_messages'],private:['messages','chars','keep']};
 async function compression(){
-  const d=await api('compression');if(!token)return;
+  const d=await api('compression');if(!App.core.token)return;
   const c=d.config;
   $('compression-enabled').checked=c.enabled;
   $('compression-high-tokens').value=c.history_high_tokens??d.history_high_tokens_estimate;
@@ -458,7 +450,7 @@ async function sessions(){
   ]));
 }
 async function openSession(s){
-  session=s;const d=await api('sessions/'+s.id);session.version=d.version;
+  App.core.session=s;const d=await api('sessions/'+s.id);App.core.session.version=d.version;
   text('session-title',(s.platform?s.platform+' · ':'')+s.kind+':'+s.conversation_id);
   text('session-info','热窗口 '+d.recent_count+' 条 · 记忆'+(d.enabled?'开启':'关闭')+(d.dual_ready?' · 双轨已接管（有效 '+(d.dual_entries_count??0)+' 条 / '+(d.dual_chars??0)+' 字）':''));
   $('summary-text').value=d.rolling_summary;
@@ -469,8 +461,9 @@ async function openSession(s){
 }
 let memoryView=null;
 async function dualMemory(){
-  const d=await api('sessions/'+session.id+'/memory/search','POST',{query:$('memory-query').value});
-  memoryView=d;session.version=d.version;
+  const cur=App.core.session;
+  const d=await api('sessions/'+cur.id+'/memory/search','POST',{query:$('memory-query').value});
+  memoryView=d;cur.version=d.version;
   const jobNames={pending:'待提炼',attempted:'提炼中',unconfirmed:'归档结果未确认，已暂停自动重试',done:'已归档',failed:'最终失败'};
   const jobEntries=Object.entries(d.jobs||{});
   const jobText=jobEntries.length?jobEntries.map(([k,v])=>(jobNames[k]||k)+':'+v).join(' / '):'无积压切片';
@@ -514,30 +507,31 @@ async function dualMemory(){
     }));
     return[v.id+' / '+v.kind,v.deleted?'已擦除':v.text,(v.deleted?'墓碑 · ':'')+(v.locked?'人工保护':'自动更新')+(v.expires?' · 到期 '+dateTime(v.expires):''),actions];
   }));
-  $('memory-mirror').hidden=session.kind!=='group';
+  $('memory-mirror').hidden=cur.kind!=='group';
   $('memory-mirror-enabled').checked=!!d.mirror_enabled;
   text('memory-mirror-state','最近同步 '+dateTime(d.mirror.last_success)+(d.mirror.last_error?' · '+d.mirror.last_error:''));
 }
-async function memoryChange(v,action,value='',expires=0){await api('sessions/'+session.id+'/memory','PUT',{id:v.id,version:memoryView.version,action,text:value,expires});await dualMemory();notice('记忆修改已生效');}
+async function memoryChange(v,action,value='',expires=0){await api('sessions/'+App.core.session.id+'/memory','PUT',{id:v.id,version:memoryView.version,action,text:value,expires});await dualMemory();notice('记忆修改已生效');}
 $('memory-search').addEventListener('click',e=>busy(e.target,dualMemory));
-$('memory-mirror-save').addEventListener('click',e=>busy(e.target,async()=>{await api('sessions/'+session.id+'/memory/mirror','PUT',{enabled:$('memory-mirror-enabled').checked,version:memoryView.version});await dualMemory();notice('镜像开关已保存');}));
-for(const direction of ['push','pull'])$('memory-'+direction).addEventListener('click',e=>busy(e.target,async()=>{const d=await api('sessions/'+session.id+'/memory/'+direction,'POST');await dualMemory();notice('群档案同步：'+d.status);}));
+$('memory-mirror-save').addEventListener('click',e=>busy(e.target,async()=>{await api('sessions/'+App.core.session.id+'/memory/mirror','PUT',{enabled:$('memory-mirror-enabled').checked,version:memoryView.version});await dualMemory();notice('镜像开关已保存');}));
+for(const direction of ['push','pull'])$('memory-'+direction).addEventListener('click',e=>busy(e.target,async()=>{const d=await api('sessions/'+App.core.session.id+'/memory/'+direction,'POST');await dualMemory();notice('群档案同步：'+d.status);}));
 $('refresh-sessions').addEventListener('click',e=>busy(e.target,sessions));
-$('compression-form').addEventListener('submit',e=>{e.preventDefault();busy(e.submitter,async()=>{const ht=Number($('compression-high-tokens').value);if(!Number.isInteger(ht)||ht<1000||ht>40000)throw Error('热历史折半阈值须为 1000～40000 的整数');const c={enabled:$('compression-enabled').checked,history_high_tokens:ht};for(const [kind,fields] of Object.entries(compressionFields)){c[kind]={};for(const name of fields)c[kind][name]=Number($(kind+'-'+name).value);}await api('compression','PUT',c);await compression();notice('压缩参数已保存并立即生效');});});
+bindFormSubmit('compression-form',async()=>{const ht=Number($('compression-high-tokens').value);if(!Number.isInteger(ht)||ht<1000||ht>40000)throw Error('热历史折半阈值须为 1000～40000 的整数');const c={enabled:$('compression-enabled').checked,history_high_tokens:ht};for(const [kind,fields] of Object.entries(compressionFields)){c[kind]={};for(const name of fields)c[kind][name]=Number($(kind+'-'+name).value);}await api('compression','PUT',c);await compression();notice('压缩参数已保存并立即生效');});
 $('reset-compression').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('移除后台覆盖值，恢复本次启动读取的 .env 压缩配置？',{danger:true,confirmLabel:'恢复默认'})))return;
   await api('compression','DELETE');await compression();notice('已恢复启动时的环境配置');
 }));
-$('save-summary').addEventListener('click',e=>busy(e.target,async()=>{await api('sessions/'+session.id+'/summary','PUT',{text:$('summary-text').value,version:session.version});notice('摘要已保存，旧压缩结果已失效');await openSession(session);await sessions();}));
-$('compress-session').addEventListener('click',e=>busy(e.target,async()=>{const v=await api('sessions/'+session.id+'/compress','POST');notice(v.reason==='flex_capacity_busy'?'Flex 容量繁忙，下次重试 '+dateTime(v.next_retry_at):v.reason==='flex_capacity_exhausted'?'Flex 归档最终失败，已用完重试':'压缩结果：'+v.status);await openSession(session);await sessions();}));
+$('save-summary').addEventListener('click',e=>busy(e.target,async()=>{const cur=App.core.session;await api('sessions/'+cur.id+'/summary','PUT',{text:$('summary-text').value,version:cur.version});notice('摘要已保存，旧压缩结果已失效');await openSession(cur);await sessions();}));
+$('compress-session').addEventListener('click',e=>busy(e.target,async()=>{const cur=App.core.session;const v=await api('sessions/'+cur.id+'/compress','POST');notice(v.reason==='flex_capacity_busy'?'Flex 容量繁忙，下次重试 '+dateTime(v.next_retry_at):v.reason==='flex_capacity_exhausted'?'Flex 归档最终失败，已用完重试':'压缩结果：'+v.status);await openSession(cur);await sessions();}));
 $('reset-session').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('删除此会话的滚动摘要和全部热消息？此操作不可撤销。',{danger:true,confirmLabel:'彻底重置'})))return;
-  await api('sessions/'+session.id+'/reset','POST');notice('会话已彻底重置');await openSession(session);await sessions();
+  const cur=App.core.session;
+  await api('sessions/'+cur.id+'/reset','POST');notice('会话已彻底重置');await openSession(cur);await sessions();
 }));
 $('close-dialog').addEventListener('click',()=>$('session-dialog').close());
 
 async function patrolLimits(){
-  const d=await api('patrol-limits');if(!token)return;
+  const d=await api('patrol-limits');if(!App.core.token)return;
   $('patrol-max-subs').value=d.config.max_subscriptions;
   $('patrol-interval').value=d.config.patrol_interval_seconds;
   text('patrol-limits-source',d.source==='admin'?'当前配额来自后台 SQLite（重启保留）':'当前配额来自本次启动读取的 .env');
@@ -548,7 +542,7 @@ $('refresh-patrol-limits').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('patrol','刷新配额')))return;
   await patrolLimits();
 }));
-$('patrol-limits-form').addEventListener('submit',e=>{e.preventDefault();busy($('save-patrol-limits'),async()=>{const maxSubs=Number($('patrol-max-subs').value),interval=Number($('patrol-interval').value);if(!Number.isInteger(maxSubs)||maxSubs<1||maxSubs>50||!Number.isInteger(interval)||interval<900||interval>86400)throw Error('订阅上限须为 1～50，轮询间隔须为 900～86400 秒');await api('patrol-limits','PUT',{max_subscriptions:maxSubs,patrol_interval_seconds:interval});notice('巡逻配额与间隔已保存并立即生效');await Promise.all([patrolLimits(),subscriptions()]);});});
+bindFormSubmit('patrol-limits-form','save-patrol-limits',async()=>{const maxSubs=Number($('patrol-max-subs').value),interval=Number($('patrol-interval').value);if(!Number.isInteger(maxSubs)||maxSubs<1||maxSubs>50||!Number.isInteger(interval)||interval<900||interval>86400)throw Error('订阅上限须为 1～50，轮询间隔须为 900～86400 秒');await api('patrol-limits','PUT',{max_subscriptions:maxSubs,patrol_interval_seconds:interval});notice('巡逻配额与间隔已保存并立即生效');await Promise.all([patrolLimits(),subscriptions()]);});
 $('reset-patrol-limits').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复本次启动读取的 .env 订阅上限与轮询间隔？',{danger:true,confirmLabel:'恢复默认'})))return;
   await api('patrol-limits','DELETE');notice('已恢复 .env 巡逻配额与间隔');await Promise.all([patrolLimits(),subscriptions()]);
@@ -616,15 +610,16 @@ const archiveLogLabels={
   upstream_safety_rejected:'上游安全策略拒收（HTTP 400）'
 };
 async function logs(){
+  const fmtDiag=v=>App.views.diagnosticCell?App.views.diagnosticCell(v):String(v||'');
   table('log-list',['时间','来源','事件','调用详情'],(await api('logs')).map(v=>{
     const flex503=v.code==='gemini_unavailable'&&v.provider_diagnostics?.some(a=>a.model_lane==='memory_flex'&&a.http_status===503);
-    return [dateTime(v.at),v.source,archiveLogLabels[v.code]||(flex503?'Flex 容量繁忙（HTTP 503）':v.code),diagnosticCell(v)];
+    return [dateTime(v.at),v.source,archiveLogLabels[v.code]||(flex503?'Flex 容量繁忙（HTTP 503）':v.code),fmtDiag(v)];
   }));
 }
 $('refresh-logs').addEventListener('click',e=>busy(e.target,logs));
 
 trackDirty('tg-config-form','Telegram 社交热配置');
-if(typeof registerDiscardHandler==='function')registerDiscardHandler('tg-config-form',resetTgDraft);
+registerDiscardHandler('tg-config-form',resetTgDraft);
 trackDirty('admission-bot-threshold-form','默认 Bot 回复阈值');
 trackDirty('compression-form','滚动压缩参数');
 trackDirty('patrol-limits-form','订阅配额与轮询间隔');
@@ -638,3 +633,17 @@ onLogout(()=>{
   text('diary-preview','选择日期即可阅读日记。');
   for(const id of ['save-patrol-limits','reset-patrol-limits','tg-save-config','tg-reset-config'])$(id).disabled=true;
 });
+
+Object.defineProperties(App.views,{
+  tgSocialDraft:{get:()=>tgSocialDraft,set:v=>{tgSocialDraft=v;},enumerable:true},
+  tgSocialState:{get:()=>tgSocialState,set:v=>{tgSocialState=v;},enumerable:true},
+  lastGroupsItems:{get:()=>lastGroupsItems,set:v=>{lastGroupsItems=v;},enumerable:true},
+  lastFilterData:{get:()=>lastFilterData,set:v=>{lastFilterData=v;},enumerable:true}
+});
+
+Object.assign(App.views,{
+  groups,normalizeTgDraft,renderTelegramSocialLists,resetTgDraft,renderTelegramSocialConfig,
+  telegramSocialConfig,admission,compression,sessions,openSession,dualMemory,
+  patrolLimits,subscriptions,driveSync,diaries,showNotebookAvailability,notebook,logs
+});
+})(App);

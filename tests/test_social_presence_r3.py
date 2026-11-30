@@ -1143,3 +1143,27 @@ async def test_secondary_bound_owner_note_activity_and_partial_settings_and_prox
             assert await tg_proxy.planning_context(svc, engine.config, NOW) == {}
         finally:
             await _stop_connected_plugin(plugin, bridge, runner)
+
+
+async def test_social_milestone_single_registration_no_kernel_duplicate(
+    settings: Any, store: Any
+) -> None:
+    """RuleDispatcher relies solely on registry.rules (no duplicate kernel social.milestone)."""
+    s = _dual_platform_settings(settings, primary="onebot")
+    svc = Service(s, store, FakeGateway(), FakeBili(), FakeSender())
+    try:
+        svc.world_state.clock = lambda: NOW
+        svc.life_engine = LifeEngine(svc, clock=lambda: NOW)
+        await svc.life_engine.initialize()
+
+        assert not hasattr(svc.life_engine.rules, "kernel_rules")
+        assert svc.modules.rule_owners.get("social.milestone") == "social_presence"
+        assert "social.milestone" in svc.life_engine.rules.subscriptions
+
+        # Unregistering social_presence cleanly removes social.milestone without stale fallback.
+        svc.modules.unregister("social_presence")
+        await svc.life_engine.rules.initialize()
+        assert "social.milestone" not in svc.modules.rules
+        assert "social.milestone" not in svc.life_engine.rules.subscriptions
+    finally:
+        await svc.stop()
