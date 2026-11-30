@@ -1,6 +1,6 @@
 # 哈基米跨平台冲浪助手（Hakimi Surf）
 
-**当前版本：v2.1.0** · 基于 Python 3.12+ 与 FastAPI 的跨平台 AI 伴随与自主冲浪后端，采用「最小内核 + 万物皆模块」架构：支持 **QQ（OneBot v11 / 官方 QQ Bot）**、**Telegram（独立远程插件）**、**B 站冲浪巡逻与看片**、**Minecraft 三层游玩大脑**、**实时天气观测**、**实时语音伴随（Voice Gateway）**、**桌面屏幕伴看（Screen Watch）**、**歌单工坊（双引擎 SVC/RVC 翻唱 + Drive 主存）**与 **Colab 通用 GPU 算力调度**，并通过 7 个只读进程外远程插件容器（`plugin_bus`）收紧重依赖与出网边界。后端默认对接 Gemini `Interactions` 与 `Decisions`（支持 Vertex 优先与 Developer API 回退）。
+**当前版本：v3.0.0** · 基于 Python 3.12+ 与 FastAPI 的跨平台 AI 伴随与自主冲浪后端，采用「最小内核 + 万物皆模块」架构：支持 **QQ（OneBot v11 / 官方 QQ Bot）**、**Telegram（独立远程插件）**、**B 站冲浪巡逻与看片**、**Minecraft 三层游玩大脑**、**实时天气观测**、**实时语音伴随（Voice Gateway）**、**桌面屏幕伴看（Screen Watch）**、**歌单工坊（双引擎 SVC/RVC 翻唱 + Drive 主存）**与 **Colab 通用 GPU 算力调度**，并通过 7 个只读进程外远程插件容器（`plugin_bus`）收紧重依赖与出网边界。后端默认对接 Gemini `Interactions` 与 `Decisions`（支持 Vertex 优先与 Developer API 回退）。
 
 设计目标很直接：**在群里像个懂分寸的活人损友，在私聊只偏心真正的主人；跨平台记性好、能听语音、会贴表情回戳、能打 MC / 逛 B 站 / 翻唱点歌，同时把注入和越权操作关在服务端确定性裁决边界内。**
 
@@ -177,7 +177,7 @@ bash scripts/test_fast.sh -q
 
 ## 系统架构与安全隐私底座
 
-### 主动动作、扩展模块与远程插件 · v2.1.0
+### 主动动作、扩展模块与远程插件 · v3.0.0
 
 生活引擎按注册的动作名调度。B 站每学完一个视频产生一条观看事实，建造灵感规则可据此创建内部 `mc.build_plan`。境内确认后记录“已登记计划”。重要进展由内核平台中立规则 `social.milestone` 起一张 `social.speak` 票据（兼容 `qq.speak`），发送前重新检查目标平台连接、白名单、共享 `SocialScheduleOptions`、预算、免打扰与会话状态。
 
