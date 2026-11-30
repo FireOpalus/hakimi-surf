@@ -9,10 +9,9 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from hakimi.life_engine import LifeEngine
-from hakimi.life_rules import RuleDispatcher, milestone_sharing
+from hakimi.life_rules import RuleDispatcher
 from hakimi.modules.actions import Action, ActionCatalog, Outcome
 from hakimi.modules.base import BaseModule, ModuleRegistry
-from hakimi.modules.milestones import milestone_sharing as qq_milestone_sharing
 from hakimi.modules.qq_social import QQSocialModule
 from hakimi.plugin_bus.proxy import RemoteModuleProxy
 from hakimi.service import Service
@@ -373,7 +372,6 @@ async def test_pure_non_qq_milestone_routing_and_semantic_proactive_gate(setting
     # Pure non-QQ setup: onebot disabled, owner_qq_id empty, qq_social disabled
     _configure_telegram(settings, keep_onebot=False)
     assert QQSocialModule(settings).event_rules() == ()
-    assert qq_milestone_sharing is milestone_sharing
 
     svc = Service(settings, store, FakeGateway(), FakeBili(), FakeSender())
     qq_mod = svc.modules.get("qq_social")

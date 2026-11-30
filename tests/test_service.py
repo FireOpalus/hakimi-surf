@@ -364,7 +364,7 @@ async def test_group_video_without_at_fetches_bili_in_admitted_turns(service, me
 
 
 async def test_group_video_watches_only_with_at_including_quoted_video(service, message):
-    from hakimi.adapters import onebot_message
+    from hakimi.modules.adapters import onebot_message
 
     unmentioned = onebot_message(
         {

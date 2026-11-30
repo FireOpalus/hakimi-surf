@@ -19,7 +19,6 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from hakimi.adapters import onebot_message
 from hakimi.audio_media import (
     MAX_AUDIO_BYTES,
     MAX_INLINE_AUDIO_BYTES,
@@ -36,7 +35,13 @@ from hakimi.gemini import GeminiGateway
 from hakimi.media import PublicResolver
 from hakimi.message_context import MessageContextResolver
 from hakimi.models import AudioRef, Message
-from hakimi.onebot_transport import ACTIONS, HTTPTransport, WebSocketTransport, validate_action
+from hakimi.modules.adapters import onebot_message
+from hakimi.modules.onebot_transport import (
+    ACTIONS,
+    HTTPTransport,
+    WebSocketTransport,
+    validate_action,
+)
 from hakimi.outbound_actions import (
     ACTION_INSTRUCTION,
     CHAT_RESPONSE_FORMAT,

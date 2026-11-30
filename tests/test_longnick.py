@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import ValidationError
 
-from hakimi.longnick import Longnick, LongnickConfig
+from hakimi.modules.longnick import Longnick, LongnickConfig
 from hakimi.security import Rejected
 
 

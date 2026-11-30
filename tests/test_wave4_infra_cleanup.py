@@ -594,15 +594,10 @@ def test_ci_workflow_hardening_and_docker_checks() -> None:
 
 
 def test_compose_plugins_shared_image_cpus_and_healthchecks() -> None:
+    from tests.test_p2_ops_hygiene import parse_compose_yaml
+
     compose_text = (REPO_ROOT / "compose.plugins.yaml").read_text(encoding="utf-8")
-    blocks: dict[str, str] = {}
-    cur: str | None = None
-    for line in compose_text.splitlines():
-        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
-            cur = line.strip()[:-1]
-            blocks[cur] = ""
-        elif cur is not None:
-            blocks[cur] += line + "\n"
+    services = parse_compose_yaml(compose_text)["services"]
 
     common_svcs = {
         "hakimi-plugin-weather",
@@ -615,19 +610,23 @@ def test_compose_plugins_shared_image_cpus_and_healthchecks() -> None:
         "hakimi-plugin-doc-render": "hakimi-plugin-doc-render:latest",
         "hakimi-plugin-song-finder": "hakimi-plugin-song-finder:latest",
     }
-    assert set(blocks) == common_svcs | set(dedicated_svcs)
+    assert set(services) == common_svcs | set(dedicated_svcs)
 
     for svc in common_svcs:
-        assert "image: hakimi-plugin-common:latest" in blocks[svc], svc
+        assert services[svc].get("image") == "hakimi-plugin-common:latest", svc
     for svc, img in dedicated_svcs.items():
-        assert f"image: {img}" in blocks[svc], svc
+        assert services[svc].get("image") == img, svc
 
-    for svc, block in blocks.items():
-        assert re.search(r"^\s*cpus:\s*[0-9.]+", block, re.M), f"{svc} missing cpus limit"
-        assert "healthcheck:" in block, f"{svc} missing healthcheck"
-        m = re.search(r'test:\s*\["CMD",\s*"python",\s*"-c",\s*"(.*)"\]', block)
-        assert m is not None, f"{svc} healthcheck must be a lightweight Python CMD"
-        py_code = m.group(1).encode("utf-8").decode("unicode_escape")
+    for svc, cfg in services.items():
+        cpus = cfg.get("cpus")
+        assert isinstance(cpus, (int, float)) and cpus > 0, f"{svc} missing cpus limit"
+        hc = cfg.get("healthcheck")
+        assert isinstance(hc, dict), f"{svc} missing healthcheck"
+        cmd = hc.get("test")
+        assert isinstance(cmd, list) and cmd[:3] == ["CMD", "python", "-c"], (
+            f"{svc} healthcheck must be a lightweight Python CMD"
+        )
+        py_code = cmd[3]
         compile(py_code, f"<{svc}-healthcheck>", "exec")
         assert "os.getpid()" in py_code, f"{svc} healthcheck must exclude its own PID"
 

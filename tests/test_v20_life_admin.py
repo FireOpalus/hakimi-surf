@@ -94,8 +94,6 @@ LIFE_ROUTES = [
     ("DELETE", "/admin/api/life/modules/weather/location"),
     ("PUT", "/admin/api/life"),
     ("DELETE", "/admin/api/life"),
-    ("DELETE", "/admin/api/life/schedule"),
-    ("PUT", "/admin/api/life/schedule"),
     ("PUT", "/admin/api/life/rhythm"),
     ("DELETE", "/admin/api/life/rhythm"),
     ("PUT", "/admin/api/life/world"),

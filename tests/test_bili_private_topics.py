@@ -3,8 +3,8 @@
 import json
 import re
 
-from hakimi.bili_watcher import BiliPolicy, BiliWatcher
 from hakimi.generation_policy import Scenario
+from hakimi.modules.bili_watcher import BiliPolicy, BiliWatcher
 from hakimi.session_manager import SessionManager
 from tests.test_bili_watcher import BV, OTHER, Gateway
 from tests.test_bili_watcher import watcher as watcher

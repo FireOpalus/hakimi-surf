@@ -16,6 +16,7 @@ from hakimi.audio_media import validate_audio_url
 from hakimi.file_reader import _public_download_url
 from hakimi.link_preview import public_url as preview_public_url
 from hakimi.media import PublicResolver, validate_image_url
+from hakimi.modules.onebot_transport import websocket_source_ip
 from hakimi.net_safety import (
     UnsafeNetworkError,
     all_public_addrinfo,
@@ -27,7 +28,6 @@ from hakimi.net_safety import (
     resolve_public_ips,
     validate_public_url,
 )
-from hakimi.onebot_transport import websocket_source_ip
 from hakimi.outgoing import (
     PLATFORM_CAPABILITIES,
     classify_delivery_rejection,

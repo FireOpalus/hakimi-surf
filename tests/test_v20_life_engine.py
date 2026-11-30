@@ -12,7 +12,6 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from hakimi.adapters import Sender
 from hakimi.affection import AffectionConfig
 from hakimi.bot_server import assemble_chat_input
 from hakimi.config import Settings
@@ -30,6 +29,7 @@ from hakimi.life_engine import (
     LifeEngine,
     LifeEngineConfig,
 )
+from hakimi.modules.adapters import Sender
 from hakimi.modules.base import GoalResult
 from hakimi.outgoing import deliver_proactive_jit
 from hakimi.security import Rejected

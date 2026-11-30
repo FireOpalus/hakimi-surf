@@ -752,7 +752,9 @@ async def test_provider_admin_endpoints_crud_session_policy_and_secret_masking(s
     settings.admin_token = SecretStr(TOKEN)
     settings.owner_qq_id = "20000"
     app = create_app(settings, start_workers=False)
-    if not any(getattr(r, "path", "").startswith("/admin/api/providers") for r in app.routes):
+    if not any(
+        getattr(r, "path", "").startswith("/admin/api/global/providers") for r in app.routes
+    ):
         app.include_router(provider_router)
 
     async with app.router.lifespan_context(app):
@@ -762,21 +764,22 @@ async def test_provider_admin_endpoints_crud_session_policy_and_secret_masking(s
             headers={"Authorization": "Bearer " + TOKEN},
         ) as client:
             # 1. GET initial state
-            res = await client.get("/admin/api/providers")
+            res = await client.get("/admin/api/global/providers")
             assert res.status_code == 200
             data = res.json()
             assert data["source"] == "env"
             assert data["credentials"]["gemini_paid_configured"] is True
             assert data["credentials"]["gemini_free_configured"] is False
-            owner_row = next(r for r in data["sessions_matrix"] if r["target_id"] == "20000")
+            qq_priv = (await client.get("/admin/api/qq/privacy")).json()
+            owner_row = next(r for r in qq_priv["sessions"] if r["target_id"] == "20000")
             assert owner_row["is_owner"] is True and owner_row["effective_privacy"] == "high"
-            grp_row = next(r for r in data["sessions_matrix"] if r["target_id"] == "40000")
+            grp_row = next(r for r in qq_priv["sessions"] if r["target_id"] == "40000")
             assert grp_row["effective_privacy"] == "low"
 
             # 2. Save credentials (free key + vertex key + SA JSON); never echoed in response
             sa_json = _make_sa_json(project_id="my-gcp-proj")
             cred_res = await client.post(
-                "/admin/api/providers/credentials",
+                "/admin/api/global/providers/credentials",
                 json={
                     "gemini_free_api_key": "free-admin-secret-xyz987",
                     "vertex_api_key": "vertex-admin-secret-abc123",
@@ -817,12 +820,10 @@ async def test_provider_admin_endpoints_crud_session_policy_and_secret_masking(s
                 "credentials" not in sp_res.json() and "override_hydrogen_provider" not in grp_row
             )
 
-            # 4. PUT /admin/api/providers without group_privacy keeps per-session override
+            # 4. PUT /admin/api/global/providers keeps per-session QQ privacy override
             put_res = await client.put(
-                "/admin/api/providers",
+                "/admin/api/global/providers",
                 json={
-                    "default_group_privacy": "low",
-                    "default_private_privacy": "high",
                     "decision_context_tokens": 2200,
                     "free_tier_fallback_to_paid": True,
                     "vertex_enabled": True,
@@ -836,32 +837,44 @@ async def test_provider_admin_endpoints_crud_session_policy_and_secret_masking(s
             )
             assert put_res.status_code == 200
             assert put_res.json()["config"]["decision_context_tokens"] == 2200
-            assert put_res.json()["config"]["group_privacy"] == {"onebot:40000": "high"}
+            qq_after_put = (await client.get("/admin/api/qq/privacy")).json()
+            assert (
+                next(r for r in qq_after_put["sessions"] if r["target_id"] == "40000")[
+                    "effective_privacy"
+                ]
+                == "high"
+            )
             assert app.state.service.ai.vertex_chat_client is not None
 
             # 5. Clear individual credential & DELETE resets config
             clr = await client.post(
-                "/admin/api/providers/credentials",
+                "/admin/api/global/providers/credentials",
                 json={"clear_gemini_free_api_key": True},
             )
             assert clr.status_code == 200
             assert clr.json()["credentials"]["gemini_free_configured"] is False
             assert clr.json()["credentials"]["vertex_api_key_configured"] is True
 
-            del_res = await client.delete("/admin/api/providers")
+            del_res = await client.delete("/admin/api/global/providers")
             assert del_res.status_code == 200
-            assert del_res.json()["config"]["group_privacy"] == {"onebot:40000": "high"}
             assert del_res.json()["config"]["decision_context_tokens"] == 2500
+            qq_after_del = (await client.get("/admin/api/qq/privacy")).json()
+            assert (
+                next(r for r in qq_after_del["sessions"] if r["target_id"] == "40000")[
+                    "effective_privacy"
+                ]
+                == "high"
+            )
 
             # 6. Validation errors (bad SA JSON, unknown key) and missing auth rejected cleanly
             bad_cred = await client.post(
-                "/admin/api/providers/credentials",
+                "/admin/api/global/providers/credentials",
                 json={"gcp_service_account_json": '{"type":"authorized_user"}'},
             )
             assert bad_cred.status_code == 400
-            bad_cfg = await client.put("/admin/api/providers", json={"unknown_key": 1})
+            bad_cfg = await client.put("/admin/api/global/providers", json={"unknown_key": 1})
             assert bad_cfg.status_code == 400
-            unauth = await client.get("/admin/api/providers", headers={"Authorization": ""})
+            unauth = await client.get("/admin/api/global/providers", headers={"Authorization": ""})
             assert unauth.status_code == 401
 
 
@@ -954,8 +967,7 @@ async def test_vertex_multimodal_max_tokens_downgrade_and_by_provider_ledger(
 
 
 async def test_qq_privacy_controls_are_independent_of_provider_controls(admin_api):
-    app, client, _ = admin_api
-    routing = app.state.service.store.runtime.provider_routing
+    _app, client, _ = admin_api
     path = "/admin/api/qq/privacy"
     original = (await client.get(path)).json()
     assert set(original) == {"defaults", "sessions"}
@@ -964,15 +976,8 @@ async def test_qq_privacy_controls_are_independent_of_provider_controls(admin_ap
     one = {"kind": "group", "platform": "onebot", "target_id": "40000", "privacy": "low"}
     assert (await client.post(path, json=one)).is_success
     assert (await client.post(path, json={**one, "hydrogen_provider": "vertex"})).status_code == 400
-    # Existing consoles may have cached the retired selector; it never changes the global route.
-    old = await client.post(
-        "/admin/api/providers/session-policy", json={**one, "hydrogen_provider": "vertex"}
-    )
-    assert old.is_success
-    group_row = next(r for r in old.json()["sessions_matrix"] if r["key"] == "onebot:40000")
-    assert group_row["effective_hydrogen_provider"] == routing.hydrogen_provider_for()
-    await client.put("/admin/api/providers", json={"vertex_enabled": True})
-    await client.delete("/admin/api/providers")
+    await client.put("/admin/api/global/providers", json={"vertex_enabled": True})
+    await client.delete("/admin/api/global/providers")
     saved = (await client.get(path)).json()
     assert saved["defaults"] == high
     assert next(r for r in saved["sessions"] if r["is_owner"])["effective_privacy"] == "high"

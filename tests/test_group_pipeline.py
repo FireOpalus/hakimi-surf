@@ -4,10 +4,10 @@ import time
 
 import pytest
 
-from hakimi.adapters import onebot_message
 from hakimi.bot_server import prompt_context
 from hakimi.group_pipeline import other_mentions
 from hakimi.models import ImageRef, Message
+from hakimi.modules.adapters import onebot_message
 from hakimi.service import Service
 from hakimi.store import Store
 from tests.fakes import FakeBili, FakeGateway, FakeSender

@@ -7,9 +7,9 @@ import pytest
 from cryptography.fernet import Fernet
 from pydantic import ValidationError
 
-from hakimi.adapters import Sender
 from hakimi.config import Settings
 from hakimi.models import Video
+from hakimi.modules.adapters import Sender
 from hakimi.rest_policy import RestHoursConfig
 from hakimi.service import Service
 from tests.fakes import FakeBili, FakeGateway, FakeSender

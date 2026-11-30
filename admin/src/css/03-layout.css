@@ -362,7 +362,6 @@ nav button[data-subpage] svg { width: 14px; height: 14px; }
 .grid > * { min-width: 0; }
 .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .between { justify-content: space-between; }
-.grow { flex: 1; min-width: 0; }
 .stack-xs { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
 .stack-cards { display: grid; gap: 14px; margin-top: 12px; }
 

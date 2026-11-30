@@ -8,7 +8,7 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.server import serve
 
 from hakimi.app import create_app
-from hakimi.onebot_transport import WebSocketTransport, decode_frame
+from hakimi.modules.onebot_transport import WebSocketTransport, decode_frame
 from hakimi.security import Rejected
 from tests.fakes import FakeGateway
 

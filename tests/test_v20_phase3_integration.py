@@ -19,9 +19,9 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import connect as ws_connect
 
 from hakimi.app import create_app
-from hakimi.bili_watcher import CredentialUpdate
 from hakimi.gemini import GeminiGateway
 from hakimi.media import ModelImage
+from hakimi.modules.bili_watcher import CredentialUpdate
 from hakimi.modules.minecraft_slot import MinecraftSlotModule
 from hakimi.security import Rejected
 from hakimi.video_watch import VideoWatch, VideoWatchConfig

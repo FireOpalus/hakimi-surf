@@ -8,8 +8,8 @@ from decimal import Decimal
 import httpx
 import pytest
 
-from hakimi.adapters import Sender
 from hakimi.life_engine import LifeEngine
+from hakimi.modules.adapters import Sender
 from hakimi.rest_policy import RestHoursConfig
 from hakimi.service import Service
 from hakimi.store import Store
@@ -280,11 +280,11 @@ async def test_retry_of_paid_manual_digest_needs_no_budget_lookup(dm, monkeypatc
 
 
 async def test_digest_admits_only_public_diary_entries_and_public_reports(dm):
-    from hakimi.roaming_logger import RoamingLogger
+    from hakimi.roaming_logger import PatrolDiary
 
     now = dm.clock()
     dm.s.roaming_timezone = dm.s.bot_timezone
-    diary = dm.service.diary = RoamingLogger(dm.s, dm.store)
+    diary = dm.service.diary = PatrolDiary(dm.s, dm.store)
     await diary.initialize()
     day = dm.local(now).date().isoformat()
     async with dm.store.transaction():

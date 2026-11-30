@@ -5,8 +5,8 @@ import time
 import httpx
 import pytest
 
-from hakimi.adapters import Sender, onebot_message
-from hakimi.bilibili import Bilibili, bounded_json, extract_bvid
+from hakimi.modules.adapters import Sender, onebot_message
+from hakimi.modules.bilibili import Bilibili, bounded_json, extract_bvid
 from hakimi.security import (
     Rejected,
     authorize,

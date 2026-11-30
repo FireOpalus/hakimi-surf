@@ -14,12 +14,12 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import SecretStr
 
-from hakimi.adapters import Sender
 from hakimi.app import create_app
-from hakimi.bili_watcher import BiliPolicy, BiliWatcher, CredentialUpdate
 from hakimi.bot_server import assemble_chat_input, prompt_context
 from hakimi.generation_policy import Scenario
 from hakimi.life_engine import LifeEngine, LifeEngineConfig
+from hakimi.modules.adapters import Sender
+from hakimi.modules.bili_watcher import BiliPolicy, BiliWatcher, CredentialUpdate
 from hakimi.modules.minecraft_slot import MinecraftSlotModule
 from hakimi.plugin_bus import RemoteModuleProxy
 from hakimi.prefix_runtime import StaticPrefixes

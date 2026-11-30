@@ -2,7 +2,7 @@
 
 import asyncio
 
-from hakimi.onebot_transport import WebSocketTransport
+from hakimi.modules.onebot_transport import WebSocketTransport
 from tests.test_crossborder_transport import Peer, response
 from tests.test_proactive_dm import dm as dm
 from tests.test_proactive_dm import queued, stamp

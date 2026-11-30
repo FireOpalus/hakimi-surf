@@ -14,7 +14,6 @@ import pytest
 from PIL import Image
 from pydantic import SecretStr
 
-from hakimi.adapters import Sender
 from hakimi.affection import AffectionConfig
 from hakimi.app import create_app
 from hakimi.bot_server import assemble_chat_input, prompt_context
@@ -24,6 +23,7 @@ from hakimi.gcp_billing import TOKEN_URI
 from hakimi.media import ModelImage
 from hakimi.memory_mirror import MemoryMirror, render
 from hakimi.models import FileRef, ImageRef
+from hakimi.modules.adapters import Sender
 from hakimi.prefix_runtime import StaticPrefixes
 from hakimi.routing import RouteDecision
 from hakimi.security import Rejected

@@ -8,7 +8,6 @@ from zoneinfo import ZoneInfo
 import pytest
 from pydantic import ValidationError
 
-from hakimi.bili_watcher import BiliWatcher
 from hakimi.bot_server import assemble_chat_input, prompt_context
 from hakimi.config import Settings
 from hakimi.context_budget import estimate_tokens
@@ -24,6 +23,7 @@ from hakimi.modules import (
     QQSocialModule,
     sanitize_sensor_text,
 )
+from hakimi.modules.bili_watcher import BiliWatcher
 from hakimi.prefix_runtime import StaticPrefixes
 from hakimi.world_state import (
     ATTENTION_SWITCH_NOTE,

@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from hakimi.bili_watcher import BiliPolicy, CredentialUpdate, subtitle_text, video_duration
 from hakimi.models import Video
+from hakimi.modules.bili_watcher import BiliPolicy, CredentialUpdate, subtitle_text, video_duration
 from hakimi.security import Rejected
 from tests.test_bili_watcher import BV, NAV, OTHER
 from tests.test_bili_watcher import watcher as watcher

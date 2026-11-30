@@ -308,7 +308,7 @@ async def test_admin_routes_and_startup_sync_service_secrets(settings: Settings)
             ) as client:
                 # 1. Provider credentials route calls svc.refresh_secrets() in-place
                 r_prov = await client.post(
-                    "/admin/api/providers/credentials",
+                    "/admin/api/global/providers/credentials",
                     json={
                         "gemini_free_api_key": "route-free-key-1111",
                         "vertex_api_key": "route-vtx-key-2222",

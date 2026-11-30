@@ -4,9 +4,9 @@ import json
 import httpx
 import pytest
 
-from hakimi.adapters import Sender
-from hakimi.bilibili import Bilibili
 from hakimi.config import Settings
+from hakimi.modules.adapters import Sender
+from hakimi.modules.bilibili import Bilibili
 from hakimi.rich_message_parser import parse_message
 from hakimi.security import Rejected, safe_output
 from hakimi.store import Store
@@ -89,7 +89,7 @@ async def test_outgoing_random_delay_is_serial_and_truncation_is_visible(
         assert 0.8 <= delay <= 2.0
         events.append("delay")
 
-    monkeypatch.setattr("hakimi.adapters.asyncio.sleep", sleep)
+    monkeypatch.setattr("hakimi.modules.adapters.asyncio.sleep", sleep)
     settings = settings.model_copy(update={"send_delay_min": 0.8, "send_delay_max": 2})
 
     def handler(request):

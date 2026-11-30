@@ -302,7 +302,7 @@ async def test_admin_guards_stream_uploads_before_processing(meme_api):
 async def test_owner_save_meme_command_from_quoted_message_only_allows_owner(
     settings, store, message, monkeypatch
 ):
-    from hakimi.adapters import onebot_message
+    from hakimi.modules.adapters import onebot_message
     from hakimi.security import Rejected
     from hakimi.service import Service
     from tests.fakes import FakeBili, FakeGateway, FakeSender
@@ -365,7 +365,7 @@ async def test_owner_save_meme_command_from_quoted_message_only_allows_owner(
 async def test_single_image_anti_deadlock_native_sticker_subtype_and_owner_unthrottled(
     settings, store, message
 ):
-    from hakimi.adapters import Sender
+    from hakimi.modules.adapters import Sender
     from hakimi.service import Service
     from tests.fakes import FakeBili, FakeGateway
     from tests.test_social_integration import Wire, group, process
@@ -438,7 +438,7 @@ async def test_single_image_anti_deadlock_native_sticker_subtype_and_owner_unthr
 async def test_chat_schema_required_fields_and_group_explicit_sticker_bypass(
     settings, store, message
 ):
-    from hakimi.adapters import Sender
+    from hakimi.modules.adapters import Sender
     from hakimi.service import Service
     from tests.fakes import FakeBili, FakeGateway
     from tests.test_social_integration import Wire, group, process

@@ -60,7 +60,6 @@ from .life_world_admin import (
     life_trigger_plan,
     life_update_world,
     world_rhythm,
-    world_schedule,
 )
 from .life_world_admin import router as world_router
 
@@ -120,5 +119,4 @@ __all__ = [
     "weather_detect_location",
     "weather_set_location",
     "world_rhythm",
-    "world_schedule",
 ]

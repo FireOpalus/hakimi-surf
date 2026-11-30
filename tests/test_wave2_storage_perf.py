@@ -14,14 +14,15 @@ import aiosqlite
 import httpx
 import pytest
 
-from hakimi.adapters import Sender
+from hakimi.diary_sync import DiaryDriveSync
 from hakimi.dual_memory import Extraction
 from hakimi.event_ledger import EventLedger
 from hakimi.life_engine import LifeEngine
 from hakimi.memory_compressor import MemoryCompressor
 from hakimi.moderation import Moderation
+from hakimi.modules.adapters import Sender
 from hakimi.modules.base import BaseModule
-from hakimi.roaming_logger import RoamingLogger
+from hakimi.roaming_logger import PatrolDiary
 from hakimi.security import Rejected
 from hakimi.service import Service
 from hakimi.session_manager import SessionManager
@@ -162,7 +163,7 @@ async def test_hot_path_sqlite_indexes_present_and_idempotent(settings, store):
     await world.initialize()
     ledger = EventLedger(settings, store)
     await ledger.initialize()
-    diary = RoamingLogger(settings, store)
+    diary = PatrolDiary(settings, store)
     await diary.initialize()
 
     # Re-initialize all schemas to confirm idempotency on existing DBs.
@@ -353,17 +354,22 @@ async def test_diary_idle_closed_days_skip_decryption_and_writes(settings, store
 
     s = settings.model_copy(update={"roaming_enabled": True})
     drive = _FakeDrive()
-    diary = RoamingLogger(s, store, drive)
+    diary = PatrolDiary(s, store)
+    sync = DiaryDriveSync(diary, drive, store)
     await diary.initialize()
+
+    async def _sync_due(*, now: float, force: bool = False):
+        await diary.prepare_due(now=now, force=force)
+        return await sync.sync_due(now=now, force=force)
 
     day1 = _ts("2026-11-14T20:00:00")
     day2 = _ts("2026-11-15T10:00:00")
     await diary.patrol("p1", "昨天巡逻内容", now=day1)
-    await diary.sync_due(now=day1)
+    await _sync_due(now=day1)
     assert len(drive.calls) == 1
 
     # Day 2 first sync closes day 1 and syncs day 2.
-    await diary.sync_due(now=day2)
+    await _sync_due(now=day2)
     uploads_after_close = len(drive.calls)
 
     # Subsequent idle ticks on day 2 must perform ZERO BEGIN IMMEDIATE writes and ZERO renders!
@@ -378,21 +384,21 @@ async def test_diary_idle_closed_days_skip_decryption_and_writes(settings, store
     monkeypatch.setattr(diary, "render", spy_render)
     sqls = _spy_store_sql(store, monkeypatch)
 
-    await diary.sync_due(now=day2 + 30)
-    await diary.sync_due(now=day2 + 60)
+    await _sync_due(now=day2 + 30)
+    await _sync_due(now=day2 + 60)
     assert render_calls == 0
     assert not any("BEGIN IMMEDIATE" in q for q in sqls)
     assert len(drive.calls) == uploads_after_close
 
     # Force sync on unchanged day also skips redundant UPDATE roaming_sync.
     sqls.clear()
-    await diary.sync_due(now=day2 + 90, force=True)
+    await _sync_due(now=day2 + 90, force=True)
     assert not any("UPDATE roaming_sync" in q for q in sqls)
 
     # Late event on closed day 1 marks day 1 dirty -> triggers re-render & upload!
     await diary.injection("late-on-day1", now=day1 + 60)
     render_calls = 0
-    await diary.sync_due(now=day2 + 120)
+    await _sync_due(now=day2 + 120)
     assert render_calls == 1
     assert len(drive.calls) == uploads_after_close + 1
 

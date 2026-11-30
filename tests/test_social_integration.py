@@ -10,10 +10,10 @@ import httpx
 import pytest
 from PIL import Image
 
-from hakimi.adapters import Sender
 from hakimi.generation_policy import Scenario
 from hakimi.media import ModelImage
 from hakimi.models import ImageRef
+from hakimi.modules.adapters import Sender
 from hakimi.notebook_snapshot import NotebookSnapshot
 from hakimi.service import Service
 from tests.fakes import FakeBili, FakeGateway

@@ -12,7 +12,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from hakimi.app import create_app
 from hakimi.config import Settings
-from hakimi.onebot_transport import WebSocketTransport, websocket_source_ip
+from hakimi.modules.onebot_transport import WebSocketTransport, websocket_source_ip
 from hakimi.security import Rejected
 from tests.fakes import FakeGateway
 

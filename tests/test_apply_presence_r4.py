@@ -15,12 +15,12 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from hakimi.adapters import Sender
 from hakimi.app import create_app
 from hakimi.life_engine import LifeEngine
-from hakimi.longnick import LongnickConfig
 from hakimi.models import Message
+from hakimi.modules.adapters import Sender
 from hakimi.modules.base import BaseModule, ModuleRegistry
+from hakimi.modules.longnick import LongnickConfig
 from hakimi.modules.qq_social import QQSocialModule
 from hakimi.plugin_bus import RemoteModuleProxy
 from hakimi.proactive_dm import OwnerProactive

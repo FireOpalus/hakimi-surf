@@ -8,10 +8,10 @@ import pytest
 
 import hakimi
 from admin.build import build_html
-from hakimi.adapters import Sender
 from hakimi.bot_server import prompt_context
 from hakimi.context_budget import estimate_tokens
 from hakimi.gemini import GeminiGateway, ModelImage
+from hakimi.modules.adapters import Sender
 from hakimi.outbound_actions import ACTION_INSTRUCTION
 from hakimi.persona import OWNER_PERSONA_PROMPT, PUBLIC_PERSONA_PROMPT, SYSTEM_INSTRUCTION
 from hakimi.prefix_runtime import StaticPrefixes

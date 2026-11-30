@@ -4,10 +4,10 @@ import time
 
 import httpx
 
-from hakimi.adapters import Sender
 from hakimi.app import create_app
 from hakimi.config import Settings
 from hakimi.models import Message
+from hakimi.modules.adapters import Sender
 from hakimi.service import Service
 from tests.fakes import FakeBili, FakeGateway
 from tests.test_social_integration import Wire, process

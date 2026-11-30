@@ -1,8 +1,8 @@
 """Strictly anonymous public Bilibili audio search & DASH stream fetcher.
 
 Uses only public unauthenticated endpoints, anonymous `/x/frontend/finger/spi` guest
-`buvid3`/`buvid4`, an independent HTTP client, stateless WBI signing from
-`hakimi_plugin_sdk.bili_common`, and a strict CDN domain allowlist.
+`buvid3`/`buvid4`, an independent HTTP client, stateless zero-dep WBI signing from
+`hakimi_plugin_sdk.bili_wbi`, and a strict CDN domain allowlist.
 Never touches patrol modules, account cookies, or shared cooldown state.
 """
 
@@ -21,10 +21,10 @@ from hakimi_plugin_sdk.bili_common import (
     API_ORIGIN,
     SPI_PATH,
 )
-from hakimi_plugin_sdk.bili_common import (
+from hakimi_plugin_sdk.bili_wbi import (
     wbi_keys as sdk_wbi_keys,
 )
-from hakimi_plugin_sdk.bili_common import (
+from hakimi_plugin_sdk.bili_wbi import (
     wbi_sign as sdk_wbi_sign,
 )
 

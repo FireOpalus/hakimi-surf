@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import logging
 import re
-import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
@@ -21,29 +17,20 @@ from pydantic import BaseModel, ConfigDict, Field
 from .media import ModelImage
 from .models import Message
 from .modules.base import sanitize_sensor_text
-from .screen_watch import (
+from .owner_ws_base import (
+    SILENT_TOKEN,
+    OwnerWsBase,
+    OwnerWsPeer,
+    cancel_task_with_timeout,
+    clean_spoken_text,
     decode_b64_frames_async,
     decode_ws_json_frame,
+    normalize_turn_id,
+    rejected_reason,
     strip_markdown_noise,
 )
-from .security import Rejected, clean_text, configured_secrets, safe_output
-from .social import owner_target
-from .sqlite_ddl import exec_ddl_statements
+from .security import Rejected, clean_text, safe_output
 from .work_usage import model_work
-
-log = logging.getLogger("hakimi")
-
-
-def _consume_task_exception(task: asyncio.Task[Any]) -> None:
-    if task.cancelled():
-        return
-    try:
-        exc = task.exception()
-    except asyncio.CancelledError:
-        return
-    if exc is not None:
-        log.debug("event=voice_companion_bg_task_error exc=%s", type(exc).__name__)
-
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS voice_companion_sessions (
@@ -70,7 +57,7 @@ _STRONG_ENDS = frozenset("。！？!?~～\n")
 _SOFT_ENDS = frozenset("，,；;、")
 _MAX_CHUNK_CHARS = 60
 _SOFT_SPLIT_MIN_CHARS = 14
-_SILENT_TOKEN = "[SILENT]"
+_SILENT_TOKEN = SILENT_TOKEN
 
 
 class VoiceCompanionConfig(BaseModel):
@@ -217,108 +204,39 @@ class _CompanionSession:
 
 
 @dataclass
-class _CompanionPeer:
-    receive: Callable[[], Any]
-    send: Callable[[str], Any]
-    close: Callable[[int], Any]
-    runner: asyncio.Task[Any]
-    source_ip: str
-    adapter_id: str
-    client_id: str
-    send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+class _CompanionPeer(OwnerWsPeer):
     turn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    ready: asyncio.Event = field(default_factory=asyncio.Event)
     active_turn_task: asyncio.Task[Any] | None = None
     active_turn_cancel: asyncio.Event | None = None
     active_turn_id: str = ""
     session: _CompanionSession | None = None
-    closed: bool = False
 
 
-class VoiceCompanion:
+class VoiceCompanion(OwnerWsBase[VoiceCompanionConfig, _CompanionPeer]):
     """Manages authenticated companion WS sessions, sentence streaming, and encrypted recaps."""
 
-    def __init__(
-        self,
-        settings: Any,
-        store: Any,
-        service: Any,
-        *,
-        clock: Callable[[], float] = time.time,
-    ) -> None:
-        self.s = settings
-        self.store = store
-        self.service = service
-        self.clock = clock
-        self.config = VoiceCompanionConfig()
-        self.overridden = False
-        self.initialized = False
-        self._init_lock = asyncio.Lock()
-        self.peer_lock = asyncio.Lock()
-        self._peer: _CompanionPeer | None = None
-        self._retired: set[asyncio.Task[Any]] = set()
-        self.source_ip: str | None = None
-        self.connected_at: float | None = None
-
-    def _resolve_owner_identity(self) -> tuple[str, str, str] | None:
-        preferred = getattr(self.s, "owner_delivery_platform", "onebot") or "onebot"
-        bindings = getattr(self.s, "social_owner_bindings", None) or {}
-        ordered: list[str] = [preferred]
-        if "onebot" not in ordered:
-            ordered.append("onebot")
-        for plat in bindings:
-            if plat not in ordered and plat != "qq":
-                ordered.append(plat)
-        now = self.clock()
-        for plat in ordered:
-            msg = owner_target(self.s, plat, now, "vc-owner")
-            if msg is not None:
-                return msg.platform, msg.bot_id, msg.user_id
-        for plat in ordered:
-            if plat == "onebot":
-                if getattr(self.s, "owner_qq_id", ""):
-                    return "onebot", getattr(self.s, "onebot_self_id", ""), self.s.owner_qq_id
-            elif plat != "qq":
-                binding = bindings.get(plat)
-                if binding is not None:
-                    return plat, binding.bot_id, binding.user_id
-        if getattr(self.s, "owner_qq_id", ""):
-            return "onebot", getattr(self.s, "onebot_self_id", ""), self.s.owner_qq_id
-        return None
-
-    async def initialize(self) -> None:
-        if self.initialized:
-            return
-        async with self._init_lock:
-            if self.initialized:
-                return
-            async with self.store.transaction():
-                await exec_ddl_statements(self.store.db, SCHEMA)
-                row = await self.store.one(
-                    "SELECT payload FROM admin_config WHERE key=?", (_CONFIG_KEY,)
-                )
-            if row and row[0]:
-                try:
-                    data = self.store.vault.open(_VAULT_CTX_CFG, row[0])
-                    filtered = (
-                        {k: v for k, v in data.items() if k in VoiceCompanionConfig.model_fields}
-                        if isinstance(data, dict)
-                        else data
-                    )
-                    self.config = VoiceCompanionConfig.model_validate(filtered)
-                    self.overridden = True
-                except Exception:
-                    self.config = VoiceCompanionConfig()
-                    self.overridden = False
-            self.initialized = True
+    _config_model = VoiceCompanionConfig
+    _peer_cls = _CompanionPeer
+    _config_key = _CONFIG_KEY
+    _vault_ctx_cfg = _VAULT_CTX_CFG
+    _schema_ddl = SCHEMA
+    _filter_config_fields = True
+    _ws_error_prefix = "companion"
+    _owner_event_prefix = "vc"
+    _owner_subject_prefix = "voice"
+    _bg_task_error_event = "voice_companion_bg_task_error"
+    _connected_metric = "companion_connected"
+    _disconnected_metric = "companion_disconnected"
+    _ws_enabled_attr = "companion_ws_enabled"
+    _ws_token_attr = "companion_ws_token"
+    _ws_max_frame_bytes_attr = "companion_ws_max_frame_bytes"
 
     def has_active_owner_session(self) -> bool:
         """Whether an authenticated owner_private voice session is ready and allows screen_watch."""
         peer = self._peer
         return bool(
-            peer is not None
-            and peer.ready.is_set()
-            and not peer.closed
+            self._is_peer_online(peer)
+            and peer is not None
             and self.config.enabled
             and self.config.use_screen_watch
             and self._resolve_owner_identity() is not None
@@ -340,8 +258,7 @@ class VoiceCompanion:
         owner_ident = self._resolve_owner_identity()
         if (
             peer is None
-            or not peer.ready.is_set()
-            or peer.closed
+            or not self._is_peer_online(peer)
             or not self.config.enabled
             or not self.config.use_screen_watch
             or owner_ident is None
@@ -350,16 +267,10 @@ class VoiceCompanion:
             or peer.session.mode != "owner_private"
         ):
             return "unavailable"
-        raw_tid = turn_id.strip()
-        tid = (
-            raw_tid
-            if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_tid)
-            else "sw-" + uuid.uuid4().hex[:12]
-        )
+        tid = normalize_turn_id(turn_id, fallback_prefix="sw-")
         async with peer.turn_lock:
             if (
-                peer.closed
-                or not peer.ready.is_set()
+                not self._is_peer_online(peer)
                 or peer.session is None
                 or peer.session.finalized
                 or peer.session.mode != "owner_private"
@@ -382,7 +293,7 @@ class VoiceCompanion:
                     game_title_override=game_title,
                 )
             )
-            task.add_done_callback(_consume_task_exception)
+            task.add_done_callback(self._consume_task_exception)
             peer.active_turn_task = task
             peer.active_turn_cancel = cancel_event
             peer.active_turn_id = tid
@@ -390,18 +301,10 @@ class VoiceCompanion:
 
     def status_summary(self) -> dict[str, Any]:
         peer = self._peer
-        online = bool(peer is not None and peer.ready.is_set() and not peer.closed)
+        online = self._is_peer_online(peer)
         sess = peer.session if (online and peer is not None) else None
         return {
-            "online": online,
-            "ws_configured": bool(
-                self.s.companion_ws_enabled
-                and len(self.s.companion_ws_token.get_secret_value()) >= 32
-            ),
-            "adapter_id": peer.adapter_id if online and peer else None,
-            "client_id": peer.client_id if online and peer else None,
-            "source_ip": peer.source_ip if online and peer else None,
-            "connected_at": self.connected_at if online else None,
+            **self._base_status_summary(peer, online=online),
             "active_session": (
                 {
                     "id": sess.id,
@@ -453,83 +356,17 @@ class VoiceCompanion:
                 }
             )
         return {
-            **summary,
-            "timezone": self.s.bot_timezone,
-            "source": "sqlite" if self.overridden else "default",
-            "config": self.config.model_dump(),
+            **self._base_admin_status(summary),
             "sessions": sessions,
         }
 
-    async def set_config(self, update: VoiceCompanionConfig | None) -> dict[str, Any]:
-        await self.initialize()
-        if update is None:
-            self.config = VoiceCompanionConfig()
-            self.overridden = False
-            async with self.store.transaction():
-                await self.store.db.execute("DELETE FROM admin_config WHERE key=?", (_CONFIG_KEY,))
-        else:
-            self.config = VoiceCompanionConfig.model_validate(update.model_dump())
-            self.overridden = True
-            sealed = self.store.vault.seal(_VAULT_CTX_CFG, self.config.model_dump())
-            async with self.store.transaction():
-                await self.store.db.execute(
-                    "INSERT OR REPLACE INTO admin_config VALUES (?,?)",
-                    (_CONFIG_KEY, sealed),
-                )
-        peer = self._peer
-        if peer is not None and peer.ready.is_set() and not peer.closed:
-            await self._send_frame(
-                peer, {"type": "config.sync", "config": self.config.model_dump()}
-            )
-        return await self.admin_status()
-
-    async def disconnect_active(self, reason: str = "admin_disconnect") -> dict[str, Any]:
-        await self.initialize()
-        async with self.peer_lock:
-            peer = self._peer
-        if peer is not None:
-            await self._retire_peer(peer, reason=reason)
-        return await self.admin_status()
-
-    async def close(self) -> None:
-        async with self.peer_lock:
-            peer = self._peer
-            self._peer = None
-        if peer is not None:
-            await self._retire_peer(peer, reason="service_stop")
-        retired = list(self._retired)
-        if retired:
-            await asyncio.gather(*retired, return_exceptions=True)
-
-    async def _send_frame(self, peer: _CompanionPeer, frame: dict[str, Any]) -> None:
-        if peer.closed:
-            return
-        payload = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
-        async with peer.send_lock:
-            if peer.closed:
-                return
-            try:
-                async with asyncio.timeout(5.0):
-                    await peer.send(payload)
-            except Exception:
-                pass
-
-    async def _retire_peer(self, peer: _CompanionPeer, *, reason: str = "replaced") -> None:
-        peer.closed = True
-        peer.ready.clear()
+    async def _on_retire_peer(self, peer: _CompanionPeer, *, reason: str) -> None:
         if peer.active_turn_cancel is not None:
             peer.active_turn_cancel.set()
         if peer.active_turn_task is not None and not peer.active_turn_task.done():
             peer.active_turn_task.cancel()
         if peer.session is not None and not peer.session.finalized:
             await self._finalize_session(peer.session, status=reason)
-        try:
-            async with asyncio.timeout(2.0):
-                await peer.close(1012)
-        except Exception:
-            pass
-        if peer.runner is not asyncio.current_task() and not peer.runner.done():
-            peer.runner.cancel()
 
     async def _persist_session_row(
         self, session: _CompanionSession, *, ended_at: float, status: str, summary: str
@@ -562,11 +399,7 @@ class VoiceCompanion:
             )
 
     def _build_session_recap(self, session: _CompanionSession, ended_at: float) -> str:
-        secrets = (
-            list(self.service.secrets)
-            if getattr(self.service, "secrets", None)
-            else configured_secrets(self.s)
-        )
+        secrets = self._active_secrets()
         mins = max(1, round(max(0.0, ended_at - session.started_at) / 60.0))
         title = session.game_title or "陪玩连麦"
         head = f"「{title}」语音伴随 {mins} 分钟（对话 {session.spoken_turns} 轮"
@@ -584,11 +417,7 @@ class VoiceCompanion:
     def _build_dual_memory_recap(
         self, session: _CompanionSession, ended_at: float
     ) -> tuple[str, str, list[str]]:
-        secrets = (
-            list(self.service.secrets)
-            if getattr(self.service, "secrets", None)
-            else configured_secrets(self.s)
-        )
+        secrets = self._active_secrets()
         tz = ZoneInfo(getattr(self.s, "bot_timezone", "Asia/Shanghai") or "Asia/Shanghai")
         local_date = datetime.fromtimestamp(ended_at, tz=tz).strftime("%Y-%m-%d")
         mins = max(1, round(max(0.0, ended_at - session.started_at) / 60.0))
@@ -730,14 +559,7 @@ class VoiceCompanion:
     async def _gather_owner_context(
         self, owner_msg: Message, speech_text: str, now: float
     ) -> dict[str, Any]:
-        hub = getattr(self.service, "memory_hub", None)
-        if hub is None or not hasattr(hub, "recall_context"):
-            return {}
-        try:
-            ctx = await hub.recall_context(owner_msg, speech_text, mode="voice", now=now)
-            return dict(ctx) if isinstance(ctx, dict) else {}
-        except Exception:
-            return {}
+        return await self._recall_owner_context(owner_msg, speech_text, mode="voice", now=now)
 
     def _make_turn_message(
         self,
@@ -751,17 +573,8 @@ class VoiceCompanion:
             owner_ident = self._resolve_owner_identity()
             if owner_ident is not None:
                 platform, bot_id, user_id = owner_ident
-                return Message(
-                    platform=platform,
-                    bot_id=bot_id,
-                    event_id="vc-" + uuid.uuid4().hex[:12],
-                    user_id=user_id,
-                    kind="private",
-                    conversation_id=user_id,
-                    text=text or "[看屏观察]",
-                    addressed=True,
-                    created_at=now,
-                    sender_nickname="BOISER",
+                return self._build_owner_message(
+                    platform, bot_id, user_id, text=text or "[看屏观察]", now=now
                 )
         safe_speaker = re.sub(r"[^A-Za-z0-9_.-]", "_", speaker_id)[:64] or "member"
         return Message(
@@ -813,9 +626,8 @@ class VoiceCompanion:
                     rec.entry_ref = None
             return
 
-        joined = " ".join(clean_text(strip_markdown_noise("".join(kept))).split())
         partial = played_seq < rec.emitted_max_seq or rec.interrupted
-        clipped = safe_output(joined, secrets, limit=234 if partial else 240)
+        clipped = clean_spoken_text("".join(kept), secrets, limit=234 if partial else 240)
         if partial and clipped and not clipped.endswith("…（被打断）"):
             clipped = f"{clipped}…（被打断）"
 
@@ -843,11 +655,7 @@ class VoiceCompanion:
         cancel_event: asyncio.Event,
         game_title_override: str = "",
     ) -> None:
-        secrets = (
-            list(self.service.secrets)
-            if getattr(self.service, "secrets", None)
-            else configured_secrets(self.s)
-        )
+        secrets = self._active_secrets()
         allow_silent = event_kind == "screen_pulse"
         owner_ident = self._resolve_owner_identity() if session.mode == "owner_private" else None
         is_owner = owner_ident is not None
@@ -880,12 +688,9 @@ class VoiceCompanion:
             if msg.sender_nickname:
                 payload["speaker_name"] = msg.sender_nickname
         else:
-            ws = getattr(self.service, "world_state", None)
-            if ws is not None and getattr(ws, "current", None) is not None:
-                payload["world_state"] = {
-                    "mood": ws.current.mood,
-                    "energy": ws.current.energy,
-                }
+            ws_snap = self._world_state_snapshot()
+            if ws_snap is not None:
+                payload["world_state"] = ws_snap
             payload.update(await self._gather_owner_context(msg, speech_text, now))
 
         buffer = SentenceStreamBuffer(secrets, allow_silent=allow_silent)
@@ -920,11 +725,7 @@ class VoiceCompanion:
 
         await self._send_frame(peer, {"type": "turn.start", "turn_id": turn_id, "kind": event_kind})
         if is_owner and owner_ident is not None:
-            subject = (
-                f"voice:owner:{owner_ident[2]}"
-                if owner_ident[0] == "onebot"
-                else f"voice:owner:{owner_ident[0]}:{owner_ident[2]}"
-            )
+            subject = self._owner_subject(owner_ident[0], owner_ident[2])
         else:
             subject = f"voice:{session.adapter_id}:{session.id}"
         budget_lane = "proactive" if allow_silent else "chat"
@@ -955,11 +756,7 @@ class VoiceCompanion:
                     sw = getattr(self.service, "screen_watch", None)
                     if sw is not None and hasattr(sw, "note_spoken"):
                         sw.note_spoken(self.clock())
-                clean_reply = safe_output(
-                    " ".join(clean_text(strip_markdown_noise(full_text)).split()),
-                    secrets,
-                    limit=240,
-                )
+                clean_reply = clean_spoken_text(full_text, secrets, limit=240)
                 entry: dict[str, Any] = {"at": round(now)}
                 if speech_text:
                     entry["user"] = speech_text[:120]
@@ -1026,15 +823,13 @@ class VoiceCompanion:
                 )
             raise
         except Rejected as exc:
-            code = str(exc).strip()
-            reason = code if re.fullmatch(r"[a-z0-9_]{1,64}", code) else "companion_rejected"
+            reason = rejected_reason(exc, "companion_rejected")
             await self._send_frame(
                 peer,
                 {"type": "turn.end", "turn_id": turn_id, "status": "error", "reason": reason},
             )
         except Exception:
-            if hasattr(self.service, "record"):
-                self.service.record("companion_turn_failed")
+            self._record_metric("companion_turn_failed")
             await self._send_frame(
                 peer,
                 {
@@ -1046,16 +841,7 @@ class VoiceCompanion:
             )
 
     async def _cancel_active_turn(self, peer: _CompanionPeer) -> None:
-        if peer.active_turn_cancel is not None:
-            peer.active_turn_cancel.set()
-        task = peer.active_turn_task
-        if task is not None and not task.done():
-            task.cancel()
-            try:
-                async with asyncio.timeout(2.0):
-                    await asyncio.gather(task, return_exceptions=True)
-            except TimeoutError:
-                pass
+        await cancel_task_with_timeout(peer.active_turn_task, peer.active_turn_cancel)
         peer.active_turn_task = None
         peer.active_turn_cancel = None
         peer.active_turn_id = ""
@@ -1097,251 +883,173 @@ class VoiceCompanion:
                     game_title_override=game_title_override,
                 )
             )
-            task.add_done_callback(_consume_task_exception)
+            task.add_done_callback(self._consume_task_exception)
             peer.active_turn_task = task
             peer.active_turn_cancel = cancel_event
             peer.active_turn_id = turn_id
 
-    async def serve(
-        self,
-        receive: Callable[[], Any],
-        send: Callable[[str], Any],
-        close: Callable[[int], Any],
-        *,
-        source_ip: str = "unknown",
-        adapter_id: str = "unknown",
-        client_id: str = "unknown",
-    ) -> None:
-        await self.initialize()
-        peer = _CompanionPeer(
-            receive=receive,
-            send=send,
-            close=close,
-            runner=asyncio.current_task(),  # type: ignore[arg-type]
-            source_ip=source_ip,
-            adapter_id=adapter_id,
-            client_id=client_id,
-        )
-        async with self.peer_lock:
-            old = self._peer
-            self._peer = peer
-            self.source_ip = source_ip
-            self.connected_at = self.clock()
-            if old is not None:
-                retire = asyncio.create_task(self._retire_peer(old, reason="superseded"))
-                self._retired.add(retire)
+    async def _on_peer_disconnecting(self, peer: _CompanionPeer) -> None:
+        await self._cancel_active_turn(peer)
+        if peer.session is not None and not peer.session.finalized:
+            await self._finalize_session(peer.session, status="disconnected")
 
-                def _on_retire_done(t: asyncio.Task[Any]) -> None:
-                    self._retired.discard(t)
-                    _consume_task_exception(t)
-
-                retire.add_done_callback(_on_retire_done)
-            peer.ready.set()
-        if hasattr(self.service, "record"):
-            self.service.record("companion_connected")
-        try:
-            while not peer.closed:
-                try:
-                    raw = await receive()
-                except Exception:
-                    break
-                frame = decode_companion_frame(raw, self.s.companion_ws_max_frame_bytes)
-                typ = str(frame.get("type") or "").strip()
-                if typ == "ping":
-                    await self._send_frame(peer, {"type": "pong", "ts": self.clock()})
-                elif typ == "session.start":
-                    await self._cancel_active_turn(peer)
-                    if peer.session is not None and not peer.session.finalized:
-                        await self._finalize_session(peer.session, status="restarted")
-                    req_mode = str(frame.get("mode") or "owner_private").strip()
-                    mode: Literal["owner_private", "room_public"] = (
-                        "owner_private"
-                        if req_mode == "owner_private"
-                        and self._resolve_owner_identity() is not None
-                        else "room_public"
-                    )
-                    game_title = sanitize_sensor_text(
-                        str(frame.get("game_title") or ""), self.s, max_tokens=16
-                    )
-                    now = self.clock()
-                    sess = _CompanionSession(
-                        id=uuid.uuid4().hex,
-                        adapter_id=peer.adapter_id,
-                        client_id=peer.client_id,
-                        mode=mode,
-                        game_title=game_title,
-                        started_at=now,
-                    )
-                    peer.session = sess
-                    ws = getattr(self.service, "world_state", None)
-                    if ws is not None and hasattr(ws, "update_state"):
-                        try:
-                            await ws.update_state(
-                                current_module="voice_companion",
-                                focus_level="HIGH",
-                                mood="excited",
-                                details={"adapter": peer.adapter_id, "mode": mode},
-                            )
-                        except Exception:
-                            pass
-                    await self._persist_session_row(
-                        sess,
-                        ended_at=0.0,
-                        status="active",
-                        summary=f"正在游玩 {game_title}" if game_title else "伴随连麦进行中",
-                    )
-                    await self._send_frame(
-                        peer,
-                        {
-                            "type": "session.ready",
-                            "session_id": sess.id,
-                            "mode": sess.mode,
-                            "config": self.config.model_dump(),
-                        },
-                    )
-                    gw_admin = getattr(self.service, "voice_gateway_admin", None)
-                    if gw_admin is not None:
-                        sync_task = asyncio.create_task(gw_admin.sync_to_gateway())
-                        bg = getattr(self.service, "background_tasks", None)
-                        if isinstance(bg, set):
-                            bg.add(sync_task)
-
-                            def _on_sync_done(t: asyncio.Task[Any], tasks: set[Any] = bg) -> None:
-                                tasks.discard(t)
-                                _consume_task_exception(t)
-
-                            sync_task.add_done_callback(_on_sync_done)
-                        else:
-                            sync_task.add_done_callback(_consume_task_exception)
-                elif typ == "turn.cancel":
-                    target_id = str(frame.get("turn_id") or "").strip()
-                    played_seq = _parse_optional_nonneg_int(frame.get("played_seq"))
-                    sess = peer.session
-                    target_rec: _TurnRecord | None = None
-                    if sess is not None:
-                        lookup_id = target_id or peer.active_turn_id
-                        if lookup_id:
-                            target_rec = sess.turn_records.get(lookup_id)
-                        elif sess.turn_records:
-                            target_rec = next(reversed(sess.turn_records.values()))
-                        if target_rec is not None:
-                            target_rec.interrupted = True
-                            if played_seq is not None:
-                                target_rec.played_seq = played_seq
-                    if not target_id or target_id == peer.active_turn_id:
-                        await self._cancel_active_turn(peer)
-                    if (
-                        sess is not None
-                        and target_rec is not None
-                        and played_seq is not None
-                        and target_rec.entry_ref is not None
-                    ):
-                        secrets = (
-                            list(self.service.secrets)
-                            if getattr(self.service, "secrets", None)
-                            else configured_secrets(self.s)
-                        )
-                        self._apply_playout_cursor(sess, target_rec, played_seq, secrets)
-                elif typ == "speech.turn":
-                    sess = peer.session
-                    if sess is None or sess.finalized:
-                        await self._send_frame(
-                            peer,
-                            {"type": "error", "reason": "companion_session_not_started"},
-                        )
-                        continue
-                    raw_tid = str(frame.get("turn_id") or "").strip()
-                    tid = (
-                        raw_tid
-                        if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw_tid)
-                        else uuid.uuid4().hex[:12]
-                    )
-                    if not self.config.enabled:
-                        await self._send_frame(
-                            peer,
-                            {
-                                "type": "turn.end",
-                                "turn_id": tid,
-                                "status": "skipped",
-                                "reason": "companion_disabled",
-                            },
-                        )
-                        continue
-                    speech_text = clean_text(str(frame.get("text") or ""))[:1000]
-                    if not speech_text:
-                        await self._send_frame(
-                            peer,
-                            {
-                                "type": "turn.end",
-                                "turn_id": tid,
-                                "status": "skipped",
-                                "reason": "empty_speech",
-                            },
-                        )
-                        continue
-                    speaker_id = str(frame.get("speaker_id") or "speaker").strip()[:64]
-                    speaker_name = str(frame.get("speaker_name") or "").strip()[:48]
-                    try:
-                        frames = await _decode_frames(frame.get("frames"), 2, self.s)
-                    except Rejected as exc:
-                        await self._send_frame(
-                            peer,
-                            {
-                                "type": "turn.end",
-                                "turn_id": tid,
-                                "status": "error",
-                                "reason": str(exc),
-                            },
-                        )
-                        continue
-                    game_override = ""
-                    if not frames and sess.mode == "owner_private" and self.config.use_screen_watch:
-                        sw = getattr(self.service, "screen_watch", None)
-                        if sw is not None and hasattr(sw, "latest_frames"):
-                            frames, game_override = sw.latest_frames(
-                                owner_only=True, now=self.clock()
-                            )
-                    await self._start_turn(
-                        peer,
-                        sess,
-                        turn_id=tid,
-                        event_kind="speech",
-                        speech_text=speech_text,
-                        speaker_id=speaker_id,
-                        speaker_name=speaker_name,
-                        frames=frames,
-                        game_title_override=game_override,
-                    )
-                elif typ == "session.stop":
-                    await self._cancel_active_turn(peer)
-                    if peer.session is not None:
-                        sid = peer.session.id
-                        await self._finalize_session(peer.session, status="ended")
-                        await self._send_frame(peer, {"type": "session.ended", "session_id": sid})
-                        peer.session = None
-                else:
-                    await self._send_frame(
-                        peer, {"type": "error", "reason": "companion_unknown_frame"}
-                    )
-        except asyncio.CancelledError:
-            raise
-        except Rejected as exc:
-            await self._send_frame(peer, {"type": "error", "reason": str(exc)})
-        finally:
-            peer.closed = True
-            peer.ready.clear()
+    async def _handle_frame(self, peer: _CompanionPeer, typ: str, frame: dict[str, Any]) -> None:
+        if typ == "session.start":
             await self._cancel_active_turn(peer)
             if peer.session is not None and not peer.session.finalized:
-                await self._finalize_session(peer.session, status="disconnected")
-            with anyio.CancelScope(shield=True):
-                async with self.peer_lock:
-                    if peer is self._peer:
-                        self._peer = None
-                        self.source_ip = None
-                if hasattr(self.service, "record"):
-                    self.service.record("companion_disconnected")
+                await self._finalize_session(peer.session, status="restarted")
+            req_mode = str(frame.get("mode") or "owner_private").strip()
+            mode: Literal["owner_private", "room_public"] = (
+                "owner_private"
+                if req_mode == "owner_private" and self._resolve_owner_identity() is not None
+                else "room_public"
+            )
+            game_title = sanitize_sensor_text(
+                str(frame.get("game_title") or ""), self.s, max_tokens=16
+            )
+            now = self.clock()
+            sess = _CompanionSession(
+                id=uuid.uuid4().hex,
+                adapter_id=peer.adapter_id,
+                client_id=peer.client_id,
+                mode=mode,
+                game_title=game_title,
+                started_at=now,
+            )
+            peer.session = sess
+            ws = getattr(self.service, "world_state", None)
+            if ws is not None and hasattr(ws, "update_state"):
                 try:
-                    async with asyncio.timeout(2.0):
-                        await close(1012)
+                    await ws.update_state(
+                        current_module="voice_companion",
+                        focus_level="HIGH",
+                        mood="excited",
+                        details={"adapter": peer.adapter_id, "mode": mode},
+                    )
                 except Exception:
                     pass
+            await self._persist_session_row(
+                sess,
+                ended_at=0.0,
+                status="active",
+                summary=f"正在游玩 {game_title}" if game_title else "伴随连麦进行中",
+            )
+            await self._send_frame(
+                peer,
+                {
+                    "type": "session.ready",
+                    "session_id": sess.id,
+                    "mode": sess.mode,
+                    "config": self.config.model_dump(),
+                },
+            )
+            gw_admin = getattr(self.service, "voice_gateway_admin", None)
+            if gw_admin is not None:
+                sync_task = asyncio.create_task(gw_admin.sync_to_gateway())
+                bg = getattr(self.service, "background_tasks", None)
+                if isinstance(bg, set):
+                    bg.add(sync_task)
+
+                    def _on_sync_done(t: asyncio.Task[Any], tasks: set[Any] = bg) -> None:
+                        tasks.discard(t)
+                        self._consume_task_exception(t)
+
+                    sync_task.add_done_callback(_on_sync_done)
+                else:
+                    sync_task.add_done_callback(self._consume_task_exception)
+        elif typ == "turn.cancel":
+            target_id = str(frame.get("turn_id") or "").strip()
+            played_seq = _parse_optional_nonneg_int(frame.get("played_seq"))
+            sess = peer.session
+            target_rec: _TurnRecord | None = None
+            if sess is not None:
+                lookup_id = target_id or peer.active_turn_id
+                if lookup_id:
+                    target_rec = sess.turn_records.get(lookup_id)
+                elif sess.turn_records:
+                    target_rec = next(reversed(sess.turn_records.values()))
+                if target_rec is not None:
+                    target_rec.interrupted = True
+                    if played_seq is not None:
+                        target_rec.played_seq = played_seq
+            if not target_id or target_id == peer.active_turn_id:
+                await self._cancel_active_turn(peer)
+            if (
+                sess is not None
+                and target_rec is not None
+                and played_seq is not None
+                and target_rec.entry_ref is not None
+            ):
+                self._apply_playout_cursor(sess, target_rec, played_seq, self._active_secrets())
+        elif typ == "speech.turn":
+            sess = peer.session
+            if sess is None or sess.finalized:
+                await self._send_frame(
+                    peer,
+                    {"type": "error", "reason": "companion_session_not_started"},
+                )
+                return
+            tid = normalize_turn_id(frame.get("turn_id"))
+            if not self.config.enabled:
+                await self._send_frame(
+                    peer,
+                    {
+                        "type": "turn.end",
+                        "turn_id": tid,
+                        "status": "skipped",
+                        "reason": "companion_disabled",
+                    },
+                )
+                return
+            speech_text = clean_text(str(frame.get("text") or ""))[:1000]
+            if not speech_text:
+                await self._send_frame(
+                    peer,
+                    {
+                        "type": "turn.end",
+                        "turn_id": tid,
+                        "status": "skipped",
+                        "reason": "empty_speech",
+                    },
+                )
+                return
+            speaker_id = str(frame.get("speaker_id") or "speaker").strip()[:64]
+            speaker_name = str(frame.get("speaker_name") or "").strip()[:48]
+            try:
+                frames = await _decode_frames(frame.get("frames"), 2, self.s)
+            except Rejected as exc:
+                await self._send_frame(
+                    peer,
+                    {
+                        "type": "turn.end",
+                        "turn_id": tid,
+                        "status": "error",
+                        "reason": str(exc),
+                    },
+                )
+                return
+            game_override = ""
+            if not frames and sess.mode == "owner_private" and self.config.use_screen_watch:
+                sw = getattr(self.service, "screen_watch", None)
+                if sw is not None and hasattr(sw, "latest_frames"):
+                    frames, game_override = sw.latest_frames(owner_only=True, now=self.clock())
+            await self._start_turn(
+                peer,
+                sess,
+                turn_id=tid,
+                event_kind="speech",
+                speech_text=speech_text,
+                speaker_id=speaker_id,
+                speaker_name=speaker_name,
+                frames=frames,
+                game_title_override=game_override,
+            )
+        elif typ == "session.stop":
+            await self._cancel_active_turn(peer)
+            if peer.session is not None:
+                sid = peer.session.id
+                await self._finalize_session(peer.session, status="ended")
+                await self._send_frame(peer, {"type": "session.ended", "session_id": sid})
+                peer.session = None
+        else:
+            await super()._handle_frame(peer, typ, frame)

@@ -143,14 +143,15 @@ async def test_life_world_admin_parallel_sensors_to_thread_and_fast_mutations(
             assert r_act.status_code == 200
             assert sensor_calls == []
 
-            r_sched_put = await client.put(
-                "/admin/api/life/schedule", json={"max_proactive_per_day": 5}
+            r_rhythm_put = await client.put(
+                "/admin/api/life/rhythm",
+                json={"schedule": {"max_proactive_per_day": 5}, "rest": {}},
             )
-            assert r_sched_put.status_code == 200
+            assert r_rhythm_put.status_code == 200
             assert sensor_calls == []
 
-            r_sched_del = await client.delete("/admin/api/life/schedule")
-            assert r_sched_del.status_code == 200
+            r_rhythm_del = await client.delete("/admin/api/life/rhythm")
+            assert r_rhythm_del.status_code == 200
             assert sensor_calls == []
 
             r_world = await client.put("/admin/api/life/world", json={"mood": "relaxed"})

@@ -13,17 +13,11 @@ from .provider_routing import (
     ProviderCredentialsUpdate,
     ProviderRoutingConfig,
     ProviderRoutingManager,
-    ProviderView,
     SessionPrivacyUpdate,
 )
 from .security import Rejected
 
 router = APIRouter(prefix="/admin/api")
-
-
-class LegacySessionPrivacyUpdate(SessionPrivacyUpdate):
-    # A previously opened console may still submit the retired selector with a privacy edit.
-    hydrogen_provider: Literal["default", "gemini", "vertex"] | None = None
 
 
 def _routing_manager(svc) -> ProviderRoutingManager:
@@ -42,29 +36,15 @@ async def _reload_ai_clients(svc) -> None:
             await res
 
 
-@router.get("/providers")
-async def provider_status(request: Request):
-    return await _routing_manager(service(request)).status()
-
-
 @router.get("/global/providers")
 async def global_provider_status(request: Request):
     return await _routing_manager(service(request)).status(view="global")
 
 
-@router.put("/providers")
-async def provider_save(request: Request):
-    return await _save_policy(request, "full")
-
-
 @router.put("/global/providers")
 async def global_provider_save(request: Request):
-    return await _save_policy(request, "global")
-
-
-async def _save_policy(request: Request, view: ProviderView):
     value = await body(request, ProviderRoutingConfig)
-    if view == "global" and value.model_fields_set.intersection(QQ_PRIVACY_FIELDS):
+    if value.model_fields_set.intersection(QQ_PRIVACY_FIELDS):
         raise HTTPException(400, "invalid_admin_input")
     svc = service(request)
     routing = _routing_manager(svc)
@@ -75,49 +55,33 @@ async def _save_policy(request: Request, view: ProviderView):
         )
         if preserved:
             value = value.model_copy(update=preserved)
-        result = await routing.set_config(value, view=view)
+        result = await routing.set_config(value, view="global")
         await _reload_ai_clients(svc)
         return result
 
 
-@router.delete("/providers")
-async def provider_reset(request: Request):
-    return await _reset_policy(request, "full")
-
-
 @router.delete("/global/providers")
 async def global_provider_reset(request: Request):
-    return await _reset_policy(request, "global")
-
-
-async def _reset_policy(request: Request, view: ProviderView):
     svc = service(request)
     routing = _routing_manager(svc)
     async with domain_lock(request, "providers"):
         await routing.initialize()
         privacy = routing.config.model_dump(include=set(QQ_PRIVACY_FIELDS))
         reset = routing.env_config.model_copy(update=privacy)
-        result = await routing.set_config(None if reset == routing.env_config else reset, view=view)
+        result = await routing.set_config(
+            None if reset == routing.env_config else reset, view="global"
+        )
         await _reload_ai_clients(svc)
         return result
 
 
-@router.post("/providers/credentials")
-async def provider_credentials(request: Request):
-    return await _save_credentials(request, "full")
-
-
 @router.post("/global/providers/credentials")
 async def global_provider_credentials(request: Request):
-    return await _save_credentials(request, "global")
-
-
-async def _save_credentials(request: Request, view: ProviderView):
     value = await body(request, ProviderCredentialsUpdate)
     svc = service(request)
     routing = _routing_manager(svc)
     async with domain_lock(request, "providers"):
-        result = await routing.update_credentials(value, view=view)
+        result = await routing.update_credentials(value, view="global")
         svc.refresh_secrets()
         await _reload_ai_clients(svc)
         return result
@@ -135,16 +99,6 @@ async def qq_privacy_defaults(request: Request):
     async with domain_lock(request, "providers"):
         await routing.set_privacy_defaults(value)
         return await routing.privacy_status()
-
-
-@router.post("/providers/session-policy")
-async def provider_session_policy(request: Request):
-    legacy = await body(request, LegacySessionPrivacyUpdate)
-    value = SessionPrivacyUpdate.model_validate(legacy.model_dump(exclude={"hydrogen_provider"}))
-    routing = _routing_manager(service(request))
-    async with domain_lock(request, "providers"):
-        await routing.set_session_policy(value)
-        return await routing.status()
 
 
 @router.post("/qq/privacy")

@@ -8,13 +8,13 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from hakimi.adapters import Sender
 from hakimi.life_engine import LifeEngine, LifeEngineConfig
-from hakimi.modules.qq_policy import QQPolicy
+from hakimi.modules.adapters import Sender
 from hakimi.proactive_dm import TEST_MESSAGE
-from hakimi.roaming_logger import RoamingLogger
+from hakimi.roaming_logger import PatrolDiary
 from hakimi.security import Rejected
 from hakimi.service import Service
+from hakimi.social_policy import SocialProactivePolicy
 from hakimi.store import Store
 from tests.fakes import FakeBili, FakeGateway
 
@@ -229,7 +229,7 @@ async def test_restart_retires_old_timers_without_polling_or_sending(dm):
 async def test_only_owner_private_activity_skips_before_any_paid_call(dm, changes, skip):
     await dm.note_activity(dm.target().model_copy(update=changes))
     ticket = {"action_type": "qq.speak", "origin": "planner"}
-    policy = QQPolicy(dm.service)
+    policy = SocialProactivePolicy(dm.service, "onebot", lambda: dm.s.onebot_self_id)
     assert await policy.owner_recently_active(ticket, dm.clock() + 10799) is skip
     assert not await policy.owner_recently_active(ticket, dm.clock() + 10800)
     assert not dm.service.ai.calls
@@ -287,7 +287,7 @@ async def test_long_disconnect_alert_only_after_real_recovery(dm):
 
 async def test_daily_digest_public_sources_only_once_and_owner_medium(dm):
     svc = dm.service
-    svc.diary = RoamingLogger(dm.s, dm.store)
+    svc.diary = PatrolDiary(dm.s, dm.store)
     await svc.diary.initialize()
     dm.s.roaming_enabled = True
     await svc.diary.patrol("video", "公开科学内容", now=dm.clock())
@@ -415,7 +415,7 @@ async def test_cumulative_budget_settlement_and_pruning_preserves_total(settings
 
 
 async def test_real_bilibili_patrol_412_streak_excludes_backoff_and_resets(dm):
-    from hakimi.bilibili import Bilibili
+    from hakimi.modules.bilibili import Bilibili
 
     statuses = iter([412, 412, 412, 200])
 

@@ -581,31 +581,6 @@ async def world_rhythm(request: Request):
         }
 
 
-@router.put("/schedule")
-@router.delete("/schedule")
-async def world_schedule(request: Request):
-    from .app import json_object, read_body
-
-    svc = service(request)
-    global_fields = LifeEngineConfig.model_fields.keys() - {"module_settings", "action_modes"}
-    engine = svc.life_engine
-    if request.method == "PUT":
-        values = json_object(await read_body(request, svc.s))
-        if not values or values.keys() - global_fields:
-            raise HTTPException(400, "invalid_world_settings")
-    else:
-        values = engine.env_config.model_dump(include=global_fields)
-    async with domain_lock(request, "life"):
-        await engine.initialize()
-        try:
-            await engine.set_config({**engine.config.model_dump(), **values})
-        except ValidationError as exc:
-            raise invalid_input_http_error(exc, detail="invalid_world_settings") from None
-        except ValueError:
-            raise HTTPException(400, "invalid_world_settings") from None
-        return await _build_life_status(svc, include_sensors=False)
-
-
 @router.put("/world")
 async def life_update_world(request: Request):
     value = await body(request, WorldStateAdminUpdate)

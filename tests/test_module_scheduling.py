@@ -130,10 +130,12 @@ async def test_register_controls_timer_quota_fallback_and_live_rule(life_api):  
     await client.put(path + "/schedule", json={"unlimited": False})
     assert (await engine.gatekeeper.daily_usage(clock, engine.config))["counted"] == 1
     await client.put(path + "/schedule", json={"unlimited": True})
-    assert (await client.delete("/admin/api/life/schedule")).is_success
+    assert (await client.delete("/admin/api/life/rhythm")).is_success
     assert engine.config.max_proactive_per_day == engine.env_config.max_proactive_per_day
     assert (
-        await client.put("/admin/api/life/schedule", json={"module_settings": {}})
+        await client.put(
+            "/admin/api/life/rhythm", json={"schedule": {"module_settings": {}}, "rest": {}}
+        )
     ).status_code == 400
     assert (await client.get(path)).json()["scheduling"]["values"]["pages"] == 9
     before = len(gateway.calls)

@@ -1,9 +1,11 @@
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from hakimi.roaming_logger import RoamingLogger, redact_public_summary
+from hakimi.diary_sync import DiaryDriveSync
+from hakimi.roaming_logger import PatrolDiary, redact_public_summary
 from hakimi.security import Rejected
 from tests.fakes import FakeGateway
 
@@ -24,10 +26,24 @@ class FakeDrive:
         return "diary-file-123456"
 
 
+class _DiaryWithSync(PatrolDiary):
+    """Test harness pairing PatrolDiary with DiaryDriveSync."""
+
+    def __init__(self, settings, store, drive=None, *, gateway=None):
+        super().__init__(settings, store, gateway=gateway)
+        self.drive = drive
+        self._sync = DiaryDriveSync(self, drive, store)
+
+    async def sync_due(self, *, now=None, force=False):
+        now = time.time() if now is None else now
+        await self.prepare_due(now=now, force=force)
+        return await self._sync.sync_due(now=now, force=force)
+
+
 @pytest.fixture
 async def diary(settings, store):
     s = settings.model_copy(update={"roaming_enabled": True, "roaming_group_ids": {"onebot:40000"}})
-    instance = RoamingLogger(s, store, FakeDrive())
+    instance = _DiaryWithSync(s, store, FakeDrive())
     await instance.initialize()
     return instance
 
@@ -83,7 +99,7 @@ async def test_two_hour_slots_2355_flush_and_restart(diary):
     await diary.injection("i1", now=late)
     await diary.sync_due(now=late)
     assert len(diary.drive.calls) == 2
-    recovered = RoamingLogger(diary.s, diary.store, diary.drive)
+    recovered = _DiaryWithSync(diary.s, diary.store, diary.drive)
     await recovered.sync_due(now=timestamp("2026-11-14T23:55:00"))
     assert len(diary.drive.calls) == 3
     await recovered.sync_due(now=timestamp("2026-11-14T23:56:00"))
@@ -152,7 +168,7 @@ async def test_nightly_summary_is_screened_private_free_and_cached_across_drive_
     assert diary.s.gemini_api_key.get_secret_value() not in json.dumps(calls, ensure_ascii=False)
     row = await diary.store.one("SELECT * FROM roaming_summaries WHERE day='2026-11-14'")
     assert row["status"] == "done" and "简短回复".encode() not in row["payload"]
-    recovered = RoamingLogger(diary.s, diary.store, diary.drive, gateway=FakeGateway())
+    recovered = _DiaryWithSync(diary.s, diary.store, diary.drive, gateway=FakeGateway())
     await recovered.initialize()
     diary.drive.fail = False
     await recovered.sync_due(now=night + 61)
@@ -191,7 +207,7 @@ async def test_cancelled_paid_summary_is_not_repeated_after_restart(diary):
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    recovered = RoamingLogger(diary.s, diary.store, diary.drive, gateway=FakeGateway())
+    recovered = _DiaryWithSync(diary.s, diary.store, diary.drive, gateway=FakeGateway())
     await recovered.initialize()
     await recovered.sync_due(now=now + 60)
     assert recovered.gateway.calls == []

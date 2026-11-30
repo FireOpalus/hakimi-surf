@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from hakimi.adapters import onebot_message
+from hakimi.modules.adapters import onebot_message
 from hakimi.rich_message_parser import parse_forward, parse_message
 from hakimi.security import Rejected
 

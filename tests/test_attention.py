@@ -4,9 +4,9 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from hakimi.adapters import onebot_message
 from hakimi.app import create_app
 from hakimi.group_pipeline import other_mentions
+from hakimi.modules.adapters import onebot_message
 from hakimi.rich_message_parser import parse_message
 from hakimi.routing import RouteDecision
 from hakimi.security import authorize
