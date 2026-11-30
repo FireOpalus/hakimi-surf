@@ -273,6 +273,21 @@ build_ssh_cmd() {
     SSH_CMD+=("$REMOTE_HOST")
 }
 
+REMOTE_BASH_ARGS=()
+
+build_remote_bash_cmd() {
+    # OpenSSH joins remote command tokens with spaces before passing them to the
+    # remote login shell. POSIX-single-quote every positional arg so empty strings
+    # become '' (never disappearing/shifting $1..$N) and metacharacters stay literal.
+    REMOTE_BASH_ARGS=(bash -s --)
+    local sq="'"
+    local repl="'\\''"
+    local arg
+    for arg in "$@"; do
+        REMOTE_BASH_ARGS+=("'${arg//$sq/$repl}'")
+    done
+}
+
 # ---------------------------------------------------------------------------
 # Git & submodule helpers (strict bottom-up discovery + safety guards)
 # ---------------------------------------------------------------------------
@@ -709,7 +724,7 @@ cmd_deploy() {
     fi
 
     build_ssh_cmd
-    "${SSH_CMD[@]}" bash -s -- \
+    build_remote_bash_cmd \
         "$REMOTE_DIR" \
         "$BRANCH" \
         "$expected_rev" \
@@ -719,7 +734,8 @@ cmd_deploy() {
         "$RESTART_WORKER" \
         "$DAEMON_RELOAD" \
         "$DEPLOY_VOICE_GW" \
-        "$LOG_LINES" <<'REMOTE_DEPLOY_EOF'
+        "$LOG_LINES"
+    "${SSH_CMD[@]}" "${REMOTE_BASH_ARGS[@]}" <<'REMOTE_DEPLOY_EOF'
 set -euo pipefail
 
 REMOTE_DIR=$1
@@ -911,13 +927,14 @@ cmd_status() {
     fi
 
     build_ssh_cmd
-    "${SSH_CMD[@]}" bash -s -- \
+    build_remote_bash_cmd \
         "$REMOTE_DIR" \
         "$local_rev" \
         "$STATUS_SERVICE" \
         "$STATUS_LOG_LINES" \
         "$STATUS_ERRORS_ONLY" \
-        "$STATUS_SINCE" <<'REMOTE_STATUS_EOF'
+        "$STATUS_SINCE"
+    "${SSH_CMD[@]}" "${REMOTE_BASH_ARGS[@]}" <<'REMOTE_STATUS_EOF'
 set -euo pipefail
 
 REMOTE_DIR=$1
@@ -1048,10 +1065,11 @@ cmd_rollback() {
     fi
 
     build_ssh_cmd
-    "${SSH_CMD[@]}" bash -s -- \
+    build_remote_bash_cmd \
         "$REMOTE_DIR" \
         "$PROD_MODE" \
-        "$plugins_csv" <<'REMOTE_ROLLBACK_EOF'
+        "$plugins_csv"
+    "${SSH_CMD[@]}" "${REMOTE_BASH_ARGS[@]}" <<'REMOTE_ROLLBACK_EOF'
 set -euo pipefail
 
 REMOTE_DIR=$1
