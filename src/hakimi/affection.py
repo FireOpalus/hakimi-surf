@@ -4,7 +4,7 @@ import asyncio
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
@@ -15,9 +15,14 @@ from .affection_rules import (
     ANNOYANCE_DELTA,
     DEFAULT_FAREWELL,
     GENERIC_USER_RE,
+    INBOUND_POKE_PREFIX,
     ONEBOT_USER_RE,
     PLATFORM_ID_RE,
+    PROTOCOL_EVENT_PREFIX,
     QQ_USER_RE,
+    SILENT_POKE_DEFAULT_PENALTIES,
+    SILENT_POKE_LV4_PENALTIES,
+    SILENT_POKE_LV5_PENALTIES,
     TIER_CAPS,
     TIER_SPECS,
     VIOLATION_DELTAS,
@@ -30,7 +35,10 @@ from .affection_rules import (
     _validate_platform_user,
     capabilities_for_score,
     clamp_score,
+    is_inbound_poke_message,
+    is_substantive_speech,
     level_for_score,
+    silent_poke_penalty_for,
     tier_matrix_rows,
     validate_platform_user,
 )
@@ -56,10 +64,15 @@ __all__ = [
     "ANNOYANCE_DELTA",
     "DEFAULT_FAREWELL",
     "GENERIC_USER_RE",
+    "INBOUND_POKE_PREFIX",
     "ONEBOT_USER_RE",
     "PLATFORM_ID_RE",
+    "PROTOCOL_EVENT_PREFIX",
     "QQ_USER_RE",
     "SCHEMA",
+    "SILENT_POKE_DEFAULT_PENALTIES",
+    "SILENT_POKE_LV4_PENALTIES",
+    "SILENT_POKE_LV5_PENALTIES",
     "TIER_CAPS",
     "TIER_SPECS",
     "VIOLATION_DELTAS",
@@ -73,7 +86,10 @@ __all__ = [
     "_validate_platform_user",
     "capabilities_for_score",
     "clamp_score",
+    "is_inbound_poke_message",
+    "is_substantive_speech",
     "level_for_score",
+    "silent_poke_penalty_for",
     "tier_matrix_rows",
     "validate_platform_user",
 ]
@@ -120,6 +136,8 @@ class AffectionManager(_AffectionStorageMixin):
         self._person_scores: OrderedDict[str, int] = OrderedDict()
         self._subject_multipliers: OrderedDict[str, Decimal] = OrderedDict()
         self._annoyance_at: OrderedDict[str, float] = OrderedDict()
+        self._silent_poke_streaks: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        self._silent_poke_events: OrderedDict[str, float] = OrderedDict()
 
     def _put_user_score(self, user_key: str, value: tuple[int, bool]) -> None:
         self._user_scores[user_key] = value
@@ -180,6 +198,23 @@ class AffectionManager(_AffectionStorageMixin):
         self._annoyance_at.move_to_end(user_key)
         while len(self._annoyance_at) > _MAX_ANNOYANCE_CACHE_ENTRIES:
             self._annoyance_at.popitem(last=False)
+
+    def _put_silent_poke_streak(self, user_key: str, streak: int, now: float) -> None:
+        if streak <= 0:
+            self._silent_poke_streaks.pop(user_key, None)
+            return
+        self._silent_poke_streaks[user_key] = (int(streak), float(now))
+        self._silent_poke_streaks.move_to_end(user_key)
+        while len(self._silent_poke_streaks) > _MAX_ANNOYANCE_CACHE_ENTRIES:
+            self._silent_poke_streaks.popitem(last=False)
+
+    def _remember_silent_poke_event(self, event_key: str, now: float) -> None:
+        if not event_key:
+            return
+        self._silent_poke_events[event_key] = float(now)
+        self._silent_poke_events.move_to_end(event_key)
+        while len(self._silent_poke_events) > _MAX_ANNOYANCE_CACHE_ENTRIES:
+            self._silent_poke_events.popitem(last=False)
 
     def bind_identity(self, identity: Any) -> None:
         """Bind an IdentityService so affection tracks unified cross-platform person_ids."""
@@ -336,6 +371,7 @@ class AffectionManager(_AffectionStorageMixin):
         next_scores: OrderedDict[str, tuple[int, bool]] = OrderedDict()
         next_person_scores: OrderedDict[str, int] = OrderedDict()
         next_mults: OrderedDict[str, Decimal] = OrderedDict()
+        next_poke_streaks: OrderedDict[str, tuple[int, float]] = OrderedDict()
         ident_usable = identity is not None and (
             identity_ready or getattr(identity, "initialized", False)
         )
@@ -351,6 +387,11 @@ class AffectionManager(_AffectionStorageMixin):
             score = clamp_score(int(data.get("score", default_score)), is_owner=is_owner)
             caps = capabilities_for_score(score, is_owner=is_owner)
             next_scores[row["user_key"]] = (score, is_owner)
+            if not is_owner:
+                streak_val = max(0, int(data.get("silent_poke_streak", 0) or 0))
+                if streak_val > 0:
+                    last_poke_ts = max(0.0, float(data.get("last_silent_poke_at", 0.0) or 0.0))
+                    next_poke_streaks[row["user_key"]] = (streak_val, last_poke_ts)
             if pid:
                 next_person_scores[pid] = score
             if uid:
@@ -361,9 +402,12 @@ class AffectionManager(_AffectionStorageMixin):
                     next_mults[self._subject(plat, acc_uid)] = caps.budget_multiplier
         while len(next_mults) > _MAX_SUBJECT_CACHE_ENTRIES:
             next_mults.popitem(last=False)
+        while len(next_poke_streaks) > _MAX_ANNOYANCE_CACHE_ENTRIES:
+            next_poke_streaks.popitem(last=False)
         self._user_scores = next_scores
         self._person_scores = next_person_scores
         self._subject_multipliers = next_mults
+        self._silent_poke_streaks = next_poke_streaks
         self._seed_owner_caches(identity, identity_ready=identity_ready)
 
     async def initialize(self) -> None:
@@ -980,6 +1024,7 @@ class AffectionManager(_AffectionStorageMixin):
         *,
         sandbox_mode: bool = False,
         daily_first_bonus: bool = True,
+        reset_silent_poke: bool = True,
         reason: str = "chat",
     ) -> AffectionUpdate:
         identity, pid, is_owner, is_bot = await self._resolve_message_actor(message)
@@ -995,6 +1040,9 @@ class AffectionManager(_AffectionStorageMixin):
         now = float(self.clock())
         today = self._today_str(now)
         clean_reason = _sanitize_reason(reason, self.s, default="chat")
+        user_key = (
+            self._person_key(pid) if pid is not None else self._legacy_user_key(platform, uid)
+        )
 
         def _mutate(record: dict[str, Any], existed: bool, _pre: Any) -> _ScoreMutation:
             prev_score = int(record["score"])
@@ -1029,6 +1077,7 @@ class AffectionManager(_AffectionStorageMixin):
 
             actual_delta = new_score - prev_score
             changed = actual_delta != 0
+            had_poke_streak = int(record.get("silent_poke_streak", 0) or 0) > 0
             updates: dict[str, Any] = {
                 "score": new_score,
                 "daily_day": today,
@@ -1038,13 +1087,20 @@ class AffectionManager(_AffectionStorageMixin):
                 "last_delta": actual_delta if changed else record.get("last_delta", 0),
                 "updated_at": now,
             }
+            if reset_silent_poke and had_poke_streak:
+                updates["silent_poke_streak"] = 0
+                updates["last_silent_poke_at"] = 0.0
+                self._silent_poke_streaks.pop(user_key, None)
             if actual_delta < 0:
                 updates["last_negative_at"] = now
                 updates["last_recovery_day"] = ""
             return _ScoreMutation(
                 new_score=new_score,
                 updates=updates,
-                persist=existed or not sandbox_mode or changed,
+                persist=existed
+                or not sandbox_mode
+                or changed
+                or (reset_silent_poke and had_poke_streak),
                 history_kind="chat" if changed else "",
                 history_reason=clean_reason,
                 reason=clean_reason,
@@ -1261,6 +1317,229 @@ class AffectionManager(_AffectionStorageMixin):
             tx, platform=platform, user_id=uid, is_owner=is_owner, person_id=pid, identity=identity
         )
 
+    async def clear_silent_poke_streak(self, message: Message) -> bool:
+        """Reset a user's consecutive silent-poke streak when they send substantive speech.
+
+        Uses an O(1) in-memory fast path so normal chat turns for users without an active
+        streak perform zero SQLite reads or writes.
+        """
+        if not self.initialized or not self.config.enabled or not self._silent_poke_streaks:
+            return False
+        platform, uid = message.platform, message.user_id
+        if self._is_known_bot(platform, uid, message.bot_id) or self.is_owner_id(platform, uid):
+            return False
+        primary_key = self._user_key(platform, uid)
+        legacy_key = self._legacy_user_key(platform, uid)
+        if (
+            primary_key not in self._silent_poke_streaks
+            and legacy_key not in self._silent_poke_streaks
+        ):
+            return False
+
+        identity, pid, is_owner, is_bot = await self._resolve_message_actor(message)
+        if not self.config.enabled or is_bot or is_owner:
+            return False
+        user_key = (
+            self._person_key(pid) if pid is not None else self._legacy_user_key(platform, uid)
+        )
+        now = float(self.clock())
+        today = self._today_str(now)
+        cleared = False
+        async with self._lock:
+            self._silent_poke_streaks.pop(user_key, None)
+            self._silent_poke_streaks.pop(legacy_key, None)
+            async with self.store.transaction():
+                record, existed = await self._load_user_unlocked(
+                    platform, uid, message.sender_nickname, today, person_id=pid
+                )
+                if existed and (
+                    int(record.get("silent_poke_streak", 0) or 0) > 0
+                    or float(record.get("last_silent_poke_at", 0.0) or 0.0) > 0.0
+                ):
+                    record["silent_poke_streak"] = 0
+                    record["last_silent_poke_at"] = 0.0
+                    await self._save_user_in_tx(
+                        platform,
+                        uid,
+                        record,
+                        bot_id=message.bot_id,
+                        person_id=pid,
+                    )
+                    cleared = True
+        return cleared
+
+    async def record_silent_poke(
+        self,
+        message: Message,
+        *,
+        count: int = 1,
+        event_keys: list[str] | None = None,
+    ) -> AffectionUpdate:
+        """Apply tiered escalating affection penalty for silent pokes (poking without talking).
+
+        - Owner (BOISER) and known bots are completely immune.
+        - Non-owners follow per-level escalating penalty curves (Lv.1-3 default, Lv.4, Lv.5).
+        - Re-evaluates the user's current level on every poke step so tier drops apply naturally.
+        - Resets streak automatically after `silent_poke_reset_minutes` of inactivity.
+        - Deduplicates replayed events via `event_keys` without touching `affection_events`.
+        """
+        identity, pid, is_owner, is_bot = await self._resolve_message_actor(message)
+        platform, uid = message.platform, message.user_id
+        if not self.config.enabled or is_bot:
+            return self._skipped_update(platform, uid, is_owner=is_owner, reason="silent_poke_skip")
+        if is_owner:
+            prof = await self.profile(platform, uid, message.sender_nickname)
+            return AffectionUpdate(
+                user_id=uid,
+                platform=platform,
+                previous_score=int(prof["score"]),
+                new_score=int(prof["score"]),
+                delta=0,
+                tier=str(prof["tier"]),
+                tier_label=str(prof["tier_label"]),
+                level=int(prof["level"]),
+                is_owner=True,
+                changed=False,
+                reason="silent_poke_owner_immune",
+                today_positive_gain=int(prof["today_positive_gain"]),
+                silent_poke_streak=0,
+                silent_poke_ignored=False,
+            )
+        if not self.config.penalize_silent_poke:
+            return self._skipped_update(
+                platform, uid, is_owner=False, reason="silent_poke_disabled"
+            )
+
+        now = float(self.clock())
+        today = self._today_str(now)
+        user_key = (
+            self._person_key(pid) if pid is not None else self._legacy_user_key(platform, uid)
+        )
+        if event_keys is not None:
+            deduped_keys: list[str] = []
+            seen_local: set[str] = set()
+            for raw_key in event_keys:
+                key_str = str(raw_key or "").strip()[:128]
+                if key_str and key_str not in seen_local:
+                    seen_local.add(key_str)
+                    deduped_keys.append(key_str)
+                if len(deduped_keys) >= 20:
+                    break
+            keys = deduped_keys
+        else:
+            step_count = max(1, min(20, int(count)))
+            base_key = self.store.vault.digest("silent-poke", self.store.event_key(message))
+            keys = [base_key] if step_count == 1 else [f"{base_key}:{i}" for i in range(step_count)]
+        if not keys:
+            return self._skipped_update(platform, uid, is_owner=False, reason="silent_poke_empty")
+
+        meta: dict[str, Any] = {"streak": 0, "ignored": False}
+
+        def _mutate(record: dict[str, Any], _existed: bool, _pre: Any) -> _ScoreMutation:
+            prev_score = int(record["score"])
+            prev_streak = max(0, int(record.get("silent_poke_streak", 0) or 0))
+            last_poke_at = max(0.0, float(record.get("last_silent_poke_at", 0.0) or 0.0))
+            last_persisted_ek = str(record.get("last_silent_poke_event_key", "") or "")
+            window_sec = float(self.config.silent_poke_reset_minutes) * 60.0
+            if last_poke_at > 0.0 and (now - last_poke_at) >= window_sec:
+                prev_streak = 0
+
+            fresh_keys = [
+                ek for ek in keys if ek not in self._silent_poke_events and ek != last_persisted_ek
+            ]
+            if not fresh_keys:
+                prev_caps = capabilities_for_score(prev_score, is_owner=False)
+                meta["streak"] = prev_streak
+                meta["ignored"] = (
+                    (prev_score == 0)
+                    or (not prev_caps.allow_poke_inbound)
+                    or (prev_streak >= self.config.silent_poke_ignore_after)
+                )
+                return _ScoreMutation(
+                    new_score=prev_score,
+                    persist=False,
+                    reason="silent_poke_duplicate",
+                    early_exit=True,
+                )
+
+            if prev_score == 0:
+                for ek in fresh_keys:
+                    self._remember_silent_poke_event(ek, now)
+                meta["streak"] = prev_streak
+                meta["ignored"] = True
+                return _ScoreMutation(
+                    new_score=0,
+                    persist=False,
+                    reason="silent_poke_blacklisted",
+                    early_exit=True,
+                )
+
+            cur_score = prev_score
+            streak = prev_streak
+            last_ek = last_persisted_ek
+            for ek in fresh_keys:
+                self._remember_silent_poke_event(ek, now)
+                last_ek = ek
+                if cur_score <= 0:
+                    break
+                streak += 1
+                cur_level = level_for_score(cur_score, is_owner=False)
+                step_delta = silent_poke_penalty_for(cur_level, streak, self.config)
+                cur_score = clamp_score(cur_score + step_delta, is_owner=False)
+
+            actual_delta = cur_score - prev_score
+            reason_tag = f"silent_poke_x{streak}"
+            self._put_silent_poke_streak(user_key, streak, now)
+            new_caps = capabilities_for_score(cur_score, is_owner=False)
+            meta["streak"] = streak
+            meta["ignored"] = (
+                (cur_score == 0)
+                or (not new_caps.allow_poke_inbound)
+                or (streak >= self.config.silent_poke_ignore_after)
+            )
+
+            updates: dict[str, Any] = {
+                "score": cur_score,
+                "silent_poke_streak": streak,
+                "last_silent_poke_at": now,
+                "last_silent_poke_event_key": last_ek,
+                "updated_at": now,
+            }
+            if actual_delta < 0:
+                updates["last_reason"] = reason_tag
+                updates["last_delta"] = actual_delta
+                updates["last_negative_at"] = now
+                updates["last_recovery_day"] = ""
+            return _ScoreMutation(
+                new_score=cur_score,
+                updates=updates,
+                persist=True,
+                history_kind="silent_poke" if actual_delta != 0 else "",
+                history_reason=reason_tag,
+                reason=reason_tag,
+            )
+
+        tx = await self._mutate_score_tx(
+            platform=platform,
+            user_id=uid,
+            nickname=message.sender_nickname,
+            now=now,
+            today=today,
+            is_owner=False,
+            person_id=pid,
+            identity=identity,
+            mutate=_mutate,
+            bot_id=message.bot_id,
+        )
+        base_upd = await self._finalize_message_update(
+            tx, platform=platform, user_id=uid, is_owner=False, person_id=pid, identity=identity
+        )
+        return replace(
+            base_upd,
+            silent_poke_streak=int(meta["streak"]),
+            silent_poke_ignored=bool(meta["ignored"]),
+        )
+
     async def _recover_unmuted_user(
         self,
         *,
@@ -1307,10 +1586,13 @@ class AffectionManager(_AffectionStorageMixin):
                 recovered = clamp_score(self.config.unmute_recovery_score, is_owner=False)
                 record.update(
                     score=recovered,
+                    silent_poke_streak=0,
+                    last_silent_poke_at=0.0,
                     last_reason="unmute_recovery",
                     last_delta=recovered,
                     updated_at=now,
                 )
+                self._silent_poke_streaks.pop(user_key, None)
                 await self._save_user_in_tx(plat, uid, record, person_id=person_id)
                 if recovered != prev_score:
                     await self._append_history_in_tx(
@@ -1400,15 +1682,22 @@ class AffectionManager(_AffectionStorageMixin):
         today = self._today_str(now)
         clean_reason = _sanitize_reason(reason, self.s, default="admin_set")
 
+        user_key = (
+            self._person_key(pid) if pid is not None else self._legacy_user_key(platform, uid)
+        )
+
         def _mutate(record: dict[str, Any], _existed: bool, _pre: Any) -> _ScoreMutation:
             prev_score = int(record["score"])
             actual_delta = target_score - prev_score
             updates: dict[str, Any] = {
                 "score": target_score,
+                "silent_poke_streak": 0,
+                "last_silent_poke_at": 0.0,
                 "last_reason": clean_reason,
                 "last_delta": actual_delta,
                 "updated_at": now,
             }
+            self._silent_poke_streaks.pop(user_key, None)
             if actual_delta < 0:
                 updates["last_negative_at"] = now
                 updates["last_recovery_day"] = ""
@@ -1490,6 +1779,7 @@ class AffectionManager(_AffectionStorageMixin):
         identity: Any,
     ) -> None:
         self._annoyance_at.pop(user_key, None)
+        self._silent_poke_streaks.pop(user_key, None)
         if person_id is not None:
             self._person_scores.pop(person_id, None)
         if is_owner:
@@ -1611,7 +1901,7 @@ class AffectionManager(_AffectionStorageMixin):
                     await self.store.db.execute(
                         "INSERT INTO admin_config VALUES ('affection',?) ON CONFLICT(key) "
                         "DO UPDATE SET payload=excluded.payload",
-                        (self.store.vault.seal("admin:affection", value.model_dump()),),
+                        (self.store.vault.seal("admin:affection", value.model_dump(mode="json")),),
                     )
             self.config = effective
             self.overridden = value is not None

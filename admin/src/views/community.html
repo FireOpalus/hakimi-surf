@@ -20,10 +20,16 @@
         <label for="aff-viol-inj">注入拦截好感扣分（violation_injection_delta，-50..0）<input id="aff-viol-inj" type="number" min="-50" max="0" step="1" required></label>
         <label for="aff-viol-blk">内容拦截好感扣分（violation_content_delta，-50..0）<input id="aff-viol-blk" type="number" min="-50" max="0" step="1" required></label>
         <label for="aff-viol-floor">安全拦截好感保底分（violation_affection_floor，0..50）<input id="aff-viol-floor" type="number" min="0" max="50" step="1" required></label>
+        <label for="aff-silent-poke-ignore-after">连续空戳静默阈值（第 N 次起 0-Token 无视，1–20）<input id="aff-silent-poke-ignore-after" type="number" min="1" max="20" step="1" required></label>
+        <label for="aff-silent-poke-reset-min">空戳连击自动重置窗口（分钟，正常说话立即清零，1–1440）<input id="aff-silent-poke-reset-min" type="number" min="1" max="1440" step="1" required></label>
+        <label for="aff-silent-poke-default">Lv.1–Lv.3 空戳扣分阶梯（逗号分隔，0–20）<input id="aff-silent-poke-default" type="text" maxlength="40" required placeholder="1,2,3,4,5"></label>
+        <label for="aff-silent-poke-lv4">Lv.4 熟人空戳扣分阶梯（逗号分隔，0–20）<input id="aff-silent-poke-lv4" type="text" maxlength="40" required placeholder="0,1,1,2,3"></label>
+        <label for="aff-silent-poke-lv5">Lv.5 死党空戳扣分阶梯（逗号分隔，0–20）<input id="aff-silent-poke-lv5" type="text" maxlength="40" required placeholder="0,0,1,2,2"></label>
       </div>
       <div class="row aff-checks">
+        <label><input id="aff-penalize-silent-poke" type="checkbox"> 光戳人不说话递减扣好感度（penalize_silent_poke，按等级走上方阶梯，达阈值起 0-Token 无视，Owner 豁免）</label>
         <label><input id="aff-penalize-rl" type="checkbox"> 触发限流时扣好感度（-3）</label>
-        <label><input id="aff-penalize-poke" type="checkbox"> Lv.1/Lv.2 被戳一戳忽略时扣好感度（-3）</label>
+        <label><input id="aff-penalize-poke" type="checkbox"> 旧版 Lv.1/Lv.2 被戳一戳忽略时扣 -3（仅在关闭上方递减规则时生效）</label>
         <label><input id="aff-decouple-safety" type="checkbox"> 安全拦截与好感度轻度解耦（decouple_safety_violations，避免误拦截越权拉黑，Owner 始终风控免疫）</label>
       </div>
       <div class="row">

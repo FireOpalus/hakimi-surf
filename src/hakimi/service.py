@@ -17,6 +17,7 @@ import httpx
 from hakimi_plugin_sdk.bili_common import extract_bvid as extract_bvid
 
 from . import text_card
+from .affection_rules import is_substantive_speech
 from .audio_media import MAX_INLINE_AUDIO_BYTES, AudioLoader
 from .bili_bridge import (
     RemoteBiliClient,
@@ -743,6 +744,13 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 return "ignored"
             if await self.sessions.receive(message, expected_epoch=epoch) is None:
                 return "ignored"
+            if (
+                is_substantive_speech(message)
+                and self.store.runtime.affection.config.enabled
+                and not self.bot_guard.known_bot(message)
+                and not self.store.runtime.affection.is_owner_id(message.platform, message.user_id)
+            ):
+                await self.store.runtime.affection.clear_silent_poke_streak(message)
             if self.store.runtime.is_resting_for(message):
                 if message.kind == "group":
                     await self.store.groups.observe(message)

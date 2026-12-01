@@ -183,6 +183,21 @@ class _AffectionStorageMixin:
                         (float(e.get("last_violation_at", 0.0) or 0.0) for e in all_entries),
                         default=0.0,
                     )
+                    latest_poke_entry = max(
+                        all_entries,
+                        key=lambda e: float(e.get("last_silent_poke_at", 0.0) or 0.0),
+                    )
+                    last_silent_poke_at = max(
+                        0.0, float(latest_poke_entry.get("last_silent_poke_at", 0.0) or 0.0)
+                    )
+                    silent_poke_streak = (
+                        max(0, int(latest_poke_entry.get("silent_poke_streak", 0) or 0))
+                        if last_silent_poke_at > 0
+                        else 0
+                    )
+                    last_silent_poke_event_key = str(
+                        latest_poke_entry.get("last_silent_poke_event_key", "") or ""
+                    )[:128]
                     updated_at = max(
                         (float(e.get("updated_at", 0.0) or 0.0) for e in all_entries),
                         default=now,
@@ -199,6 +214,9 @@ class _AffectionStorageMixin:
                             "last_recovery_day": last_recovery_day,
                             "safety_strikes_total": safety_strikes_total,
                             "last_violation_at": last_violation_at,
+                            "silent_poke_streak": silent_poke_streak,
+                            "last_silent_poke_at": last_silent_poke_at,
+                            "last_silent_poke_event_key": last_silent_poke_event_key,
                             "updated_at": updated_at,
                         },
                         rep_platform,
@@ -299,6 +317,9 @@ class _AffectionStorageMixin:
             "last_recovery_day": "",
             "safety_strikes_total": 0,
             "last_violation_at": 0.0,
+            "silent_poke_streak": 0,
+            "last_silent_poke_at": 0.0,
+            "last_silent_poke_event_key": "",
             "last_reason": "init",
             "last_delta": 0,
             "updated_at": 0.0,
@@ -343,6 +364,15 @@ class _AffectionStorageMixin:
             "last_recovery_day": str(data.get("last_recovery_day", "") or ""),
             "safety_strikes_total": max(0, int(data.get("safety_strikes_total", 0) or 0)),
             "last_violation_at": max(0.0, float(data.get("last_violation_at", 0.0) or 0.0)),
+            "silent_poke_streak": (
+                0 if owner_flag else max(0, int(data.get("silent_poke_streak", 0) or 0))
+            ),
+            "last_silent_poke_at": (
+                0.0 if owner_flag else max(0.0, float(data.get("last_silent_poke_at", 0.0) or 0.0))
+            ),
+            "last_silent_poke_event_key": (
+                "" if owner_flag else str(data.get("last_silent_poke_event_key", "") or "")[:128]
+            ),
             "last_reason": _sanitize_reason(data.get("last_reason", "chat"), self.s),
             "last_delta": int(data.get("last_delta", 0) or 0),
             "updated_at": float(data.get("updated_at", 0.0) or 0.0),
@@ -513,6 +543,15 @@ class _AffectionStorageMixin:
             or (identity is not None and identity.is_muted(platform, uid))
         )
         clean_violations_30d = 0 if is_owner else max(0, int(violations_30d))
+        raw_streak = 0 if is_owner else max(0, int(record.get("silent_poke_streak", 0) or 0))
+        last_poke_at = 0.0 if is_owner else float(record.get("last_silent_poke_at", 0.0) or 0.0)
+        window_sec = float(getattr(self.config, "silent_poke_reset_minutes", 60)) * 60.0
+        now_ts = float(self.clock())
+        active_streak = (
+            raw_streak
+            if raw_streak > 0 and (last_poke_at <= 0.0 or (now_ts - last_poke_at) < window_sec)
+            else 0
+        )
         out: dict[str, Any] = {
             "user_id": uid,
             "platform": platform,
@@ -531,6 +570,7 @@ class _AffectionStorageMixin:
             "last_reason": record["last_reason"],
             "last_delta": int(record.get("last_delta", 0)),
             "last_negative_at": float(record.get("last_negative_at", 0.0) or 0.0),
+            "silent_poke_streak": active_streak,
             "violations_30d": clean_violations_30d,
             "safety_strikes_total": (
                 0 if is_owner else max(0, int(record.get("safety_strikes_total", 0) or 0))
@@ -673,6 +713,24 @@ class _AffectionStorageMixin:
                 (float(d.get("last_violation_at", 0.0) or 0.0) for d in existing),
                 default=0.0,
             )
+            latest_poke = (
+                max(existing, key=lambda d: float(d.get("last_silent_poke_at", 0.0) or 0.0))
+                if existing
+                else {}
+            )
+            last_silent_poke_at = max(
+                0.0, float(latest_poke.get("last_silent_poke_at", 0.0) or 0.0)
+            )
+            silent_poke_streak = (
+                max(0, int(latest_poke.get("silent_poke_streak", 0) or 0))
+                if last_silent_poke_at > 0 and not is_owner
+                else 0
+            )
+            last_silent_poke_event_key = (
+                ""
+                if is_owner
+                else str(latest_poke.get("last_silent_poke_event_key", "") or "")[:128]
+            )
             merge_reason = (
                 "merged_blacklist" if force_zero else str(base.get("last_reason", "merged"))
             )
@@ -684,6 +742,9 @@ class _AffectionStorageMixin:
                     "last_recovery_day": last_recovery_day,
                     "safety_strikes_total": safety_strikes_total,
                     "last_violation_at": last_violation_at,
+                    "silent_poke_streak": silent_poke_streak,
+                    "last_silent_poke_at": last_silent_poke_at,
+                    "last_silent_poke_event_key": last_silent_poke_event_key,
                     "last_reason": merge_reason,
                     "updated_at": ts,
                 },
@@ -772,6 +833,7 @@ class _AffectionStorageMixin:
         self._user_scores.pop(src_key, None)
         self._person_scores.pop(source_person_id, None)
         self._annoyance_at.pop(src_key, None)
+        self._silent_poke_streaks.pop(src_key, None)
         merged_score = cache_meta.get("merged_score")
         if merged_score is not None:
             self._update_caches(

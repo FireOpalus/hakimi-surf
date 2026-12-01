@@ -137,6 +137,12 @@ def test_affection_config_validation():
     assert cfg.cooldown_recovery_target == 40
     assert cfg.penalize_rate_limit is False
     assert cfg.penalize_poke_ignored is False
+    assert cfg.penalize_silent_poke is True
+    assert cfg.silent_poke_ignore_after == 3
+    assert cfg.silent_poke_reset_minutes == 60
+    assert cfg.silent_poke_penalties_default == (1, 2, 3, 4, 5)
+    assert cfg.silent_poke_penalties_lv4 == (0, 1, 1, 2, 3)
+    assert cfg.silent_poke_penalties_lv5 == (0, 0, 1, 2, 2)
     assert cfg.decouple_safety_violations is True
     assert cfg.violation_injection_delta == -8
     assert cfg.violation_content_delta == -10
@@ -162,6 +168,20 @@ def test_affection_config_validation():
         {"penalize_rate_limit": 1},
         {"penalize_poke_ignored": "no"},
         {"penalize_poke_ignored": 0},
+        {"penalize_silent_poke": "yes"},
+        {"penalize_silent_poke": 1},
+        {"silent_poke_ignore_after": 0},
+        {"silent_poke_ignore_after": 21},
+        {"silent_poke_ignore_after": True},
+        {"silent_poke_reset_minutes": 0},
+        {"silent_poke_reset_minutes": 1441},
+        {"silent_poke_penalties_default": []},
+        {"silent_poke_penalties_default": [1] * 11},
+        {"silent_poke_penalties_default": [-1, 2]},
+        {"silent_poke_penalties_default": [1, 21]},
+        {"silent_poke_penalties_default": [True, 2]},
+        {"silent_poke_penalties_lv4": "0,1,2"},
+        {"silent_poke_penalties_lv5": [1.5]},
         {"decouple_safety_violations": "yes"},
         {"decouple_safety_violations": 1},
         {"violation_injection_delta": -51},
@@ -718,6 +738,12 @@ async def test_affection_admin_crud_and_moderation_sync(affection_api):
     assert initial["config"]["cooldown_recovery_target"] == 40
     assert initial["config"]["penalize_rate_limit"] is False
     assert initial["config"]["penalize_poke_ignored"] is False
+    assert initial["config"]["penalize_silent_poke"] is True
+    assert initial["config"]["silent_poke_ignore_after"] == 3
+    assert initial["config"]["silent_poke_reset_minutes"] == 60
+    assert initial["config"]["silent_poke_penalties_default"] == [1, 2, 3, 4, 5]
+    assert initial["config"]["silent_poke_penalties_lv4"] == [0, 1, 1, 2, 3]
+    assert initial["config"]["silent_poke_penalties_lv5"] == [0, 0, 1, 2, 2]
     assert initial["config"]["decouple_safety_violations"] is True
     assert initial["config"]["violation_injection_delta"] == -8
     assert initial["config"]["violation_content_delta"] == -10
@@ -758,6 +784,12 @@ async def test_affection_admin_crud_and_moderation_sync(affection_api):
                 "cooldown_recovery_target": 45,
                 "penalize_rate_limit": True,
                 "penalize_poke_ignored": True,
+                "penalize_silent_poke": False,
+                "silent_poke_ignore_after": 4,
+                "silent_poke_reset_minutes": 120,
+                "silent_poke_penalties_default": [1, 3, 5],
+                "silent_poke_penalties_lv4": [0, 1, 2],
+                "silent_poke_penalties_lv5": [0, 0, 1],
                 "decouple_safety_violations": False,
                 "violation_injection_delta": -12,
                 "violation_content_delta": -15,
@@ -772,6 +804,12 @@ async def test_affection_admin_crud_and_moderation_sync(affection_api):
     assert saved["config"]["cooldown_recovery_target"] == 45
     assert saved["config"]["penalize_rate_limit"] is True
     assert saved["config"]["penalize_poke_ignored"] is True
+    assert saved["config"]["penalize_silent_poke"] is False
+    assert saved["config"]["silent_poke_ignore_after"] == 4
+    assert saved["config"]["silent_poke_reset_minutes"] == 120
+    assert saved["config"]["silent_poke_penalties_default"] == [1, 3, 5]
+    assert saved["config"]["silent_poke_penalties_lv4"] == [0, 1, 2]
+    assert saved["config"]["silent_poke_penalties_lv5"] == [0, 0, 1]
     assert saved["config"]["decouple_safety_violations"] is False
     assert saved["config"]["violation_injection_delta"] == -12
     assert saved["config"]["violation_content_delta"] == -15
@@ -784,6 +822,12 @@ async def test_affection_admin_crud_and_moderation_sync(affection_api):
     assert reset["config"]["cooldown_recovery_days"] == 7
     assert reset["config"]["penalize_rate_limit"] is False
     assert reset["config"]["penalize_poke_ignored"] is False
+    assert reset["config"]["penalize_silent_poke"] is True
+    assert reset["config"]["silent_poke_ignore_after"] == 3
+    assert reset["config"]["silent_poke_reset_minutes"] == 60
+    assert reset["config"]["silent_poke_penalties_default"] == [1, 2, 3, 4, 5]
+    assert reset["config"]["silent_poke_penalties_lv4"] == [0, 1, 1, 2, 3]
+    assert reset["config"]["silent_poke_penalties_lv5"] == [0, 0, 1, 2, 2]
     assert reset["config"]["decouple_safety_violations"] is True
     assert reset["config"]["violation_injection_delta"] == -8
     assert reset["config"]["violation_content_delta"] == -10
@@ -2175,3 +2219,317 @@ async def test_zero_score_unmuted_self_healing_legacy_onebot_without_identity(
     assert "30055" in aff.s.muted_user_ids
     assert await mod.is_affection_muted("30055") is True
     assert await aff.reconcile_zero_mutes(moderation=mod) == 0
+
+
+async def test_silent_poke_tiered_curves_timeout_speech_reset_and_idempotency(aff_env, message):
+    """Verify escalating silent-poke penalties, reset rules, owner immunity, and zero mute."""
+    aff, mod, clock = aff_env
+
+    def _poke(uid: str, eid: str, *, kind: str = "group"):
+        return _member_msg(message, user_id=uid, event_id=eid, kind=kind).model_copy(
+            update={"text": "[协议事件：戳了戳你]", "command_text": "", "addressed": True}
+        )
+
+    # 1. Lv.3 (50) default curve: 1, 2, 3, 4, 5, 5... and ignored from 3rd poke onward
+    expected_lv3 = [
+        (49, -1, 1, False),
+        (47, -2, 2, False),
+        (44, -3, 3, True),
+        (40, -4, 4, True),
+        (35, -5, 5, True),
+        (30, -5, 6, True),
+    ]
+    for idx, (exp_score, exp_delta, exp_streak, exp_ignored) in enumerate(expected_lv3, start=1):
+        clock[0] += 5
+        upd = await aff.record_silent_poke(_poke("31001", f"lv3-p{idx}"))
+        assert upd.new_score == exp_score
+        assert upd.delta == exp_delta
+        assert upd.silent_poke_streak == exp_streak
+        assert upd.silent_poke_ignored is exp_ignored
+
+    # Duplicate event_id is idempotent (no double penalty)
+    dup = await aff.record_silent_poke(_poke("31001", "lv3-p6"))
+    assert dup.changed is False
+    assert dup.new_score == 30
+    assert dup.silent_poke_streak == 6
+
+    # Substantive speech clears streak -> next poke starts from step 1 (-1)
+    speech_msg = _member_msg(message, user_id="31001", event_id="lv3-talk").model_copy(
+        update={"text": "不好意思手滑了"}
+    )
+    assert await aff.clear_silent_poke_streak(speech_msg) is True
+    assert await aff.clear_silent_poke_streak(speech_msg) is False  # O(1) fast-path no-op
+    assert (await aff.profile("onebot", "31001"))["silent_poke_streak"] == 0
+
+    clock[0] += 5
+    after_talk = await aff.record_silent_poke(_poke("31001", "lv3-after-talk"))
+    assert (
+        after_talk.delta == -1 and after_talk.new_score == 29 and after_talk.silent_poke_streak == 1
+    )
+
+    # Timeout (> 60 min) resets streak back to step 1 (-1)
+    clock[0] += 61 * 60
+    after_timeout = await aff.record_silent_poke(_poke("31001", "lv3-after-timeout"))
+    assert (
+        after_timeout.delta == -1
+        and after_timeout.new_score == 28
+        and after_timeout.silent_poke_streak == 1
+    )
+
+    # 2. Lv.4 (65) curve: 0, 1, 1, 2, 3 (no 0-delta noise in history)
+    await aff.set_user_score("31002", 65, moderation=mod)
+    expected_lv4 = [
+        (65, 0, 1, False),
+        (64, -1, 2, False),
+        (63, -1, 3, True),
+        (61, -2, 4, True),
+        (58, -3, 5, True),
+    ]
+    for idx, (exp_score, exp_delta, exp_streak, exp_ignored) in enumerate(expected_lv4, start=1):
+        clock[0] += 5
+        upd = await aff.record_silent_poke(_poke("31002", f"lv4-p{idx}"))
+        assert (upd.new_score, upd.delta, upd.silent_poke_streak, upd.silent_poke_ignored) == (
+            exp_score,
+            exp_delta,
+            exp_streak,
+            exp_ignored,
+        )
+    lv4_hist = await aff.user_history("onebot", "31002", limit=10)
+    poke_hist = [h for h in lv4_hist if h["kind"] == "silent_poke"]
+    assert [h["delta"] for h in poke_hist] == [-3, -2, -1, -1]  # 1st 0-delta poke omitted
+
+    # Lv.4 boundary drop (60 -> 60 -> 59 -> drops to Lv.3, so 3rd poke uses Lv.3 step 3 = -3 -> 56)
+    await aff.set_user_score("31003", 60, moderation=mod)
+    assert (await aff.record_silent_poke(_poke("31003", "b-1"))).new_score == 60
+    assert (await aff.record_silent_poke(_poke("31003", "b-2"))).new_score == 59
+    b3 = await aff.record_silent_poke(_poke("31003", "b-3"))
+    assert b3.delta == -3 and b3.new_score == 56 and b3.silent_poke_streak == 3
+
+    # 3. Lv.5 (85) curve: 0, 0, 1, 2, 2, 2
+    await aff.set_user_score("31004", 85, moderation=mod)
+    expected_lv5 = [
+        (85, 0, 1, False),
+        (85, 0, 2, False),
+        (84, -1, 3, True),
+        (82, -2, 4, True),
+        (80, -2, 5, True),
+        (78, -2, 6, True),
+    ]
+    for idx, (exp_score, exp_delta, exp_streak, exp_ignored) in enumerate(expected_lv5, start=1):
+        clock[0] += 5
+        upd = await aff.record_silent_poke(_poke("31004", f"lv5-p{idx}"))
+        assert (upd.new_score, upd.delta, upd.silent_poke_streak, upd.silent_poke_ignored) == (
+            exp_score,
+            exp_delta,
+            exp_streak,
+            exp_ignored,
+        )
+
+    # 4. Owner (BOISER) is completely immune
+    for idx in range(1, 6):
+        clock[0] += 5
+        owner_upd = await aff.record_silent_poke(_poke(aff.s.owner_qq_id, f"owner-p{idx}"))
+        assert owner_upd.is_owner is True
+        assert owner_upd.new_score == 120
+        assert owner_upd.delta == 0
+        assert owner_upd.silent_poke_streak == 0
+        assert owner_upd.silent_poke_ignored is False
+
+    # 5. Poking down to 0 triggers blacklist mute WITHOUT polluting safety violations_30d
+    await aff.set_user_score("31005", 3, moderation=mod)
+    u1 = await aff.record_silent_poke(_poke("31005", "zero-1"))
+    assert u1.new_score == 2 and u1.blacklisted_now is False
+    u2 = await aff.record_silent_poke(_poke("31005", "zero-2"))
+    assert u2.new_score == 0 and u2.blacklisted_now is True and u2.silent_poke_ignored is True
+    assert "31005" in aff.s.muted_user_ids
+    prof_zero = await aff.profile("onebot", "31005")
+    assert prof_zero["violations_30d"] == 0 and prof_zero["safety_status"] == "clean"
+
+
+async def test_silent_poke_end_to_end_turn_pipeline_ignore_and_speech_exempt(
+    settings, store, message
+):
+    """End-to-end silent-poke escalation, 3rd-poke 0-token ignore, speech reset, and batch rules."""
+    settings.affection_enabled = True
+    settings.onebot_private_mode = "owner_and_allowlist"
+    settings.onebot_allowed_users = {"30000"}
+    settings.onebot_allowed_groups = {"40000"}
+    await store.runtime.load_config()
+
+    class PokeSpyGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.fail_on_call = False
+            self.generate_payloads: list[dict] = []
+
+        async def screen(self, payload, subject, **kwargs):
+            if self.fail_on_call:
+                raise AssertionError("screen must not run on 0-token silent-poke ignore")
+            return await super().screen(payload, subject, **kwargs)
+
+        async def generate(self, payload, subject, **kwargs):
+            if self.fail_on_call:
+                raise AssertionError("generate must not run on 0-token silent-poke ignore")
+            self.generate_payloads.append(json.loads(json.dumps(payload, default=str)))
+            await super().generate(payload, subject, **kwargs)
+            # Deliberately emit +2 and poke_qq to verify settled silent-poke turn blocks both.
+            return json.dumps(
+                {
+                    "abstain": False,
+                    "bubbles": ["？有事说事别光戳"],
+                    "anchor": {"reply_id": None, "mentions": []},
+                    "sticker": {"label": None, "timing": "after_text"},
+                    "image_digest": None,
+                    "emoji_like": None,
+                    "poke_qq": "30000",
+                    "affection_delta": 2,
+                },
+                ensure_ascii=False,
+            )
+
+    class PokeSpySender(ActionSender):
+        def __init__(self):
+            super().__init__()
+            self.pokes: list[str] = []
+
+        async def send_poke(self, msg, target_qq, *, before_send=None):
+            assert await before_send()
+            self.pokes.append(target_qq)
+            return True
+
+    ai = PokeSpyGateway()
+    sender = PokeSpySender()
+    svc = Service(settings, store, ai, FakeBili(), sender)
+    await svc.proactive.initialize()
+    alerts: list[tuple[str, str]] = []
+
+    async def fake_alert(code, text):
+        alerts.append((code, text))
+
+    svc.proactive.alert = fake_alert  # type: ignore[method-assign]
+    now = time.time()
+
+    async def run_batch(batch_msgs: list):
+        assert await svc.accept(batch_msgs[-1]) == "accepted"
+        job = await store.claim()
+        assert job is not None
+        if len(batch_msgs) > 1:
+            job["batch_messages"] = [m.model_dump() for m in batch_msgs]
+            job["payload"] = batch_msgs[-1].model_dump()
+        await svc.process(job)
+        while await svc.deliver_once():
+            pass
+
+    def _poke(eid: str, *, uid: str = "30000", offset: float = 0.0, kind: str = "group"):
+        return _member_msg(message, user_id=uid, event_id=eid, kind=kind).model_copy(
+            update={
+                "text": "[协议事件：戳了戳你]",
+                "command_text": "",
+                "addressed": True,
+                "created_at": now + offset,
+            }
+        )
+
+    # 1. Lv.3 (50) 1st silent poke -> -1 (49), model gets hint; no bonus/+2/poke-back
+    await run_batch([_poke("e2e-p1", offset=1)])
+    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 49
+    assert len(ai.generate_payloads) == 1
+    assert ai.generate_payloads[-1]["sender_affection"]["silent_poke_streak"] == 1
+    assert "光戳" in ai.generate_payloads[-1]["sender_affection"]["silent_poke_hint"]
+    assert sender.pokes == []
+
+    # 2. 2nd silent poke -> -2 (47), model still responds with streak=2 hint
+    await run_batch([_poke("e2e-p2", offset=2)])
+    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 47
+    assert len(ai.generate_payloads) == 2
+    assert ai.generate_payloads[-1]["sender_affection"]["silent_poke_streak"] == 2
+
+    # 3. 3rd silent poke -> -3 (44), 0-Token silent ignore (neither screen nor generate runs)
+    ai.fail_on_call = True
+    await run_batch([_poke("e2e-p3", offset=3)])
+    ai.fail_on_call = False
+    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 44
+    assert svc.counters["affection_silent_poke_ignored"] == 1
+
+    # Recall protocol notice must NOT clear silent-poke streak
+    recall_notice = _member_msg(message, user_id="30000", event_id="e2e-recall").model_copy(
+        update={
+            "text": "[协议事件：撤回消息]",
+            "command_text": "",
+            "addressed": False,
+            "created_at": now + 3.5,
+        }
+    )
+    await svc.accept(recall_notice)
+    assert (await store.runtime.affection.profile("onebot", "30000"))["silent_poke_streak"] == 3
+
+    # 4. Normal unaddressed group speech via accept() immediately clears streak
+    normal_group_speech = _member_msg(
+        message, user_id="30000", event_id="e2e-group-talk"
+    ).model_copy(
+        update={
+            "text": "哈哈刚手滑点错了",
+            "command_text": "哈哈刚手滑点错了",
+            "addressed": False,
+            "created_at": now + 4,
+        }
+    )
+    await svc.accept(normal_group_speech)
+    assert (await store.runtime.affection.profile("onebot", "30000"))["silent_poke_streak"] == 0
+
+    # Next silent poke starts fresh at streak=1 (-1 -> 43) and replies again
+    await run_batch([_poke("e2e-p-fresh", offset=5)])
+    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 43
+    assert len(ai.generate_payloads) == 3
+
+    # 5. Same-batch "poke then speak" is exempt from penalty and resets streak
+    poke_then_talk = [
+        _poke("e2e-mix-poke", offset=6),
+        _member_msg(message, user_id="30000", event_id="e2e-mix-text").model_copy(
+            update={"text": "帮我看看这段报错", "addressed": True, "created_at": now + 6.5}
+        ),
+    ]
+    await run_batch(poke_then_talk)
+    prof_after_mix = await store.runtime.affection.profile("onebot", "30000")
+    assert prof_after_mix["silent_poke_streak"] == 0
+    assert prof_after_mix["score"] >= 43  # no silent-poke penalty applied
+
+    # 6. Single batch with 3 consecutive silent pokes settles -1 -2 -3 = -6 and 0-token ignores
+    await store.runtime.affection.set_user_score("30000", 50, moderation=svc.moderation)
+    ai.fail_on_call = True
+    await run_batch(
+        [
+            _poke("e2e-burst-1", offset=7.0),
+            _poke("e2e-burst-2", offset=7.2),
+            _poke("e2e-burst-3", offset=7.4),
+        ]
+    )
+    ai.fail_on_call = False
+    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 44
+
+    # 7. Poking down to 0 sends farewell, mutes user, and alerts BOISER with 0 model tokens
+    await store.runtime.affection.set_user_score("30000", 1, moderation=svc.moderation)
+    sent_before_zero = len(sender.sent)
+    ai.fail_on_call = True
+    await run_batch([_poke("e2e-zero", offset=8.0)])
+    ai.fail_on_call = False
+    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 0
+    assert "30000" in settings.muted_user_ids
+    assert len(sender.sent) == sent_before_zero + 1
+    assert any("affection_zero_onebot_30000" == code for code, _ in alerts)
+
+    # 8. Owner (BOISER) poking repeatedly is never penalized or silenced
+    for idx in range(1, 5):
+        await run_batch(
+            [
+                _poke(
+                    f"e2e-owner-{idx}",
+                    uid=settings.owner_qq_id,
+                    offset=10.0 + idx,
+                    kind="private",
+                )
+            ]
+        )
+    owner_prof = await store.runtime.affection.profile("onebot", settings.owner_qq_id)
+    assert owner_prof["score"] == 120 and owner_prof["silent_poke_streak"] == 0
+    assert len(ai.generate_payloads) >= 8
