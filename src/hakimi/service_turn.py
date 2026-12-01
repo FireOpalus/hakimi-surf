@@ -120,6 +120,7 @@ class _PreGateOutcome:
     direct: str
     deep: bool
     caps: Any
+    affection_prob_skip: bool = False
     silent_poke_settled_users: set[str] = dataclasses.field(default_factory=set)
     silent_poke_notices: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
     silent_poke_only_turn: bool = False
@@ -142,6 +143,7 @@ class TurnContext:
     direct: str
     deep: bool
     img_limit: int = 2
+    affection_prob_skip: bool = False
     public: bool = True
     verified_owner_turn: bool = False
     silent_poke_settled_users: set[str] = dataclasses.field(default_factory=set)
@@ -314,8 +316,6 @@ class _ServiceTurnMixin:
         if aff_active and caps.level == 0:
             return None
         direct_chat = message.kind == "private" or message.addressed
-        if direct_chat:
-            await turn.enter_async_context(self.world_state.experience.chatting())
         pre_gate = await self._check_commands_and_affection_pre_gates(
             job=job,
             message=message,
@@ -331,11 +331,13 @@ class _ServiceTurnMixin:
         direct = pre_gate.direct
         deep = pre_gate.deep
         caps = pre_gate.caps
-        if direct_chat and platform_supports_typing(self, message):
-            await send_platform_typing(self, message)
+        if direct_chat and not pre_gate.affection_prob_skip:
+            await turn.enter_async_context(self.world_state.experience.chatting())
+            if platform_supports_typing(self, message):
+                await send_platform_typing(self, message)
         img_limit = (
             0
-            if (aff_active and caps.max_images <= 0)
+            if (pre_gate.affection_prob_skip or (aff_active and caps.max_images <= 0))
             else (min(2, caps.max_images) if aff_active else 2)
         )
         ctx = TurnContext(
@@ -352,6 +354,7 @@ class _ServiceTurnMixin:
             direct=direct,
             deep=deep,
             img_limit=img_limit,
+            affection_prob_skip=pre_gate.affection_prob_skip,
             silent_poke_settled_users=pre_gate.silent_poke_settled_users,
             silent_poke_notices=pre_gate.silent_poke_notices,
             silent_poke_only_turn=pre_gate.silent_poke_only_turn,
@@ -510,22 +513,60 @@ class _ServiceTurnMixin:
         )
         if stop:
             return None
+        affection_prob_skip = False
         if (
             aff_active
             and not aff.is_owner_id(caps_msg.platform, caps_msg.user_id)
             and updated_caps.direct_reply_prob < 1.0
         ):
-            if self._random() > updated_caps.direct_reply_prob:
-                self.counters["affection_prob_ignored"] += 1
-                return None
+            if message.kind == "private":
+                if self._random() > updated_caps.direct_reply_prob:
+                    for m in members:
+                        task = self.enrichments.pop(self.store.event_key(m), None)
+                        if task is not None and callable(getattr(task, "cancel", None)):
+                            task.cancel()
+                    self.counters["affection_prob_ignored"] += 1
+                    return None
+            elif message.kind == "group" and message.addressed:
+                if self._random() > updated_caps.direct_reply_prob:
+                    affection_prob_skip = True
         return _PreGateOutcome(
             direct=direct,
             deep=deep,
             caps=updated_caps,
+            affection_prob_skip=affection_prob_skip,
             silent_poke_settled_users=settled_users,
             silent_poke_notices=poke_notices,
             silent_poke_only_turn=pure_turn,
         )
+
+    def _neighbour_bot_allowed(self, message: Message) -> bool:
+        """Read-only check whether a known bot message may serve as text-only nearby context."""
+        if not self.bot_guard.known_bot(message):
+            return False
+        may_observe = getattr(self.bot_guard, "may_observe_context", None)
+        if callable(may_observe):
+            return bool(may_observe(message))
+        return bool(
+            not self.bot_guard.hard_blocked(message)
+            and message.kind == "group"
+            and not other_mentions(message)
+            and authorize(message.model_copy(update={"addressed": True}), self.s, _bot_exempt=True)
+        )
+
+    def _neighbour_authorized(self, message: Message) -> bool:
+        """Check whether a nearby/historical message is currently authorized for context."""
+        identity = getattr(self, "identity", None)
+        if identity is not None and identity.is_muted(message.platform, message.user_id):
+            return False
+        if other_mentions(message):
+            return False
+        if self.bot_guard.known_bot(message):
+            return self._neighbour_bot_allowed(message)
+        candidate = (
+            message.model_copy(update={"addressed": True}) if message.kind == "group" else message
+        )
+        return authorize(candidate, self.s)
 
     def _make_message_guard(self, ctx: TurnContext) -> Callable[[], Awaitable[None]]:
         async def _guard() -> None:
@@ -534,14 +575,12 @@ class _ServiceTurnMixin:
         return _guard
 
     async def _message_guard(self, ctx: TurnContext) -> None:
-        if await self.recalled(ctx.members) or (
-            ctx.recalled_members and await self.recalled(ctx.recalled_members)
-        ):
+        if await self.recalled([*ctx.members, *ctx.recalled_members, *ctx.neighbour_members]):
             raise Rejected("reply_invalidated")
         if (
             not self.batch_authorized(ctx.message, ctx.members)
             or any(
-                not authorize(m.model_copy(update={"addressed": True}), self.s) or other_mentions(m)
+                not self._neighbour_authorized(m) or self.hot.recalled(m)
                 for m in ctx.neighbour_members
             )
             or not authorize(ctx.message, self.s)
@@ -556,20 +595,21 @@ class _ServiceTurnMixin:
             raise Rejected("reply_invalidated")
 
     async def _load_initial_turn_input(self, ctx: TurnContext) -> dict[str, Any] | None:
-        if not ctx.message.context_expanded:
+        if not ctx.message.context_expanded and not ctx.affection_prob_skip:
             ctx.message = await self.expand_forwards(ctx.message)
         message = ctx.message
         members = ctx.members
-        if ctx.img_limit > 0:
+        if ctx.img_limit > 0 and not ctx.affection_prob_skip:
             images, image_sources = await self.message_images(
                 message, members or [message], [], limit=ctx.img_limit
             )
             if ctx.aff_active and ctx.caps.low_res_images_only and images:
                 images = [dataclasses.replace(i, resolution="low") for i in images]
             ctx.images, ctx.image_sources = images, image_sources
-        ctx.audios, ctx.audio_sources, ctx.audio_durations = await self.message_audios(
-            message, members or [message], []
-        )
+        if not ctx.affection_prob_skip:
+            ctx.audios, ctx.audio_sources, ctx.audio_durations = await self.message_audios(
+                message, members or [message], []
+            )
         # Open exactly one physical database; never search other conversations.
         session = await self.sessions.snapshot(message)
         history = session["recent_messages"]
@@ -592,8 +632,14 @@ class _ServiceTurnMixin:
         previews: list[Any] = []
         for m in members:
             task = self.enrichments.pop(self.store.event_key(m), None)
-            if task:
-                previews.extend(await task)
+            if not task:
+                continue
+            if ctx.affection_prob_skip:
+                cancel = getattr(task, "cancel", None)
+                if callable(cancel):
+                    cancel()
+                continue
+            previews.extend(await task)
         ctx.previews = previews
         ctx.payload = self._build_initial_turn_payload(ctx)
         current = {
@@ -726,7 +772,14 @@ class _ServiceTurnMixin:
                 return False
             self.compressor.schedule(message)
         if ctx.intent == "ignore":
-            await self._maybe_enqueue_lurk_emoji(ctx)
+            if not ctx.affection_prob_skip:
+                await self._maybe_enqueue_lurk_emoji(ctx)
+            return False
+        if ctx.affection_prob_skip:
+            self.counters["affection_prob_ignored"] += 1
+            await self.store.runtime.filters.update_audit(
+                ctx.audit_id, "no_reply", "affection_prob_ignored"
+            )
             return False
         await self._prepare_post_gate_session(ctx)
         return True
@@ -871,22 +924,53 @@ class _ServiceTurnMixin:
             self.store.groups.consumed_image_events(message),
         )
         ctx.history_events = {item.get("event_id") for item in ctx.history if item.get("event_id")}
-        ctx.filtered_nearby = [
-            m
-            for m in nearby
-            if m.event_id not in ctx.history_events and m.event_id not in ctx.current_events
+        valid_nearby: list[Message] = []
+        for m in nearby:
+            if m.event_id in ctx.history_events or m.event_id in ctx.current_events:
+                continue
+            if not self._neighbour_authorized(m):
+                continue
+            if self.hot.recalled(m) or await self.recalled([m]):
+                continue
+            valid_nearby.append(m)
+        ctx.filtered_nearby = valid_nearby
+        ctx.neighbour_members[:] = ctx.filtered_nearby
+        bot_nearby_items = [
+            {"sender": self.image_sender(m), "text": m.text[:160]}
+            for m in ctx.filtered_nearby
+            if self.bot_guard.known_bot(m)
         ]
+        if bot_nearby_items:
+            try:
+                await self.ai.screen(
+                    {"nearby_group_context": bot_nearby_items},
+                    ctx.job["subject"],
+                    purpose="source",
+                    message=message,
+                    before_call=ctx.guard,
+                )
+            except Rejected as exc:
+                if str(exc) == "reply_invalidated":
+                    raise
+                self.counters["bot_nearby_context_filtered"] += 1
+                ctx.filtered_nearby = [
+                    m for m in ctx.filtered_nearby if not self.bot_guard.known_bot(m)
+                ]
+                ctx.neighbour_members[:] = ctx.filtered_nearby
         ctx.image_nearby = [
             m
             for m in ctx.filtered_nearby
-            if m.event_id not in ctx.digested_events and m.event_id not in consumed_events
+            if not self.bot_guard.known_bot(m)
+            and m.event_id not in ctx.digested_events
+            and m.event_id not in consumed_events
         ]
-        ctx.neighbour_members[:] = ctx.filtered_nearby
         nearby_context = [
             {"sender": self.image_sender(m), "text": m.text[:160]} for m in ctx.filtered_nearby
         ]
         if nearby_context:
             ctx.payload["nearby_group_context"] = nearby_context
+        else:
+            ctx.payload.pop("nearby_group_context", None)
         selected_neighbour_members: list[Message] = []
         neighbour_images, neighbour_sources = [], []
         if ctx.img_limit > 0 and len(ctx.images) < ctx.img_limit and ctx.image_nearby:
@@ -940,6 +1024,7 @@ class _ServiceTurnMixin:
             m
             for m in ctx.filtered_nearby
             if m.audios
+            and not self.bot_guard.known_bot(m)
             and m.event_id not in consumed_audio_events
             and (m.user_id == message.user_id or PRIOR_AUDIO_REF_RE.search(message.text))
         ]
@@ -1011,7 +1096,7 @@ class _ServiceTurnMixin:
             related_user_ids = [
                 *(m.user_id for m in ctx.members),
                 *(uid for m in ctx.members for uid in m.mentioned_ids if uid != m.bot_id),
-                *(m.user_id for m in ctx.filtered_nearby),
+                *(m.user_id for m in ctx.filtered_nearby if not self.bot_guard.known_bot(m)),
                 *(str(item.get("user_id", "")) for item in ctx.history[-8:]),
             ]
             is_known_bot = self.bot_guard.known_bot(message)
@@ -1180,7 +1265,11 @@ class _ServiceTurnMixin:
         message = ctx.message
         context_members = list(ctx.members)
         if message.kind == "group":
-            context_members.extend(ctx.neighbour_members if (ctx.images or ctx.audios) else [])
+            context_members.extend(
+                [m for m in ctx.neighbour_members if not self.bot_guard.known_bot(m)]
+                if (ctx.images or ctx.audios)
+                else []
+            )
             for entry in ctx.history:
                 if entry.get("role") == "user" and re.fullmatch(
                     r"[1-9][0-9]{0,19}", str(entry.get("user_id", ""))
@@ -1892,7 +1981,12 @@ class _ServiceTurnMixin:
             and not self.bot_guard.known_bot(message)
         ):
             await self._auto_save_meme(
-                message, [*ctx.neighbour_members, *ctx.members], actions.save_meme_label
+                message,
+                [
+                    *(m for m in ctx.neighbour_members if not self.bot_guard.known_bot(m)),
+                    *ctx.members,
+                ],
+                actions.save_meme_label,
             )
         if (
             actions.set_longnick

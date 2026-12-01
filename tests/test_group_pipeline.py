@@ -429,6 +429,7 @@ async def test_observer_ignores_other_mentions_blocked_users_unknown_groups_and_
     store.groups.clock = lambda: clock[0]
     base = group(message, "normal")
     settings.bot_qq_ids.add("60000")
+    settings.bot_reply_thresholds["60000"] = 1.0
     settings.muted_user_ids.add("70000")
     for update in [
         {"mentioned_ids": ["80000"]},
@@ -439,6 +440,15 @@ async def test_observer_ignores_other_mentions_blocked_users_unknown_groups_and_
     ]:
         await store.groups.observe(base.model_copy(update=update))
     assert not await store.all("SELECT * FROM group_recent_messages")
+    # Soft-threshold bots (< 1.00) are permitted in read-only group_recent_messages
+    # while still respecting other_mentions, muted groups, and muted_user_ids.
+    settings.bot_qq_ids.add("60001")
+    soft_bot = base.model_copy(
+        update={"event_id": "soft-bot", "user_id": "60001", "addressed": False}
+    )
+    await store.groups.observe(soft_bot)
+    assert len(await store.all("SELECT * FROM group_recent_messages")) == 1
+    await store.groups.clear_recent(base)
     await store.groups.observe(base)
     clock[0] += 301
     assert not await store.groups.previous_messages(group(message, "new"))

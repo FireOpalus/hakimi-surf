@@ -468,10 +468,33 @@ async def test_affection_service_lifecycle_commands_gating_farewell_and_unmute(
     # 4. Drop to Lv.2 (score=30): direct_reply_prob=0.85, low-res 1 image, no search/card/dual/Bili
     await store.runtime.affection.set_user_score("30000", 30, moderation=svc.moderation)
     monkeypatch.setattr("hakimi.service.random.random", lambda: 0.9)
+    # 4a) Private DM probability skip remains a 0-token pre-gate drop (neither screen nor generate).
+    ignored_before_dm = svc.counters["affection_prob_ignored"]
     ai.fail_on_call = True
-    await run_msg(_member_msg(message, event_id="lv2-drop", text="你好", created_at=now + 30))
-    assert svc.counters["affection_prob_ignored"] >= 1
+    await run_msg(
+        _member_msg(
+            message,
+            event_id="lv2-dm-drop",
+            kind="private",
+            conversation_id="30000",
+            text="私聊你好",
+            created_at=now + 29,
+        )
+    )
+    assert svc.counters["affection_prob_ignored"] == ignored_before_dm + 1
     ai.fail_on_call = False
+
+    # 4b) Group addressed probability skip still runs safety screen + admit_history, never generate.
+    ignored_before_grp = svc.counters["affection_prob_ignored"]
+    screens_before_grp = sum(1 for c in ai.calls if c[0] == "screen")
+    gens_before_grp = sum(1 for c in ai.calls if c[0] == "generate")
+    lv2_grp_drop = _member_msg(message, event_id="lv2-drop", text="你好", created_at=now + 30)
+    await run_msg(lv2_grp_drop)
+    assert svc.counters["affection_prob_ignored"] == ignored_before_grp + 1
+    assert sum(1 for c in ai.calls if c[0] == "screen") == screens_before_grp + 1
+    assert sum(1 for c in ai.calls if c[0] == "generate") == gens_before_grp
+    grp_recent = (await svc.sessions.snapshot(lv2_grp_drop))["recent_messages"]
+    assert any(item.get("event_id") == "lv2-drop" and "你好" in item["text"] for item in grp_recent)
 
     # Poke at Lv.2 under default config -> 0-Token ignore with escalating penalty (-1, -2)
     ai.fail_on_call = True
