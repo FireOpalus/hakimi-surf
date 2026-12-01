@@ -13,8 +13,34 @@ from zoneinfo import ZoneInfo
 from .modules.base import sanitize_sensor_text
 from .proactive_policy import hours_bounds
 
-MC_TASKS = frozenset({"goto", "explore", "mine", "gather", "follow"})
 MC_ONLINE_TASKS = frozenset({"online", "companion"})
+MC_WORK_TASKS = frozenset(
+    {
+        "goto",
+        "explore",
+        "mine",
+        "gather",
+        "follow",
+        "craft",
+        "smelt",
+        "acquire",
+        "hunt",
+        "sleep",
+        "chest",
+        "place",
+        "give",
+        "shelter",
+        "drop_junk",
+        "attack",
+        "farm",
+        "interact",
+        "guard",
+        "evade",
+        "observe",
+        "look_signs",
+    }
+)
+MC_TASKS = MC_WORK_TASKS | MC_ONLINE_TASKS
 NEWS_TTL = 48 * 3600
 MC_ROUTINE_NEWS_TTL = 6 * 3600
 _MC_PROACTIVE_RE = re.compile(
@@ -390,7 +416,21 @@ MAX_DAY_REST_MINUTES = 90
 MAX_DAY_REST_PER_DAY = 2
 DAY_REST_COOLDOWN_SECONDS = 3 * 3600
 DAY_REST_PRE_SLEEP_MINUTES = 120
-NON_MILESTONE_MC_ACTIONS = frozenset({"chat", "observe", "goto", "follow", "shelter", "chest"})
+NON_MILESTONE_MC_ACTIONS = frozenset(
+    {
+        "chat",
+        "observe",
+        "goto",
+        "follow",
+        "shelter",
+        "chest",
+        "place",
+        "drop_junk",
+        "farm",
+        "interact",
+        "evade",
+    }
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS world_rhythm (
@@ -792,21 +832,11 @@ class WorldExperience:
             if not disconnected and observed < row["mc_seen"]:
                 return
             await self.store.db.execute("UPDATE world_rhythm SET mc_seen=? WHERE id=1", (observed,))
+            task = str(task or "").strip().lower()
             if not task and not row["mc_task"] and not disconnected:
                 return
             await self.advance_tx(now)
-            if task in MC_TASKS and observed + 40 > now and not disconnected:
-                await self.end_day_rest_tx(now)
-                await self.store.db.execute(
-                    "UPDATE world_rhythm SET mc_task=?,mc_until=? WHERE id=1", (task, observed + 40)
-                )
-                await self.store.db.execute(
-                    "UPDATE world_state SET "
-                    "current_module='minecraft',focus_level='HIGH',mood='focused',"
-                    "updated_at=? WHERE singleton=1",
-                    (now,),
-                )
-            elif task in MC_ONLINE_TASKS and observed + 40 > now and not disconnected:
+            if task in MC_ONLINE_TASKS and observed + 40 > now and not disconnected:
                 await self.end_day_rest_tx(now)
                 await self.store.db.execute(
                     "UPDATE world_rhythm SET mc_task=?,mc_until=? WHERE id=1", (task, observed + 40)
@@ -814,6 +844,17 @@ class WorldExperience:
                 await self.store.db.execute(
                     "UPDATE world_state SET "
                     "current_module='minecraft',focus_level='MEDIUM',mood='playful',"
+                    "updated_at=? WHERE singleton=1",
+                    (now,),
+                )
+            elif task in MC_TASKS and observed + 40 > now and not disconnected:
+                await self.end_day_rest_tx(now)
+                await self.store.db.execute(
+                    "UPDATE world_rhythm SET mc_task=?,mc_until=? WHERE id=1", (task, observed + 40)
+                )
+                await self.store.db.execute(
+                    "UPDATE world_state SET "
+                    "current_module='minecraft',focus_level='HIGH',mood='focused',"
                     "updated_at=? WHERE singleton=1",
                     (now,),
                 )

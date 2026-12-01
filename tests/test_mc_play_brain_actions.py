@@ -338,7 +338,7 @@ async def test_mc_plugin_tactical_event_downgrade_cooldown_and_smelt_gather_coun
             input_summary="cruise",
         )
         assert dispatched[-1] == {"action_type": "gather", "block_type": "oak_log", "count": 4}
-        assert bridge_timeouts[-1] == ("mc.dispatch_goal", 40.0)
+        assert bridge_timeouts[-1] == ("mc.dispatch_goal", 46.0)
         assert plugin.brain.recent_turns[-1]["outcome"] == "gather:oak_logx4"
 
         smelt_dec = McBrainDecision(
@@ -774,9 +774,12 @@ async def test_mc_drop_junk_end_to_end_dispatch_and_zero_token_cruise_fast_path(
         screen_calls += 1
         return make_cruise_gate_response(should_replan=False, stance="keep_current", template=None)
 
-    async def fake_generate(_scene: str, _payload: dict[str, Any], **_kw: Any) -> str:
+    gen_payloads: list[dict[str, Any]] = []
+
+    async def fake_generate(_scene: str, payload: dict[str, Any], **_kw: Any) -> str:
         nonlocal gen_calls
         gen_calls += 1
+        gen_payloads.append(payload)
         return make_decision_json("chest", mode="deposit", reason="无杂物可丢改存箱子")
 
     plugin = make_unit_mc_plugin(
@@ -873,12 +876,18 @@ async def test_mc_drop_junk_end_to_end_dispatch_and_zero_token_cruise_fast_path(
         assert dispatched == [{"action_type": "drop_junk"}]
         assert plugin.brain.recent_turns[-1]["outcome"] == "drop_junk:no_junk_to_drop"
 
-        # 70s later (> 60s normal cooldown, < 300s no_junk cooldown) -> normal cruise gate runs.
+        # 70s later (> 60s normal cooldown, < 300s no_junk cooldown) -> even if L1 says
+        # keep_current, bag_full_need_chest escalates to L2 with advice to deposit into a chest!
         dispatched.clear()
         now[0] += 70.0
         await plugin.brain._execute_cycle("cruise")
         assert screen_calls == screen_before + 1
-        assert dispatched == []
+        assert gen_calls >= 1
+        assert gen_payloads[-1]["routing_hint"]["hint"] == "bag_full_need_chest"
+        assert "chest" in gen_payloads[-1]["routing_hint"]["bag_full_advice"]
+        assert dispatched == [{"action_type": "chest", "mode": "deposit", "count": 16}]
+        # Successful chest deposit clears _no_junk_cooldown_until so next cycle doesn't re-trigger.
+        assert plugin.brain._no_junk_cooldown_until < 0
 
         # 6. Direct L2 drop_junk decision works outside shelter and is pre-blocked inside shelter.
         dispatched.clear()
@@ -907,5 +916,539 @@ async def test_mc_drop_junk_end_to_end_dispatch_and_zero_token_cruise_fast_path(
         assert dispatched == []
         assert plugin.brain.recent_turns[-1]["outcome"] == "drop_junk:in_shelter"
         assert plugin.brain._recovery_retry_pending is False
+    finally:
+        await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_wave2_full_game_actions_partial_progress_and_camp_memory() -> None:
+    """Verify attack/farm/interact/smelt/mine/place/observe/stay, partial progress & camp memory."""
+    now = [30_000.0]
+    kv_store: dict[str, Any] = {}
+    dispatched: list[dict[str, Any]] = []
+    receipt_queue: list[dict[str, Any]] = []
+
+    async def fake_bridge(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert action == "mc.dispatch_goal"
+        dispatched.append(dict(params))
+        return receipt_queue.pop(0) if receipt_queue else {"ok": True, "accepted": True}
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        kv_store=kv_store,
+        bridge=fake_bridge,
+    )
+    plugin.apply_snapshot(
+        connected_snapshot(
+            pos=(10.0, 64.0, 10.0),
+            dimension="minecraft:overworld",
+            nearby_players=[],
+        )
+    )
+    assert plugin.snapshot.dimension == "overworld"
+
+    try:
+        # 1. attack valid hostile vs invalid passive/player
+        receipt_queue.append(
+            {"ok": True, "accepted": True, "target_mob": "blaze", "killed_count": 2}
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="attack", target_mob="blaze", count=2, reason="打烈焰棒"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {"action_type": "attack", "target_mob": "blaze", "count": 2}
+        assert plugin.brain.recent_turns[-1]["outcome"] == "attacked:blazex2"
+
+        dispatched_before = len(dispatched)
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="attack", target_mob="villager", count=1, reason="非法目标"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert len(dispatched) == dispatched_before
+        assert plugin.brain.recent_turns[-1]["outcome"] == "attack:invalid_mob:villager"
+
+        # 2. farm & interact (throw_eye heading + reclaim_station -> station_type)
+        receipt_queue.append(
+            {"ok": True, "accepted": True, "harvested_count": 6, "planted_count": 6}
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="farm", mode="auto", item_name="wheat", count=8, reason="收割补种"
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {
+            "action_type": "farm",
+            "mode": "auto",
+            "crop": "wheat",
+            "count": 8,
+        }
+        assert plugin.brain.recent_turns[-1]["outcome"] == "farmed:auto:h6/p6"
+
+        receipt_queue.append({"ok": True, "accepted": True, "heading": 127.5})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="interact", mode="throw_eye", reason="定位要塞"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {"action_type": "interact", "mode": "throw_eye"}
+        assert plugin.brain.recent_turns[-1]["outcome"] == "interact:throw_eye:heading=127.5"
+
+        receipt_queue.append({"ok": True, "accepted": True})
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="interact",
+                mode="reclaim_station",
+                item_name="crafting_table",
+                reason="打包工作台",
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {
+            "action_type": "interact",
+            "mode": "reclaim_station",
+            "station_type": "crafting_table",
+        }
+        assert plugin.brain.recent_turns[-1]["outcome"] == "interact:reclaim_station:ok"
+
+        # 3. mine staircase target_y=0 and target_y=-58 + drop_left + place coords + drop_junk count
+        receipt_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "block": "deepslate_diamond_ore",
+                "collected_count": 3,
+                "uncollected_count": 1,
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="mine",
+                mode="staircase",
+                block_type="deepslate_diamond_ore",
+                count=4,
+                target_y=-58,
+                reason="阶梯下矿找钻石",
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {
+            "action_type": "mine",
+            "block_type": "deepslate_diamond_ore",
+            "count": 4,
+            "mode": "staircase",
+            "target_y": -58,
+        }
+        assert (
+            plugin.brain.recent_turns[-1]["outcome"] == "mine:deepslate_diamond_orex3(drop_left=1)"
+        )
+
+        receipt_queue.append({"ok": True, "accepted": True, "block": "iron_ore"})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="mine", mode="branch", target_y=0, reason="Y=0支道"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1]["target_y"] == 0
+
+        receipt_queue.append({"ok": True, "accepted": True, "placed_pos": [12, 64, 12]})
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="place", item_name="obsidian", x=12, y=64, z=12, reason="搭传送门框"
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {
+            "action_type": "place",
+            "item_name": "obsidian",
+            "x": 12.0,
+            "y": 64.0,
+            "z": 12.0,
+        }
+
+        receipt_queue.append({"ok": True, "accepted": True, "tossed_count": 2, "free_slots": 8})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="drop_junk", count=3, reason="清3组杂物"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {"action_type": "drop_junk", "max_stacks": 3}
+
+        # 4. smelt collect/fuel_name/partial progress & acquire unsupported/station_pos
+        receipt_queue.append(
+            {
+                "ok": False,
+                "accepted": True,
+                "partial": True,
+                "reason": "smelt_timeout",
+                "output_item": "iron_ingot",
+                "smelted_count": 2,
+                "remaining_in_furnace": 4,
+                "furnace_pos": [11, 64, 10],
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="smelt",
+                item_name="raw_iron",
+                fuel_name="charcoal",
+                count=6,
+                reason="用木炭烧铁",
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {
+            "action_type": "smelt",
+            "item_name": "raw_iron",
+            "count": 6,
+            "fuel_name": "charcoal",
+        }
+        assert plugin.brain.recent_turns[-1]["outcome"] == "smelt:partial:iron_ingotx2(rem=4)"
+        assert plugin.brain._consecutive_failures == 0
+        assert plugin.brain._chain_next_step is True
+        assert plugin.brain._waypoints["furnace"]["pos"] == [11, 64, 10]
+
+        receipt_queue.append(
+            {"ok": True, "accepted": True, "output_item": "iron_ingot", "smelted_count": 4}
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="smelt", mode="collect", reason="取回熔炉成品"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {"action_type": "smelt", "mode": "collect"}
+        assert plugin.brain.recent_turns[-1]["outcome"] == "smelted:iron_ingotx4"
+
+        receipt_queue.append(
+            {
+                "ok": False,
+                "accepted": True,
+                "reason": "acquire_item_not_supported",
+                "item_name": "ender_eye",
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="acquire",
+                item_name="minecraft:eye_of_ender",
+                reason="尝试筹料末影之眼",
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {
+            "action_type": "acquire",
+            "item_name": "ender_eye",
+            "count": 1,
+        }
+        assert (
+            plugin.brain.recent_turns[-1]["outcome"]
+            == "acquire:unsupported:ender_eye:use_craft_or_mine"
+        )
+
+        # Direct plugin.dispatch_goal also normalizes legacy eye_of_ender -> canonical ender_eye.
+        receipt_queue.append({"ok": True, "accepted": True, "item_name": "ender_eye"})
+        goal_eye = await plugin.dispatch_goal(
+            {"action_type": "craft", "item_name": "eye_of_ender", "count": 2}
+        )
+        assert goal_eye["ok"] is True
+        assert dispatched[-1] == {"action_type": "craft", "item_name": "ender_eye", "count": 2}
+
+        # 5. observe/look_signs/stay non-empty outcomes + multi-chest & distant camp_bed memory
+        receipt_queue.append({"ok": True, "accepted": True, "rare_blocks": ["diamond_ore"]})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="observe", reason="观察矿脉"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain.recent_turns[-1]["outcome"] == "observed:rares=diamond_ore"
+
+        receipt_queue.append({"ok": True, "accepted": True, "signs": ["欢迎来到猫猫基地"]})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="look_signs", reason="读牌子"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain.recent_turns[-1]["outcome"] == "signs:欢迎来到猫猫基地"
+
+        receipt_queue.append({"ok": True, "accepted": True})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="stay", reason="原地停下"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain.recent_turns[-1]["outcome"] == "stay:ok"
+
+        # Primary home bed at [10, 64, 10] preserved when sleeping >32m away at [100, 64, 10]
+        receipt_queue.append({"ok": True, "accepted": True, "slept": True, "bed_pos": [10, 64, 10]})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="sleep", reason="主营地睡觉"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        receipt_queue.append(
+            {"ok": True, "accepted": True, "slept": True, "bed_pos": [100, 64, 10]}
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="sleep", reason="远行临时营地睡觉"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._waypoints["home"]["pos"] == [10, 64, 10]
+        assert plugin.brain._waypoints["camp_bed"]["pos"] == [100, 64, 10]
+
+        # Multi-chest waypoints & contents persisted to mc_camp_memory KV
+        receipt_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "chest_pos": [12, 64, 10],
+                "chest_summary": ["iron_ingot:16", "coal:32"],
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="chest", mode="inspect", reason="查1号箱"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        receipt_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "chest_pos": [50, 64, 10],
+                "chest_summary": ["diamond:4"],
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="chest", mode="inspect", reason="查2号箱"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._waypoints["chest"]["pos"] == [12, 64, 10]
+        assert plugin.brain._waypoints["chest_2"]["pos"] == [50, 64, 10]
+        assert plugin.brain._camp.chest_contents["chest"] == ["iron_ingot:16", "coal:32"]
+        assert plugin.brain._camp.chest_contents["chest_2"] == ["diamond:4"]
+        assert "mc_camp_memory" in kv_store
+        state = plugin.brain._state_payload(plugin.snapshot)
+        assert state["camp_chests"]["chest"] == ["iron_ingot:16", "coal:32"]
+
+        # 6. Verifier #41 fixes: {x,y,z} station_pos, tuple->bool waypoints_dirty, throw_eye
+        #    heading+bearing_deg, fled_to dict, rare_blocks dict formatting, reclaim eviction,
+        #    GatherArgs vs MineArgs split, and FarmArgs radius/mode bounds.
+        receipt_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "item_name": "iron_pickaxe",
+                "crafted_count": 1,
+                "station_pos": {"x": 21, "y": 64, "z": -7},
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="craft", item_name="iron_pickaxe", reason="记录dict工作台"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._waypoints["workbench"]["pos"] == [21, 64, -7]
+
+        # Invalid bed_pos returns real bool waypoints_dirty=False (not truthy tuple)
+        receipt_queue.append({"ok": True, "accepted": True, "slept": True, "bed_pos": "bad"})
+        sleep_exec = await plugin.brain._handle_action_sleep(
+            plugin.brain._action_context_for_test(McBrainDecision(action="sleep"))
+            if hasattr(plugin.brain, "_action_context_for_test")
+            else __import__(
+                "plugins.minecraft.play_brain_actions", fromlist=["_ActionContext"]
+            )._ActionContext(
+                decision=McBrainDecision(action="sleep"),
+                snap=plugin.snapshot,
+                speaking_player="",
+                cur_dim="overworld",
+            )
+        )
+        assert sleep_exec.waypoints_dirty is False
+
+        # throw_eye string heading + numeric bearing_deg
+        receipt_queue.append({"ok": True, "accepted": True, "heading": "NE", "bearing_deg": 45})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="interact", mode="throw_eye", reason="追踪要塞方位"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain.recent_turns[-1]["outcome"] == "interact:throw_eye:NE(45deg)"
+
+        receipt_queue.append({"ok": True, "accepted": True, "heading": "SW", "bearing_deg": 225.5})
+        eye_goal = await plugin.dispatch_goal({"action_type": "interact", "mode": "throw_eye"})
+        assert eye_goal["artifacts"]["heading"] == "SW"
+        assert eye_goal["artifacts"]["bearing_deg"] == 225.5
+
+        # fled_to dict {x, z} normalized in artifacts
+        receipt_queue.append({"ok": True, "accepted": True, "fled_to": {"x": 12.4, "z": -8.2}})
+        atk_goal = await plugin.dispatch_goal({"action_type": "attack", "target_mob": "blaze"})
+        assert atk_goal["artifacts"]["fled_to"] == [12, -8]
+
+        # observe rare_blocks dict formatted cleanly (not HTML-escaped dict repr)
+        receipt_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "rare_blocks": [{"block": "diamond_ore", "pos": [12, -58, 4]}],
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="observe", reason="观察深层矿脉"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain.recent_turns[-1]["outcome"] == "observed:rares=diamond_ore@(12,-58,4)"
+
+        # reclaim_station & reclaim_bed evict waypoints
+        plugin.apply_snapshot(connected_snapshot(pos=(21.0, 64.0, -7.0), nearby_players=[]))
+        receipt_queue.append(
+            {"ok": True, "accepted": True, "station_type": "crafting_table", "pos": [21, 64, -7]}
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="interact",
+                mode="reclaim_station",
+                item_name="crafting_table",
+                reason="回收工作台",
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert "workbench" not in plugin.brain._waypoints
+
+        plugin.apply_snapshot(connected_snapshot(pos=(100.0, 64.0, 10.0), nearby_players=[]))
+        receipt_queue.append({"ok": True, "accepted": True, "bed_pos": [100, 64, 10]})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="interact", mode="reclaim_bed", reason="回收临时床"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert "camp_bed" not in plugin.brain._waypoints
+        assert "home" in plugin.brain._waypoints
+
+        # GatherArgs (count<=8, no mode) vs MineArgs (count<=16, mode/target_y) & FarmArgs bounds
+        bad_gather = await plugin.dispatch_goal({"action_type": "gather", "count": 9})
+        assert bad_gather["ok"] is False and bad_gather["reason"] == "invalid_action_arguments"
+        receipt_queue.append({"ok": True, "accepted": True})
+        ok_mine = await plugin.dispatch_goal(
+            {"action_type": "mine", "mode": "staircase", "count": 16, "target_y": -58}
+        )
+        assert ok_mine["ok"] is True
+        bad_farm = await plugin.dispatch_goal({"action_type": "farm", "mode": "breed"})
+        assert bad_farm["ok"] is False and bad_farm["reason"] == "invalid_action_arguments"
+        receipt_queue.append({"ok": True, "accepted": True})
+        ok_farm = await plugin.dispatch_goal(
+            {"action_type": "farm", "mode": "auto", "radius": 24, "count": 16}
+        )
+        assert ok_farm["ok"] is True
+
+        # 7. Verifier #55 P2-2 & P2-3 + #56 gen_payload["state"] completeness:
+        #    - Mixed-case item IDs normalize cleanly; hazard_berry_bush accepted in reflex_modes.
+        receipt_queue.append({"ok": True, "accepted": True, "item_name": "iron_ingot"})
+        mixed_res = await plugin.dispatch_goal(
+            {"action_type": "craft", "item_name": "Minecraft:Iron_Ingot", "count": 1}
+        )
+        assert mixed_res["ok"] is True
+        assert dispatched[-1]["item_name"] == "iron_ingot"
+
+        plugin.apply_snapshot(
+            connected_snapshot(
+                pos=(10.0, 40.0, 10.0),
+                dimension="overworld",
+                time_of_day="day",
+                free_slots=4,
+                sky_exposed=False,
+                in_shelter=True,
+                wearing_gold_armor=True,
+                has_water_bucket=True,
+                cave_entry_pos=(10.0, 64.0, 10.0),
+                reflex_modes=["hazard_berry_bush", "sheltered"],
+            )
+        )
+        assert "hazard_berry_bush" in plugin.snapshot.reflex_modes
+        full_state = plugin.brain._state_payload(plugin.snapshot)
+        for req_key in (
+            "free_slots",
+            "progression_stage",
+            "chest_contents",
+            "sky_exposed",
+            "cave_entry_pos",
+            "wearing_gold_armor",
+            "has_water_bucket",
+            "in_shelter",
+            "time_of_day",
+            "dimension",
+        ):
+            assert req_key in full_state, f"missing state key: {req_key}"
+        assert full_state["cave_entry_pos"] == [10, 64, 10]
+        assert full_state["chest_contents"]["chest"] == ["iron_ingot:16", "coal:32"]
+
+        # Emptying chest_contents & saving persists empty {} to KV so restart doesn't resurrect it.
+        plugin.brain._camp.chest_contents.clear()
+        await plugin.brain._save_waypoints_safe()
+        assert kv_store["mc_camp_memory"] == {"chest_contents": {}}
+        reloaded = make_unit_mc_plugin(clock=lambda: now[0], kv_store=kv_store, bridge_ready=False)
+        try:
+            await reloaded.brain.load_waypoints()
+            assert reloaded.brain._camp.chest_contents == {}
+        finally:
+            await reloaded.close()
     finally:
         await plugin.close()

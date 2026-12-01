@@ -47,6 +47,9 @@ from .proxy import _PluginSession
 
 log = logging.getLogger("hakimi")
 
+_MC_DISPATCH_GOAL_RPC_TIMEOUT = 50.0
+_MAX_UNAVAILABLE_ACTIONS_PER_STATUS = 64
+
 _CORE_FRAME_TYPES = frozenset(
     {
         "ping",
@@ -1073,7 +1076,9 @@ class PluginBusDomainBridgeMixin:
                             )
                         ):
                             base_timeout = float(getattr(self.s, "node_ws_rpc_timeout", 15.0))
-                            call_kwargs["timeout"] = max(base_timeout, 40.0)
+                            call_kwargs["timeout"] = max(
+                                base_timeout, _MC_DISPATCH_GOAL_RPC_TIMEOUT
+                            )
                     data = await nt.call(action, params, **call_kwargs)
                 except asyncio.CancelledError:
                     raise
@@ -1251,7 +1256,10 @@ class PluginBusDomainBridgeMixin:
                 raise Rejected("plugin_invalid_schema")
         if "unavailable_actions" in frame and frame["unavailable_actions"] is not None:
             raw_unavail = frame["unavailable_actions"]
-            if not isinstance(raw_unavail, dict) or len(raw_unavail) > 32:
+            if (
+                not isinstance(raw_unavail, dict)
+                or len(raw_unavail) > _MAX_UNAVAILABLE_ACTIONS_PER_STATUS
+            ):
                 raise Rejected("plugin_invalid_schema")
             declared = {a.name for a in proxy.actions()}
             if not raw_unavail:

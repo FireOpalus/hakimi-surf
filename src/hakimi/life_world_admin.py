@@ -109,6 +109,32 @@ class LedgerEventAdminCreate(BaseModel):
         return value.strip()
 
 
+_MC_BRAIN_TELEMETRY_KEYS = frozenset(
+    {
+        "brain_enabled",
+        "brain_active",
+        "session_intent",
+        "active_plan",
+        "waypoints",
+        "action_log",
+        "progression_stage",
+        "chest_contents",
+        "brain_calls_recent",
+        "brain_last_reason",
+        "brain_screen_blocked_count",
+        "brain_cruise_skipped_count",
+        "brain_layer1_routed_count",
+    }
+)
+
+
+def _normalize_mc_dimension(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if text.lower().startswith("minecraft:"):
+        text = text[10:]
+    return text
+
+
 class MinecraftAdminGoalRequest(BaseModel):
     """Strict admin control request for Mineflayer goals and pause/resume."""
 
@@ -121,7 +147,10 @@ class MinecraftAdminGoalRequest(BaseModel):
         "disconnect",
         "explore",
         "mine",
+        "gather",
         "goto",
+        "follow",
+        "observe",
         "build_plan",
         "chat",
         "look_signs",
@@ -129,15 +158,57 @@ class MinecraftAdminGoalRequest(BaseModel):
         "idle",
         "pause",
         "resume",
+        "craft",
+        "acquire",
+        "smelt",
+        "hunt",
+        "sleep",
+        "chest",
+        "drop_junk",
+        "place",
+        "give",
+        "shelter",
+        "guard",
+        "evade",
+        "attack",
+        "farm",
+        "interact",
     ]
+    intent: str = Field(default="", max_length=80)
     topic: str = Field(default="", max_length=80)
     block_type: str = Field(default="", max_length=48)
+    item_name: str = Field(default="", max_length=64)
+    fuel_name: str = Field(default="", max_length=64)
+    target_mob: str = Field(default="", max_length=32)
+    target_player: str = Field(default="", max_length=16)
+    crop: str = Field(default="", max_length=48)
+    mode: str = Field(default="", max_length=32)
+    station_type: str = Field(default="", max_length=64)
     message: str = Field(default="", max_length=120)
+    count: int | None = Field(default=None, ge=1, le=64)
+    max_stacks: int | None = Field(default=None, ge=1, le=12)
+    radius: int | None = Field(default=None, ge=2, le=24)
+    max_distance: float | None = Field(default=None, ge=1.0, le=2048.0)
+    target_y: int | None = Field(default=None, ge=-64, le=320)
+    sleep_server: bool | None = None
+    xz_only: bool | None = None
     x: float | None = None
     y: float | None = None
     z: float | None = None
 
-    @field_validator("topic", "block_type", "message")
+    @field_validator(
+        "intent",
+        "topic",
+        "block_type",
+        "item_name",
+        "fuel_name",
+        "target_mob",
+        "target_player",
+        "crop",
+        "mode",
+        "station_type",
+        "message",
+    )
     @classmethod
     def _strip_text(cls, value: str) -> str:
         return value.strip()
@@ -181,21 +252,46 @@ def _collect_mc_agent_status(svc: Any) -> dict[str, Any]:
         candidate = mc_mod.status_dict()
         if isinstance(candidate, dict):
             raw = candidate
-    return {
+    out: dict[str, Any] = {
         "bridge_ready": bool(raw.get("bridge_ready", False)),
         "mc_enabled": bool(raw.get("mc_enabled", False)),
         "mc_configured": bool(raw.get("mc_configured", False)),
         "connected": bool(raw.get("connected", False)),
         "paused": bool(raw.get("paused", False)),
-        "dimension": str(raw.get("dimension") or ""),
+        "dimension": _normalize_mc_dimension(raw.get("dimension")),
         "pos": raw.get("pos"),
         "health": raw.get("health"),
         "food": raw.get("food"),
+        "active_task": str(raw.get("active_task") or ""),
         "activity": str(raw.get("activity") or ""),
         "nearby_entities": list(raw.get("nearby_entities") or []),
+        "nearby_players": list(raw.get("nearby_players") or []),
         "recent_chat_or_sign": str(raw.get("recent_chat_or_sign") or ""),
+        "equipment": dict(raw["equipment"]) if isinstance(raw.get("equipment"), dict) else {},
+        "inventory_summary": list(raw.get("inventory_summary") or []),
+        "free_slots": raw.get("free_slots"),
+        "safe_food_count": raw.get("safe_food_count"),
+        "in_water": bool(raw.get("in_water", False)),
+        "in_shelter": bool(raw.get("in_shelter", False)),
+        "sky_exposed": raw.get("sky_exposed"),
+        "sky_light": raw.get("sky_light"),
+        "combat_mode": str(raw.get("combat_mode") or "evade"),
+        "guard_target": str(raw.get("guard_target") or ""),
+        "time_of_day": str(raw.get("time_of_day") or ""),
+        "nearby_resources": list(raw.get("nearby_resources") or []),
+        "reflex_modes": list(raw.get("reflex_modes") or []),
+        "last_death_pos": raw.get("last_death_pos"),
+        "last_death_dimension": _normalize_mc_dimension(raw.get("last_death_dimension")),
+        "last_death_at": raw.get("last_death_at"),
+        "cave_entry_pos": raw.get("cave_entry_pos"),
+        "wearing_gold_armor": bool(raw.get("wearing_gold_armor", False)),
+        "has_water_bucket": bool(raw.get("has_water_bucket", False)),
         "updated_at": float(raw.get("updated_at", 0.0) or 0.0),
     }
+    for key, value in raw.items():
+        if key not in out and (key in _MC_BRAIN_TELEMETRY_KEYS or key.startswith("brain_")):
+            out[key] = value
+    return out
 
 
 async def _collect_modules_status(svc: Any, *, include_sensors: bool) -> list[dict[str, Any]]:

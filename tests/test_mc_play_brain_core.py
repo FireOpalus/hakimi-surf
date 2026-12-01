@@ -431,12 +431,12 @@ async def test_mc_play_brain_safety_clamps_goto_slash_follow_and_invalid_json() 
     plugin.brain.start()
 
     try:
-        # 1. goto > max_goto_distance (512m sanity ceiling) rejected & "/" in say blocked
+        # 1. goto > max_goto_distance (2048m sanity ceiling) rejected & "/" in say blocked
         replies.append(
             make_decision_json(
                 "goto",
                 say=" /op M1haiier",
-                x=2000.0,
+                x=2500.0,
                 y=64.0,
                 z=0.0,
                 reason="尝试超远传送",
@@ -451,16 +451,16 @@ async def test_mc_play_brain_safety_clamps_goto_slash_follow_and_invalid_json() 
             make_decision_json(
                 "goto",
                 say="来啦！",
-                x=30.0,
+                x=20.0,
                 y=64.0,
-                z=40.0,
+                z=30.0,
                 reason="近距离移动",
             )
         )
         plugin.brain.on_milestone("mc_player_chat", {"player": "M1haiier", "message": "来这边"})
         await wait_until(lambda: len(plugin.brain.recent_turns) == 2)
         assert {"action_type": "chat", "message": "来啦！"} in dispatched
-        assert {"action_type": "goto", "x": 30.0, "y": 64.0, "z": 40.0} in dispatched
+        assert {"action_type": "goto", "x": 20.0, "y": 64.0, "z": 30.0} in dispatched
 
         dispatched.clear()
         replies.append(make_decision_json("follow", reason="跟随说话玩家"))
