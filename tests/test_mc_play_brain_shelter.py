@@ -318,13 +318,13 @@ async def test_mc_action_log_not_truncated_by_plugin_bus_and_evade_shelter_backo
 
         now[0] += 1.0
         await plugin.brain._apply_decision(
-            McBrainDecision(action="goto", x=999, y=64, z=0, reason="too_far"),
+            McBrainDecision(action="goto", x=2500, y=64, z=0, reason="too_far"),
             snap=plugin.snapshot,
             speaking_player="",
             trigger="cruise",
             input_summary="cruise",
         )
-        assert plugin.brain.action_log[-1]["outcome"] == "goto:distance_exceeded(999m)"
+        assert plugin.brain.action_log[-1]["outcome"] == "goto:distance_exceeded(2500m)"
     finally:
         await plugin.close()
 

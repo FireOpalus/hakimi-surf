@@ -23,9 +23,12 @@ from .play_brain_actions import _PlayBrainActionsMixin
 from .play_brain_cruise import _PlayBrainCruiseMixin
 from .play_brain_models import (
     _ACTION_LOG_LIMIT,
+    _CAMP_MEMORY_STATE_KEY,
     _COLLAPSE_WS_RE,
-    _GOTO_RELAY_PLAN_PREFIX,
+    _DEATH_DESPAWN_SECONDS,
     _HANDLED_MILESTONE_EVENTS,
+    _HOME_BED_OVERWRITE_RADIUS,
+    _MAX_CHEST_RECORDS,
     _MAX_WAYPOINTS,
     _PINNED_WAYPOINTS,
     _PLAYER_NAME_RE,
@@ -34,13 +37,19 @@ from .play_brain_models import (
     MC_PLAY_ALLOWED_ACTIONS,
     MC_PLAY_RESPONSE_SCHEMA,
     MC_PLAY_TASK_INSTRUCTION,
+    CampMemory,
+    FailureTracker,
     McBrainConfig,
     McBrainDecision,
+    NavigationState,
+    RecapBuffer,
+    ShelterState,
     _clean_text,
     _is_near_duplicate_say,
     _sanitize_text,
     _scrub_patterns,
     _strip_json_fences,
+    normalize_dimension,
 )
 
 if TYPE_CHECKING:
@@ -50,10 +59,16 @@ __all__ = [
     "MC_PLAY_ALLOWED_ACTIONS",
     "MC_PLAY_RESPONSE_SCHEMA",
     "MC_PLAY_TASK_INSTRUCTION",
+    "CampMemory",
+    "FailureTracker",
     "McBrainConfig",
     "McBrainDecision",
     "McPlayBrain",
+    "NavigationState",
+    "RecapBuffer",
+    "ShelterState",
     "_sanitize_text",
+    "normalize_dimension",
 ]
 
 log = logging.getLogger("hakimi_plugin_minecraft")
@@ -76,26 +91,21 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self.layer1_routed_count: int = 0
         self.recent_turns: list[dict[str, Any]] = []
         self.action_log: deque[dict[str, Any]] = deque(maxlen=_ACTION_LOG_LIMIT)
-        self._waypoints: dict[str, dict[str, Any]] = {}
+
+        self._nav = NavigationState()
+        self._failures = FailureTracker()
+        self._shelter = ShelterState()
+        self._camp = CampMemory()
+        self._recap = RecapBuffer()
+
         self._active_plan: str = ""
         self._chain_next_step: bool = False
         self._recovery_retry_pending: bool = False
-        self._threat_interrupt_pending: bool = False
-        self._last_threat_mob: str = ""
-        self._goto_relay: dict[str, Any] | None = None
-        self._last_surface_pos: tuple[float, float, float] | None = None
-        self._last_surface_dim: str = ""
-        self._underground_active: bool = False
-        self._active_cave_entry: list[int] | None = None
-        self._active_cave_dim: str = ""
-        self._consecutive_failures: int = 0
-        self._last_failure_key: str = ""
-        self._same_failure_streak: int = 0
-        self._recent_failure_counts: dict[str, tuple[int, float]] = {}
         self._first_cruise_pending: bool = True
         self._last_turn_snapshot: dict[str, Any] | None = None
         self._last_reason: str = ""
         self._call_times: deque[float] = deque()
+        self._urgent_call_times: deque[float] = deque()
 
         self._task: asyncio.Task[None] | None = None
         self._waypoint_save_tasks: set[asyncio.Task[None]] = set()
@@ -115,32 +125,220 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._last_chat_handled_at: float = -1e9
         self._last_event_handled_at: float = -1e9
         self._last_decision_at: float = 0.0
+        self._unavailable_backoff_until: float = 0.0
         self._last_creeper_alert_chat_at: float = -1e9
         self._last_low_food_chat_at: float = -1e9
         self._last_combat_retreat_chat_at: float = -1e9
         self._last_evade_flee_at: float = -1e9
         self._last_drop_junk_at: float = -1e9
         self._drop_junk_cooldown_until: float = -1e9
-        self._last_death_chat_at: float = -1e9
-        self._last_death_escalate_at: float = -1e9
-        self._recent_death_times: deque[float] = deque(maxlen=8)
+        self._no_junk_cooldown_until: float = -1e9
         self._player_spotted_at: dict[str, float] = {}
         self._player_last_chat_at: dict[str, float] = {}
         self._recent_says: deque[tuple[float, str]] = deque(maxlen=12)
         self._consecutive_cruise_skips: int = 0
-        self._evade_backoff_active: bool = False
 
         self._last_mono: float = time.monotonic()
         self._last_clk: float = float(plugin.clock())
         self._virtual_now: float = 0.0
 
-        self._session_started_at: float | None = None
-        self._session_players: list[str] = []
-        self._session_chat_highlights: list[str] = []
-        self._session_milestones: list[str] = []
-        self._session_recap_flushed: bool = False
+    # --- Backward-compatible property aliases backed by structured state dataclasses ---
+    @property
+    def _waypoints(self) -> dict[str, dict[str, Any]]:
+        return self._camp.waypoints
+
+    @_waypoints.setter
+    def _waypoints(self, value: dict[str, dict[str, Any]]) -> None:
+        self._camp.waypoints = value
+
+    @property
+    def _chest_contents(self) -> dict[str, list[str]]:
+        return self._camp.chest_contents
+
+    @property
+    def _goto_relay(self) -> dict[str, Any] | None:
+        return self._nav.goto_relay
+
+    @_goto_relay.setter
+    def _goto_relay(self, value: dict[str, Any] | None) -> None:
+        self._nav.goto_relay = value
+
+    @property
+    def _last_surface_pos(self) -> tuple[float, float, float] | None:
+        return self._nav.last_surface_pos
+
+    @_last_surface_pos.setter
+    def _last_surface_pos(self, value: tuple[float, float, float] | None) -> None:
+        self._nav.last_surface_pos = value
+
+    @property
+    def _last_surface_dim(self) -> str:
+        return self._nav.last_surface_dim
+
+    @_last_surface_dim.setter
+    def _last_surface_dim(self, value: str) -> None:
+        self._nav.last_surface_dim = value
+
+    @property
+    def _underground_active(self) -> bool:
+        return self._nav.underground_active
+
+    @_underground_active.setter
+    def _underground_active(self, value: bool) -> None:
+        self._nav.underground_active = value
+
+    @property
+    def _active_cave_entry(self) -> list[int] | None:
+        return self._nav.active_cave_entry
+
+    @_active_cave_entry.setter
+    def _active_cave_entry(self, value: list[int] | None) -> None:
+        self._nav.active_cave_entry = value
+
+    @property
+    def _active_cave_dim(self) -> str:
+        return self._nav.active_cave_dim
+
+    @_active_cave_dim.setter
+    def _active_cave_dim(self, value: str) -> None:
+        self._nav.active_cave_dim = value
+
+    @property
+    def _consecutive_failures(self) -> int:
+        return self._failures.consecutive_failures
+
+    @_consecutive_failures.setter
+    def _consecutive_failures(self, value: int) -> None:
+        self._failures.consecutive_failures = value
+
+    @property
+    def _last_failure_key(self) -> str:
+        return self._failures.last_failure_key
+
+    @_last_failure_key.setter
+    def _last_failure_key(self, value: str) -> None:
+        self._failures.last_failure_key = value
+
+    @property
+    def _same_failure_streak(self) -> int:
+        return self._failures.same_failure_streak
+
+    @_same_failure_streak.setter
+    def _same_failure_streak(self, value: int) -> None:
+        self._failures.same_failure_streak = value
+
+    @property
+    def _recent_failure_counts(self) -> dict[str, tuple[int, float]]:
+        return self._failures.recent_failure_counts
+
+    @_recent_failure_counts.setter
+    def _recent_failure_counts(self, value: dict[str, tuple[int, float]]) -> None:
+        self._failures.recent_failure_counts = value
+
+    @property
+    def _evade_backoff_active(self) -> bool:
+        return self._shelter.evade_backoff_active
+
+    @_evade_backoff_active.setter
+    def _evade_backoff_active(self, value: bool) -> None:
+        self._shelter.evade_backoff_active = value
+
+    @property
+    def _threat_interrupt_pending(self) -> bool:
+        return self._shelter.threat_interrupt_pending
+
+    @_threat_interrupt_pending.setter
+    def _threat_interrupt_pending(self, value: bool) -> None:
+        self._shelter.threat_interrupt_pending = value
+
+    @property
+    def _last_threat_mob(self) -> str:
+        return self._shelter.last_threat_mob
+
+    @_last_threat_mob.setter
+    def _last_threat_mob(self, value: str) -> None:
+        self._shelter.last_threat_mob = value
+
+    @property
+    def _post_death_recovery_pending(self) -> bool:
+        return self._shelter.post_death_recovery_pending
+
+    @_post_death_recovery_pending.setter
+    def _post_death_recovery_pending(self, value: bool) -> None:
+        self._shelter.post_death_recovery_pending = value
+
+    @property
+    def _recent_death_times(self) -> deque[float]:
+        return self._shelter.recent_death_times
+
+    @property
+    def _last_death_chat_at(self) -> float:
+        return self._shelter.last_death_chat_at
+
+    @_last_death_chat_at.setter
+    def _last_death_chat_at(self, value: float) -> None:
+        self._shelter.last_death_chat_at = value
+
+    @property
+    def _last_death_escalate_at(self) -> float:
+        return self._shelter.last_death_escalate_at
+
+    @_last_death_escalate_at.setter
+    def _last_death_escalate_at(self, value: float) -> None:
+        self._shelter.last_death_escalate_at = value
+
+    @property
+    def _session_started_at(self) -> float | None:
+        return self._recap.session_started_at
+
+    @_session_started_at.setter
+    def _session_started_at(self, value: float | None) -> None:
+        self._recap.session_started_at = value
+
+    @property
+    def _session_players(self) -> list[str]:
+        return self._recap.session_players
+
+    @_session_players.setter
+    def _session_players(self, value: list[str]) -> None:
+        self._recap.session_players = value
+
+    @property
+    def _session_chat_highlights(self) -> list[str]:
+        return self._recap.session_chat_highlights
+
+    @_session_chat_highlights.setter
+    def _session_chat_highlights(self, value: list[str]) -> None:
+        self._recap.session_chat_highlights = value
+
+    @property
+    def _session_milestones(self) -> list[str]:
+        return self._recap.session_milestones
+
+    @_session_milestones.setter
+    def _session_milestones(self, value: list[str]) -> None:
+        self._recap.session_milestones = value
+
+    @property
+    def _session_recap_flushed(self) -> bool:
+        return self._recap.session_recap_flushed
+
+    @_session_recap_flushed.setter
+    def _session_recap_flushed(self, value: bool) -> None:
+        self._recap.session_recap_flushed = value
+
+    def reset_on_death(self) -> None:
+        """Clear stale active plans, evade backoff, failure streaks, and relays on death."""
+        self._nav.reset_on_death()
+        self._failures.reset_on_death()
+        self._shelter.reset_on_death()
+        self._active_plan = ""
+        self._chain_next_step = False
+        self._recovery_retry_pending = False
 
     def _now(self) -> float:
+        if self.config.pure_virtual_clock:
+            return float(self.plugin.clock())
         cur_mono = time.monotonic()
         cur_clk = float(self.plugin.clock())
         dm = max(0.0, cur_mono - self._last_mono)
@@ -158,17 +356,20 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         cutoff = now - 600.0
         while self._call_times and self._call_times[0] <= cutoff:
             self._call_times.popleft()
+        while self._urgent_call_times and self._urgent_call_times[0] <= cutoff:
+            self._urgent_call_times.popleft()
 
     def is_ready(self) -> bool:
-        """Return True when brain execution is permitted and the MC bot is connected."""
+        """Return True when brain execution is permitted and the MC bot is alive & connected."""
         p = self.plugin
-        return bool(
-            p.enable_brain
-            and p.enabled
-            and not p.paused
-            and p.snapshot.connected
-            and p.bridge_ready
-        )
+        snap = p.snapshot
+        if not (
+            p.enable_brain and p.enabled and not p.paused and snap.connected and p.bridge_ready
+        ):
+            return False
+        if snap.health is not None and snap.health <= 0:
+            return False
+        return str(snap.activity or "").strip() != "等待复活"
 
     def telemetry(self) -> dict[str, Any]:
         """Return bounded telemetry fields exposed in `MinecraftPlugin.status_dict()`."""
@@ -181,8 +382,10 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             "session_intent": _sanitize_text(self.plugin.session_intent, max_tokens=40),
             "active_plan": self._active_plan,
             "waypoints": self._telemetry_waypoints(),
+            "progression_stage": self._compute_progression_stage(self.plugin.snapshot),
+            "chest_contents": {k: list(v) for k, v in self._camp.chest_contents.items()},
             "action_log": list(self.action_log)[-_ACTION_LOG_LIMIT:],
-            "brain_calls_recent": len(self._call_times),
+            "brain_calls_recent": len(self._call_times) + len(self._urgent_call_times),
             "brain_last_reason": _sanitize_text(self._last_reason, max_tokens=30),
             "brain_screen_blocked_count": int(self.screen_blocked_count),
             "brain_cruise_skipped_count": int(self.cruise_skipped_count),
@@ -191,6 +394,8 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
 
     @staticmethod
     def _coerce_waypoint_pos(raw: Any) -> list[int] | None:
+        if isinstance(raw, dict) and all(k in raw for k in ("x", "y", "z")):
+            raw = (raw["x"], raw["y"], raw["z"])
         if isinstance(raw, (list, tuple)) and len(raw) == 3:
             coords: list[int] = []
             for v in raw:
@@ -211,6 +416,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         dimension: str = "",
         entry_pos: Any = None,
         via: str = "",
+        despawn_at: float | None = None,
     ) -> bool:
         """Record or update a named spatial landmark in bounded memory."""
         clean_name = re.sub(r"[^a-z0-9_]", "_", str(name or "").strip().lower()).strip("_")[:32]
@@ -220,10 +426,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         if coords is None:
             return False
         dim = (
-            _sanitize_text(
-                str(dimension or getattr(self.plugin.snapshot, "dimension", "") or "overworld"),
-                max_tokens=12,
-            )
+            normalize_dimension(dimension or getattr(self.plugin.snapshot, "dimension", ""))
             or "overworld"
         )
         entry: dict[str, Any] = {
@@ -240,6 +443,13 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             entry["via"] = clean_via
         elif coerced_entry is not None:
             entry["via"] = "cave_entry"
+        if (
+            isinstance(despawn_at, (int, float))
+            and not isinstance(despawn_at, bool)
+            and math.isfinite(float(despawn_at))
+            and float(despawn_at) > 0
+        ):
+            entry["despawn_at"] = round(float(despawn_at), 1)
         self._waypoints[clean_name] = entry
         if len(self._waypoints) > _MAX_WAYPOINTS:
             removable = [
@@ -256,29 +466,132 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 evict_key, _ = removable.pop(0)
                 if evict_key != clean_name:
                     self._waypoints.pop(evict_key, None)
+                    self._camp.chest_contents.pop(evict_key, None)
         return True
 
+    def record_chest_waypoint(
+        self,
+        pos: Any,
+        *,
+        dimension: str = "",
+        items: Sequence[str] | None = None,
+    ) -> tuple[str, bool]:
+        """Record/update a camp chest waypoint (supporting multiple chests) & optional contents."""
+        coords = self._coerce_waypoint_pos(pos)
+        if coords is None:
+            return "", False
+        dim = (
+            normalize_dimension(dimension or getattr(self.plugin.snapshot, "dimension", ""))
+            or "overworld"
+        )
+        matched_name = ""
+        existing_chests: list[str] = []
+        for wp_name, wp in self._waypoints.items():
+            if not (wp_name == "chest" or wp_name.startswith("chest_")):
+                continue
+            existing_chests.append(wp_name)
+            wdim = normalize_dimension(wp.get("dimension") or "overworld") or "overworld"
+            wpos = wp.get("pos")
+            if (
+                wdim == dim
+                and isinstance(wpos, list)
+                and len(wpos) == 3
+                and math.dist(
+                    (float(coords[0]), float(coords[1]), float(coords[2])),
+                    (float(wpos[0]), float(wpos[1]), float(wpos[2])),
+                )
+                <= 4.5
+            ):
+                matched_name = wp_name
+                break
+        if not matched_name:
+            if "chest" not in self._waypoints:
+                matched_name = "chest"
+            else:
+                for idx in range(2, _MAX_CHEST_RECORDS + 1):
+                    cand = f"chest_{idx}"
+                    if cand not in self._waypoints:
+                        matched_name = cand
+                        break
+                if not matched_name:
+                    oldest = min(
+                        existing_chests or ["chest"],
+                        key=lambda k: float(self._waypoints.get(k, {}).get("updated_at") or 0.0),
+                    )
+                    matched_name = oldest
+        dirty = self.record_waypoint(matched_name, coords, dimension=dim)
+        if items is not None:
+            clean_items = [
+                _sanitize_text(str(it), max_tokens=8)[:32]
+                for it in list(items)[:16]
+                if isinstance(it, str) and ":" in it and it.strip()
+            ]
+            self._camp.chest_contents[matched_name] = clean_items
+            dirty = True
+        return matched_name, dirty
+
+    def record_bed_waypoint(self, pos: Any, *, dimension: str = "") -> tuple[str, bool]:
+        """Record bed as `home` if unset or near home; otherwise preserve `home` as `camp_bed`."""
+        coords = self._coerce_waypoint_pos(pos)
+        if coords is None:
+            return "", False
+        dim = (
+            normalize_dimension(dimension or getattr(self.plugin.snapshot, "dimension", ""))
+            or "overworld"
+        )
+        existing_home = self._waypoints.get("home")
+        if (
+            isinstance(existing_home, dict)
+            and (normalize_dimension(existing_home.get("dimension") or "overworld") or "overworld")
+            == dim
+            and isinstance(existing_home.get("pos"), list)
+            and len(existing_home["pos"]) == 3
+        ):
+            hpos = existing_home["pos"]
+            dist = math.dist(
+                (float(coords[0]), float(coords[1]), float(coords[2])),
+                (float(hpos[0]), float(hpos[1]), float(hpos[2])),
+            )
+            if dist > _HOME_BED_OVERWRITE_RADIUS:
+                return "camp_bed", self.record_waypoint("camp_bed", coords, dimension=dim)
+        return "home", self.record_waypoint("home", coords, dimension=dim)
+
     async def load_waypoints(self) -> None:
-        """Best-effort load persisted waypoints from plugin KV store on connect."""
+        """Best-effort load persisted waypoints and camp chest memory from KV store on connect."""
         state_get = getattr(self.plugin.client, "state_get", None)
         if not callable(state_get) or not getattr(self.plugin.client, "connected", False):
             return
         try:
             raw = await state_get(_WAYPOINTS_STATE_KEY)
         except Exception:
-            return
-        if not isinstance(raw, list):
-            return
-        for entry in raw[:_MAX_WAYPOINTS]:
-            if not isinstance(entry, dict):
-                continue
-            self.record_waypoint(
-                str(entry.get("name") or ""),
-                entry.get("pos"),
-                dimension=str(entry.get("dimension") or ""),
-                entry_pos=entry.get("entry_pos"),
-                via=str(entry.get("via") or ""),
-            )
+            raw = None
+        if isinstance(raw, list):
+            for entry in raw[:_MAX_WAYPOINTS]:
+                if not isinstance(entry, dict):
+                    continue
+                self.record_waypoint(
+                    str(entry.get("name") or ""),
+                    entry.get("pos"),
+                    dimension=str(entry.get("dimension") or ""),
+                    entry_pos=entry.get("entry_pos"),
+                    via=str(entry.get("via") or ""),
+                    despawn_at=entry.get("despawn_at"),
+                )
+        try:
+            raw_camp = await state_get(_CAMP_MEMORY_STATE_KEY)
+        except Exception:
+            raw_camp = None
+        if isinstance(raw_camp, dict):
+            raw_chests = raw_camp.get("chest_contents")
+            if isinstance(raw_chests, dict):
+                for cname, clist in list(raw_chests.items())[:_MAX_CHEST_RECORDS]:
+                    if isinstance(cname, str) and _WAYPOINT_NAME_RE.fullmatch(cname):
+                        if isinstance(clist, list):
+                            self._camp.chest_contents[cname] = [
+                                _sanitize_text(str(it), max_tokens=8)[:32]
+                                for it in clist[:16]
+                                if isinstance(it, str) and ":" in it
+                            ]
 
     async def _save_waypoints_safe(self) -> None:
         state_set = getattr(self.plugin.client, "state_set", None)
@@ -286,6 +599,14 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             return
         try:
             await state_set(_WAYPOINTS_STATE_KEY, list(self._waypoints.values())[:_MAX_WAYPOINTS])
+            await state_set(
+                _CAMP_MEMORY_STATE_KEY,
+                {
+                    "chest_contents": dict(
+                        list(self._camp.chest_contents.items())[:_MAX_CHEST_RECORDS]
+                    )
+                },
+            )
         except Exception:
             pass
 
@@ -328,16 +649,17 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
     def _nearby_waypoints_for_state(self, snap: Any) -> list[dict[str, Any]]:
         if not self._waypoints:
             return []
-        cur_dim = str(getattr(snap, "dimension", "") or "").strip()
+        cur_dim = normalize_dimension(getattr(snap, "dimension", ""))
         cur_pos = getattr(snap, "pos", None)
         has_pos = (
             isinstance(cur_pos, tuple)
             and len(cur_pos) == 3
             and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in cur_pos)
         )
+        now_clk = float(self.plugin.clock())
         ranked: list[tuple[int, float, dict[str, Any]]] = []
         for wp in self._waypoints.values():
-            wdim = str(wp.get("dimension") or "overworld")
+            wdim = normalize_dimension(wp.get("dimension") or "overworld") or "overworld"
             if cur_dim and cur_dim != "unknown" and wdim != cur_dim:
                 continue
             wpos = wp["pos"]
@@ -346,6 +668,9 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 item["entry_pos"] = list(wp["entry_pos"])
             if wp.get("via"):
                 item["via"] = str(wp["via"])
+            if wp["name"] == "last_death" and isinstance(wp.get("despawn_at"), (int, float)):
+                rem = int(round(float(wp["despawn_at"]) - now_clk))
+                item["despawn_in_sec"] = max(0, rem)
             dist = 999999.0
             if has_pos:
                 dist = math.dist(
@@ -362,17 +687,61 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         """Track open-surface -> underground cave descent and record `cave_entry` landmark."""
         if not bool(getattr(snap, "connected", False)):
             return False
-        cur_dim = str(getattr(snap, "dimension", "") or "").strip().lower() or "overworld"
-        if self._goto_relay and self._goto_relay.get("dimension") != cur_dim:
-            self._goto_relay = None
-        if self._last_surface_dim and self._last_surface_dim != cur_dim:
-            self._last_surface_pos = None
-            self._last_surface_dim = ""
-            self._underground_active = False
-            self._active_cave_entry = None
-            self._active_cave_dim = ""
+        cur_dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
+        self._nav.reset_on_dimension_change(cur_dim)
+
+        # Ingest explicit L0 cave_entry_pos & last_death_pos if reported on snapshot.
+        dirty_l0 = False
+        raw_l0_cave = getattr(snap, "cave_entry_pos", None)
+        if cur_dim == "overworld" and raw_l0_cave is not None:
+            l0_cave = self._coerce_waypoint_pos(raw_l0_cave)
+            if l0_cave is not None and self._active_cave_entry != l0_cave:
+                self._active_cave_entry = l0_cave
+                self._active_cave_dim = cur_dim
+                if self.record_waypoint("cave_entry", l0_cave, dimension=cur_dim):
+                    dirty_l0 = True
+        raw_l0_death = getattr(snap, "last_death_pos", None)
+        if raw_l0_death is not None:
+            l0_death_coords = self._coerce_waypoint_pos(raw_l0_death)
+            death_dim = normalize_dimension(getattr(snap, "last_death_dimension", "")) or cur_dim
+            raw_death_at = getattr(snap, "last_death_at", None)
+            despawn_at = (
+                float(raw_death_at) + _DEATH_DESPAWN_SECONDS
+                if isinstance(raw_death_at, (int, float))
+                and not isinstance(raw_death_at, bool)
+                and math.isfinite(float(raw_death_at))
+                else None
+            )
+            existing_death = self._waypoints.get("last_death")
+            existing_pos = existing_death.get("pos") if isinstance(existing_death, dict) else None
+            existing_dim = (
+                normalize_dimension(existing_death.get("dimension"))
+                if isinstance(existing_death, dict)
+                else ""
+            )
+            existing_despawn = (
+                existing_death.get("despawn_at") if isinstance(existing_death, dict) else None
+            )
+            death_changed = l0_death_coords is not None and (
+                existing_pos != l0_death_coords
+                or existing_dim != death_dim
+                or (
+                    despawn_at is not None
+                    and (
+                        not isinstance(existing_despawn, (int, float))
+                        or abs(float(existing_despawn) - despawn_at) > 1.0
+                    )
+                )
+            )
+            if death_changed and self.record_waypoint(
+                "last_death", l0_death_coords, dimension=death_dim, despawn_at=despawn_at
+            ):
+                dirty_l0 = True
+
         if cur_dim != "overworld":
-            return False
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
 
         pos = getattr(snap, "pos", None)
         if not (
@@ -380,12 +749,16 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             and len(pos) == 3
             and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in pos)
         ):
-            return False
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
         x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
 
         # Never treat digging a cramped night shelter pit as a cave entrance descent.
         if self._is_sheltered(snap):
-            return False
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
 
         in_water = bool(getattr(snap, "in_water", False))
         sky_exposed = getattr(snap, "sky_exposed", None)
@@ -406,10 +779,14 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             self._underground_active = False
             self._active_cave_entry = None
             self._active_cave_dim = ""
-            return False
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
 
         if self._last_surface_pos is None or self._last_surface_dim != cur_dim:
-            return False
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
 
         sx, sy, sz = self._last_surface_pos
         drop_y = sy - y
@@ -430,7 +807,9 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 if self.record_waypoint("cave_entry", entry_coords, dimension=cur_dim):
                     self._schedule_waypoints_save()
                     return True
-        return False
+        if dirty_l0:
+            self._schedule_waypoints_save()
+        return dirty_l0
 
     def _resolve_underground_cave_entry(
         self, pos_raw: Any, dimension: str = ""
@@ -440,9 +819,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         if coords is None:
             return None
         dim = (
-            str(dimension or getattr(self.plugin.snapshot, "dimension", "") or "overworld")
-            .strip()
-            .lower()
+            normalize_dimension(dimension or getattr(self.plugin.snapshot, "dimension", ""))
             or "overworld"
         )
         if dim != "overworld":
@@ -474,7 +851,8 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         existing = self._waypoints.get("cave_entry")
         if (
             isinstance(existing, dict)
-            and str(existing.get("dimension") or "overworld").strip().lower() == dim
+            and (normalize_dimension(existing.get("dimension") or "overworld") or "overworld")
+            == dim
             and isinstance(existing.get("pos"), list)
             and len(existing["pos"]) == 3
         ):
@@ -529,35 +907,22 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._active_plan = ""
         self._chain_next_step = False
         self._recovery_retry_pending = False
-        self._threat_interrupt_pending = False
-        self._last_threat_mob = ""
-        self._goto_relay = None
-        self._last_surface_pos = None
-        self._last_surface_dim = ""
-        self._underground_active = False
-        self._active_cave_entry = None
-        self._active_cave_dim = ""
-        self._consecutive_failures = 0
-        self._last_failure_key = ""
-        self._same_failure_streak = 0
-        self._recent_failure_counts.clear()
+        self._nav.reset_on_disconnect()
+        self._failures.reset_on_disconnect()
+        self._shelter.reset_on_disconnect()
+        self._recap.reset_on_disconnect()
         self._last_drop_junk_at = -1e9
         self._drop_junk_cooldown_until = -1e9
+        self._no_junk_cooldown_until = -1e9
+        self._unavailable_backoff_until = 0.0
         self._player_spotted_at.clear()
         self._player_last_chat_at.clear()
         self._recent_says.clear()
         self._consecutive_cruise_skips = 0
-        self._evade_backoff_active = False
-        self._recent_death_times.clear()
         self._first_cruise_pending = True
         self._last_turn_snapshot = None
         self._chat_first_at = None
         self._chat_ready_at = None
-        self._session_started_at = None
-        self._session_players.clear()
-        self._session_chat_highlights.clear()
-        self._session_milestones.clear()
-        self._session_recap_flushed = False
         self._prev_connected = False
         self._prev_ready = False
         self._wake()
@@ -858,30 +1223,29 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
 
         if etype in _HANDLED_MILESTONE_EVENTS:
             if etype == "mc_death":
-                self._goto_relay = None
-                if self._active_plan.startswith(_GOTO_RELAY_PLAN_PREFIX):
-                    self._active_plan = ""
+                self.reset_on_death()
                 if data.get("pos") is not None:
+                    death_dim = normalize_dimension(data.get("dimension"))
                     cave_entry_pos = self._resolve_underground_cave_entry(
-                        data.get("pos"), str(data.get("dimension") or "")
+                        data.get("pos"), death_dim
                     )
                     if self.record_waypoint(
                         "last_death",
                         data.get("pos"),
-                        dimension=str(data.get("dimension") or ""),
+                        dimension=death_dim,
                         entry_pos=cave_entry_pos,
                         via="cave_entry" if cave_entry_pos else "",
+                        despawn_at=float(self.plugin.clock()) + _DEATH_DESPAWN_SECONDS,
                     ):
                         self._schedule_waypoints_save()
             elif etype == "mc_rare_find" and data.get("pos") is not None and data.get("block"):
                 clean_blk = re.sub(r"[^a-z0-9_]", "_", str(data.get("block") or "").lower())[:24]
-                cave_entry_pos = self._resolve_underground_cave_entry(
-                    data.get("pos"), str(data.get("dimension") or "")
-                )
+                rare_dim = normalize_dimension(data.get("dimension"))
+                cave_entry_pos = self._resolve_underground_cave_entry(data.get("pos"), rare_dim)
                 if clean_blk and self.record_waypoint(
                     f"rare_{clean_blk}",
                     data.get("pos"),
-                    dimension=str(data.get("dimension") or ""),
+                    dimension=rare_dim,
                     entry_pos=cave_entry_pos,
                     via="cave_entry" if cave_entry_pos else "",
                 ):
@@ -898,7 +1262,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             if data.get("block"):
                 sanitized["block"] = _sanitize_text(str(data["block"]), max_tokens=16)[:48]
             if data.get("dimension"):
-                sanitized["dimension"] = _sanitize_text(str(data["dimension"]), max_tokens=12)
+                sanitized["dimension"] = normalize_dimension(data["dimension"])
             if data.get("activity"):
                 sanitized["activity"] = _sanitize_text(str(data["activity"]), max_tokens=16)
             raw_hp = data.get("health")
@@ -941,6 +1305,41 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 self._pending_events = self._pending_events[-5:]
             self._wake()
 
+    def _next_trigger(self, now: float) -> tuple[str | None, float]:
+        if self._pending_chats:
+            ready_at = self._chat_ready_at if self._chat_ready_at is not None else now
+            cooldown_at = self._last_chat_handled_at + self.config.chat_cooldown_seconds
+            target_at = max(ready_at, cooldown_at)
+            if now >= target_at:
+                return "player_chat", 0.0
+            return None, max(0.0, target_at - now)
+        if self._pending_events:
+            target_at = self._last_event_handled_at + self.config.event_cooldown_seconds
+            if now >= target_at:
+                return "milestone_event", 0.0
+            return None, max(0.0, target_at - now)
+        snap = self.plugin.snapshot
+        interval = self._compute_cruise_interval(snap, now)
+        target_at = max(
+            self._last_decision_at + max(0.01, interval),
+            self._unavailable_backoff_until,
+        )
+        if now >= target_at:
+            return "cruise", 0.0
+        return None, max(0.0, target_at - now)
+
+    async def step_once(self, trigger: str | None = None) -> str:
+        """Deterministically run a single due (or explicit) brain cycle for local simulation."""
+        if not self.is_ready():
+            return "not_ready"
+        effective = trigger
+        if effective is None:
+            effective, _ = self._next_trigger(self._now())
+            if effective is None:
+                return "idle"
+        await self._execute_cycle(effective)
+        return effective
+
     async def _run_loop(self) -> None:
         try:
             while not self._stop_requested:
@@ -955,31 +1354,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                     continue
 
                 now = self._now()
-                wait_seconds = 0.0
-                trigger: str | None = None
-
-                if self._pending_chats:
-                    ready_at = self._chat_ready_at if self._chat_ready_at is not None else now
-                    cooldown_at = self._last_chat_handled_at + self.config.chat_cooldown_seconds
-                    target_at = max(ready_at, cooldown_at)
-                    if now >= target_at:
-                        trigger = "player_chat"
-                    else:
-                        wait_seconds = max(0.0, target_at - now)
-                elif self._pending_events:
-                    target_at = self._last_event_handled_at + self.config.event_cooldown_seconds
-                    if now >= target_at:
-                        trigger = "milestone_event"
-                    else:
-                        wait_seconds = max(0.0, target_at - now)
-                else:
-                    snap = self.plugin.snapshot
-                    interval = self._compute_cruise_interval(snap, now)
-                    target_at = self._last_decision_at + max(0.01, interval)
-                    if now >= target_at:
-                        trigger = "cruise"
-                    else:
-                        wait_seconds = max(0.0, target_at - now)
+                trigger, wait_seconds = self._next_trigger(now)
 
                 if trigger is not None:
                     await self._execute_cycle(trigger)
@@ -1070,24 +1445,33 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 ):
                     return
 
-            self._last_decision_at = now
-            self._first_cruise_pending = False
-            self._recovery_retry_pending = False
             threat_recheck = self._threat_interrupt_pending
             threat_mob = self._last_threat_mob
-            self._threat_interrupt_pending = False
-            self._last_threat_mob = ""
 
             if trigger == "cruise":
                 if await self._try_sheltered_night_hold(snap=snap, threat_recheck=threat_recheck):
+                    self._last_decision_at = now
+                    self._first_cruise_pending = False
+                    return
+                if await self._try_fast_goto_relay_continue(
+                    snap=snap, now=now, threat_recheck=threat_recheck
+                ):
+                    self._last_decision_at = now
+                    self._first_cruise_pending = False
                     return
                 if await self._try_fast_drop_junk(
                     snap=snap, now=now, threat_recheck=threat_recheck
                 ):
+                    self._last_decision_at = now
+                    self._first_cruise_pending = False
                     return
 
-            unavailable_reason = await self._check_budget_and_rate(now)
+            unavailable_reason = await self._check_budget_and_rate(now, trigger=trigger)
             if unavailable_reason is not None:
+                if trigger == "cruise":
+                    self._unavailable_backoff_until = now + min(
+                        15.0, max(1.0, float(self.config.recovery_step_interval_seconds) / 2.0)
+                    )
                 await self._handle_unavailable(
                     chat_batch=chat_batch,
                     snap=snap,
@@ -1101,6 +1485,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             )
             if screen_status == "blocked":
                 self.screen_blocked_count += 1
+                self._last_decision_at = now
                 self._last_reason = (
                     "screen_blocked"
                     if screen_reason == "passed_false"
@@ -1115,6 +1500,10 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 await self._push_status_safe()
                 return
             if screen_status == "transient":
+                if trigger == "cruise":
+                    self._unavailable_backoff_until = now + min(
+                        15.0, max(1.0, float(self.config.recovery_step_interval_seconds) / 2.0)
+                    )
                 await self._handle_unavailable(
                     chat_batch=chat_batch,
                     snap=snap,
@@ -1132,6 +1521,13 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                     threat_mob=threat_mob,
                 )
                 if cruise_outcome in ("skip", "handled"):
+                    self._last_decision_at = now
+                    self._first_cruise_pending = False
+                    self._recovery_retry_pending = False
+                    self._threat_interrupt_pending = False
+                    self._last_threat_mob = ""
+                    if cruise_outcome == "handled":
+                        self._post_death_recovery_pending = False
                     return
             elif trigger == "player_chat":
                 chat_outcome, routing_hint = await self._route_chat_intent(
@@ -1150,8 +1546,12 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 event_batch=event_batch,
                 routing_hint=routing_hint,
             )
-            self._consecutive_cruise_skips = 0
-            self._call_times.append(now)
+            call_bucket = (
+                self._urgent_call_times
+                if trigger in ("player_chat", "milestone_event")
+                else self._call_times
+            )
+            call_bucket.append(now)
             try:
                 raw_out = await self.plugin.client.ai_generate(
                     "mc.play",
@@ -1161,6 +1561,10 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                     budget_lane="proactive",
                 )
             except PluginRpcError as exc:
+                if trigger == "cruise":
+                    self._unavailable_backoff_until = now + min(
+                        15.0, max(1.0, float(self.config.recovery_step_interval_seconds) / 2.0)
+                    )
                 await self._handle_unavailable(
                     chat_batch=chat_batch,
                     snap=snap,
@@ -1174,9 +1578,22 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 decision = McBrainDecision.model_validate(parsed)
             except (ValueError, TypeError, ValidationError) as exc:
                 log.warning("event=mc_brain_invalid_decision trigger=%s err=%s", trigger, exc)
+                self._last_decision_at = now
+                self._chain_next_step = False
+                self._recovery_retry_pending = True
                 self._last_reason = "invalid_decision"
                 await self._push_status_safe()
                 return
+
+            self._consecutive_cruise_skips = 0
+            self._unavailable_backoff_until = 0.0
+            self._last_decision_at = now
+            if trigger != "player_chat" or decision.action != "none":
+                self._first_cruise_pending = False
+                self._recovery_retry_pending = False
+                self._threat_interrupt_pending = False
+                self._last_threat_mob = ""
+                self._post_death_recovery_pending = False
 
             input_summary = (
                 "; ".join(f"{p}:{m}" for p, m in chat_batch)

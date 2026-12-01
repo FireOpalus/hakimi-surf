@@ -144,13 +144,20 @@ async def test_mc_goto_segmented_relay_xz_first_y_converge_chaining_and_stall_gu
             trigger="cruise",
             input_summary="cruise",
         )
-        assert dispatched[-1] == {"action_type": "goto", "x": 56.0, "y": 64.0, "z": 0.0}
+        assert dispatched[-1] == {
+            "action_type": "goto",
+            "x": 56.0,
+            "y": 64.0,
+            "z": 0.0,
+            "xz_only": True,
+        }
         assert plugin.brain.recent_turns[-1]["outcome"] == "goto:partial(56m,rem=108m)"
         assert plugin.brain._consecutive_failures == 0
         assert plugin.brain._chain_next_step is True
         assert plugin.brain._active_plan == "继续分段前往(164,64,0)"
         assert plugin.brain._goto_relay is not None
-        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(40.0)
+        assert plugin.brain._goto_relay["auto_continue"] is True
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(2.0)
 
         # State exposes goto_relay and Layer 1 keep_current escalates with goto_relay_pending
         st = plugin.brain._state_payload(plugin.snapshot)
@@ -167,7 +174,13 @@ async def test_mc_goto_segmented_relay_xz_first_y_converge_chaining_and_stall_gu
             trigger="cruise",
             input_summary="cruise",
         )
-        assert dispatched[-1] == {"action_type": "goto", "x": 112.0, "y": 64.0, "z": 0.0}
+        assert dispatched[-1] == {
+            "action_type": "goto",
+            "x": 112.0,
+            "y": 64.0,
+            "z": 0.0,
+            "xz_only": True,
+        }
         assert plugin.brain.recent_turns[-1]["outcome"] == "goto:partial(56m,rem=52m)"
 
         await plugin.brain._apply_decision(
@@ -214,7 +227,13 @@ async def test_mc_goto_segmented_relay_xz_first_y_converge_chaining_and_stall_gu
             trigger="cruise",
             input_summary="cruise",
         )
-        assert dispatched[-1] == {"action_type": "goto", "x": 18.0, "y": 64.0, "z": 0.0}
+        assert dispatched[-1] == {
+            "action_type": "goto",
+            "x": 18.0,
+            "y": 64.0,
+            "z": 0.0,
+            "xz_only": True,
+        }
         assert plugin.brain._goto_relay is not None
         assert plugin.brain._goto_relay["stalls"] == 0
 
@@ -419,5 +438,119 @@ async def test_mc_cave_entry_descent_tracking_rare_association_and_respawn_navig
             assert plugin2.snapshot.sky_light is None
         finally:
             await plugin2.close()
+    finally:
+        await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_goto_l0_partial_progress_zero_token_auto_continue_and_cave_sync() -> None:
+    """Verify L0 goto_partial_progress advances at 0-Token via step_once() with zero stall/fail."""
+    now = [9_000.0]
+    dispatched: list[dict[str, Any]] = []
+    gen_calls = 0
+    screen_calls = 0
+    step_responses = [
+        {
+            "ok": False,
+            "accepted": True,
+            "partial": True,
+            "reason": "goto_partial_progress",
+            "moved_blocks": 40,
+            "remaining_distance": 120.0,
+            "snapshot": {"pos": [40.0, 64.0, 0.0]},
+        },
+        {
+            "ok": False,
+            "accepted": True,
+            "partial": True,
+            "reason": "goto_partial_progress",
+            "moved_blocks": 44,
+            "remaining_distance": 76.0,
+            "snapshot": {"pos": [84.0, 64.0, 0.0]},
+        },
+        {
+            "ok": True,
+            "accepted": True,
+            "partial": False,
+            "moved_blocks": 44,
+            "remaining_distance": 32.0,
+            "snapshot": {"pos": [128.0, 64.0, 0.0]},
+        },
+        {
+            "ok": True,
+            "accepted": True,
+            "partial": False,
+            "moved_blocks": 32,
+            "remaining_distance": 0.0,
+            "snapshot": {"pos": [160.0, 64.0, 0.0]},
+        },
+    ]
+
+    async def fake_bridge(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert action == "mc.dispatch_goal"
+        dispatched.append(dict(params))
+        return dict(step_responses.pop(0))
+
+    async def fake_screen(_payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        nonlocal screen_calls
+        screen_calls += 1
+        return {"passed": True}
+
+    async def fake_generate(_scene: str, _payload: dict[str, Any], **_kw: Any) -> str:
+        nonlocal gen_calls
+        gen_calls += 1
+        return "{}"
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        brain_config=McBrainConfig(
+            goto_segment_distance=44.0,
+            goto_auto_continue_interval_seconds=2.0,
+            pure_virtual_clock=True,
+        ),
+        bridge=fake_bridge,
+        screen=fake_screen,
+        generate=fake_generate,
+    )
+    try:
+        plugin.apply_snapshot(
+            connected_snapshot(
+                pos=(0.0, 64.0, 0.0),
+                dimension="minecraft:overworld",
+                nearby_players=[],
+                cave_entry_pos=(12.0, 64.0, -8.0),
+            )
+        )
+        plugin.brain._first_cruise_pending = False
+        # L0 cave_entry_pos & dimension normalization are synced automatically.
+        assert plugin.snapshot.dimension == "overworld"
+        assert plugin.brain._waypoints["cave_entry"]["pos"] == [12, 64, -8]
+
+        # First hop initiated by L2 decision receives honest L0 goto_partial_progress (ok=False).
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="goto", x=160, y=64, z=0, reason="远征基地"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._consecutive_failures == 0
+        assert plugin.brain._goto_relay is not None
+        assert plugin.brain._goto_relay["stalls"] == 0
+        assert plugin.brain._goto_relay["auto_continue"] is True
+        assert plugin.snapshot.pos == (40.0, 64.0, 0.0)
+
+        # Remaining 3 hops complete at 0-Token via deterministic step_once() + virtual clock.
+        for _ in range(3):
+            now[0] += 2.5
+            trig = await plugin.brain.step_once()
+            assert trig == "cruise"
+
+        assert screen_calls == 0
+        assert gen_calls == 0
+        assert plugin.brain._goto_relay is None
+        assert plugin.snapshot.pos == (160.0, 64.0, 0.0)
+        assert plugin.brain._consecutive_failures == 0
+        assert plugin.brain.recent_turns[-1]["outcome"] == "goto:(160,64,0)"
     finally:
         await plugin.close()

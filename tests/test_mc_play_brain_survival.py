@@ -870,6 +870,207 @@ async def test_mc_repeated_failure_anti_loop_hint_and_progressive_backoff() -> N
         assert plugin.brain._consecutive_failures == 0
         assert plugin.brain._same_failure_streak == 0
         assert plugin.brain._recent_failures_summary(now[0]) == []
-        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(75.0)
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(35.0)
+    finally:
+        await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_wave2_dimension_safety_death_reset_progression_and_rate_isolation() -> None:
+    """Verify Nether/End safety, death reset + despawn timer, progression stages, and rate lanes."""
+    now = [40_000.0]
+    dispatched: list[dict[str, Any]] = []
+    screen_calls = 0
+    gen_calls = 0
+
+    async def fake_bridge(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "mc.dispatch_goal":
+            dispatched.append(dict(params))
+        return {"ok": True, "accepted": True}
+
+    async def fake_screen(_payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        nonlocal screen_calls
+        screen_calls += 1
+        return make_cruise_gate_response(should_replan=True, stance="explore", template=None)
+
+    async def fake_generate(_scene: str, _payload: dict[str, Any], **_kw: Any) -> str:
+        nonlocal gen_calls
+        gen_calls += 1
+        return make_decision_json("explore", reason="探索")
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        brain_config=McBrainConfig(
+            max_calls_per_10m=1,
+            pure_virtual_clock=True,
+        ),
+        bridge=fake_bridge,
+        budget=allow_budget,
+        screen=fake_screen,
+        generate=fake_generate,
+    )
+
+    try:
+        # 1. Nether & End: sleep blocked locally, _is_night_time False, shelter wakes to exit.
+        for raw_dim in ("minecraft:the_nether", "the_end"):
+            dispatched.clear()
+            plugin.apply_snapshot(
+                connected_snapshot(
+                    dimension=raw_dim,
+                    time_of_day="night",
+                    in_shelter=True,
+                    reflex_modes=["sheltered"],
+                    nearby_players=[],
+                )
+            )
+            assert plugin.brain._is_night_time(plugin.snapshot) is False
+            assert (
+                plugin.brain._needs_model_judgment_on_idle(plugin.snapshot) == "shelter_exit_needed"
+            )
+            await plugin.brain._apply_decision(
+                McBrainDecision(action="sleep", reason="误尝试在下界睡觉"),
+                snap=plugin.snapshot,
+                speaking_player="",
+                trigger="cruise",
+                input_summary="cruise",
+            )
+            assert dispatched == []
+            assert plugin.brain.recent_turns[-1]["outcome"] == "sleep:bed_explodes_in_dimension"
+
+        # 2. Calm no-op retreat_eat (already evade + ready food + no hostiles) keeps backoff off.
+        plugin.apply_snapshot(
+            connected_snapshot(
+                dimension="overworld",
+                time_of_day="day",
+                combat_mode="evade",
+                health=16.0,
+                food=12.0,
+                inventory_summary=["cooked_beef:8"],
+                safe_food_count=8,
+                nearby_entities=["cow"],
+                nearby_players=[],
+            )
+        )
+        plugin.brain._evade_backoff_active = False
+        parsed_retreat = make_cruise_gate_response(
+            should_replan=True, stance="retreat_eat", template=None
+        )
+        from hakimi_plugin_sdk.protocol import parse_screen_decision_result
+
+        outcome, _hint = await plugin.brain._route_cruise_decision(
+            parse_screen_decision_result(parsed_retreat),
+            snap=plugin.snapshot,
+            threat_recheck=False,
+        )
+        assert outcome == "handled"
+        assert plugin.brain._evade_backoff_active is False
+
+        # 3. mc_death clears stale state, sets post_death_recovery, exposes despawn_in_sec,
+        # and is_ready() is False while health <= 0 or activity == "等待复活".
+        plugin.brain._active_plan = "挖钻石"
+        plugin.brain._evade_backoff_active = True
+        plugin.brain._consecutive_failures = 3
+        plugin.brain._goto_relay = {"target": (100.0, 64.0, 0.0), "dimension": "overworld"}
+        plugin.brain.on_milestone(
+            "mc_death", {"dimension": "minecraft:overworld", "pos": [25.0, 12.0, -5.0]}
+        )
+        handled = await plugin.brain._try_fast_survival_milestone(
+            event_batch=[{"event_type": "mc_death", "dimension": "overworld"}],
+            snap=plugin.snapshot,
+            now=now[0],
+        )
+        assert handled is True
+        assert plugin.brain._active_plan == ""
+        assert plugin.brain._evade_backoff_active is False
+        assert plugin.brain._consecutive_failures == 0
+        assert plugin.brain._goto_relay is None
+        assert plugin.brain._post_death_recovery_pending is True
+        st_death = plugin.brain._state_payload(plugin.snapshot)
+        death_wps = [w for w in st_death["waypoints"] if w["name"] == "last_death"]
+        assert death_wps and 250 <= death_wps[0]["despawn_in_sec"] <= 300
+
+        plugin.apply_snapshot(connected_snapshot(health=0.0, activity="等待复活"))
+        assert plugin.brain.is_ready() is False
+        plugin.apply_snapshot(connected_snapshot(health=20.0, activity="原地待命"))
+        assert plugin.brain.is_ready() is True
+
+        # 3b. 2nd death reported via snapshot updates last_death waypoint (doesn't skip).
+        plugin.apply_snapshot(
+            connected_snapshot(
+                last_death_pos=(99.0, 40.0, -33.0),
+                last_death_dimension="minecraft:overworld",
+                last_death_at=now[0] + 60.0,
+            )
+        )
+        assert plugin.brain._waypoints["last_death"]["pos"] == [99, 40, -33]
+
+        # 4. Progression stages advance smoothly & solo mid-game progression never freezes!
+        plugin.apply_snapshot(
+            connected_snapshot(
+                nearby_players=[],
+                inventory_summary=["wooden_pickaxe:1", "cobblestone:12"],
+                time_of_day="day",
+            )
+        )
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "stone"
+        plugin.brain._post_death_recovery_pending = False
+        plugin.brain._consecutive_cruise_skips = 3
+        assert (
+            plugin.brain._needs_model_judgment_on_idle(plugin.snapshot)
+            == "solo_progression_after_skips"
+        )
+
+        plugin.apply_snapshot(
+            connected_snapshot(
+                dimension="the_nether",
+                inventory_summary=["diamond_pickaxe:1"],
+                equipment={"head": "golden_helmet", "main_hand": "diamond_sword"},
+            )
+        )
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "nether"
+
+        plugin.apply_snapshot(
+            connected_snapshot(
+                dimension="the_nether",
+                inventory_summary=["diamond_pickaxe:1", "blaze_rod:4"],
+                equipment={"head": "golden_helmet", "main_hand": "diamond_sword"},
+            )
+        )
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "end_prep"
+
+        # Both canonical ender_eye and legacy eye_of_ender normalize to ender_eye -> end_prep.
+        plugin.apply_snapshot(
+            connected_snapshot(
+                dimension="overworld",
+                inventory_summary=["ender_eye:4"],
+            )
+        )
+        assert plugin.snapshot.inventory_summary == ["ender_eye:4"]
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "end_prep"
+
+        plugin.apply_snapshot(
+            connected_snapshot(
+                dimension="overworld",
+                inventory_summary=["eye_of_ender:2"],
+            )
+        )
+        assert plugin.snapshot.inventory_summary == ["ender_eye:2"]
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "end_prep"
+
+        # 5. Cruise quota exhaustion does NOT starve urgent player_chat lane!
+        plugin.apply_snapshot(connected_snapshot(nearby_players=["BOISER"], time_of_day="day"))
+        plugin.brain._first_cruise_pending = False
+        plugin.brain._call_times.clear()
+        plugin.brain._urgent_call_times.clear()
+        await plugin.brain._execute_cycle("cruise")
+        assert len(plugin.brain._call_times) == 1
+        assert len(plugin.brain._urgent_call_times) == 0
+
+        # Cruise bucket is now full (1/1), but urgent player_chat still succeeds!
+        plugin.brain.on_milestone("mc_player_chat", {"player": "BOISER", "message": "帮我挖点铁"})
+        now[0] += 5.0
+        trig = await plugin.brain.step_once()
+        assert trig == "player_chat"
+        assert len(plugin.brain._urgent_call_times) == 1
     finally:
         await plugin.close()

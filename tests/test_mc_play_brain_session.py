@@ -353,9 +353,15 @@ async def test_mc_session_recap_unit_filters_trivial_and_blocked_sessions(
 
 def test_mc_brain_config_default_solo_cruise_interval() -> None:
     cfg = McBrainConfig()
-    assert cfg.solo_cruise_interval_seconds == 150.0
-    assert cfg.solo_chained_step_interval_seconds == 75.0
-    assert cfg.solo_recovery_step_interval_seconds == 90.0
+    assert cfg.solo_cruise_interval_seconds == 90.0
+    assert cfg.solo_chained_step_interval_seconds == 35.0
+    assert cfg.solo_recovery_step_interval_seconds == 45.0
+    assert cfg.post_death_recovery_interval_seconds == 12.0
+    assert cfg.goto_auto_continue_interval_seconds == 2.0
+    assert cfg.max_goto_distance == 2048.0
+    assert cfg.goto_segment_distance == 44.0
+    assert cfg.max_goto_relay_segments == 64
+    assert cfg.node_disconnect_grace_seconds == 15.0
     assert cfg.low_food_cooldown_seconds == 300.0
     assert cfg.drop_junk_cooldown_seconds == 60.0
     assert cfg.player_spotted_dedupe_seconds == 1800.0
@@ -571,3 +577,254 @@ async def test_mc_play_recent_chats_compact_state_and_recap_no_immediate_wake(
     assert planner.next_plan_at == future_wake
     items = await svc.event_ledger.read(source_module="minecraft", now=NOW)
     assert any(it.event_type == "mc_session_recap" for it in items)
+
+
+@pytest.mark.asyncio
+async def test_wave2_node_grace_period_unavailable_actions_and_bridge_transport_seam() -> None:
+    """Verify CN disconnect grace, unavailable_actions push, rpc snapshot sync, and bridge seam."""
+    now = [50_000.0]
+    pushed_statuses: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    emitted: list[str] = []
+
+    class FakeDirectTransport:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        async def call(
+            self,
+            action: str,
+            params: dict[str, Any],
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109
+        ) -> dict[str, Any]:
+            del timeout
+            self.calls.append((action, dict(params)))
+            return {
+                "ok": True,
+                "accepted": True,
+                "moved_blocks": 10,
+                "snapshot": {"pos": [10.0, 64.0, 0.0], "health": 18.0},
+            }
+
+    async def fake_push_status(
+        status: dict[str, Any],
+        *,
+        unavailable_actions: dict[str, str | None] | None = None,
+    ) -> None:
+        pushed_statuses.append((dict(status), dict(unavailable_actions or {})))
+
+    async def fake_emit(event_type: str, _payload: dict[str, Any], **_kw: Any) -> None:
+        emitted.append(event_type)
+
+    async def fake_report_activity(_task: str, **_kw: Any) -> None:
+        pass
+
+    transport = FakeDirectTransport()
+    plugin = MinecraftPlugin(
+        ws_url="ws://127.0.0.1:12141/ws/plugin",
+        token="mc-tok",
+        clock=lambda: now[0],
+        enable_brain=True,
+        brain_config=McBrainConfig(
+            node_disconnect_grace_seconds=0.05,
+            pure_virtual_clock=True,
+        ),
+        bridge_transport=transport,
+    )
+    plugin.client._ws = object()  # type: ignore[attr-defined]
+    plugin.client._connected = True  # type: ignore[attr-defined]
+    plugin.client.push_status = fake_push_status  # type: ignore[method-assign]
+    plugin.client.emit_world_event = fake_emit  # type: ignore[method-assign]
+    plugin.client.report_activity = fake_report_activity  # type: ignore[method-assign]
+
+    try:
+        # 1. Injected bridge_transport works and ingest_rpc_snapshot updates snapshot immediately.
+        await plugin.update_snapshot(connected_snapshot(pos=(0.0, 64.0, 0.0), health=20.0))
+        plugin.session_intent = "测试长驻探索"
+        res = await plugin.brain._dispatch_goal_result({"action_type": "explore"})
+        assert res is not None and res["ok"] is True
+        assert transport.calls[-1][0] == "mc.dispatch_goal"
+        assert plugin.snapshot.pos == (10.0, 64.0, 0.0)
+        assert plugin.snapshot.health == 18.0
+
+        # 2. compute_unavailable_actions toggles mc.connect / mc.disconnect cleanly.
+        unavail_conn = plugin.compute_unavailable_actions()
+        assert unavail_conn["mc.connect"] == "mc_already_connected"
+        assert unavail_conn["mc.disconnect"] is None
+
+        # 3. Transient CN node disconnect pushes offline immediately, but preserves session_intent
+        #    if reconnected before grace expires (no duplicate mc_connected!).
+        emitted.clear()
+        await plugin._on_node_state(False)
+        assert plugin.snapshot.connected is False
+        assert plugin.session_intent == "测试长驻探索"
+        assert pushed_statuses[-1][1]["mc.connect"] == "node_disconnected"
+        assert "mc_disconnected" not in emitted
+
+        # Reconnect within grace window cancels teardown and suppresses duplicate mc_connected.
+        plugin.node_online = True
+        await plugin.update_snapshot(connected_snapshot(pos=(10.0, 64.0, 0.0)))
+        assert plugin.session_intent == "测试长驻探索"
+        assert "mc_connected" not in emitted
+
+        # 4. Sustained disconnect beyond grace clears session_intent & emits mc_disconnected.
+        emitted.clear()
+        await plugin._on_node_state(False)
+        await asyncio.sleep(0.09)
+        assert plugin.session_intent == ""
+        assert "mc_disconnected" in emitted
+
+        # 5. Verifier #41 Race A & Race B via real _on_node_state(True) -> sync_status():
+        #    Race A: quick reconnect where sync_status returns connected=True suppresses duplicate
+        #    mc_connected and preserves session_intent!
+        await plugin.update_snapshot(connected_snapshot(pos=(10.0, 64.0, 0.0), active_task="mine"))
+        assert plugin.status_dict()["active_task"] == "mine"
+        plugin.session_intent = "挖矿进行中"
+        emitted.clear()
+        status_reply: dict[str, Any] = {
+            "connected": True,
+            "bridge_ready": True,
+            "snapshot": connected_snapshot(pos=(10.0, 64.0, 0.0), active_task="mine"),
+        }
+
+        async def _sync_call(
+            action: str,
+            params: dict[str, Any],
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109
+        ) -> dict[str, Any]:
+            del params, timeout
+            if action == "mc.status":
+                return dict(status_reply)
+            return {"ok": True, "accepted": True}
+
+        transport.call = _sync_call  # type: ignore[method-assign]
+        await plugin._on_node_state(False)
+        await plugin._on_node_state(True)
+        await asyncio.sleep(0.08)
+        assert plugin.snapshot.connected is True
+        assert plugin.session_intent == "挖矿进行中"
+        assert "mc_connected" not in emitted
+        assert "mc_disconnected" not in emitted
+
+        #    Race B: quick reconnect where sync_status returns connected=False executes FULL
+        #    disconnect teardown (session_intent cleared, mc_disconnected emitted).
+        emitted.clear()
+        status_reply = {
+            "connected": False,
+            "bridge_ready": True,
+            "snapshot": {"connected": False, "activity": "已离线"},
+        }
+        await plugin._on_node_state(False)
+        await plugin._on_node_state(True)
+        assert plugin.snapshot.connected is False
+        assert plugin.session_intent == ""
+        assert "mc_disconnected" in emitted
+
+        #    P2-1: transient mc_bridge_timeout or bare_stale mc.status during grace does NOT
+        #    prematurely nuke session_intent; subsequent connected=True snapshot recovers cleanly!
+        await plugin.update_snapshot(connected_snapshot(pos=(10.0, 64.0, 0.0)))
+        plugin.session_intent = "长途探险不断线"
+        emitted.clear()
+        sync_behavior = ["timeout"]
+
+        async def _flaky_sync_call(
+            action: str,
+            params: dict[str, Any],
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109
+        ) -> dict[str, Any]:
+            del params, timeout
+            if action == "mc.status":
+                mode = sync_behavior[0]
+                if mode == "timeout":
+                    from hakimi_plugin_sdk import PluginRpcError
+
+                    raise PluginRpcError("mc_bridge_timeout", "transient timeout")
+                if mode == "bare_stale":
+                    return {"connected": False, "bridge_ready": True}
+            return {"ok": True, "accepted": True}
+
+        transport.call = _flaky_sync_call  # type: ignore[method-assign]
+        await plugin._on_node_state(False)
+        await plugin._on_node_state(True)
+        assert plugin.session_intent == "长途探险不断线"
+        assert "mc_disconnected" not in emitted
+
+        sync_behavior[0] = "bare_stale"
+        await plugin._on_node_state(True)
+        assert plugin.session_intent == "长途探险不断线"
+        assert "mc_disconnected" not in emitted
+
+        # Live snapshot arrives within re-armed grace -> recovers with zero duplicate mc_connected!
+        await plugin.update_snapshot(connected_snapshot(pos=(12.0, 64.0, 0.0)))
+        assert plugin.snapshot.connected is True
+        assert plugin.session_intent == "长途探险不断线"
+        assert "mc_connected" not in emitted
+        assert "mc_disconnected" not in emitted
+
+        # 6. Test-only DirectWsBridgeTransport rejects query tokens & clears _ws on drop.
+        from tests.helpers.mc_play_brain import DirectWsBridgeTransport
+
+        with pytest.raises(ValueError, match="ws_url_query_forbidden"):
+            DirectWsBridgeTransport("ws://127.0.0.1:8791/ws?token=secret")
+
+        connects = 0
+
+        class _FakeWs:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.closed = False
+                self._queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+            def __aiter__(self) -> _FakeWs:
+                return self
+
+            async def __anext__(self) -> str:
+                item = await self._queue.get()
+                if item is None:
+                    raise StopAsyncIteration
+                return item
+
+            async def send(self, raw: str) -> None:
+                req = __import__("json").loads(raw)
+                await self._queue.put(
+                    __import__("json").dumps(
+                        {
+                            "type": "rpc_response",
+                            "id": req["id"],
+                            "ok": True,
+                            "data": {"ok": True, "conn": self.idx},
+                        }
+                    )
+                )
+
+            async def close(self) -> None:
+                self.closed = True
+                await self._queue.put(None)
+
+        ws_instances: list[_FakeWs] = []
+
+        async def _fake_connect(_url: str, **_kw: Any) -> _FakeWs:
+            nonlocal connects
+            connects += 1
+            ws = _FakeWs(connects)
+            ws_instances.append(ws)
+            return ws
+
+        dws = DirectWsBridgeTransport(
+            "ws://127.0.0.1:8791/ws", token="tok", ws_connect=_fake_connect
+        )
+        try:
+            r1 = await dws.call("mc.status", {})
+            assert r1["conn"] == 1
+            # Simulate remote WS close -> _read_loop clears self._ws so next call reconnects!
+            await ws_instances[0]._queue.put(None)
+            await asyncio.sleep(0.02)
+            assert dws._ws is None
+            r2 = await dws.call("mc.status", {})
+            assert r2["conn"] == 2
+        finally:
+            await dws.close()
+    finally:
+        await plugin.close()

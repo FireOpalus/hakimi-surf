@@ -26,6 +26,7 @@ from hakimi_plugin_sdk import (
 )
 
 from .play_brain import McBrainConfig, McPlayBrain, _sanitize_text
+from .play_brain_models import normalize_dimension, normalize_item_alias
 
 log = logging.getLogger("hakimi_plugin_minecraft")
 
@@ -42,8 +43,14 @@ _MC_ALLOWED_DISPATCH_FIELDS = (
     "fuel_name",
     "target_mob",
     "mode",
+    "crop",
+    "station_type",
     "count",
     "max_stacks",
+    "radius",
+    "target_y",
+    "xz_only",
+    "max_distance",
     "x",
     "y",
     "z",
@@ -72,6 +79,14 @@ _VALID_REFLEX_MODES = frozenset(
         "evade_active",
         "hazard_fire",
         "hazard_water",
+        "hazard_lava",
+        "hazard_suffocation",
+        "hazard_cactus",
+        "hazard_berry_bush",
+        "hazard_contact",
+        "hazard_powder_snow",
+        "hazard_freeze",
+        "hazard_void",
         "unstuck_blacklist",
     }
 )
@@ -85,7 +100,7 @@ _TACTICAL_MC_EVENTS = frozenset(
     }
 )
 _HEALTH_ALERT_COOLDOWN_SECONDS = 60.0
-_DISPATCH_GOAL_RPC_TIMEOUT = 40.0
+_DISPATCH_GOAL_RPC_TIMEOUT = 46.0
 
 _BRIDGE_FLAG_KEYS = ("bridge_ready", "mc_enabled", "mc_configured", "paused")
 _NON_SNAPSHOT_KEYS = frozenset(
@@ -127,6 +142,12 @@ _SNAPSHOT_FIELD_KEYS = frozenset(
         "time_of_day",
         "nearby_resources",
         "reflex_modes",
+        "last_death_pos",
+        "last_death_dimension",
+        "last_death_at",
+        "cave_entry_pos",
+        "wearing_gold_armor",
+        "has_water_bucket",
         "updated_at",
     }
 )
@@ -204,9 +225,7 @@ def _normalize_pos(pos: Any) -> tuple[float, float, float] | str | None:
 def _normalize_item_id(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
-    cleaned = raw.strip()
-    if cleaned.startswith("minecraft:"):
-        cleaned = cleaned[10:]
+    cleaned = normalize_item_alias(raw)
     return cleaned if _ITEM_ID_RE.fullmatch(cleaned) else ""
 
 
@@ -342,6 +361,12 @@ class MinecraftSnapshot(BaseModel):
     time_of_day: Literal["", "day", "sunset", "night", "sunrise"] = ""
     nearby_resources: list[str] = Field(default_factory=list, max_length=12)
     reflex_modes: list[str] = Field(default_factory=list, max_length=8)
+    last_death_pos: tuple[float, float, float] | None = None
+    last_death_dimension: str = ""
+    last_death_at: float | None = None
+    cave_entry_pos: tuple[float, float, float] | None = None
+    wearing_gold_armor: bool = False
+    has_water_bucket: bool = False
     updated_at: float = 0.0
 
     @field_validator("equipment")
@@ -418,9 +443,19 @@ class BuildArgs(NoArgs):
     topic: str = Field(default="", max_length=80)
 
 
-class BlockArgs(NoArgs):
+class GatherArgs(NoArgs):
     block_type: str = Field(default="", max_length=48, pattern=r"^[a-z0-9_:]*$")
     count: int = Field(default=1, ge=1, le=8)
+
+
+class MineArgs(NoArgs):
+    block_type: str = Field(default="", max_length=48, pattern=r"^[a-z0-9_:]*$")
+    count: int = Field(default=1, ge=1, le=16)
+    mode: Literal["vein", "staircase", "branch"] = "vein"
+    target_y: int | None = Field(default=None, ge=-64, le=320)
+
+
+BlockArgs = MineArgs
 
 
 class CraftArgs(NoArgs):
@@ -441,13 +476,16 @@ class AcquireArgs(CraftArgs):
 
 
 class SmeltArgs(NoArgs):
-    item_name: str = Field(min_length=1, max_length=64)
+    item_name: str = Field(default="", max_length=64)
     count: int = Field(default=1, ge=1, le=16)
     fuel_name: str = Field(default="", max_length=64)
+    mode: Literal["smelt", "collect", "status"] = "smelt"
 
     @field_validator("item_name")
     @classmethod
     def _validate_item_name(cls, value: str) -> str:
+        if not value.strip():
+            return ""
         cleaned = _normalize_item_id(value)
         if not cleaned:
             raise ValueError("invalid_item_name")
@@ -480,6 +518,8 @@ class PositionArgs(NoArgs):
     x: float = Field(ge=-30000000, le=30000000)
     y: float = Field(ge=-2048, le=2048)
     z: float = Field(ge=-30000000, le=30000000)
+    xz_only: bool = False
+    max_distance: float | None = Field(default=None, ge=1, le=2048)
 
 
 class FollowArgs(NoArgs):
@@ -519,6 +559,67 @@ class HuntArgs(NoArgs):
         return cleaned
 
 
+class AttackArgs(NoArgs):
+    target_mob: str = Field(default="", max_length=32)
+    count: int = Field(default=1, ge=1, le=5)
+    max_distance: float | None = Field(default=None, ge=4, le=32)
+
+    @field_validator("target_mob")
+    @classmethod
+    def _validate_target_mob(cls, value: str) -> str:
+        if not value.strip():
+            return ""
+        cleaned = _normalize_item_id(value)
+        if not cleaned:
+            raise ValueError("invalid_target_mob")
+        return cleaned
+
+
+class FarmArgs(NoArgs):
+    mode: Literal["auto", "harvest", "plant", "till"] = "auto"
+    crop: str = Field(default="", max_length=48)
+    count: int = Field(default=8, ge=1, le=16)
+    radius: int = Field(default=16, ge=2, le=24)
+
+    @field_validator("crop")
+    @classmethod
+    def _validate_crop(cls, value: str) -> str:
+        if not value.strip():
+            return ""
+        cleaned = _normalize_item_id(value)
+        if not cleaned:
+            raise ValueError("invalid_crop")
+        return cleaned
+
+
+class InteractArgs(NoArgs):
+    mode: Literal[
+        "fill_water",
+        "place_water",
+        "pickup_water",
+        "light_portal",
+        "enter_portal",
+        "throw_eye",
+        "reclaim_bed",
+        "reclaim_station",
+    ]
+    item_name: str = Field(default="", max_length=64)
+    station_type: str = Field(default="", max_length=64)
+    x: float | None = Field(default=None, ge=-30000000, le=30000000)
+    y: float | None = Field(default=None, ge=-2048, le=2048)
+    z: float | None = Field(default=None, ge=-30000000, le=30000000)
+
+    @field_validator("item_name", "station_type")
+    @classmethod
+    def _validate_item_name(cls, value: str) -> str:
+        if not value.strip():
+            return ""
+        cleaned = _normalize_item_id(value)
+        if not cleaned:
+            raise ValueError("invalid_item_name")
+        return cleaned
+
+
 class ChestArgs(NoArgs):
     mode: Literal["deposit", "withdraw", "inspect"] = "deposit"
     item_name: str = Field(default="", max_length=64)
@@ -537,6 +638,9 @@ class ChestArgs(NoArgs):
 
 class PlaceArgs(NoArgs):
     item_name: str = Field(min_length=1, max_length=64)
+    x: float | None = Field(default=None, ge=-30000000, le=30000000)
+    y: float | None = Field(default=None, ge=-2048, le=2048)
+    z: float | None = Field(default=None, ge=-30000000, le=30000000)
 
     @field_validator("item_name")
     @classmethod
@@ -585,11 +689,22 @@ _BUILD_SCHEMA: dict[str, Any] = {
     "required": [],
     "additionalProperties": False,
 }
-_BLOCK_SCHEMA: dict[str, Any] = {
+_GATHER_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "block_type": {"type": "string", "maxLength": 48, "default": ""},
         "count": {"type": "integer", "minimum": 1, "maximum": 8, "default": 1},
+    },
+    "required": [],
+    "additionalProperties": False,
+}
+_MINE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "block_type": {"type": "string", "maxLength": 48, "default": ""},
+        "count": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
+        "mode": {"type": "string", "enum": ["vein", "staircase", "branch"], "default": "vein"},
+        "target_y": {"type": "integer", "minimum": -64, "maximum": 320},
     },
     "required": [],
     "additionalProperties": False,
@@ -606,11 +721,12 @@ _CRAFT_SCHEMA: dict[str, Any] = {
 _SMELT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "item_name": {"type": "string", "minLength": 1, "maxLength": 64},
+        "item_name": {"type": "string", "maxLength": 64, "default": ""},
         "count": {"type": "integer", "minimum": 1, "maximum": 16, "default": 1},
         "fuel_name": {"type": "string", "maxLength": 64, "default": ""},
+        "mode": {"type": "string", "enum": ["smelt", "collect", "status"], "default": "smelt"},
     },
-    "required": ["item_name"],
+    "required": [],
     "additionalProperties": False,
 }
 _GUARD_SCHEMA: dict[str, Any] = {
@@ -627,6 +743,8 @@ _POSITION_SCHEMA: dict[str, Any] = {
         "x": {"type": "number", "minimum": -30000000, "maximum": 30000000},
         "y": {"type": "number", "minimum": -2048, "maximum": 2048},
         "z": {"type": "number", "minimum": -30000000, "maximum": 30000000},
+        "xz_only": {"type": "boolean", "default": False},
+        "max_distance": {"type": "number", "minimum": 1, "maximum": 2048},
     },
     "required": ["x", "y", "z"],
     "additionalProperties": False,
@@ -664,6 +782,56 @@ _HUNT_SCHEMA: dict[str, Any] = {
     "required": [],
     "additionalProperties": False,
 }
+_ATTACK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "target_mob": {"type": "string", "maxLength": 32, "default": ""},
+        "count": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1},
+        "max_distance": {"type": "number", "minimum": 4, "maximum": 32},
+    },
+    "required": [],
+    "additionalProperties": False,
+}
+_FARM_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "mode": {
+            "type": "string",
+            "enum": ["auto", "harvest", "plant", "till"],
+            "default": "auto",
+        },
+        "crop": {"type": "string", "maxLength": 48, "default": ""},
+        "count": {"type": "integer", "minimum": 1, "maximum": 16, "default": 8},
+        "radius": {"type": "integer", "minimum": 2, "maximum": 24, "default": 16},
+    },
+    "required": [],
+    "additionalProperties": False,
+}
+_INTERACT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "mode": {
+            "type": "string",
+            "enum": [
+                "fill_water",
+                "place_water",
+                "pickup_water",
+                "light_portal",
+                "enter_portal",
+                "throw_eye",
+                "reclaim_bed",
+                "reclaim_station",
+            ],
+        },
+        "item_name": {"type": "string", "maxLength": 64, "default": ""},
+        "station_type": {"type": "string", "maxLength": 64, "default": ""},
+        "x": {"type": "number", "minimum": -30000000, "maximum": 30000000},
+        "y": {"type": "number", "minimum": -2048, "maximum": 2048},
+        "z": {"type": "number", "minimum": -30000000, "maximum": 30000000},
+    },
+    "required": ["mode"],
+    "additionalProperties": False,
+}
 _CHEST_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -682,6 +850,9 @@ _PLACE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "item_name": {"type": "string", "minLength": 1, "maxLength": 64},
+        "x": {"type": "number", "minimum": -30000000, "maximum": 30000000},
+        "y": {"type": "number", "minimum": -2048, "maximum": 2048},
+        "z": {"type": "number", "minimum": -30000000, "maximum": 30000000},
     },
     "required": ["item_name"],
     "additionalProperties": False,
@@ -731,8 +902,8 @@ _ACTION_SPECS: dict[str, tuple[str, dict[str, Any], type[BaseModel]]] = {
     ),
     "build_plan": ("在记事本里记下接下来想在 Minecraft 里搭的建筑点子", _BUILD_SCHEMA, BuildArgs),
     "explore": ("在 Minecraft 世界里四处探索地形与新发现", {}, NoArgs),
-    "mine": ("在游戏里挖掘指定矿石或方块", _BLOCK_SCHEMA, BlockArgs),
-    "gather": ("在游戏里收集指定资源方块", _BLOCK_SCHEMA, BlockArgs),
+    "mine": ("在游戏里挖掘指定矿石或方块", _MINE_SCHEMA, MineArgs),
+    "gather": ("在游戏里收集指定资源方块", _GATHER_SCHEMA, GatherArgs),
     "craft": (
         "在游戏里合成指定工具、武器、护甲或物品（支持2x2和3x3工作台）",
         _CRAFT_SCHEMA,
@@ -753,6 +924,21 @@ _ACTION_SPECS: dict[str, tuple[str, dict[str, Any], type[BaseModel]]] = {
         "在游戏里狩猎附近常见食用被动动物获取肉类与羊毛（严禁伤害玩家、村民与宠物）",
         _HUNT_SCHEMA,
         HuntArgs,
+    ),
+    "attack": (
+        "主动击杀指定敌对怪物获取掉落物（如烈焰人、末影人、骷髅；严禁攻击玩家与中立/保护生物）",
+        _ATTACK_SCHEMA,
+        AttackArgs,
+    ),
+    "farm": (
+        "在游戏里收割成熟作物、补种种子或耕地维护农田",
+        _FARM_SCHEMA,
+        FarmArgs,
+    ),
+    "interact": (
+        "执行白名单世界交互（装水/放水/收水、点燃或进入传送门、投掷末影之眼、回收床或工作站）",
+        _INTERACT_SCHEMA,
+        InteractArgs,
     ),
     "sleep": ("在游戏里寻找或放置床并入睡跳过黑夜与设置重生点", {}, NoArgs),
     "chest": ("在游戏里操作附近箱子或木桶存入、取出或查看物资", _CHEST_SCHEMA, ChestArgs),
@@ -797,6 +983,9 @@ _MICRO_GAME_VERBS = frozenset(
         "acquire",
         "smelt",
         "hunt",
+        "attack",
+        "farm",
+        "interact",
         "sleep",
         "chest",
         "drop_junk",
@@ -815,9 +1004,9 @@ _MICRO_GAME_VERBS = frozenset(
     }
 )
 _ADMIN_ONLY_VERBS = frozenset({"status", "pause", "resume"})
-_LONG_ACTION_VERBS = frozenset({"connect", "acquire", "smelt", "craft"})
-_ACTION_TIMEOUT_LONG_SECONDS = 50.0
-_ACTION_TIMEOUT_GOAL_SECONDS = 45.0
+_LONG_ACTION_VERBS = frozenset({"connect", "acquire", "smelt", "craft", "goto", "mine"})
+_ACTION_TIMEOUT_LONG_SECONDS = 55.0
+_ACTION_TIMEOUT_GOAL_SECONDS = 50.0
 _ACTION_TIMEOUT_ADMIN_SECONDS = 20.0
 _EFFORTFUL_VERBS = frozenset(
     {
@@ -829,6 +1018,9 @@ _EFFORTFUL_VERBS = frozenset(
         "acquire",
         "smelt",
         "hunt",
+        "attack",
+        "farm",
+        "interact",
         "sleep",
         "chest",
         "drop_junk",
@@ -852,6 +1044,8 @@ class MinecraftPlugin:
         ws_url: str,
         token: str,
         mc_bridge_url: str = "",
+        mc_bridge_token: str = "",
+        bridge_transport: Any = None,
         http: httpx.AsyncClient | None = None,
         clock: Any = None,
         connect_factory: Any = None,
@@ -861,12 +1055,14 @@ class MinecraftPlugin:
         brain_config: McBrainConfig | None = None,
     ) -> None:
         self.mc_bridge_url = mc_bridge_url.strip()
+        self._mc_bridge_token = mc_bridge_token.strip()
+        self.bridge_transport = bridge_transport
         self._owns_http = http is None
         self.http = http if http is not None else httpx.AsyncClient(follow_redirects=False)
         self.clock = clock if clock is not None else time.time
 
         self.enabled: bool = True
-        self.node_online: bool = bool(self.mc_bridge_url)
+        self.node_online: bool = bool(self.mc_bridge_url or self.bridge_transport is not None)
         self.snapshot = MinecraftSnapshot()
         self._has_snapshot = False
         self.bridge_ready: bool = False
@@ -878,7 +1074,16 @@ class MinecraftPlugin:
         self._sync_lock = asyncio.Lock()
         self._snapshot_seq: int = 0
         self._last_health_alert_at: float = -1e9
+        self._node_disconnect_grace_task: asyncio.Task[None] | None = None
+        self._in_node_disconnect_grace: bool = False
+        self._grace_prev_connected: bool = False
         self.brain = McPlayBrain(self, config=brain_config)
+        if (
+            self.bridge_transport is not None
+            and getattr(self.bridge_transport, "on_event", None) is None
+            and hasattr(self.bridge_transport, "on_event")
+        ):
+            self.bridge_transport.on_event = self._on_node_event
 
         if self.enable_brain:
             scopes: tuple[str, ...] = ("actions", "sensors", "node_bridge", "thinking_scenes")
@@ -968,7 +1173,16 @@ class MinecraftPlugin:
         self.client.on_switch(self._on_switch)
         self.client.on_world_event(self._on_world_event)
 
+    def _cancel_node_disconnect_grace(self) -> None:
+        task = self._node_disconnect_grace_task
+        self._node_disconnect_grace_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
     async def close(self) -> None:
+        self._cancel_node_disconnect_grace()
+        self._in_node_disconnect_grace = False
+        self._grace_prev_connected = False
         await self.brain.stop()
         await self.client.stop()
         if self._owns_http:
@@ -996,8 +1210,8 @@ class MinecraftPlugin:
             source = raw_dict
         data = {k: v for k, v in source.items() if k not in _NON_SNAPSHOT_KEYS}
         connected = bool(data.get("connected", False))
-        dimension = _sanitize_text(str(data.get("dimension") or ""), max_tokens=12)
-        pos = _normalize_pos(data.get("pos"))
+        dimension = normalize_dimension(data.get("dimension")) if connected else ""
+        pos = _normalize_pos(data.get("pos")) if connected else None
 
         raw_health = data.get("health")
         health = (
@@ -1048,15 +1262,16 @@ class MinecraftPlugin:
         )
         raw_players = data.get("nearby_players") or []
         players: list[str] = []
-        if isinstance(raw_players, (list, tuple)):
-            for item in raw_players[:6]:
-                clean_player = _sanitize_text(str(item), max_tokens=10)
-                if clean_player and clean_player not in players:
+        if connected:
+            if isinstance(raw_players, (list, tuple)):
+                for item in raw_players[:6]:
+                    clean_player = _sanitize_text(str(item), max_tokens=10)
+                    if clean_player and clean_player not in players:
+                        players.append(clean_player)
+            elif isinstance(raw_players, str) and raw_players.strip():
+                clean_player = _sanitize_text(raw_players, max_tokens=10)
+                if clean_player:
                     players.append(clean_player)
-        elif isinstance(raw_players, str) and raw_players.strip():
-            clean_player = _sanitize_text(raw_players, max_tokens=10)
-            if clean_player:
-                players.append(clean_player)
 
         equipment = _sanitize_equipment(data.get("equipment"), connected=connected)
         inventory_summary = _sanitize_inventory_summary(
@@ -1109,6 +1324,25 @@ class MinecraftPlugin:
             data.get("nearby_resources"), connected=connected
         )
         reflex_modes = _sanitize_reflex_modes(data.get("reflex_modes"), connected=connected)
+        raw_death_pos = _normalize_pos(data.get("last_death_pos")) if connected else None
+        last_death_pos = raw_death_pos if isinstance(raw_death_pos, tuple) else None
+        last_death_dimension = (
+            normalize_dimension(data.get("last_death_dimension")) if connected else ""
+        )
+        raw_death_at = data.get("last_death_at")
+        last_death_at = (
+            float(raw_death_at)
+            if connected
+            and isinstance(raw_death_at, (int, float))
+            and not isinstance(raw_death_at, bool)
+            and math.isfinite(float(raw_death_at))
+            and float(raw_death_at) >= 0
+            else None
+        )
+        raw_cave_pos = _normalize_pos(data.get("cave_entry_pos")) if connected else None
+        cave_entry_pos = raw_cave_pos if isinstance(raw_cave_pos, tuple) else None
+        wearing_gold_armor = bool(data.get("wearing_gold_armor")) if connected else False
+        has_water_bucket = bool(data.get("has_water_bucket")) if connected else False
 
         return MinecraftSnapshot(
             connected=connected,
@@ -1117,8 +1351,8 @@ class MinecraftPlugin:
             health=health,
             food=food,
             activity=activity,
-            active_task=str(data.get("active_task") or "")[:16],
-            nearby_entities=entities,
+            active_task=str(data.get("active_task") or "")[:16] if connected else "",
+            nearby_entities=entities if connected else [],
             nearby_players=tuple(players),
             recent_chat_or_sign=recent_chat_or_sign,
             equipment=equipment,
@@ -1134,6 +1368,12 @@ class MinecraftPlugin:
             time_of_day=time_of_day,
             nearby_resources=nearby_resources,
             reflex_modes=reflex_modes,
+            last_death_pos=last_death_pos,
+            last_death_dimension=last_death_dimension,
+            last_death_at=last_death_at,
+            cave_entry_pos=cave_entry_pos,
+            wearing_gold_armor=wearing_gold_armor,
+            has_water_bucket=has_water_bucket,
             updated_at=updated_at,
         )
 
@@ -1146,6 +1386,34 @@ class MinecraftPlugin:
         self._snapshot_seq += 1
         self.brain.observe_snapshot(sanitized)
         return sanitized
+
+    def ingest_rpc_snapshot(self, data: dict[str, Any] | None) -> MinecraftSnapshot:
+        """Synchronously apply bridge flags and snapshot returned in an RPC receipt."""
+        if not isinstance(data, dict):
+            return self.snapshot
+        self._update_bridge_flags(data)
+        raw_snap = data.get("snapshot")
+        if isinstance(raw_snap, dict):
+            if "connected" in raw_snap:
+                merged_snap = dict(raw_snap)
+            else:
+                merged_snap = {**self.snapshot.model_dump(), **raw_snap}
+            for flag in _BRIDGE_FLAG_KEYS:
+                if flag in data and flag not in merged_snap:
+                    merged_snap[flag] = data[flag]
+            curr = self.apply_snapshot(merged_snap)
+            if curr.connected:
+                self.brain.note_players(curr.nearby_players)
+            return curr
+        stripped = {k: v for k, v in data.items() if k not in _NON_SNAPSHOT_KEYS}
+        snapshot_fields = {k: v for k, v in stripped.items() if k in _SNAPSHOT_FIELD_KEYS}
+        if snapshot_fields:
+            merged = {**self.snapshot.model_dump(), **snapshot_fields}
+            curr = self.apply_snapshot(merged)
+            if curr.connected:
+                self.brain.note_players(curr.nearby_players)
+            return curr
+        return self.snapshot
 
     def apply_status(self, raw: dict[str, Any]) -> MinecraftSnapshot:
         """Apply bridge status flags and optional snapshot without altering _has_snapshot."""
@@ -1209,11 +1477,21 @@ class MinecraftPlugin:
         """Sanitize snapshot, update local state, and emit transition milestones."""
         prev = self.snapshot
         was_initialized = self._has_snapshot
+        had_grace = self._grace_prev_connected
+        effective_prev_connected = prev.connected or had_grace
         curr = self.apply_snapshot(raw)
+        resumed_from_grace = False
         if curr.connected:
+            resumed_from_grace = had_grace
+            self._in_node_disconnect_grace = False
+            self._grace_prev_connected = False
+            self._cancel_node_disconnect_grace()
             self.brain.note_session_connected()
             self.brain.note_players(curr.nearby_players)
-        if was_initialized and prev.connected and not curr.connected:
+        elif effective_prev_connected:
+            self._in_node_disconnect_grace = False
+            self._grace_prev_connected = False
+            self._cancel_node_disconnect_grace()
             self.session_intent = ""
 
         explicit = milestone or (raw.get("milestone") if isinstance(raw, dict) else None)
@@ -1234,13 +1512,13 @@ class MinecraftPlugin:
             )
             if exp_type in _BRAIN_MILESTONE_EVENTS:
                 self.brain.on_milestone(exp_type, exp_payload)
-        elif not prev.connected and curr.connected:
+        elif not effective_prev_connected and curr.connected and not resumed_from_grace:
             await self._emit_milestone(
                 "mc_connected",
                 {"dimension": curr.dimension, "activity": curr.activity},
                 importance="normal",
             )
-        elif was_initialized and prev.connected and not curr.connected:
+        elif (was_initialized or had_grace) and effective_prev_connected and not curr.connected:
             await self._emit_milestone(
                 "mc_disconnected",
                 {"activity": curr.activity},
@@ -1275,8 +1553,10 @@ class MinecraftPlugin:
                     importance="normal",
                 )
                 self.brain.on_milestone("mc_health_alert", alert_payload)
-        if was_initialized and prev.connected and not curr.connected:
+        if (was_initialized or had_grace) and effective_prev_connected and not curr.connected:
             await self.brain.flush_session_recap(reason="disconnected")
+            if had_grace:
+                self.brain.on_disconnect()
         self.brain.on_snapshot(curr)
         return curr
 
@@ -1300,6 +1580,7 @@ class MinecraftPlugin:
             "health": snap.health,
             "food": snap.food,
             "activity": _sanitize_text(snap.activity, max_tokens=20),
+            "active_task": _sanitize_text(snap.active_task, max_tokens=16),
             "nearby_entities": [
                 clean
                 for item in snap.nearby_entities[:5]
@@ -1324,6 +1605,20 @@ class MinecraftPlugin:
             "time_of_day": snap.time_of_day,
             "nearby_resources": list(snap.nearby_resources[:12]),
             "reflex_modes": list(snap.reflex_modes[:8]),
+            "last_death_pos": (
+                [float(v) for v in snap.last_death_pos]
+                if isinstance(snap.last_death_pos, tuple)
+                else None
+            ),
+            "last_death_dimension": snap.last_death_dimension,
+            "last_death_at": snap.last_death_at,
+            "cave_entry_pos": (
+                [float(v) for v in snap.cave_entry_pos]
+                if isinstance(snap.cave_entry_pos, tuple)
+                else None
+            ),
+            "wearing_gold_armor": bool(snap.wearing_gold_armor),
+            "has_water_bucket": bool(snap.has_water_bucket),
             "updated_at": float(snap.updated_at),
             **self.brain.telemetry(),
         }
@@ -1368,10 +1663,52 @@ class MinecraftPlugin:
     async def _sensor_summary(self, _params: dict[str, Any] | None = None) -> str:
         return self.format_sensor_summary()
 
+    def compute_unavailable_actions(self) -> dict[str, str | None]:
+        """Compute macro-visible session availability for `PluginBus` `unavailable_actions`."""
+        if not self.node_online:
+            connect_reason: str | None = "node_disconnected"
+        elif not self.bridge_ready:
+            connect_reason = "mc_bridge_disconnected"
+        elif self.paused:
+            connect_reason = "mc_paused"
+        elif self.snapshot.connected:
+            connect_reason = "mc_already_connected"
+        else:
+            connect_reason = None
+
+        if not self.snapshot.connected:
+            disconnect_reason: str | None = "mc_server_not_connected"
+        elif not self.node_online:
+            disconnect_reason = "node_disconnected"
+        else:
+            disconnect_reason = None
+
+        return {
+            "mc.connect": connect_reason,
+            "mc.disconnect": disconnect_reason,
+        }
+
+    async def _push_client_status(self) -> None:
+        if not self.client.connected:
+            return
+        status = self.status_dict()
+        push_fn = self.client.push_status
+        kwargs: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(push_fn)
+        except (TypeError, ValueError):
+            sig = None
+        if sig is not None and (
+            "unavailable_actions" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        ):
+            kwargs["unavailable_actions"] = self.compute_unavailable_actions()
+        await push_fn(status, **kwargs)
+
     async def _push_status_and_activity(self) -> None:
         if not self.client.connected:
             return
-        await self.client.push_status(self.status_dict())
+        await self._push_client_status()
         snap = self.snapshot
         if snap.connected and not self.paused and self.bridge_ready:
             task = snap.active_task or "online"
@@ -1388,6 +1725,8 @@ class MinecraftPlugin:
     ) -> None:
         if allow_snapshot:
             prev_connected = self.snapshot.connected
+            had_grace = self._grace_prev_connected
+            effective_prev_connected = prev_connected or had_grace
             has_nested = isinstance(data.get("snapshot"), dict)
             if has_nested:
                 snap = dict(data["snapshot"])
@@ -1398,10 +1737,16 @@ class MinecraftPlugin:
             self.apply_status(data)
             if not has_nested:
                 if self.snapshot.connected:
+                    self._in_node_disconnect_grace = False
+                    self._grace_prev_connected = False
+                    self._cancel_node_disconnect_grace()
                     self.brain.note_session_connected()
                     self.brain.note_players(self.snapshot.nearby_players)
-                elif prev_connected and not self.snapshot.connected:
-                    await self.brain.flush_session_recap(reason="disconnected")
+                elif effective_prev_connected and not self.snapshot.connected:
+                    self._in_node_disconnect_grace = False
+                    self._grace_prev_connected = False
+                    self._cancel_node_disconnect_grace()
+                    await self._execute_disconnect_teardown(reason="disconnected")
                     self.brain.on_snapshot(self.snapshot)
         else:
             self._update_bridge_flags(data)
@@ -1410,6 +1755,24 @@ class MinecraftPlugin:
 
     async def _call_bridge(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         rpc_timeout = _DISPATCH_GOAL_RPC_TIMEOUT if action == "mc.dispatch_goal" else 15.0
+        if self.bridge_transport is not None:
+            call_fn = self.bridge_transport.call
+            call_kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(call_fn)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None and (
+                "timeout" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            ):
+                call_kwargs["timeout"] = rpc_timeout
+            data = await call_fn(action, params, **call_kwargs)
+            if not isinstance(data, dict):
+                raise PluginRpcError("mc_bridge_invalid_response", "invalid bridge shape")
+            self.node_online = True
+            return data
+
         if self.mc_bridge_url:
             endpoint = self.mc_bridge_url.rstrip("/")
             if not endpoint.endswith("/rpc"):
@@ -1433,7 +1796,7 @@ class MinecraftPlugin:
                 raise PluginRpcError("mc_bridge_invalid_response", "invalid bridge shape")
             return data
 
-        call_kwargs: dict[str, Any] = {}
+        call_kwargs = {}
         try:
             sig = inspect.signature(self.client.node_call)
         except (TypeError, ValueError):
@@ -1447,26 +1810,28 @@ class MinecraftPlugin:
         self.node_online = True
         return data
 
-    async def sync_status(self) -> None:
-        """Best-effort sync of mc.status from CN bridge or local HTTP bridge."""
+    async def sync_status(self) -> bool:
+        """Best-effort sync of mc.status; returns True when an authoritative snapshot applied."""
         if not self.enabled:
-            return
+            return False
         seq = self._snapshot_seq
         async with self._sync_lock:
             if not self.enabled:
-                return
+                return False
             try:
                 data = await self._call_bridge("mc.status", {})
             except PluginRpcError as exc:
                 if exc.code in {"node_disconnected", "node_not_dispatched"}:
                     self.node_online = False
-                return
+                return False
             if isinstance(data, dict) and self.enabled:
                 bare_stale = (
                     self._has_snapshot and "snapshot" not in data and "updated_at" not in data
                 )
                 allow_snapshot = (self._snapshot_seq == seq) and not bare_stale
                 await self._apply_status_data(data, allow_snapshot=allow_snapshot)
+                return bool(allow_snapshot and ("snapshot" in data or "connected" in data))
+        return False
 
     async def _on_connect(self, welcome: dict[str, Any]) -> None:
         if "enabled" in welcome:
@@ -1474,7 +1839,7 @@ class MinecraftPlugin:
         await self.brain.load_waypoints()
         if self.enable_brain:
             self.brain.start()
-        await self.client.push_status(self.status_dict())
+        await self._push_client_status()
         await self.sync_status()
 
     async def _on_node_event(self, frame: dict[str, Any]) -> None:
@@ -1514,23 +1879,88 @@ class MinecraftPlugin:
             if clean_type in _BRAIN_MILESTONE_EVENTS:
                 self.brain.on_milestone(clean_type, event_data)
 
+    async def _execute_disconnect_teardown(self, *, reason: str) -> None:
+        self.session_intent = ""
+        await self._emit_milestone(
+            "mc_disconnected",
+            {"activity": self.snapshot.activity},
+            importance="normal",
+        )
+        await self.brain.flush_session_recap(reason=reason)
+        self.brain.on_disconnect()
+        if self.client.connected:
+            await self._push_client_status()
+
+    async def _finalize_node_disconnect_after_grace(self, grace_seconds: float) -> None:
+        try:
+            if grace_seconds > 0.0:
+                await asyncio.sleep(grace_seconds)
+            if self.node_online and self.snapshot.connected:
+                self._in_node_disconnect_grace = False
+                self._grace_prev_connected = False
+                return
+            self._in_node_disconnect_grace = False
+            self._grace_prev_connected = False
+            await self._execute_disconnect_teardown(reason="node_disconnected")
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._node_disconnect_grace_task is asyncio.current_task():
+                self._node_disconnect_grace_task = None
+
     async def _on_node_state(self, connected: bool) -> None:
         if connected:
+            self._cancel_node_disconnect_grace()
+            self._in_node_disconnect_grace = False
             self.node_online = True
             if self.enabled:
-                await self.sync_status()
+                authoritative = await self.sync_status()
+                if self._grace_prev_connected and not self.snapshot.connected:
+                    if authoritative:
+                        self._grace_prev_connected = False
+                        await self._execute_disconnect_teardown(reason="node_disconnected")
+                    else:
+                        grace = max(0.0, float(self.brain.config.node_disconnect_grace_seconds))
+                        if grace > 0.0:
+                            self._in_node_disconnect_grace = True
+                            self._node_disconnect_grace_task = asyncio.create_task(
+                                self._finalize_node_disconnect_after_grace(grace),
+                                name="mc-node-disconnect-grace",
+                            )
+                        else:
+                            self._grace_prev_connected = False
+                            await self._execute_disconnect_teardown(reason="node_disconnected")
             else:
+                if self._grace_prev_connected:
+                    self._grace_prev_connected = False
+                    await self._execute_disconnect_teardown(reason="node_disconnected")
                 await self._stop_remote_goal_best_effort()
             return
         self.node_online = False
         self.bridge_ready = False
-        if self.snapshot.connected:
-            await self.update_snapshot(
-                {"connected": False, "bridge_ready": False, "activity": "节点连接断开"}
-            )
+        was_connected = self.snapshot.connected or self._grace_prev_connected
+        if was_connected:
+            grace = max(0.0, float(self.brain.config.node_disconnect_grace_seconds))
+            if grace > 0.0:
+                self._cancel_node_disconnect_grace()
+                self._grace_prev_connected = True
+                self._in_node_disconnect_grace = True
+                self.apply_snapshot(
+                    {"connected": False, "bridge_ready": False, "activity": "节点连接断开"}
+                )
+                self._node_disconnect_grace_task = asyncio.create_task(
+                    self._finalize_node_disconnect_after_grace(grace),
+                    name="mc-node-disconnect-grace",
+                )
+            else:
+                self._in_node_disconnect_grace = False
+                self._grace_prev_connected = False
+                await self.update_snapshot(
+                    {"connected": False, "bridge_ready": False, "activity": "节点连接断开"}
+                )
         self.brain.on_state_change()
         if self.client.connected:
-            await self.client.push_status(self.status_dict())
+            await self._push_client_status()
             await self.client.report_activity("", disconnected=True)
 
     async def _stop_remote_goal_best_effort(self) -> None:
@@ -1633,12 +2063,24 @@ class MinecraftPlugin:
                 }
                 if verb == "guard" and not params.get("target_player"):
                     params.pop("target_player", None)
-                if verb == "smelt" and not params.get("fuel_name"):
-                    params.pop("fuel_name", None)
-                if verb == "hunt" and not params.get("target_mob"):
+                if verb == "smelt":
+                    if not params.get("fuel_name"):
+                        params.pop("fuel_name", None)
+                    if not params.get("item_name"):
+                        params.pop("item_name", None)
+                if verb in ("hunt", "attack") and not params.get("target_mob"):
                     params.pop("target_mob", None)
+                if verb == "farm" and not params.get("crop"):
+                    params.pop("crop", None)
+                if verb == "interact":
+                    if not params.get("item_name"):
+                        params.pop("item_name", None)
+                    if not params.get("station_type"):
+                        params.pop("station_type", None)
                 if verb == "chest" and not params.get("item_name"):
                     params.pop("item_name", None)
+                if verb == "goto" and not params.get("xz_only"):
+                    params.pop("xz_only", None)
                 for axis in ("x", "y", "z"):
                     val = params.pop(axis, None)
                     if type(val) in (int, float) and math.isfinite(val):
@@ -1679,7 +2121,7 @@ class MinecraftPlugin:
         if any(k in data for k in _STATUS_SYNC_KEYS):
             await self._apply_status_data(data)
         elif verb in ("connect", "disconnect") and self.client.connected:
-            await self.client.push_status(self.status_dict())
+            await self._push_client_status()
 
         if verb in ("pause", "resume"):
             self.brain.on_state_change()
@@ -1690,6 +2132,8 @@ class MinecraftPlugin:
             artifacts["accepted"] = data["accepted"] is True
         if "phase" in data:
             artifacts["phase"] = _sanitize_text(str(data["phase"]), max_tokens=12)
+        if clean_block := _normalize_item_id(data.get("block")):
+            artifacts["block"] = clean_block
         if clean_item := _normalize_item_id(data.get("item_name")):
             artifacts["item_name"] = clean_item
         if clean_out := _normalize_item_id(data.get("output_item")):
@@ -1706,18 +2150,51 @@ class MinecraftPlugin:
             artifacts["threat_mob"] = clean_threat_mob
         if clean_blocker := _normalize_item_id(data.get("blocker_item")):
             artifacts["blocker_item"] = clean_blocker
-        if data.get("mode") in ("deposit", "withdraw", "inspect", "auto", "enter", "exit"):
+        if clean_station := _normalize_item_id(data.get("station_type")):
+            artifacts["station_type"] = clean_station
+        if data.get("mode") in (
+            "deposit",
+            "withdraw",
+            "inspect",
+            "auto",
+            "enter",
+            "exit",
+            "smelt",
+            "collect",
+            "status",
+            "vein",
+            "staircase",
+            "branch",
+            "harvest",
+            "plant",
+            "till",
+            "fill_water",
+            "place_water",
+            "pickup_water",
+            "light_portal",
+            "enter_portal",
+            "throw_eye",
+            "reclaim_bed",
+            "reclaim_station",
+        ):
             artifacts["mode"] = data["mode"]
         for int_key in (
             "crafted_count",
             "acquired_count",
             "owned_count",
             "smelted_count",
+            "remaining_in_furnace",
             "collected_count",
+            "uncollected_count",
             "requested_count",
             "hunted_count",
+            "attacked_count",
+            "killed_count",
+            "harvested_count",
+            "planted_count",
             "moved_count",
             "moved_blocks",
+            "segments_completed",
             "given_count",
             "tossed_count",
             "free_slots",
@@ -1728,10 +2205,30 @@ class MinecraftPlugin:
             raw_int = data.get(int_key)
             if isinstance(raw_int, int) and not isinstance(raw_int, bool) and raw_int >= 0:
                 artifacts[int_key] = raw_int
+        for float_key in ("remaining_distance", "bearing_deg"):
+            raw_flt = data.get(float_key)
+            if (
+                isinstance(raw_flt, (int, float))
+                and not isinstance(raw_flt, bool)
+                and math.isfinite(float(raw_flt))
+            ):
+                artifacts[float_key] = round(float(raw_flt), 2)
+        raw_heading = data.get("heading")
+        if isinstance(raw_heading, str) and raw_heading.strip():
+            clean_heading = _sanitize_text(raw_heading.strip(), max_tokens=6)[:12]
+            if clean_heading:
+                artifacts["heading"] = clean_heading
+        elif (
+            isinstance(raw_heading, (int, float))
+            and not isinstance(raw_heading, bool)
+            and math.isfinite(float(raw_heading))
+        ):
+            artifacts["heading"] = round(float(raw_heading), 2)
         for bool_key in (
             "partial",
             "used_table",
             "used_furnace",
+            "used_cave_breadcrumb",
             "slept",
             "placed_bed",
             "placed_chest",
@@ -1751,10 +2248,51 @@ class MinecraftPlugin:
                 for step in data["steps_completed"][:8]
                 if str(step or "").strip()
             ]
-        for pos_key in ("bed_pos", "chest_pos", "furnace_pos", "placed_pos", "shelter_pos"):
+        for pos_key in (
+            "pos",
+            "bed_pos",
+            "chest_pos",
+            "furnace_pos",
+            "station_pos",
+            "placed_pos",
+            "shelter_pos",
+        ):
             norm_p = _normalize_pos(data.get(pos_key))
             if isinstance(norm_p, tuple):
                 artifacts[pos_key] = [int(round(v)) for v in norm_p]
+        raw_fled = data.get("fled_to")
+        if isinstance(raw_fled, dict) and "x" in raw_fled and "z" in raw_fled:
+            raw_fled = (
+                [raw_fled["x"], raw_fled["y"], raw_fled["z"]]
+                if "y" in raw_fled
+                else [raw_fled["x"], raw_fled["z"]]
+            )
+        if (
+            isinstance(raw_fled, (list, tuple))
+            and len(raw_fled) in (2, 3)
+            and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                for v in raw_fled
+            )
+        ):
+            artifacts["fled_to"] = [int(round(float(v))) for v in raw_fled]
+        if isinstance(data.get("signs"), (list, tuple)):
+            artifacts["signs"] = [
+                _sanitize_text(str(s), max_tokens=20)[:80]
+                for s in data["signs"][:8]
+                if str(s or "").strip()
+            ]
+        if isinstance(data.get("rare_blocks"), (list, tuple)):
+            clean_rare: list[dict[str, Any]] = []
+            for rb in data["rare_blocks"][:8]:
+                if not isinstance(rb, dict):
+                    continue
+                blk = _normalize_item_id(rb.get("block"))
+                rpos = _normalize_pos(rb.get("pos"))
+                if blk and isinstance(rpos, tuple):
+                    clean_rare.append({"block": blk, "pos": [int(round(v)) for v in rpos]})
+            if clean_rare:
+                artifacts["rare_blocks"] = clean_rare
         if isinstance(data.get("chest_summary"), (list, tuple)):
             artifacts["chest_summary"] = _sanitize_inventory_summary(
                 data.get("chest_summary"), connected=True
@@ -1856,6 +2394,7 @@ def build_minecraft_plugin_from_env(**overrides: Any) -> MinecraftPlugin:
         "ws_url": ws_url,
         "token": token,
         "mc_bridge_url": os.getenv("MC_BRIDGE_URL") or "",
+        "mc_bridge_token": os.getenv("MC_BRIDGE_TOKEN") or "",
         "enable_brain": parse_bool_env("MC_BRAIN_ENABLED", default=True),
     }
     kwargs.update(overrides)

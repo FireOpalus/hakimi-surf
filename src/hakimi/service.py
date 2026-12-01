@@ -159,7 +159,17 @@ def _build_resonance_topic_key(
         raw_target = next(
             (
                 str(payload.get(key) or "").strip()
-                for key in ("block", "item", "target", "goal", "action_type")
+                for key in (
+                    "item_name",
+                    "target_mob",
+                    "block",
+                    "item",
+                    "crop",
+                    "target",
+                    "goal",
+                    "mode",
+                    "action_type",
+                )
                 if str(payload.get(key) or "").strip()
             ),
             "",

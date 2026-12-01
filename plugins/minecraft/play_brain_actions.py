@@ -11,22 +11,31 @@ from typing import Any
 from hakimi_plugin_sdk import PluginRpcError
 
 from .play_brain_models import (
+    _ATTACKABLE_HOSTILE_MOBS,
     _BLOCK_TYPE_RE,
     _CHAINABLE_ACTIONS,
+    _FARM_MODES,
     _GOTO_RELAY_PLAN_PREFIX,
     _HUNTABLE_MOBS,
+    _INTERACT_MODES,
     _ITEM_NAME_RE,
     _LOCAL_EVADE_KEYWORDS,
     _LOCAL_FOLLOW_KEYWORDS,
     _LOCAL_GREETING_KEYWORDS,
     _LOCAL_GUARD_KEYWORDS,
     _LOCAL_STOP_KEYWORDS,
+    _MINE_MODES,
+    _PARTIAL_PROGRESS_REASONS,
     _PLAYER_NAME_RE,
     _SHELTER_BLOCKED_REASONS,
+    _SMELT_MODES,
+    _TARGET_Y_UNSET,
     McBrainDecision,
     _is_threat_interrupt_reason,
     _sanitize_chat_say,
     _sanitize_text,
+    normalize_dimension,
+    normalize_item_alias,
 )
 
 log = logging.getLogger("hakimi_plugin_minecraft")
@@ -42,8 +51,7 @@ _PLACE_WAYPOINT_MAP: dict[str, str] = {
 
 
 def _strip_mc_namespace(raw: str) -> str:
-    val = raw.strip()
-    return val[10:] if val.startswith("minecraft:") else val
+    return normalize_item_alias(raw)
 
 
 @dataclass(slots=True)
@@ -57,6 +65,7 @@ class _ActionContext:
 @dataclass(slots=True)
 class _ActionExecutionResult:
     action_ok: bool = False
+    partial_progress: bool = False
     outcome_note: str = ""
     last_res: dict[str, Any] | None = None
     waypoints_dirty: bool = False
@@ -107,9 +116,10 @@ class GotoRelayHandler:
         cur_dim: str,
     ) -> tuple[dict[str, Any], bool]:
         existing_relay = brain._goto_relay
+        norm_dim = normalize_dimension(cur_dim) or "overworld"
         same_relay = (
             isinstance(existing_relay, dict)
-            and existing_relay.get("dimension") == cur_dim
+            and (normalize_dimension(existing_relay.get("dimension")) or "overworld") == norm_dim
             and isinstance(existing_relay.get("target"), tuple)
             and math.dist(existing_relay["target"], target) <= 3.0
         )
@@ -118,12 +128,13 @@ class GotoRelayHandler:
         return (
             {
                 "target": target,
-                "dimension": cur_dim,
+                "dimension": norm_dim,
                 "segments": 0,
                 "stalls": 0,
                 "best_dist": dist,
                 "best_horiz": cur_horiz,
                 "auto_plan": "",
+                "auto_continue": False,
             },
             False,
         )
@@ -135,8 +146,11 @@ class GotoRelayHandler:
         cur_pos: tuple[float, float, float],
     ) -> tuple[float, float, float] | None:
         snap_pos_after: tuple[float, float, float] | None = None
-        if isinstance(goto_res, dict) and isinstance(goto_res.get("snapshot"), dict):
-            snap_pos_after = brain._extract_pos_tuple(goto_res["snapshot"].get("pos"))
+        if isinstance(goto_res, dict):
+            if isinstance(goto_res.get("snapshot"), dict):
+                snap_pos_after = brain._extract_pos_tuple(goto_res["snapshot"].get("pos"))
+            if snap_pos_after is None and goto_res.get("pos") is not None:
+                snap_pos_after = brain._extract_pos_tuple(goto_res.get("pos"))
         if snap_pos_after is None:
             live_pos = brain._extract_pos_tuple(getattr(brain.plugin.snapshot, "pos", None))
             if live_pos is not None and math.dist(live_pos, cur_pos) > 0.05:
@@ -201,6 +215,7 @@ class GotoRelayHandler:
         target: tuple[float, float, float],
         waypoint: tuple[float, float, float],
         is_segmented: bool,
+        is_l0_partial: bool,
         dist: float,
         cur_horiz: float,
         max_segments: int,
@@ -216,6 +231,7 @@ class GotoRelayHandler:
         relay["segments"] = int(relay.get("segments") or 0) + 1
         prev_best = float(relay.get("best_dist", dist))
         prev_best_horiz = float(relay.get("best_horiz", cur_horiz))
+        effective_ok = action_ok or is_l0_partial
         rem_dist, rem_horiz, progressed = self._evaluate_progress(
             cur_pos=cur_pos,
             target=target,
@@ -227,7 +243,7 @@ class GotoRelayHandler:
             same_relay=same_relay,
             prev_start_pos=prev_start_pos,
             snap_pos_after=snap_pos_after,
-            action_ok=action_ok,
+            action_ok=effective_ok,
             moved_int=moved_int,
         )
         auto_plan = f"{_GOTO_RELAY_PLAN_PREFIX}{target_coords})"
@@ -245,7 +261,7 @@ class GotoRelayHandler:
                 outcome_note=f"goto:({target_coords})",
                 last_res=goto_res,
             )
-        if action_ok and progressed:
+        if effective_ok and progressed:
             relay["best_dist"] = min(prev_best, rem_dist)
             relay["best_horiz"] = min(prev_best_horiz, rem_horiz)
             relay["stalls"] = 0
@@ -258,13 +274,16 @@ class GotoRelayHandler:
                     relay_terminated=True,
                 )
             relay["auto_plan"] = auto_plan
+            relay["auto_continue"] = True
             brain._goto_relay = relay
             return _ActionExecutionResult(
-                action_ok=True,
+                action_ok=action_ok,
+                partial_progress=True,
                 outcome_note=partial_note,
                 last_res=goto_res,
             )
         relay["stalls"] = int(relay.get("stalls") or 0) + 1
+        relay["auto_continue"] = False
         if relay["stalls"] >= max_stalls:
             brain._goto_relay = None
             return _ActionExecutionResult(
@@ -310,6 +329,7 @@ class GotoRelayHandler:
             )
         if same_relay:
             relay["stalls"] = int(relay.get("stalls") or 0) + 1
+            relay["auto_continue"] = False
             if relay["stalls"] >= max_stalls:
                 brain._goto_relay = None
                 return _ActionExecutionResult(
@@ -371,14 +391,16 @@ class GotoRelayHandler:
             )
 
         waypoint, is_segmented = brain._compute_goto_relay_waypoint(cur_pos, target)
-        goto_res = await brain._dispatch_goal_result(
-            {
-                "action_type": "goto",
-                "x": float(waypoint[0]),
-                "y": float(waypoint[1]),
-                "z": float(waypoint[2]),
-            }
-        )
+        y_horiz_thresh = max(4.0, float(brain.config.goto_y_converge_horiz))
+        goto_params: dict[str, Any] = {
+            "action_type": "goto",
+            "x": float(waypoint[0]),
+            "y": float(waypoint[1]),
+            "z": float(waypoint[2]),
+        }
+        if is_segmented and cur_horiz > y_horiz_thresh:
+            goto_params["xz_only"] = True
+        goto_res = await brain._dispatch_goal_result(goto_params)
         action_ok = brain._receipt_ok(goto_res)
         res_reason = str(goto_res.get("reason") or "").strip() if isinstance(goto_res, dict) else ""
         target_coords = f"{int(round(target[0]))},{int(round(target[1]))},{int(round(target[2]))}"
@@ -392,8 +414,10 @@ class GotoRelayHandler:
             else None
         )
         snap_pos_after = self._extract_post_position(brain, goto_res, cur_pos)
-        is_partial_receipt = bool(
-            action_ok and isinstance(goto_res, dict) and goto_res.get("partial")
+        is_l0_partial = bool(
+            isinstance(goto_res, dict)
+            and goto_res.get("partial") is True
+            and (action_ok or res_reason == "goto_partial_progress")
         )
         prev_start_pos = relay.get("last_start_pos")
         relay["last_start_pos"] = cur_pos
@@ -406,7 +430,7 @@ class GotoRelayHandler:
                 outcome_note=f"goto:{res_reason[:32]}",
                 last_res=goto_res,
             )
-        if is_segmented or is_partial_receipt:
+        if is_segmented or is_l0_partial:
             return self._handle_segmented_or_partial(
                 brain,
                 relay=relay,
@@ -416,6 +440,7 @@ class GotoRelayHandler:
                 target=target,
                 waypoint=waypoint,
                 is_segmented=is_segmented,
+                is_l0_partial=is_l0_partial,
                 dist=dist,
                 cur_horiz=cur_horiz,
                 max_segments=max_segments,
@@ -449,7 +474,10 @@ class _PlayBrainActionsMixin:
     async def _dispatch_goal_result(self, params: dict[str, Any]) -> dict[str, Any] | None:
         try:
             res = await self.plugin._call_bridge("mc.dispatch_goal", params)
-            return res if isinstance(res, dict) else {}
+            if isinstance(res, dict):
+                self.plugin.ingest_rpc_snapshot(res)
+                return res
+            return {}
         except PluginRpcError as exc:
             log.warning(
                 "event=mc_brain_dispatch_failed action=%s code=%s",
@@ -462,15 +490,81 @@ class _PlayBrainActionsMixin:
         return (await self._dispatch_goal_result(params)) is not None
 
     @staticmethod
+    def _has_partial_progress(
+        res: dict[str, Any] | None,
+        *,
+        count_keys: tuple[str, ...] = (),
+        require_steps: bool = False,
+        allow_furnace_remaining: bool = False,
+    ) -> bool:
+        if not isinstance(res, dict) or res.get("ok") is True:
+            return False
+        reason = str(res.get("reason") or "").strip().lower()
+        marked_partial = res.get("partial") is True or reason in _PARTIAL_PROGRESS_REASONS
+        if not marked_partial:
+            return False
+        if require_steps:
+            steps = res.get("steps_completed")
+            if isinstance(steps, list) and len(steps) > 0:
+                return True
+        for key in count_keys:
+            val = res.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return True
+        if allow_furnace_remaining:
+            rem = res.get("remaining_in_furnace")
+            if isinstance(rem, int) and not isinstance(rem, bool) and rem > 0:
+                return True
+        return False
+
+    def _record_station_pos_from_res(
+        self,
+        res: dict[str, Any] | None,
+        cur_dim: str,
+        *,
+        default_wp_name: str = "",
+    ) -> bool:
+        if not isinstance(res, dict):
+            return False
+        dirty = False
+        if res.get("furnace_pos") is not None and self.record_waypoint(
+            "furnace", res.get("furnace_pos"), dimension=cur_dim
+        ):
+            dirty = True
+        if res.get("workbench_pos") is not None and self.record_waypoint(
+            "workbench", res.get("workbench_pos"), dimension=cur_dim
+        ):
+            dirty = True
+        if res.get("station_pos") is not None:
+            raw_type = _strip_mc_namespace(str(res.get("station_type") or "").strip().lower())
+            wp_name = _PLACE_WAYPOINT_MAP.get(raw_type, default_wp_name)
+            if wp_name and self.record_waypoint(wp_name, res.get("station_pos"), dimension=cur_dim):
+                dirty = True
+        return dirty
+
+    @staticmethod
     def _format_gather_outcome(res: dict[str, Any] | None, action: str, block: str) -> str:
         if not isinstance(res, dict):
             return ""
+        collected = res.get("collected_count")
+        has_collected = (
+            isinstance(collected, int) and not isinstance(collected, bool) and collected > 0
+        )
+        uncollected = res.get("uncollected_count")
+        drop_suffix = (
+            f"(drop_left={uncollected})"
+            if isinstance(uncollected, int)
+            and not isinstance(uncollected, bool)
+            and uncollected > 0
+            else ""
+        )
+        target = str(res.get("block") or block or "block").strip()
         if res.get("ok") is True:
-            collected = res.get("collected_count")
-            target = str(res.get("block") or block or "block").strip()
-            if isinstance(collected, int) and not isinstance(collected, bool) and collected > 0:
-                return f"{action}:{target}x{collected}"
-            return f"{action}:{target}"
+            if has_collected:
+                return f"{action}:{target}x{collected}{drop_suffix}"[:80]
+            return f"{action}:{target}{drop_suffix}"[:80]
+        if res.get("partial") is True and has_collected:
+            return f"{action}:{target}x{collected}(partial){drop_suffix}"[:80]
         reason = res.get("reason")
         if reason == "tool_tier_too_low":
             req_tool = str(res.get("required_tool") or "").strip()
@@ -479,6 +573,81 @@ class _PlayBrainActionsMixin:
         if isinstance(reason, str) and reason.strip():
             return f"{action}:{reason.strip()[:32]}"
         return ""
+
+    @staticmethod
+    def _format_attack_outcome(res: dict[str, Any] | None, target_mob: str) -> str:
+        if not isinstance(res, dict):
+            return ""
+        killed = res.get("killed_count")
+        if not (isinstance(killed, int) and not isinstance(killed, bool)):
+            killed = res.get("attacked_count")
+        has_killed = isinstance(killed, int) and not isinstance(killed, bool) and killed > 0
+        mob = str(res.get("target_mob") or target_mob or "hostile").strip()
+        if res.get("ok") is True:
+            if has_killed:
+                return f"attacked:{mob}x{killed}"[:80]
+            return f"attacked:{mob}"[:80]
+        if res.get("partial") is True and has_killed:
+            return f"attack:{mob}x{killed}(partial)"[:80]
+        reason = res.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return f"attack:{reason.strip()[:32]}"
+        return ""
+
+    @staticmethod
+    def _format_farm_outcome(res: dict[str, Any] | None, mode: str) -> str:
+        if not isinstance(res, dict):
+            return ""
+        harvested = res.get("harvested_count")
+        planted = res.get("planted_count")
+        h_int = harvested if isinstance(harvested, int) and not isinstance(harvested, bool) else 0
+        p_int = planted if isinstance(planted, int) and not isinstance(planted, bool) else 0
+        if res.get("ok") is True:
+            if h_int > 0 or p_int > 0:
+                return f"farmed:{mode}:h{h_int}/p{p_int}"[:80]
+            return f"farmed:{mode}:ok"[:80]
+        if res.get("partial") is True and (h_int > 0 or p_int > 0):
+            return f"farm:{mode}:h{h_int}/p{p_int}(partial)"[:80]
+        reason = res.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return f"farm:{reason.strip()[:32]}"
+        return ""
+
+    @staticmethod
+    def _format_interact_outcome(res: dict[str, Any] | None, mode: str) -> str:
+        if not isinstance(res, dict):
+            return ""
+        if res.get("ok") is True:
+            if mode == "throw_eye":
+                raw_heading = res.get("heading")
+                clean_heading = ""
+                if isinstance(raw_heading, str) and raw_heading.strip():
+                    clean_heading = _sanitize_text(raw_heading.strip(), max_tokens=6)[:12]
+                elif (
+                    isinstance(raw_heading, (int, float))
+                    and not isinstance(raw_heading, bool)
+                    and math.isfinite(float(raw_heading))
+                ):
+                    clean_heading = str(round(float(raw_heading), 1))
+                raw_bearing = res.get("bearing_deg")
+                bearing_val = (
+                    round(float(raw_bearing), 1)
+                    if isinstance(raw_bearing, (int, float))
+                    and not isinstance(raw_bearing, bool)
+                    and math.isfinite(float(raw_bearing))
+                    else None
+                )
+                if clean_heading and bearing_val is not None:
+                    return f"interact:throw_eye:{clean_heading}({bearing_val:g}deg)"[:80]
+                if clean_heading:
+                    return f"interact:throw_eye:heading={clean_heading}"[:80]
+                if bearing_val is not None:
+                    return f"interact:throw_eye:bearing={bearing_val:g}deg"[:80]
+            return f"interact:{mode}:ok"[:80]
+        reason = res.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return f"interact:{mode}:{reason.strip()[:28]}"[:80]
+        return f"interact:{mode}:failed"[:80]
 
     @staticmethod
     def _format_hunt_outcome(res: dict[str, Any] | None, target_mob: str) -> str:
@@ -581,7 +750,12 @@ class _PlayBrainActionsMixin:
         return ""
 
     @staticmethod
-    def _format_smelt_outcome(res: dict[str, Any] | None, item_name: str) -> str:
+    def _format_smelt_outcome(
+        res: dict[str, Any] | None,
+        item_name: str,
+        *,
+        mode: str = "smelt",
+    ) -> str:
         if not isinstance(res, dict):
             return ""
         raw_missing = res.get("missing_materials")
@@ -599,14 +773,27 @@ class _PlayBrainActionsMixin:
                         parts.append(f"{mat}x{shortfall}")
             if parts:
                 return f"missing:{','.join(parts)}"
+        smelted = res.get("smelted_count")
+        smelted_int = smelted if isinstance(smelted, int) and not isinstance(smelted, bool) else 0
+        rem = res.get("remaining_in_furnace")
+        rem_int = rem if isinstance(rem, int) and not isinstance(rem, bool) and rem > 0 else 0
+        rem_suffix = f"(rem={rem_int})" if rem_int > 0 else ""
+        out_item = str(res.get("output_item") or item_name or "item").strip()
         if res.get("ok") is True:
-            smelted = res.get("smelted_count")
-            out_item = str(res.get("output_item") or item_name).strip()
-            if isinstance(smelted, int) and not isinstance(smelted, bool) and smelted > 0:
-                return f"smelted:{out_item}x{smelted}"
+            if mode == "status":
+                return f"smelt:status:rem={rem_int}"[:80]
+            if smelted_int > 0:
+                return f"smelted:{out_item}x{smelted_int}{rem_suffix}"[:80]
+            if mode == "collect":
+                return f"smelt:collect:empty{rem_suffix}"[:80]
+            return f"smelt:ok{rem_suffix}"[:80]
+        if res.get("partial") is True and (smelted_int > 0 or rem_int > 0):
+            if smelted_int > 0:
+                return f"smelt:partial:{out_item}x{smelted_int}{rem_suffix}"[:80]
+            return f"smelt:partial:{out_item}{rem_suffix}"[:80]
         reason = res.get("reason")
         if isinstance(reason, str) and reason.strip():
-            return f"smelt:{reason.strip()[:32]}"
+            return f"smelt:{reason.strip()[:32]}{rem_suffix}"[:80]
         return ""
 
     @staticmethod
@@ -642,6 +829,8 @@ class _PlayBrainActionsMixin:
             suffix = f"({step_cnt}steps)" if step_cnt > 1 else ""
             return f"acquired:{target}{qty}{suffix}"[:80]
         reason = str(res.get("reason") or "failed").strip()[:28]
+        if reason == "acquire_item_not_supported":
+            return f"acquire:unsupported:{target}:use_craft_or_mine"[:80]
         blocker = str(res.get("blocker_item") or "").strip()
         blocker_part = f":{blocker}" if _ITEM_NAME_RE.fullmatch(blocker) else ""
         wood_logs = res.get("wood_shortfall_logs")
@@ -650,8 +839,14 @@ class _PlayBrainActionsMixin:
             if isinstance(wood_logs, int) and not isinstance(wood_logs, bool) and wood_logs > 0
             else ""
         )
+        rem = res.get("remaining_in_furnace")
+        furnace_part = (
+            f",furnace_rem:{rem}"
+            if isinstance(rem, int) and not isinstance(rem, bool) and rem > 0
+            else ""
+        )
         partial_part = f"(partial:{step_cnt}steps)" if step_cnt > 0 else ""
-        return f"acquire:{reason}{blocker_part}{logs_suffix}{partial_part}"[:80]
+        return f"acquire:{reason}{blocker_part}{logs_suffix}{furnace_part}{partial_part}"[:80]
 
     @staticmethod
     def _format_craft_outcome(res: dict[str, Any] | None, item_name: str) -> str:
@@ -731,6 +926,8 @@ class _PlayBrainActionsMixin:
             return False
         if norm == "stick":
             return self._inventory_wood_planks_equivalent(snap) >= 2
+        if norm == "crafting_table":
+            return self._inventory_wood_planks_equivalent(snap) >= 4
         if norm == "torch":
             has_fuel = (
                 self._inventory_count(snap, "coal") + self._inventory_count(snap, "charcoal") >= 1
@@ -787,14 +984,22 @@ class _PlayBrainActionsMixin:
         return GotoRelayHandler.compute_waypoint(self.config, cur_pos, target)
 
     async def _handle_action_stay(self, _ctx: _ActionContext) -> _ActionExecutionResult:
-        await self._dispatch_goal_safe({"action_type": "stop"})
-        return _ActionExecutionResult()
+        res = await self._dispatch_goal_result({"action_type": "stop"})
+        action_ok = self._receipt_ok(res)
+        outcome_note = (
+            f"stay:{str(res['reason'])[:32]}"
+            if not action_ok and isinstance(res, dict) and res.get("reason")
+            else "stay:ok"
+            if action_ok
+            else ""
+        )
+        return _ActionExecutionResult(action_ok=action_ok, outcome_note=outcome_note, last_res=res)
 
     async def _handle_action_follow(self, ctx: _ActionContext) -> _ActionExecutionResult:
         candidate = ctx.decision.target_player.strip() or ctx.speaking_player.strip()
         if not _PLAYER_NAME_RE.fullmatch(candidate):
             log.warning("event=mc_brain_follow_rejected target=%r", candidate)
-            return _ActionExecutionResult()
+            return _ActionExecutionResult(outcome_note="follow:invalid_player")
         res = await self._dispatch_goal_result(
             {"action_type": "follow", "target_player": candidate}
         )
@@ -811,15 +1016,24 @@ class _PlayBrainActionsMixin:
         block = ctx.decision.block_type.strip()
         if not (_BLOCK_TYPE_RE.fullmatch(block) and len(block) <= 48):
             log.warning("event=mc_brain_block_rejected block=%r", block)
-            return _ActionExecutionResult()
+            return _ActionExecutionResult(outcome_note=f"{action}:invalid_block")
         params: dict[str, Any] = {"action_type": action}
         if block:
             params["block_type"] = block
         if ctx.decision.count > 0:
-            params["count"] = max(1, min(8, ctx.decision.count))
+            max_cnt = 16 if action == "mine" else 8
+            params["count"] = max(1, min(max_cnt, ctx.decision.count))
+        if action == "mine":
+            if ctx.decision.mode in _MINE_MODES:
+                params["mode"] = ctx.decision.mode
+            if ctx.decision.target_y != _TARGET_Y_UNSET and -64 <= ctx.decision.target_y <= 320:
+                params["target_y"] = ctx.decision.target_y
         gather_res = await self._dispatch_goal_result(params)
+        action_ok = self._receipt_ok(gather_res)
+        partial_progress = self._has_partial_progress(gather_res, count_keys=("collected_count",))
         return _ActionExecutionResult(
-            action_ok=self._receipt_ok(gather_res),
+            action_ok=action_ok,
+            partial_progress=partial_progress,
             outcome_note=self._format_gather_outcome(gather_res, action, block),
             last_res=gather_res,
         )
@@ -828,7 +1042,7 @@ class _PlayBrainActionsMixin:
         raw_item = _strip_mc_namespace(ctx.decision.item_name)
         if not _ITEM_NAME_RE.fullmatch(raw_item):
             log.warning("event=mc_brain_craft_rejected item=%r", raw_item)
-            return _ActionExecutionResult()
+            return _ActionExecutionResult(outcome_note="craft:invalid_item")
         if self._is_sheltered(ctx.snap) and self._is_bed_item(raw_item):
             log.info("event=mc_brain_craft_blocked_in_shelter item=%s", raw_item)
             return _ActionExecutionResult(
@@ -840,17 +1054,21 @@ class _PlayBrainActionsMixin:
         craft_res = await self._dispatch_goal_result(
             {"action_type": "craft", "item_name": raw_item, "count": craft_count}
         )
+        waypoints_dirty = self._record_station_pos_from_res(
+            craft_res, ctx.cur_dim, default_wp_name="workbench"
+        )
         return _ActionExecutionResult(
             action_ok=self._receipt_ok(craft_res),
             outcome_note=self._format_craft_outcome(craft_res, raw_item),
             last_res=craft_res,
+            waypoints_dirty=waypoints_dirty,
         )
 
     async def _handle_action_acquire(self, ctx: _ActionContext) -> _ActionExecutionResult:
         raw_item = _strip_mc_namespace(ctx.decision.item_name)
         if not _ITEM_NAME_RE.fullmatch(raw_item):
             log.warning("event=mc_brain_acquire_rejected item=%r", raw_item)
-            return _ActionExecutionResult()
+            return _ActionExecutionResult(outcome_note="acquire:invalid_item")
         if self._is_sheltered(ctx.snap) and not self._can_acquire_in_shelter(ctx.snap, raw_item):
             log.info(
                 "event=mc_brain_acquire_blocked_in_shelter item=%s tod=%s",
@@ -866,29 +1084,56 @@ class _PlayBrainActionsMixin:
         acq_res = await self._dispatch_goal_result(
             {"action_type": "acquire", "item_name": raw_item, "count": acq_count}
         )
+        action_ok = self._receipt_ok(acq_res)
+        partial_progress = self._has_partial_progress(
+            acq_res, count_keys=("acquired_count",), require_steps=True
+        )
+        waypoints_dirty = self._record_station_pos_from_res(acq_res, ctx.cur_dim)
         return _ActionExecutionResult(
-            action_ok=self._receipt_ok(acq_res),
+            action_ok=action_ok,
+            partial_progress=partial_progress,
             outcome_note=self._format_acquire_outcome(acq_res, raw_item),
             last_res=acq_res,
+            waypoints_dirty=waypoints_dirty,
         )
 
     async def _handle_action_smelt(self, ctx: _ActionContext) -> _ActionExecutionResult:
+        smelt_mode = ctx.decision.mode if ctx.decision.mode in _SMELT_MODES else "smelt"
         raw_item = _strip_mc_namespace(ctx.decision.item_name)
-        if not _ITEM_NAME_RE.fullmatch(raw_item):
+        if smelt_mode == "smelt":
+            if not _ITEM_NAME_RE.fullmatch(raw_item):
+                log.warning("event=mc_brain_smelt_rejected item=%r", raw_item)
+                return _ActionExecutionResult(outcome_note="smelt:invalid_item")
+        elif raw_item and not _ITEM_NAME_RE.fullmatch(raw_item):
             log.warning("event=mc_brain_smelt_rejected item=%r", raw_item)
-            return _ActionExecutionResult()
+            return _ActionExecutionResult(outcome_note="smelt:invalid_item")
+        raw_fuel = _strip_mc_namespace(ctx.decision.fuel_name)
+        if raw_fuel and not _ITEM_NAME_RE.fullmatch(raw_fuel):
+            log.warning("event=mc_brain_smelt_rejected fuel=%r", raw_fuel)
+            return _ActionExecutionResult(outcome_note="smelt:invalid_fuel")
+
         smelt_count = max(1, min(16, ctx.decision.count if ctx.decision.count > 0 else 1))
-        smelt_res = await self._dispatch_goal_result(
-            {"action_type": "smelt", "item_name": raw_item, "count": smelt_count}
+        params: dict[str, Any] = {"action_type": "smelt"}
+        if smelt_mode != "smelt":
+            params["mode"] = smelt_mode
+        if raw_item:
+            params["item_name"] = raw_item
+        if smelt_mode == "smelt" or ctx.decision.count > 0:
+            params["count"] = smelt_count
+        if raw_fuel:
+            params["fuel_name"] = raw_fuel
+        smelt_res = await self._dispatch_goal_result(params)
+        action_ok = self._receipt_ok(smelt_res)
+        partial_progress = self._has_partial_progress(
+            smelt_res, count_keys=("smelted_count",), allow_furnace_remaining=True
         )
-        waypoints_dirty = bool(
-            isinstance(smelt_res, dict)
-            and smelt_res.get("furnace_pos") is not None
-            and self.record_waypoint("furnace", smelt_res.get("furnace_pos"), dimension=ctx.cur_dim)
+        waypoints_dirty = self._record_station_pos_from_res(
+            smelt_res, ctx.cur_dim, default_wp_name="furnace"
         )
         return _ActionExecutionResult(
-            action_ok=self._receipt_ok(smelt_res),
-            outcome_note=self._format_smelt_outcome(smelt_res, raw_item),
+            action_ok=action_ok,
+            partial_progress=partial_progress,
+            outcome_note=self._format_smelt_outcome(smelt_res, raw_item, mode=smelt_mode),
             last_res=smelt_res,
             waypoints_dirty=waypoints_dirty,
         )
@@ -897,7 +1142,7 @@ class _PlayBrainActionsMixin:
         raw_mob = _strip_mc_namespace(ctx.decision.target_mob.strip().lower())
         if raw_mob and raw_mob not in _HUNTABLE_MOBS:
             log.warning("event=mc_brain_hunt_rejected mob=%r", raw_mob)
-            return _ActionExecutionResult()
+            return _ActionExecutionResult(outcome_note=f"hunt:invalid_mob:{raw_mob[:24]}")
         hunt_params: dict[str, Any] = {
             "action_type": "hunt",
             "count": max(1, min(3, ctx.decision.count if ctx.decision.count > 0 else 1)),
@@ -905,21 +1150,178 @@ class _PlayBrainActionsMixin:
         if raw_mob:
             hunt_params["target_mob"] = raw_mob
         hunt_res = await self._dispatch_goal_result(hunt_params)
+        action_ok = self._receipt_ok(hunt_res)
+        partial_progress = self._has_partial_progress(hunt_res, count_keys=("hunted_count",))
         return _ActionExecutionResult(
-            action_ok=self._receipt_ok(hunt_res),
+            action_ok=action_ok,
+            partial_progress=partial_progress,
             outcome_note=self._format_hunt_outcome(hunt_res, raw_mob),
             last_res=hunt_res,
         )
 
+    async def _handle_action_attack(self, ctx: _ActionContext) -> _ActionExecutionResult:
+        raw_mob = _strip_mc_namespace(ctx.decision.target_mob.strip().lower())
+        if raw_mob and raw_mob not in _ATTACKABLE_HOSTILE_MOBS:
+            log.warning("event=mc_brain_attack_rejected mob=%r", raw_mob)
+            return _ActionExecutionResult(outcome_note=f"attack:invalid_mob:{raw_mob[:24]}")
+        attack_params: dict[str, Any] = {
+            "action_type": "attack",
+            "count": max(1, min(5, ctx.decision.count if ctx.decision.count > 0 else 1)),
+        }
+        if raw_mob:
+            attack_params["target_mob"] = raw_mob
+        attack_res = await self._dispatch_goal_result(attack_params)
+        action_ok = self._receipt_ok(attack_res)
+        partial_progress = self._has_partial_progress(
+            attack_res, count_keys=("killed_count", "attacked_count")
+        )
+        return _ActionExecutionResult(
+            action_ok=action_ok,
+            partial_progress=partial_progress,
+            outcome_note=self._format_attack_outcome(attack_res, raw_mob),
+            last_res=attack_res,
+        )
+
+    async def _handle_action_farm(self, ctx: _ActionContext) -> _ActionExecutionResult:
+        farm_mode = ctx.decision.mode if ctx.decision.mode in _FARM_MODES else "auto"
+        raw_crop = _strip_mc_namespace(
+            (ctx.decision.item_name.strip() or ctx.decision.block_type.strip()).lower()
+        )
+        if raw_crop and not _ITEM_NAME_RE.fullmatch(raw_crop):
+            log.warning("event=mc_brain_farm_rejected crop=%r", raw_crop)
+            return _ActionExecutionResult(outcome_note="farm:invalid_crop")
+        farm_params: dict[str, Any] = {
+            "action_type": "farm",
+            "mode": farm_mode,
+            "count": max(1, min(16, ctx.decision.count if ctx.decision.count > 0 else 8)),
+        }
+        if raw_crop:
+            farm_params["crop"] = raw_crop
+        farm_res = await self._dispatch_goal_result(farm_params)
+        action_ok = self._receipt_ok(farm_res)
+        partial_progress = self._has_partial_progress(
+            farm_res, count_keys=("harvested_count", "planted_count")
+        )
+        return _ActionExecutionResult(
+            action_ok=action_ok,
+            partial_progress=partial_progress,
+            outcome_note=self._format_farm_outcome(farm_res, farm_mode),
+            last_res=farm_res,
+        )
+
+    def _evict_reclaimed_waypoint(
+        self,
+        *,
+        mode: str,
+        raw_item: str,
+        res: dict[str, Any] | None,
+        snap: Any,
+        cur_dim: str,
+    ) -> bool:
+        if not isinstance(res, dict):
+            return False
+        ref_pos = self._coerce_waypoint_pos(
+            res.get("station_pos") or res.get("bed_pos") or res.get("pos")
+        )
+        cur_pos = self._extract_pos_tuple(getattr(snap, "pos", None))
+        anchor = (
+            (float(ref_pos[0]), float(ref_pos[1]), float(ref_pos[2]))
+            if ref_pos is not None
+            else cur_pos
+        )
+        if mode == "reclaim_bed":
+            candidates = ("camp_bed", "home")
+        else:
+            st_type = _strip_mc_namespace(str(res.get("station_type") or raw_item or "").lower())
+            mapped = _PLACE_WAYPOINT_MAP.get(st_type, "")
+            if mapped == "chest":
+                candidates = tuple(
+                    k for k in self._waypoints if k == "chest" or k.startswith("chest_")
+                )
+            elif mapped:
+                candidates = (mapped,)
+            else:
+                candidates = ("workbench", "furnace")
+
+        best_key = ""
+        best_dist = float("inf")
+        for key in candidates:
+            entry = self._waypoints.get(key)
+            if not isinstance(entry, dict):
+                continue
+            edim = normalize_dimension(entry.get("dimension")) or "overworld"
+            if edim != cur_dim:
+                continue
+            epos = self._extract_pos_tuple(entry.get("pos"))
+            if anchor is not None and epos is not None:
+                dist = math.dist(anchor, epos)
+                if dist <= 12.0 and dist < best_dist:
+                    best_dist = dist
+                    best_key = key
+            elif not best_key:
+                best_key = key
+        if not best_key:
+            return False
+        self._waypoints.pop(best_key, None)
+        self._camp.chest_contents.pop(best_key, None)
+        return True
+
+    async def _handle_action_interact(self, ctx: _ActionContext) -> _ActionExecutionResult:
+        interact_mode = ctx.decision.mode.strip().lower()
+        if interact_mode not in _INTERACT_MODES:
+            log.warning("event=mc_brain_interact_rejected mode=%r", interact_mode)
+            return _ActionExecutionResult(outcome_note="interact:invalid_mode")
+        params: dict[str, Any] = {"action_type": "interact", "mode": interact_mode}
+        raw_item = _strip_mc_namespace(ctx.decision.item_name.strip().lower())
+        if raw_item:
+            if not _ITEM_NAME_RE.fullmatch(raw_item):
+                log.warning("event=mc_brain_interact_rejected item=%r", raw_item)
+                return _ActionExecutionResult(outcome_note="interact:invalid_item")
+            if interact_mode == "reclaim_station":
+                params["station_type"] = raw_item
+            else:
+                params["item_name"] = raw_item
+        if any(v != 0.0 for v in (ctx.decision.x, ctx.decision.y, ctx.decision.z)):
+            if (
+                abs(ctx.decision.x) <= 30_000_000
+                and abs(ctx.decision.z) <= 30_000_000
+                and -2048 <= ctx.decision.y <= 2048
+            ):
+                params["x"] = float(ctx.decision.x)
+                params["y"] = float(ctx.decision.y)
+                params["z"] = float(ctx.decision.z)
+        interact_res = await self._dispatch_goal_result(params)
+        action_ok = self._receipt_ok(interact_res)
+        waypoints_dirty = False
+        if action_ok and interact_mode in ("reclaim_bed", "reclaim_station"):
+            waypoints_dirty = self._evict_reclaimed_waypoint(
+                mode=interact_mode,
+                raw_item=raw_item,
+                res=interact_res,
+                snap=ctx.snap,
+                cur_dim=ctx.cur_dim,
+            )
+        return _ActionExecutionResult(
+            action_ok=action_ok,
+            outcome_note=self._format_interact_outcome(interact_res, interact_mode),
+            last_res=interact_res,
+            waypoints_dirty=waypoints_dirty,
+        )
+
     async def _handle_action_sleep(self, ctx: _ActionContext) -> _ActionExecutionResult:
+        if ctx.cur_dim != "overworld":
+            log.warning("event=mc_brain_sleep_blocked_dimension dim=%s", ctx.cur_dim)
+            return _ActionExecutionResult(
+                action_ok=False,
+                outcome_note="sleep:bed_explodes_in_dimension",
+            )
         sleep_res = await self._dispatch_goal_result({"action_type": "sleep"})
         action_ok = self._receipt_ok(sleep_res)
-        waypoints_dirty = bool(
-            action_ok
-            and isinstance(sleep_res, dict)
-            and sleep_res.get("bed_pos") is not None
-            and self.record_waypoint("home", sleep_res.get("bed_pos"), dimension=ctx.cur_dim)
-        )
+        waypoints_dirty = False
+        if action_ok and isinstance(sleep_res, dict) and sleep_res.get("bed_pos") is not None:
+            _, waypoints_dirty = self.record_bed_waypoint(
+                sleep_res.get("bed_pos"), dimension=ctx.cur_dim
+            )
         return _ActionExecutionResult(
             action_ok=action_ok,
             outcome_note=self._format_sleep_outcome(sleep_res),
@@ -936,7 +1338,7 @@ class _PlayBrainActionsMixin:
         raw_item = _strip_mc_namespace(ctx.decision.item_name)
         if raw_item and not _ITEM_NAME_RE.fullmatch(raw_item):
             log.warning("event=mc_brain_chest_rejected item=%r", raw_item)
-            return _ActionExecutionResult()
+            return _ActionExecutionResult(outcome_note="chest:invalid_item")
         chest_params: dict[str, Any] = {
             "action_type": "chest",
             "mode": chest_mode,
@@ -945,13 +1347,20 @@ class _PlayBrainActionsMixin:
         if raw_item:
             chest_params["item_name"] = raw_item
         chest_res = await self._dispatch_goal_result(chest_params)
-        waypoints_dirty = bool(
-            isinstance(chest_res, dict)
-            and chest_res.get("chest_pos") is not None
-            and self.record_waypoint("chest", chest_res.get("chest_pos"), dimension=ctx.cur_dim)
-        )
+        waypoints_dirty = False
+        if isinstance(chest_res, dict) and chest_res.get("chest_pos") is not None:
+            raw_items = chest_res.get("chest_summary")
+            items_list = raw_items if isinstance(raw_items, list) else None
+            _, waypoints_dirty = self.record_chest_waypoint(
+                chest_res.get("chest_pos"),
+                dimension=ctx.cur_dim,
+                items=items_list,
+            )
+        action_ok = self._receipt_ok(chest_res)
+        if action_ok and chest_mode == "deposit":
+            self._no_junk_cooldown_until = -1e9
         return _ActionExecutionResult(
-            action_ok=self._receipt_ok(chest_res),
+            action_ok=action_ok,
             outcome_note=self._format_chest_outcome(chest_res, chest_mode, raw_item),
             last_res=chest_res,
             waypoints_dirty=waypoints_dirty,
@@ -970,15 +1379,21 @@ class _PlayBrainActionsMixin:
         self._drop_junk_cooldown_until = now + max(
             0.0, float(self.config.drop_junk_cooldown_seconds)
         )
-        drop_res = await self._dispatch_goal_result({"action_type": "drop_junk"})
+        drop_params: dict[str, Any] = {"action_type": "drop_junk"}
+        if ctx.decision.count > 0:
+            drop_params["max_stacks"] = max(1, min(12, ctx.decision.count))
+        drop_res = await self._dispatch_goal_result(drop_params)
         action_ok = self._receipt_ok(drop_res)
-        if not action_ok and isinstance(drop_res, dict):
+        if action_ok:
+            self._no_junk_cooldown_until = -1e9
+        elif isinstance(drop_res, dict):
             res_reason = str(drop_res.get("reason") or "").strip().lower()
             if res_reason == "no_junk_to_drop":
                 self._drop_junk_cooldown_until = now + max(
                     float(self.config.drop_junk_cooldown_seconds),
                     float(self.config.drop_junk_no_junk_cooldown_seconds),
                 )
+                self._no_junk_cooldown_until = self._drop_junk_cooldown_until
         return _ActionExecutionResult(
             action_ok=action_ok,
             outcome_note=self._format_drop_junk_outcome(drop_res),
@@ -989,18 +1404,30 @@ class _PlayBrainActionsMixin:
         raw_item = _strip_mc_namespace(ctx.decision.item_name)
         if not _ITEM_NAME_RE.fullmatch(raw_item):
             log.warning("event=mc_brain_place_rejected item=%r", raw_item)
-            return _ActionExecutionResult()
-        place_res = await self._dispatch_goal_result(
-            {"action_type": "place", "item_name": raw_item}
-        )
+            return _ActionExecutionResult(outcome_note="place:invalid_item")
+        place_params: dict[str, Any] = {"action_type": "place", "item_name": raw_item}
+        if any(v != 0.0 for v in (ctx.decision.x, ctx.decision.y, ctx.decision.z)):
+            if (
+                abs(ctx.decision.x) <= 30_000_000
+                and abs(ctx.decision.z) <= 30_000_000
+                and -2048 <= ctx.decision.y <= 2048
+            ):
+                place_params["x"] = float(ctx.decision.x)
+                place_params["y"] = float(ctx.decision.y)
+                place_params["z"] = float(ctx.decision.z)
+        place_res = await self._dispatch_goal_result(place_params)
         action_ok = self._receipt_ok(place_res)
         waypoints_dirty = False
         if action_ok and isinstance(place_res, dict) and place_res.get("placed_pos") is not None:
-            wp_name = "home" if raw_item.endswith("_bed") else _PLACE_WAYPOINT_MAP.get(raw_item, "")
-            if wp_name and self.record_waypoint(
-                wp_name, place_res.get("placed_pos"), dimension=ctx.cur_dim
-            ):
-                waypoints_dirty = True
+            placed_pos = place_res.get("placed_pos")
+            if self._is_bed_item(raw_item):
+                _, waypoints_dirty = self.record_bed_waypoint(placed_pos, dimension=ctx.cur_dim)
+            elif raw_item in ("chest", "barrel"):
+                _, waypoints_dirty = self.record_chest_waypoint(placed_pos, dimension=ctx.cur_dim)
+            else:
+                wp_name = _PLACE_WAYPOINT_MAP.get(raw_item, "")
+                if wp_name and self.record_waypoint(wp_name, placed_pos, dimension=ctx.cur_dim):
+                    waypoints_dirty = True
         return _ActionExecutionResult(
             action_ok=action_ok,
             outcome_note=self._format_place_outcome(place_res, raw_item),
@@ -1013,7 +1440,7 @@ class _PlayBrainActionsMixin:
         raw_item = _strip_mc_namespace(ctx.decision.item_name)
         if not (_PLAYER_NAME_RE.fullmatch(candidate) and _ITEM_NAME_RE.fullmatch(raw_item)):
             log.warning("event=mc_brain_give_rejected target=%r item=%r", candidate, raw_item)
-            return _ActionExecutionResult()
+            return _ActionExecutionResult(outcome_note="give:invalid_args")
         give_count = max(1, min(64, ctx.decision.count if ctx.decision.count > 0 else 1))
         give_res = await self._dispatch_goal_result(
             {
@@ -1077,14 +1504,60 @@ class _PlayBrainActionsMixin:
         action = ctx.decision.action
         res = await self._dispatch_goal_result({"action_type": action})
         action_ok = self._receipt_ok(res)
+        partial_progress = False
         outcome_note = ""
-        if action == "explore" and action_ok and isinstance(res, dict):
+        if action == "explore" and isinstance(res, dict):
             raw_moved = res.get("moved_blocks")
-            if isinstance(raw_moved, int) and not isinstance(raw_moved, bool):
+            has_moved = isinstance(raw_moved, int) and not isinstance(raw_moved, bool)
+            if action_ok and has_moved:
                 outcome_note = f"explored:{raw_moved}m"
+            elif (not action_ok) and res.get("partial") is True and has_moved and raw_moved >= 8:
+                partial_progress = True
+                outcome_note = f"explored:{raw_moved}m(partial)"
+            elif not action_ok and res.get("reason"):
+                outcome_note = f"explore:{str(res['reason'])[:32]}"
+        elif action == "look_signs" and action_ok and isinstance(res, dict):
+            raw_signs = res.get("signs")
+            if isinstance(raw_signs, list) and raw_signs:
+                safe_signs = [
+                    _sanitize_text(str(s), max_tokens=10)[:28]
+                    for s in raw_signs[:2]
+                    if str(s or "").strip()
+                ]
+                if safe_signs:
+                    outcome_note = f"signs:{';'.join(safe_signs)}"[:80]
+            if not outcome_note and res.get("summary"):
+                outcome_note = f"signs:{_sanitize_text(str(res['summary']), max_tokens=20)}"[:80]
+        elif action == "observe" and action_ok and isinstance(res, dict):
+            raw_rares = res.get("rare_blocks")
+            if isinstance(raw_rares, list) and raw_rares:
+                safe_rares: list[str] = []
+                for r in raw_rares[:4]:
+                    if isinstance(r, dict):
+                        blk = _strip_mc_namespace(str(r.get("block") or "").strip().lower())
+                        if not _ITEM_NAME_RE.fullmatch(blk):
+                            continue
+                        rpos = self._coerce_waypoint_pos(r.get("pos"))
+                        if rpos is not None:
+                            safe_rares.append(f"{blk}@({rpos[0]},{rpos[1]},{rpos[2]})")
+                        else:
+                            safe_rares.append(blk)
+                    elif isinstance(r, str) and r.strip():
+                        clean_r = _sanitize_text(r.strip(), max_tokens=8)[:24]
+                        if clean_r:
+                            safe_rares.append(clean_r)
+                if safe_rares:
+                    outcome_note = f"observed:rares={','.join(safe_rares)}"[:80]
+            if not outcome_note and res.get("summary"):
+                outcome_note = f"observed:{_sanitize_text(str(res['summary']), max_tokens=20)}"[:80]
         elif not action_ok and isinstance(res, dict) and res.get("reason"):
             outcome_note = f"{action}:{str(res['reason'])[:32]}"
-        return _ActionExecutionResult(action_ok=action_ok, outcome_note=outcome_note, last_res=res)
+        return _ActionExecutionResult(
+            action_ok=action_ok,
+            partial_progress=partial_progress,
+            outcome_note=outcome_note,
+            last_res=res,
+        )
 
     def _update_plan_after_action(
         self,
@@ -1102,7 +1575,7 @@ class _PlayBrainActionsMixin:
             self._active_plan = clean_next_goal
         elif (
             action == "goto"
-            and exec_res.action_ok
+            and (exec_res.action_ok or exec_res.partial_progress)
             and isinstance(self._goto_relay, dict)
             and self._goto_relay.get("auto_plan")
         ):
@@ -1126,10 +1599,14 @@ class _PlayBrainActionsMixin:
     ) -> str:
         outcome_note = exec_res.outcome_note
         last_res = exec_res.last_res
-        if exec_res.action_ok:
-            self._consecutive_failures = 0
-            self._last_failure_key = ""
-            self._same_failure_streak = 0
+        res_reason_norm = (
+            str(last_res.get("reason") or "").strip().lower() if isinstance(last_res, dict) else ""
+        )
+        is_partial_continue = exec_res.partial_progress and (
+            action == "goto" or res_reason_norm in _PARTIAL_PROGRESS_REASONS
+        )
+        if exec_res.action_ok or exec_res.partial_progress:
+            self._failures.clear_streak()
             self._clear_failures_for_action(action)
             self._threat_interrupt_pending = False
             self._last_threat_mob = ""
@@ -1160,11 +1637,13 @@ class _PlayBrainActionsMixin:
 
         self._evade_backoff_active = False if is_threat_interrupt else (action == "evade")
         self._chain_next_step = bool(
-            exec_res.action_ok and action in _CHAINABLE_ACTIONS and bool(self._active_plan)
+            (exec_res.action_ok or is_partial_continue)
+            and action in _CHAINABLE_ACTIONS
+            and (bool(self._active_plan) or is_partial_continue)
         )
         if is_threat_interrupt:
             self._recovery_retry_pending = True
-        elif is_shelter_blocked or exec_res.relay_terminated:
+        elif is_shelter_blocked or exec_res.relay_terminated or is_partial_continue:
             self._recovery_retry_pending = False
         elif is_still_in_water:
             self._recovery_retry_pending = self._consecutive_failures <= 3
@@ -1204,7 +1683,7 @@ class _PlayBrainActionsMixin:
                         self._note_player_spotted(p_str, now)
 
         action = decision.action
-        cur_dim = str(getattr(snap, "dimension", "") or "overworld").strip().lower() or "overworld"
+        cur_dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
         ctx = _ActionContext(
             decision=decision,
             snap=snap,
@@ -1341,6 +1820,9 @@ ACTION_HANDLERS: dict[str, ActionHandler] = {
     "acquire": _PlayBrainActionsMixin._handle_action_acquire,
     "smelt": _PlayBrainActionsMixin._handle_action_smelt,
     "hunt": _PlayBrainActionsMixin._handle_action_hunt,
+    "attack": _PlayBrainActionsMixin._handle_action_attack,
+    "farm": _PlayBrainActionsMixin._handle_action_farm,
+    "interact": _PlayBrainActionsMixin._handle_action_interact,
     "sleep": _PlayBrainActionsMixin._handle_action_sleep,
     "chest": _PlayBrainActionsMixin._handle_action_chest,
     "drop_junk": _PlayBrainActionsMixin._handle_action_drop_junk,
