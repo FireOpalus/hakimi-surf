@@ -37,6 +37,7 @@ from .play_brain_models import (
     McBrainConfig,
     McBrainDecision,
     _clean_text,
+    _is_near_duplicate_say,
     _sanitize_text,
     _scrub_patterns,
     _strip_json_fences,
@@ -88,6 +89,9 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._active_cave_entry: list[int] | None = None
         self._active_cave_dim: str = ""
         self._consecutive_failures: int = 0
+        self._last_failure_key: str = ""
+        self._same_failure_streak: int = 0
+        self._recent_failure_counts: dict[str, tuple[int, float]] = {}
         self._first_cruise_pending: bool = True
         self._last_turn_snapshot: dict[str, Any] | None = None
         self._last_reason: str = ""
@@ -115,9 +119,14 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._last_low_food_chat_at: float = -1e9
         self._last_combat_retreat_chat_at: float = -1e9
         self._last_evade_flee_at: float = -1e9
+        self._last_drop_junk_at: float = -1e9
+        self._drop_junk_cooldown_until: float = -1e9
         self._last_death_chat_at: float = -1e9
         self._last_death_escalate_at: float = -1e9
         self._recent_death_times: deque[float] = deque(maxlen=8)
+        self._player_spotted_at: dict[str, float] = {}
+        self._player_last_chat_at: dict[str, float] = {}
+        self._recent_says: deque[tuple[float, str]] = deque(maxlen=12)
         self._consecutive_cruise_skips: int = 0
         self._evade_backoff_active: bool = False
 
@@ -529,6 +538,14 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._active_cave_entry = None
         self._active_cave_dim = ""
         self._consecutive_failures = 0
+        self._last_failure_key = ""
+        self._same_failure_streak = 0
+        self._recent_failure_counts.clear()
+        self._last_drop_junk_at = -1e9
+        self._drop_junk_cooldown_until = -1e9
+        self._player_spotted_at.clear()
+        self._player_last_chat_at.clear()
+        self._recent_says.clear()
         self._consecutive_cruise_skips = 0
         self._evade_backoff_active = False
         self._recent_death_times.clear()
@@ -593,7 +610,62 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         clean = _sanitize_text(text, max_tokens=40)
         if not clean:
             return
+        self._record_outbound_say(clean, self._now())
         self._append_chat_highlight(f"我:{clean[:44]}")
+
+    def _is_player_spotted_suppressed(self, player: str, now: float) -> bool:
+        key = str(player or "").strip().lower()
+        if not key:
+            return False
+        last_spotted = self._player_spotted_at.get(key)
+        if (
+            last_spotted is not None
+            and (now - last_spotted) < self.config.player_spotted_dedupe_seconds
+        ):
+            return True
+        last_chat = self._player_last_chat_at.get(key)
+        if (
+            last_chat is not None
+            and (now - last_chat) < self.config.player_recent_chat_suppress_seconds
+        ):
+            return True
+        return False
+
+    def _note_player_spotted(self, player: str, now: float) -> None:
+        key = str(player or "").strip().lower()
+        if not key:
+            return
+        self._player_spotted_at[key] = now
+        if len(self._player_spotted_at) > 32:
+            oldest = min(self._player_spotted_at, key=self._player_spotted_at.__getitem__)
+            self._player_spotted_at.pop(oldest, None)
+
+    def _note_player_chat(self, player: str, now: float) -> None:
+        key = str(player or "").strip().lower()
+        if not key:
+            return
+        self._player_last_chat_at[key] = now
+        if len(self._player_last_chat_at) > 32:
+            oldest = min(self._player_last_chat_at, key=self._player_last_chat_at.__getitem__)
+            self._player_last_chat_at.pop(oldest, None)
+
+    def _prune_recent_says(self, now: float) -> None:
+        window = max(0.0, float(self.config.duplicate_say_window_seconds))
+        cutoff = now - window
+        while self._recent_says and self._recent_says[0][0] < cutoff:
+            self._recent_says.popleft()
+
+    def _is_duplicate_recent_say(self, candidate: str, now: float) -> bool:
+        if not candidate:
+            return False
+        self._prune_recent_says(now)
+        return any(_is_near_duplicate_say(candidate, prev) for _, prev in self._recent_says)
+
+    def _record_outbound_say(self, text: str, now: float) -> None:
+        if not text:
+            return
+        self._prune_recent_says(now)
+        self._recent_says.append((now, text))
 
     def _record_turn_recap(
         self,
@@ -771,6 +843,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             if not clean_msg:
                 return
             now = self._now()
+            self._note_player_chat(clean_player, now)
             self._pending_chats.append((clean_player, clean_msg))
             if len(self._pending_chats) > 6:
                 self._pending_chats = self._pending_chats[-6:]
@@ -814,8 +887,14 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 ):
                     self._schedule_waypoints_save()
             sanitized: dict[str, Any] = {"event_type": etype}
-            if data.get("player"):
-                sanitized["player"] = _sanitize_text(str(data["player"]), max_tokens=10)[:16]
+            raw_ev_player = data.get("player") or data.get("username")
+            if raw_ev_player:
+                sanitized["player"] = _sanitize_text(str(raw_ev_player), max_tokens=10)[:16]
+            if etype == "mc_player_spotted" and self._is_player_spotted_suppressed(
+                str(sanitized.get("player") or ""), self._now()
+            ):
+                self._last_reason = "suppressed:mc_player_spotted"
+                return
             if data.get("block"):
                 sanitized["block"] = _sanitize_text(str(data["block"]), max_tokens=16)[:48]
             if data.get("dimension"):
@@ -955,10 +1034,41 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             if trigger == "milestone_event" and not event_batch:
                 return
 
-            if trigger == "milestone_event" and await self._try_fast_survival_milestone(
-                event_batch=event_batch, snap=snap, now=now
-            ):
-                return
+            if trigger == "milestone_event":
+                filtered_events: list[dict[str, Any]] = []
+                seen_spotted: set[str] = set()
+                had_suppressed_spotted = False
+                for ev in event_batch:
+                    if ev.get("event_type") == "mc_player_spotted":
+                        ev_player = str(ev.get("player") or "").strip()
+                        ev_key = ev_player.lower()
+                        if (ev_key and ev_key in seen_spotted) or (
+                            self._is_player_spotted_suppressed(ev_player, now)
+                        ):
+                            had_suppressed_spotted = True
+                            continue
+                        if ev_key:
+                            seen_spotted.add(ev_key)
+                    filtered_events.append(ev)
+                event_batch = filtered_events
+                if not event_batch:
+                    if had_suppressed_spotted:
+                        self._last_reason = "suppressed:mc_player_spotted"
+                    return
+                speaking_player = next(
+                    (
+                        str(ev.get("player") or "")
+                        for ev in reversed(event_batch)
+                        if ev.get("player")
+                    ),
+                    "",
+                )
+                for ev_key in seen_spotted:
+                    self._note_player_spotted(ev_key, now)
+                if await self._try_fast_survival_milestone(
+                    event_batch=event_batch, snap=snap, now=now
+                ):
+                    return
 
             self._last_decision_at = now
             self._first_cruise_pending = False
@@ -967,6 +1077,14 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             threat_mob = self._last_threat_mob
             self._threat_interrupt_pending = False
             self._last_threat_mob = ""
+
+            if trigger == "cruise":
+                if await self._try_sheltered_night_hold(snap=snap, threat_recheck=threat_recheck):
+                    return
+                if await self._try_fast_drop_junk(
+                    snap=snap, now=now, threat_recheck=threat_recheck
+                ):
+                    return
 
             unavailable_reason = await self._check_budget_and_rate(now)
             if unavailable_reason is not None:

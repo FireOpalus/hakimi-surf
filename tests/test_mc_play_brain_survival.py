@@ -511,3 +511,365 @@ async def test_mc_threat_interrupt_and_still_in_water_alignment() -> None:
         assert seen_payloads[-1]["routing_hint"]["still_in_water"] is True
     finally:
         await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_low_food_only_chats_below_16_and_uses_300s_cooldown() -> None:
+    """Suppress false hungry chat when food >= 16 and enforce default 300s low-food cooldown."""
+    now = [12_000.0]
+    chats: list[str] = []
+
+    async def fake_bridge(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "mc.dispatch_goal" and params.get("action_type") == "chat":
+            chats.append(str(params.get("message") or ""))
+        return {"ok": True, "accepted": True}
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        bridge=fake_bridge,
+    )
+    plugin.apply_snapshot(
+        connected_snapshot(
+            food=20.0,
+            nearby_players=["M1haiier"],
+            inventory_summary=["dirt:10"],
+        )
+    )
+
+    try:
+        assert plugin.brain.config.low_food_cooldown_seconds == 300.0
+
+        # food=20 and food=16 with safe_food_count=0 MUST NOT send hungry chat!
+        plugin.brain.on_milestone(
+            "mc_low_food", {"food": 20.0, "health": 20.0, "safe_food_count": 0}
+        )
+        await plugin.brain._execute_cycle("milestone_event")
+        assert chats == []
+
+        now[0] += 15.0
+        plugin.brain.on_milestone(
+            "mc_low_food", {"food": 16.0, "health": 20.0, "safe_food_count": 0}
+        )
+        await plugin.brain._execute_cycle("milestone_event")
+        assert chats == []
+
+        # Event omitting food falls back to snap.food (still 20.0 -> silent).
+        now[0] += 15.0
+        plugin.brain.on_milestone("mc_low_food", {"safe_food_count": 0})
+        await plugin.brain._execute_cycle("milestone_event")
+        assert chats == []
+
+        # food=15.0 (< 16) DOES chat once, then obeys 300s cooldown.
+        now[0] += 15.0
+        plugin.brain.on_milestone(
+            "mc_low_food", {"food": 15.0, "health": 18.0, "safe_food_count": 0}
+        )
+        await plugin.brain._execute_cycle("milestone_event")
+        assert len(chats) == 1
+        assert "没吃的" in chats[0]
+
+        now[0] += 120.0
+        plugin.brain.on_milestone(
+            "mc_low_food", {"food": 12.0, "health": 16.0, "safe_food_count": 0}
+        )
+        await plugin.brain._execute_cycle("milestone_event")
+        assert len(chats) == 1
+
+        # After >= 300s, fallback to snap.food=11.0 allows one reminder.
+        now[0] += 190.0
+        plugin.apply_snapshot(
+            connected_snapshot(
+                food=11.0,
+                nearby_players=["M1haiier"],
+                inventory_summary=["dirt:10"],
+            )
+        )
+        plugin.brain.on_milestone("mc_low_food", {"safe_food_count": 1})
+        await plugin.brain._execute_cycle("milestone_event")
+        assert len(chats) == 2
+        assert "快见底" in chats[1]
+    finally:
+        await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_player_spotted_session_dedupe_and_duplicate_say_suppression() -> None:
+    """Swallow repeat mc_player_spotted at 0-Token and suppress duplicate non-chat says."""
+    now = [15_000.0]
+    dispatched: list[dict[str, Any]] = []
+    screen_calls = 0
+    gen_calls = 0
+    replies: list[str] = []
+
+    async def fake_bridge(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "mc.dispatch_goal":
+            dispatched.append(dict(params))
+        return {"ok": True, "accepted": True}
+
+    async def fake_screen(_payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        nonlocal screen_calls
+        screen_calls += 1
+        return {"passed": True}
+
+    async def fake_generate(_scene: str, _payload: dict[str, Any], **_kw: Any) -> str:
+        nonlocal gen_calls
+        gen_calls += 1
+        return replies.pop(0)
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        brain_config=McBrainConfig(
+            event_cooldown_seconds=0.01,
+            chat_debounce_seconds=0.01,
+            chat_cooldown_seconds=0.01,
+        ),
+        bridge=fake_bridge,
+        budget=allow_budget,
+        screen=fake_screen,
+        generate=fake_generate,
+    )
+    plugin.apply_snapshot(connected_snapshot(nearby_players=["M1haiier"]))
+
+    try:
+        # 1. First mc_player_spotted wakes Layer 2 once and greets M1haiier.
+        replies.append(make_decision_json("observe", say="呀，M1haiier你来啦喵~", reason="打招呼"))
+        plugin.brain.on_milestone("mc_player_spotted", {"player": "M1haiier"})
+        await plugin.brain._execute_cycle("milestone_event")
+        assert gen_calls == 1
+        assert any(d.get("action_type") == "chat" for d in dispatched)
+
+        # 2. Repeat mc_player_spotted for M1haiier within 1800s is swallowed at 0-Token.
+        dispatched.clear()
+        now[0] += 60.0
+        plugin.brain.on_milestone("mc_player_spotted", {"player": "M1haiier"})
+        await plugin.brain._execute_cycle("milestone_event")
+        assert gen_calls == 1
+        assert screen_calls == 0
+        assert dispatched == []
+        assert plugin.brain._last_reason == "suppressed:mc_player_spotted"
+
+        # Even if queued directly into _pending_events, _execute_cycle swallows at 0-Token.
+        now[0] += 600.0
+        plugin.brain._pending_events.append(
+            {"event_type": "mc_player_spotted", "player": "M1haiier"}
+        )
+        await plugin.brain._execute_cycle("milestone_event")
+        assert gen_calls == 1
+        assert screen_calls == 0
+
+        # 3. A different player (Alice) IS greeted, and chatting suppresses spotted for 600s.
+        replies.append(make_decision_json("observe", say="Alice你好呀喵~", reason="打招呼"))
+        plugin.brain.on_milestone("mc_player_spotted", {"player": "Alice"})
+        await plugin.brain._execute_cycle("milestone_event")
+        assert gen_calls == 2
+
+        replies.append(make_decision_json("none", say="在呢Bob喵~", reason="回复聊天"))
+        plugin.brain.on_milestone("mc_player_chat", {"player": "Bob", "message": "哈基米在吗"})
+        await plugin.brain._execute_cycle("player_chat")
+        assert gen_calls == 3
+
+        now[0] += 120.0
+        plugin.brain.on_milestone("mc_player_spotted", {"player": "Bob"})
+        await plugin.brain._execute_cycle("milestone_event")
+        assert gen_calls == 3
+
+        # 4. After > 1800s (or after on_disconnect), M1haiier can be greeted again.
+        now[0] += 1900.0
+        replies.append(make_decision_json("observe", say="M1haiier又见面啦喵~", reason="再打招呼"))
+        plugin.brain.on_milestone("mc_player_spotted", {"player": "M1haiier"})
+        await plugin.brain._execute_cycle("milestone_event")
+        assert gen_calls == 4
+
+        plugin.brain.on_disconnect()
+        assert plugin.brain._player_spotted_at == {}
+        assert plugin.brain._player_last_chat_at == {}
+
+        # 5. Non-player_chat duplicate/near-duplicate say within 120s is suppressed; action runs!
+        plugin.apply_snapshot(connected_snapshot(nearby_players=["M1haiier"]))
+        dispatched.clear()
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="explore",
+                say="呀，M1haiier你来啦喵~我正在整理东西呢！",
+                reason="巡航打招呼",
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert any(d.get("action_type") == "chat" for d in dispatched)
+        assert any(d.get("action_type") == "explore" for d in dispatched)
+
+        dispatched.clear()
+        now[0] += 30.0
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="observe",
+                say="呀，M1haiier你来啦喵！我正在整理东西呢~",
+                reason="重复打招呼",
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert not any(d.get("action_type") == "chat" for d in dispatched)
+        assert dispatched == [{"action_type": "observe"}]
+        assert plugin.brain.recent_turns[-1]["say"] == ""
+
+        # player_chat replies are NEVER suppressed even if repeating within 120s.
+        dispatched.clear()
+        now[0] += 10.0
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="none",
+                say="呀，M1haiier你来啦喵~我正在整理东西呢！",
+                reason="直接回复玩家",
+            ),
+            snap=plugin.snapshot,
+            speaking_player="M1haiier",
+            trigger="player_chat",
+            input_summary="M1haiier:你在干嘛",
+        )
+        assert any(d.get("action_type") == "chat" for d in dispatched)
+
+        # After > 120s, non-player_chat say is allowed again.
+        dispatched.clear()
+        now[0] += 130.0
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="observe",
+                say="呀，M1haiier你来啦喵~我正在整理东西呢！",
+                reason="超时后再次说话",
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert any(d.get("action_type") == "chat" for d in dispatched)
+    finally:
+        await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_repeated_failure_anti_loop_hint_and_progressive_backoff() -> None:
+    """Expose recent_failures to screen/Hydrogen and progressively back off cruise interval."""
+    now = [20_000.0]
+    screen_payloads: list[dict[str, Any]] = []
+    gen_payloads: list[dict[str, Any]] = []
+    bridge_queue: list[dict[str, Any]] = [
+        {
+            "ok": False,
+            "accepted": True,
+            "reason": "missing_materials",
+            "item_name": "white_bed",
+            "blocker_item": "white_bed",
+        },
+        {
+            "ok": False,
+            "accepted": True,
+            "reason": "missing_materials",
+            "item_name": "white_bed",
+            "blocker_item": "white_bed",
+        },
+        {
+            "ok": False,
+            "accepted": True,
+            "reason": "missing_materials",
+            "item_name": "white_bed",
+            "blocker_item": "white_bed",
+        },
+        {
+            "ok": False,
+            "accepted": True,
+            "reason": "missing_materials",
+            "item_name": "white_bed",
+            "blocker_item": "white_bed",
+        },
+        {"ok": True, "accepted": True, "item_name": "white_bed", "acquired_count": 1},
+    ]
+
+    async def fake_bridge(_action: str, _params: dict[str, Any]) -> dict[str, Any]:
+        return bridge_queue.pop(0)
+
+    async def fake_screen(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        screen_payloads.append(payload)
+        return make_cruise_gate_response(
+            should_replan=True,
+            stance="craft_gear",
+            template=None,
+        )
+
+    async def fake_generate(_scene: str, payload: dict[str, Any], **_kw: Any) -> str:
+        gen_payloads.append(payload)
+        return make_decision_json(
+            "acquire",
+            item_name="white_bed",
+            count=1,
+            reason="尝试做白床",
+            next_goal="睡觉",
+        )
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        brain_config=McBrainConfig(
+            solo_cruise_interval_seconds=150.0,
+            solo_recovery_step_interval_seconds=90.0,
+            max_failure_backoff_seconds=420.0,
+        ),
+        bridge=fake_bridge,
+        budget=allow_budget,
+        screen=fake_screen,
+        generate=fake_generate,
+    )
+    plugin.apply_snapshot(connected_snapshot(nearby_players=[], time_of_day="day"))
+
+    try:
+        # 1st failure: normal 90s recovery interval, no recent_failures hint yet.
+        await plugin.brain._execute_cycle("cruise")
+        assert plugin.brain._consecutive_failures == 1
+        assert plugin.brain._same_failure_streak == 1
+        assert "recent_failures" not in gen_payloads[-1]
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(90.0)
+
+        # 2nd identical failure: progressive backoff 1.5x (225s) + recent_failures surfaced next.
+        now[0] += 90.0
+        await plugin.brain._execute_cycle("cruise")
+        assert plugin.brain._consecutive_failures == 2
+        assert plugin.brain._same_failure_streak == 2
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(
+            225.0
+        )
+
+        # solo_progression_after_skips does NOT force-escalate when failure backoff is active.
+        plugin.brain._consecutive_cruise_skips = 5
+        assert plugin.brain._needs_model_judgment_on_idle(plugin.snapshot) == ""
+
+        # 3rd identical failure: screen & Hydrogen receive recent_failures; backoff 2.0x (300s).
+        now[0] += 225.0
+        await plugin.brain._execute_cycle("cruise")
+        assert screen_payloads[-1]["recent_failures"] == ["acquire:missing_materials:white_bed(x2)"]
+        assert gen_payloads[-1]["recent_failures"] == ["acquire:missing_materials:white_bed(x2)"]
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(
+            300.0
+        )
+
+        # 4th identical failure: backoff 2.5x (375s, capped <= 420s).
+        now[0] += 300.0
+        await plugin.brain._execute_cycle("cruise")
+        assert gen_payloads[-1]["recent_failures"] == ["acquire:missing_materials:white_bed(x3)"]
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(
+            375.0
+        )
+
+        # Success clears failure streak & acquire:* entries and restores chained cadence.
+        now[0] += 375.0
+        await plugin.brain._execute_cycle("cruise")
+        assert plugin.brain._consecutive_failures == 0
+        assert plugin.brain._same_failure_streak == 0
+        assert plugin.brain._recent_failures_summary(now[0]) == []
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(75.0)
+    finally:
+        await plugin.close()

@@ -43,6 +43,7 @@ _MC_ALLOWED_DISPATCH_FIELDS = (
     "target_mob",
     "mode",
     "count",
+    "max_stacks",
     "x",
     "y",
     "z",
@@ -564,6 +565,10 @@ class ShelterArgs(NoArgs):
     mode: Literal["auto", "enter", "exit"] = "auto"
 
 
+class DropJunkArgs(NoArgs):
+    max_stacks: int | None = Field(default=None, ge=1, le=12)
+
+
 _CONNECT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -703,6 +708,14 @@ _SHELTER_SCHEMA: dict[str, Any] = {
     "required": [],
     "additionalProperties": False,
 }
+_DROP_JUNK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "max_stacks": {"type": "integer", "minimum": 1, "maximum": 12},
+    },
+    "required": [],
+    "additionalProperties": False,
+}
 
 _ACTION_SPECS: dict[str, tuple[str, dict[str, Any], type[BaseModel]]] = {
     "connect": (
@@ -743,6 +756,12 @@ _ACTION_SPECS: dict[str, tuple[str, dict[str, Any], type[BaseModel]]] = {
     ),
     "sleep": ("在游戏里寻找或放置床并入睡跳过黑夜与设置重生点", {}, NoArgs),
     "chest": ("在游戏里操作附近箱子或木桶存入、取出或查看物资", _CHEST_SCHEMA, ChestArgs),
+    "drop_junk": (
+        "安全丢弃背包中多余的泥土、枯叶、腐肉、花岗岩等低价值杂物腾出空格"
+        "（严禁丢弃工具、武器、护甲、安全食物与关键物资）",
+        _DROP_JUNK_SCHEMA,
+        DropJunkArgs,
+    ),
     "place": (
         "在游戏里安全放置白名单照明、功能或基础方块（火把、工作台、熔炉、箱子、床等）",
         _PLACE_SCHEMA,
@@ -780,6 +799,7 @@ _MICRO_GAME_VERBS = frozenset(
         "hunt",
         "sleep",
         "chest",
+        "drop_junk",
         "place",
         "give",
         "shelter",
@@ -811,6 +831,7 @@ _EFFORTFUL_VERBS = frozenset(
         "hunt",
         "sleep",
         "chest",
+        "drop_junk",
         "place",
         "give",
         "shelter",
@@ -1698,6 +1719,8 @@ class MinecraftPlugin:
             "moved_count",
             "moved_blocks",
             "given_count",
+            "tossed_count",
+            "free_slots",
             "wood_shortfall_planks",
             "wood_shortfall_logs",
             "blacklisted_skipped",
@@ -1735,6 +1758,10 @@ class MinecraftPlugin:
         if isinstance(data.get("chest_summary"), (list, tuple)):
             artifacts["chest_summary"] = _sanitize_inventory_summary(
                 data.get("chest_summary"), connected=True
+            )
+        if isinstance(data.get("tossed_items"), (list, tuple)):
+            artifacts["tossed_items"] = _sanitize_inventory_summary(
+                data.get("tossed_items"), connected=True
             )
         if isinstance(data.get("equipped_items"), (list, tuple)):
             artifacts["equipped_items"] = [
