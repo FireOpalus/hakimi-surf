@@ -527,6 +527,36 @@ class _PlayBrainActionsMixin:
         return ""
 
     @staticmethod
+    def _format_drop_junk_outcome(res: dict[str, Any] | None) -> str:
+        if not isinstance(res, dict):
+            return ""
+        if res.get("ok") is True:
+            tossed = res.get("tossed_count")
+            free = res.get("free_slots")
+            free_part = (
+                f",free={free}"
+                if isinstance(free, int) and not isinstance(free, bool) and free >= 0
+                else ""
+            )
+            if isinstance(tossed, int) and not isinstance(tossed, bool) and tossed > 0:
+                raw_items = res.get("tossed_items")
+                preview = ""
+                if isinstance(raw_items, list) and raw_items:
+                    safe_items = [
+                        _sanitize_text(str(it), max_tokens=8)[:24]
+                        for it in raw_items[:2]
+                        if isinstance(it, str) and it.strip()
+                    ]
+                    if safe_items:
+                        preview = f":{','.join(safe_items)}"
+                return f"dropped_junk:{tossed}{preview}{free_part}"[:80]
+            return f"dropped_junk:ok{free_part}"[:80]
+        reason = res.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return f"drop_junk:{reason.strip()[:32]}"
+        return ""
+
+    @staticmethod
     def _format_place_outcome(res: dict[str, Any] | None, item_name: str) -> str:
         if not isinstance(res, dict):
             return ""
@@ -927,6 +957,34 @@ class _PlayBrainActionsMixin:
             waypoints_dirty=waypoints_dirty,
         )
 
+    async def _handle_action_drop_junk(self, ctx: _ActionContext) -> _ActionExecutionResult:
+        if self._is_sheltered(ctx.snap):
+            log.info("event=mc_brain_drop_junk_blocked_in_shelter")
+            return _ActionExecutionResult(
+                action_ok=False,
+                outcome_note="drop_junk:in_shelter",
+                shelter_guarded=True,
+            )
+        now = self._now()
+        self._last_drop_junk_at = now
+        self._drop_junk_cooldown_until = now + max(
+            0.0, float(self.config.drop_junk_cooldown_seconds)
+        )
+        drop_res = await self._dispatch_goal_result({"action_type": "drop_junk"})
+        action_ok = self._receipt_ok(drop_res)
+        if not action_ok and isinstance(drop_res, dict):
+            res_reason = str(drop_res.get("reason") or "").strip().lower()
+            if res_reason == "no_junk_to_drop":
+                self._drop_junk_cooldown_until = now + max(
+                    float(self.config.drop_junk_cooldown_seconds),
+                    float(self.config.drop_junk_no_junk_cooldown_seconds),
+                )
+        return _ActionExecutionResult(
+            action_ok=action_ok,
+            outcome_note=self._format_drop_junk_outcome(drop_res),
+            last_res=drop_res,
+        )
+
     async def _handle_action_place(self, ctx: _ActionContext) -> _ActionExecutionResult:
         raw_item = _strip_mc_namespace(ctx.decision.item_name)
         if not _ITEM_NAME_RE.fullmatch(raw_item):
@@ -1070,6 +1128,9 @@ class _PlayBrainActionsMixin:
         last_res = exec_res.last_res
         if exec_res.action_ok:
             self._consecutive_failures = 0
+            self._last_failure_key = ""
+            self._same_failure_streak = 0
+            self._clear_failures_for_action(action)
             self._threat_interrupt_pending = False
             self._last_threat_mob = ""
         elif is_threat_interrupt:
@@ -1093,6 +1154,7 @@ class _PlayBrainActionsMixin:
             self._last_threat_mob = ""
         elif action not in ("none", "idle", "stay", "observe"):
             self._consecutive_failures += 1
+            self._record_action_failure(action, outcome_note, self._now())
             self._threat_interrupt_pending = False
             self._last_threat_mob = ""
 
@@ -1109,7 +1171,8 @@ class _PlayBrainActionsMixin:
         else:
             self._recovery_retry_pending = bool(
                 (not exec_res.action_ok)
-                and action in (_CHAINABLE_ACTIONS | {"explore", "goto", "shelter"})
+                and action
+                in ((_CHAINABLE_ACTIONS - {"drop_junk"}) | {"explore", "goto", "shelter"})
                 and self._consecutive_failures <= 2
             )
         return outcome_note
@@ -1125,9 +1188,20 @@ class _PlayBrainActionsMixin:
         chat_batch: list[tuple[str, str]] | None = None,
         event_batch: list[dict[str, Any]] | None = None,
     ) -> None:
+        now = self._now()
         clean_say = _sanitize_chat_say(decision.say, max_len=120)
         if clean_say:
-            await self._dispatch_goal_safe({"action_type": "chat", "message": clean_say})
+            if trigger != "player_chat" and self._is_duplicate_recent_say(clean_say, now):
+                log.info("event=mc_brain_duplicate_say_suppressed trigger=%s", trigger)
+                clean_say = ""
+            else:
+                await self._dispatch_goal_safe({"action_type": "chat", "message": clean_say})
+                self._record_outbound_say(clean_say, now)
+                say_lower = clean_say.lower()
+                for nearby_p in getattr(snap, "nearby_players", ()) or ():
+                    p_str = str(nearby_p or "").strip()
+                    if p_str and p_str.lower() in say_lower:
+                        self._note_player_spotted(p_str, now)
 
         action = decision.action
         cur_dim = str(getattr(snap, "dimension", "") or "overworld").strip().lower() or "overworld"
@@ -1240,6 +1314,8 @@ class _PlayBrainActionsMixin:
             self._last_reason = f"fallback_chat:{reason}"[:60]
         else:
             self._last_reason = f"fallback_noop:{reason}"[:60]
+        if clean_say:
+            self._record_outbound_say(clean_say, self._now())
         self._record_turn_recap(chat_batch=chat_batch, clean_say=clean_say)
         await self._push_status_safe()
 
@@ -1267,6 +1343,7 @@ ACTION_HANDLERS: dict[str, ActionHandler] = {
     "hunt": _PlayBrainActionsMixin._handle_action_hunt,
     "sleep": _PlayBrainActionsMixin._handle_action_sleep,
     "chest": _PlayBrainActionsMixin._handle_action_chest,
+    "drop_junk": _PlayBrainActionsMixin._handle_action_drop_junk,
     "place": _PlayBrainActionsMixin._handle_action_place,
     "give": _PlayBrainActionsMixin._handle_action_give,
     "shelter": _PlayBrainActionsMixin._handle_action_shelter,

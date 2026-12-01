@@ -152,6 +152,7 @@ async def test_mc_action_log_not_truncated_by_plugin_bus_and_evade_shelter_backo
             evade_cruise_multiplier=2.5,
             sheltered_cruise_multiplier=3.0,
             chained_step_interval_seconds=15.0,
+            solo_chained_step_interval_seconds=40.0,
             recovery_step_interval_seconds=30.0,
         ),
         bridge=fake_bridge,
@@ -333,6 +334,7 @@ async def test_mc_shelter_acquire_bed_guard_and_daytime_resume() -> None:
     """Block acquire bed/3x3 loops while enclosed in night shelter; resume normally in daytime."""
     now = [8_000.0]
     dispatched: list[dict[str, Any]] = []
+    screen_calls = 0
     generate_calls = 0
     bridge_reply: dict[str, Any] = {"ok": True, "accepted": True, "acquired_count": 4}
 
@@ -341,6 +343,8 @@ async def test_mc_shelter_acquire_bed_guard_and_daytime_resume() -> None:
         return dict(bridge_reply)
 
     async def fake_screen(_payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        nonlocal screen_calls
+        screen_calls += 1
         return make_cruise_gate_response(
             should_replan=True,
             stance="craft_gear",
@@ -365,7 +369,45 @@ async def test_mc_shelter_acquire_bed_guard_and_daytime_resume() -> None:
     )
 
     try:
-        # 1. Night shelter pit (in_shelter=True): Layer 1 craft_gear skips Layer 2 (0 tokens)
+        # 1. Night shelter pit (in_shelter=True): 0-Token hold skips BOTH screen & Layer 2!
+        plugin.apply_snapshot(
+            connected_snapshot(
+                nearby_players=[],
+                in_shelter=True,
+                reflex_modes=["sheltered"],
+                time_of_day="night",
+                activity="掩体避险",
+                inventory_summary=["white_wool:3", "oak_planks:2"],
+                nearby_entities=["zombie", "creeper"],
+            )
+        )
+        plugin.brain._first_cruise_pending = False
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(
+            180.0
+        )
+        assert plugin.brain._state_payload(plugin.snapshot)["in_shelter"] is True
+
+        await plugin.brain._execute_cycle("cruise")
+        assert screen_calls == 0
+        assert generate_calls == 0
+        assert plugin.brain._last_reason == "cruise_gate:sheltered_night_hold"
+        assert dispatched == []
+
+        # 1b. Urgent hazard inside night shelter (flooded pit) still escalates to screen/Layer 2.
+        plugin.apply_snapshot(
+            connected_snapshot(
+                nearby_players=[],
+                in_shelter=True,
+                reflex_modes=["sheltered", "hazard_water"],
+                in_water=True,
+                time_of_day="night",
+                activity="掩体避险",
+            )
+        )
+        await plugin.brain._execute_cycle("cruise")
+        assert screen_calls == 1
+        assert generate_calls == 1
+        dispatched.clear()
         plugin.apply_snapshot(
             connected_snapshot(
                 nearby_players=[],
@@ -376,16 +418,6 @@ async def test_mc_shelter_acquire_bed_guard_and_daytime_resume() -> None:
                 inventory_summary=["white_wool:3", "oak_planks:2"],
             )
         )
-        plugin.brain._first_cruise_pending = False
-        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(
-            180.0
-        )
-        assert plugin.brain._state_payload(plugin.snapshot)["in_shelter"] is True
-
-        await plugin.brain._execute_cycle("cruise")
-        assert generate_calls == 0
-        assert plugin.brain._last_reason == "cruise_gate:sheltered_night_hold"
-        assert dispatched == []
 
         # 2. Direct Layer 2 decisions for acquire bed/3x3 & craft bed are blocked pre-dispatch
         for act, item in (
@@ -466,7 +498,8 @@ async def test_mc_shelter_acquire_bed_guard_and_daytime_resume() -> None:
             )
         )
         await plugin.brain._execute_cycle("cruise")
-        assert generate_calls == 1
+        assert screen_calls == 2
+        assert generate_calls == 2
         assert dispatched[-1]["action_type"] == "shelter"
         assert dispatched[-1]["mode"] == "exit"
     finally:

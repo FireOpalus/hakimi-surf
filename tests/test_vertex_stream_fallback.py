@@ -1151,7 +1151,7 @@ async def test_vertex_breaker_exponential_backoff_half_open_probe_and_recovery(
     monkeypatch.setattr("hakimi.gemini.time.monotonic", lambda: now[0])
     gate, calls, replies = routes
     assert settings.vertex_circuit_base_cooldown_seconds == 120.0
-    assert settings.vertex_circuit_max_cooldown_seconds == 300.0
+    assert settings.vertex_circuit_max_cooldown_seconds == 1800.0
 
     # Trip 1 (closed -> open): Standard 429 + Priority 429 -> 120s cooldown.
     replies["vertex"].extend(
@@ -1207,7 +1207,7 @@ async def test_vertex_breaker_exponential_backoff_half_open_probe_and_recovery(
         "fallback_target": "gemini_paid",
     }
 
-    # Trip 3 (half-open probe fails again): capped at max_cooldown = 300s (not 480s).
+    # Trip 3 (half-open probe fails again): escalates to 480s.
     now[0] = 1360.0
     replies["vertex"].append(
         httpx.Response(429, json={"error": {"code": 429, "status": "TOO_MANY_REQUESTS"}})
@@ -1216,22 +1216,55 @@ async def test_vertex_breaker_exponential_backoff_half_open_probe_and_recovery(
     out_p2 = await gate.generate({"current_message": "probe2"}, "subject", message=message)
     assert json.loads(out_p2)["bubbles"]
     assert len(calls["vertex"]) == 4 and len(calls["developer"]) == 4
-    assert gate.vertex_blocked_until == pytest.approx(1660.0)
+    assert gate.vertex_blocked_until == pytest.approx(1840.0)
+
+    # Trip 4 (half-open probe fails again): escalates to 960s.
+    now[0] = 1840.0
+    replies["vertex"].append(
+        httpx.Response(429, json={"error": {"code": 429, "status": "TOO_MANY_REQUESTS"}})
+    )
+    replies["developer"].append(httpx.Response(200, json=interaction_response()))
+    out_p3 = await gate.generate({"current_message": "probe3"}, "subject", message=message)
+    assert json.loads(out_p3)["bubbles"]
+    assert len(calls["vertex"]) == 5 and len(calls["developer"]) == 5
+    assert gate.vertex_blocked_until == pytest.approx(2800.0)
+
+    # Trip 5 (half-open probe fails again): capped at max_cooldown = 1800s (not 1920s).
+    now[0] = 2800.0
+    replies["vertex"].append(
+        httpx.Response(429, json={"error": {"code": 429, "status": "TOO_MANY_REQUESTS"}})
+    )
+    replies["developer"].append(httpx.Response(200, json=interaction_response()))
+    out_p4 = await gate.generate({"current_message": "probe4"}, "subject", message=message)
+    assert json.loads(out_p4)["bubbles"]
+    assert len(calls["vertex"]) == 6 and len(calls["developer"]) == 6
+    assert gate.vertex_blocked_until == pytest.approx(4600.0)
+
+    # Trip 6 (half-open probe fails again): stays capped at 1800s.
+    now[0] = 4600.0
+    replies["vertex"].append(
+        httpx.Response(429, json={"error": {"code": 429, "status": "TOO_MANY_REQUESTS"}})
+    )
+    replies["developer"].append(httpx.Response(200, json=interaction_response()))
+    out_p5 = await gate.generate({"current_message": "probe5"}, "subject", message=message)
+    assert json.loads(out_p5)["bubbles"]
+    assert len(calls["vertex"]) == 7 and len(calls["developer"]) == 7
+    assert gate.vertex_blocked_until == pytest.approx(6400.0)
 
     # Half-open probe SUCCEEDS -> closes breaker and resets backoff to 0!
-    now[0] = 1660.0
+    now[0] = 6400.0
     replies["vertex"].append(httpx.Response(200, json=interaction_response()))
     trace_rec = {}
     out_rec = await gate.generate(
         {"current_message": "recovered"}, "subject", message=message, generation_trace=trace_rec
     )
     assert json.loads(out_rec)["bubbles"]
-    assert len(calls["vertex"]) == 5 and len(calls["developer"]) == 4
+    assert len(calls["vertex"]) == 8 and len(calls["developer"]) == 7
     assert trace_rec["provider"] == "vertex_paid"
     assert gate.vertex_blocked_until == 0.0
 
-    # Verify backoff was reset: next 429 pair opens at base 120s (not 300s).
-    now[0] = 1700.0
+    # Verify backoff was reset: next 429 pair opens at base 120s (not 1800s).
+    now[0] = 6500.0
     replies["vertex"].extend(
         [
             httpx.Response(429, json={"error": {"code": 429, "message": "std 429"}}),
@@ -1240,7 +1273,7 @@ async def test_vertex_breaker_exponential_backoff_half_open_probe_and_recovery(
     )
     replies["developer"].append(httpx.Response(200, json=interaction_response()))
     await gate.generate({"current_message": "fresh-trip"}, "subject", message=message)
-    assert gate.vertex_blocked_until == pytest.approx(1820.0)
+    assert gate.vertex_blocked_until == pytest.approx(6620.0)
 
 
 async def test_vertex_breaker_keeps_gemini_paid_chain_continuity_during_cooldown(

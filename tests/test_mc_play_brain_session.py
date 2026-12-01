@@ -353,9 +353,14 @@ async def test_mc_session_recap_unit_filters_trivial_and_blocked_sessions(
 
 def test_mc_brain_config_default_solo_cruise_interval() -> None:
     cfg = McBrainConfig()
-    assert cfg.solo_cruise_interval_seconds == 105.0
-    assert cfg.solo_chained_step_interval_seconds == 40.0
-    assert cfg.solo_recovery_step_interval_seconds == 55.0
+    assert cfg.solo_cruise_interval_seconds == 150.0
+    assert cfg.solo_chained_step_interval_seconds == 75.0
+    assert cfg.solo_recovery_step_interval_seconds == 90.0
+    assert cfg.low_food_cooldown_seconds == 300.0
+    assert cfg.drop_junk_cooldown_seconds == 60.0
+    assert cfg.player_spotted_dedupe_seconds == 1800.0
+    assert cfg.player_recent_chat_suppress_seconds == 600.0
+    assert cfg.duplicate_say_window_seconds == 120.0
     assert cfg.max_calls_per_10m == 12
     assert cfg.max_history_turns == 3
     assert cfg.max_recent_chats == 3

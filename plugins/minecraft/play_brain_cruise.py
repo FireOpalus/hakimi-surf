@@ -83,6 +83,11 @@ class _PlayBrainCruiseMixin:
         )
         if is_evade_hold:
             return base_interval * max(1.0, float(self.config.evade_cruise_multiplier))
+        failure_level = max(self._consecutive_failures, self._same_failure_streak)
+        if failure_level >= 2 and not bool(getattr(snap, "in_water", False)):
+            mult = 1.5 if failure_level == 2 else min(2.5, 1.5 + 0.5 * (failure_level - 2))
+            cap = max(base_interval, float(self.config.max_failure_backoff_seconds))
+            return min(base_interval * mult, cap)
         chained_interval = (
             self.config.chained_step_interval_seconds
             if has_players
@@ -362,6 +367,145 @@ class _PlayBrainCruiseMixin:
             self._recent_death_times.popleft()
         return len(self._recent_death_times)
 
+    def _prune_recent_failures(self, now: float) -> None:
+        window = max(0.0, float(self.config.failure_window_seconds))
+        cutoff = now - window
+        expired = [k for k, (_, ts) in self._recent_failure_counts.items() if ts < cutoff]
+        for k in expired:
+            self._recent_failure_counts.pop(k, None)
+
+    def _record_action_failure(self, action: str, outcome_note: str, now: float) -> None:
+        self._prune_recent_failures(now)
+        raw_key = outcome_note.strip() if outcome_note else ""
+        if not raw_key:
+            key = f"{action}:failed"
+        elif raw_key.startswith(f"{action}:"):
+            key = raw_key
+        else:
+            key = f"{action}:{raw_key}"
+        key = _sanitize_text(key, max_tokens=20)[:64]
+        if not key:
+            return
+        prev_cnt, _ = self._recent_failure_counts.get(key, (0, 0.0))
+        self._recent_failure_counts[key] = (prev_cnt + 1, now)
+        if len(self._recent_failure_counts) > 8:
+            oldest = min(
+                self._recent_failure_counts,
+                key=lambda k: self._recent_failure_counts[k][1],
+            )
+            if oldest != key:
+                self._recent_failure_counts.pop(oldest, None)
+        if key == self._last_failure_key:
+            self._same_failure_streak += 1
+        else:
+            self._last_failure_key = key
+            self._same_failure_streak = 1
+
+    def _clear_failures_for_action(self, action: str) -> None:
+        prefix = f"{action}:"
+        to_remove = [k for k in self._recent_failure_counts if k.startswith(prefix)]
+        for k in to_remove:
+            self._recent_failure_counts.pop(k, None)
+
+    def _recent_failures_summary(self, now: float | None = None) -> list[str]:
+        cur_now = self._now() if now is None else float(now)
+        self._prune_recent_failures(cur_now)
+        repeated = [
+            (k, cnt, ts) for k, (cnt, ts) in self._recent_failure_counts.items() if cnt >= 2
+        ]
+        if not repeated:
+            return []
+        repeated.sort(key=lambda item: (-item[1], -item[2]))
+        return [f"{k}(x{cnt})" for k, cnt, _ in repeated[:4]]
+
+    async def _try_sheltered_night_hold(self, *, snap: Any, threat_recheck: bool) -> bool:
+        """Hold safely at 0-Token during night shelter cruises without calling screen/Hydrogen."""
+        if not (self._is_sheltered(snap) and self._is_night_time(snap)):
+            return False
+        reflex = set(getattr(snap, "reflex_modes", ()) or ())
+        urgent = (
+            threat_recheck
+            or bool(getattr(snap, "in_water", False))
+            or bool({"hazard_fire", "hazard_water"} & reflex)
+        )
+        if urgent:
+            return False
+        self._chain_next_step = False
+        self._recovery_retry_pending = False
+        self._consecutive_cruise_skips += 1
+        self.cruise_skipped_count += 1
+        self._last_reason = "cruise_gate:sheltered_night_hold"
+        await self._push_status_safe()
+        return True
+
+    async def _try_fast_drop_junk(self, *, snap: Any, now: float, threat_recheck: bool) -> bool:
+        """0-Token cruise fast-path to clear excess junk when inventory free_slots <= 1."""
+        free_slots = getattr(snap, "free_slots", None)
+        if (
+            free_slots is None
+            or isinstance(free_slots, bool)
+            or not isinstance(free_slots, int)
+            or free_slots > 1
+        ):
+            return False
+        if now < self._drop_junk_cooldown_until:
+            return False
+        if (now - self._last_drop_junk_at) < max(
+            0.0, float(self.config.drop_junk_cooldown_seconds)
+        ):
+            return False
+        if self._is_sheltered(snap) or bool(getattr(snap, "in_water", False)):
+            return False
+        if threat_recheck or self._has_creeper_or_critical_hp(snap):
+            return False
+        reflex = set(getattr(snap, "reflex_modes", ()) or ())
+        activity = str(getattr(snap, "activity", "") or "").strip()
+        is_evade_active = (
+            self._evade_backoff_active
+            or "evade_active" in reflex
+            or "combat_retreat" in reflex
+            or activity in ("躲避怪物", "举盾躲避", "远离苦力怕", "远离威胁")
+        )
+        if is_evade_active:
+            return False
+
+        self._last_drop_junk_at = now
+        self._drop_junk_cooldown_until = now + max(
+            0.0, float(self.config.drop_junk_cooldown_seconds)
+        )
+        res = await self._dispatch_goal_result({"action_type": "drop_junk"})
+        action_ok = self._receipt_ok(res)
+        outcome_note = self._format_drop_junk_outcome(res)
+        if action_ok:
+            self.layer1_routed_count += 1
+            self._consecutive_failures = 0
+            self._last_failure_key = ""
+            self._same_failure_streak = 0
+            self._clear_failures_for_action("drop_junk")
+            self._last_reason = "cruise_fast:drop_junk"
+        else:
+            res_reason = str((res or {}).get("reason") or "failed").strip().lower()
+            if res_reason == "no_junk_to_drop":
+                self._drop_junk_cooldown_until = now + max(
+                    float(self.config.drop_junk_cooldown_seconds),
+                    float(self.config.drop_junk_no_junk_cooldown_seconds),
+                )
+                self._record_action_failure(
+                    "drop_junk", outcome_note or "drop_junk:no_junk_to_drop", now
+                )
+            self._last_reason = f"cruise_fast:{outcome_note or 'drop_junk:failed'}"[:60]
+        self._append_recent_turn(
+            trigger="cruise",
+            input_summary="cruise",
+            say="",
+            action="drop_junk",
+            reason=self._last_reason,
+            outcome=outcome_note,
+        )
+        self._record_last_turn_snapshot(self.plugin.snapshot, "drop_junk")
+        await self._push_status_safe()
+        return True
+
     async def _try_fast_survival_milestone(
         self,
         *,
@@ -446,8 +590,17 @@ class _PlayBrainCruiseMixin:
                 (ev for ev in reversed(event_batch) if ev.get("event_type") == primary), {}
             )
             safe_cnt = low_ev.get("safe_food_count")
+            raw_food = low_ev.get("food")
+            if not isinstance(raw_food, (int, float)) or isinstance(raw_food, bool):
+                raw_food = getattr(snap, "food", None)
+            is_actually_hungry = (
+                isinstance(raw_food, (int, float))
+                and not isinstance(raw_food, bool)
+                and float(raw_food) < 16.0
+            )
             if (
                 has_players
+                and is_actually_hungry
                 and (now - self._last_low_food_chat_at) >= self.config.low_food_cooldown_seconds
             ):
                 self._last_low_food_chat_at = now
@@ -459,6 +612,7 @@ class _PlayBrainCruiseMixin:
 
         if clean_say:
             await self._dispatch_goal_safe({"action_type": "chat", "message": clean_say})
+            self._record_outbound_say(clean_say, now)
         self._last_reason = f"fast_milestone:{primary}"
         self._record_turn_recap(event_batch=event_batch, clean_say=clean_say)
         await self._push_status_safe()
@@ -481,6 +635,9 @@ class _PlayBrainCruiseMixin:
                 "state": self._state_payload(snap),
                 "recent_turns": list(self.recent_turns[-self.config.max_history_turns :]),
             }
+            recent_failures = self._recent_failures_summary()
+            if recent_failures:
+                screen_payload["recent_failures"] = recent_failures
         elif trigger == "player_chat" and chat_batch:
             template_id = _MC_CHAT_INTENT_TEMPLATE
             screen_payload = {
@@ -564,10 +721,15 @@ class _PlayBrainCruiseMixin:
             ):
                 self._last_death_escalate_at = now
                 return "recent_deaths_need_shelter_or_gear"
-            if self._consecutive_cruise_skips >= 3 and (
-                not self._has_basic_tool(snap)
-                or bool(self._active_plan)
-                or bool(self.plugin.session_intent)
+            if (
+                self._consecutive_cruise_skips >= 3
+                and self._consecutive_failures < 2
+                and self._same_failure_streak < 2
+                and (
+                    not self._has_basic_tool(snap)
+                    or bool(self._active_plan)
+                    or bool(self.plugin.session_intent)
+                )
             ):
                 return "solo_progression_after_skips"
         return ""
@@ -664,8 +826,16 @@ class _PlayBrainCruiseMixin:
 
         # 2b. Inside a sealed night shelter pit, do NOT wake Layer 2 for gather/craft_gear loops
         # (e.g., repeated `acquire bed` / tree chopping / 3x3 crafting table placement).
-        if is_sheltered_night and (
-            stance in ("craft_gear", "gather") or (stance is None and replan is True)
+        reflex_now = set(getattr(snap, "reflex_modes", ()) or ())
+        shelter_urgent = (
+            threat_recheck
+            or bool(getattr(snap, "in_water", False))
+            or bool({"hazard_fire", "hazard_water"} & reflex_now)
+        )
+        if (
+            is_sheltered_night
+            and not shelter_urgent
+            and (stance in ("craft_gear", "gather") or (stance is None and replan is True))
         ):
             self._chain_next_step = False
             self._recovery_retry_pending = False
@@ -821,6 +991,7 @@ class _PlayBrainCruiseMixin:
                 return "handled", None
             clean_say = "好哒，我先切到躲避模式注意安全喵~"
             await self._dispatch_goal_safe({"action_type": "chat", "message": clean_say})
+            self._record_outbound_say(clean_say, self._now())
             self.layer1_routed_count += 1
             self._evade_backoff_active = True
             self._chain_next_step = False
@@ -861,6 +1032,7 @@ class _PlayBrainCruiseMixin:
                 return "handled", None
             clean_say = "收到，猫猫切到护卫模式护着你喵~"
             await self._dispatch_goal_safe({"action_type": "chat", "message": clean_say})
+            self._record_outbound_say(clean_say, self._now())
             self.layer1_routed_count += 1
             self._evade_backoff_active = False
             self._last_reason = "chat_intent:guard_player"
@@ -904,6 +1076,9 @@ class _PlayBrainCruiseMixin:
             payload["recent_chats"] = list(self._session_chat_highlights[-max_chats:])
         if self._active_plan:
             payload["active_plan"] = self._active_plan
+        recent_failures = self._recent_failures_summary()
+        if recent_failures:
+            payload["recent_failures"] = recent_failures
         if chat_batch:
             payload["player_chats"] = [{"player": p, "message": m} for p, m in chat_batch]
         if event_batch:

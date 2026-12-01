@@ -633,7 +633,7 @@ class Settings(BaseSettings):
         ),
     )
     vertex_circuit_max_cooldown_seconds: float = Field(
-        default=300.0,
+        default=1800.0,
         ge=1.0,
         le=3600.0,
         allow_inf_nan=False,

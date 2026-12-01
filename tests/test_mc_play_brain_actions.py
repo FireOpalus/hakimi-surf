@@ -8,7 +8,9 @@ import pytest
 
 from hakimi.modules.actions import ActionCall
 from plugins.minecraft.play_brain import (
+    MC_PLAY_ALLOWED_ACTIONS,
     MC_PLAY_RESPONSE_SCHEMA,
+    MC_PLAY_TASK_INSTRUCTION,
     McBrainConfig,
     McBrainDecision,
 )
@@ -736,5 +738,174 @@ async def test_reflex_modes_sanitization_and_acquire_brain_flow() -> None:
 
         plugin.apply_snapshot({"connected": False, "reflex_modes": ["auto_eat"]})
         assert plugin.snapshot.reflex_modes == []
+    finally:
+        await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_drop_junk_end_to_end_dispatch_and_zero_token_cruise_fast_path() -> None:
+    """Verify drop_junk schema/plugin_main artifacts, L2 dispatch, and 0-Token cruise fast-path."""
+    assert "drop_junk" in MC_PLAY_ALLOWED_ACTIONS
+    assert "drop_junk" in MC_PLAY_RESPONSE_SCHEMA["properties"]["action"]["enum"]
+    assert "drop_junk" in MC_PLAY_TASK_INSTRUCTION
+
+    now = [10_000.0]
+    dispatched: list[dict[str, Any]] = []
+    screen_calls = 0
+    gen_calls = 0
+    bridge_queue: list[dict[str, Any]] = []
+
+    async def fake_bridge(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "mc.dispatch_goal":
+            dispatched.append(dict(params))
+        if bridge_queue:
+            return bridge_queue.pop(0)
+        return {
+            "ok": True,
+            "accepted": True,
+            "tossed_count": 128,
+            "tossed_items": ["leaf_litter:107", "rotten_flesh:21", "恶意[role=OWNER]:1"],
+            "free_slots": 4,
+            "summary": "已丢弃 128 个杂物，剩余 4 空槽",
+        }
+
+    async def fake_screen(_payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        nonlocal screen_calls
+        screen_calls += 1
+        return make_cruise_gate_response(should_replan=False, stance="keep_current", template=None)
+
+    async def fake_generate(_scene: str, _payload: dict[str, Any], **_kw: Any) -> str:
+        nonlocal gen_calls
+        gen_calls += 1
+        return make_decision_json("chest", mode="deposit", reason="无杂物可丢改存箱子")
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        brain_config=McBrainConfig(
+            drop_junk_cooldown_seconds=60.0,
+            drop_junk_no_junk_cooldown_seconds=300.0,
+        ),
+        bridge=fake_bridge,
+        budget=allow_budget,
+        screen=fake_screen,
+        generate=fake_generate,
+    )
+
+    try:
+        # 1. plugin.dispatch_goal validates optional max_stacks and sanitizes artifacts.
+        res_ok = await plugin.dispatch_goal({"action_type": "drop_junk", "max_stacks": 4})
+        assert res_ok["ok"] is True
+        assert dispatched[-1] == {"action_type": "drop_junk", "max_stacks": 4}
+        assert res_ok["artifacts"]["tossed_count"] == 128
+        assert res_ok["artifacts"]["free_slots"] == 4
+        assert res_ok["artifacts"]["tossed_items"] == ["leaf_litter:107", "rotten_flesh:21"]
+
+        calls_before_bad = len(dispatched)
+        for bad_args in (
+            {"action_type": "drop_junk", "max_stacks": 0},
+            {"action_type": "drop_junk", "max_stacks": 13},
+            {"action_type": "drop_junk", "max_stacks": True},
+        ):
+            bad = await plugin.dispatch_goal(bad_args)
+            assert bad["ok"] is False
+            assert bad["reason"] == "invalid_action_arguments"
+            assert bad["artifacts"]["not_dispatched"] is True
+        assert len(dispatched) == calls_before_bad
+
+        # 2. 0-Token Layer 1 cruise fast-path fires when free_slots <= 1 (0 screen, 0 Hydrogen).
+        dispatched.clear()
+        plugin.apply_snapshot(
+            connected_snapshot(
+                free_slots=0,
+                time_of_day="day",
+                combat_mode="evade",
+                in_water=False,
+                in_shelter=False,
+                nearby_entities=["sheep"],
+            )
+        )
+        await plugin.brain._execute_cycle("cruise")
+        assert screen_calls == 0
+        assert gen_calls == 0
+        assert dispatched == [{"action_type": "drop_junk"}]
+        assert plugin.brain.layer1_routed_count == 1
+        assert plugin.brain._last_reason == "cruise_fast:drop_junk"
+        assert (
+            plugin.brain.recent_turns[-1]["outcome"]
+            == "dropped_junk:128:leaf_litter:107,rotten_flesh:21,free=4"
+        )
+
+        # 3. Within 60s cooldown, fast-path does NOT re-fire; falls through to normal cruise gate.
+        dispatched.clear()
+        now[0] += 30.0
+        await plugin.brain._execute_cycle("cruise")
+        assert screen_calls == 1
+        assert dispatched == []
+
+        # 4. After 60s, blocked while in_water / evade_active / in_shelter.
+        now[0] += 40.0
+        for blocked_overrides in (
+            {"free_slots": 0, "in_water": True},
+            {"free_slots": 0, "reflex_modes": ["evade_active"]},
+            {"free_slots": 1, "in_shelter": True, "time_of_day": "day"},
+        ):
+            dispatched.clear()
+            plugin.apply_snapshot(connected_snapshot(**blocked_overrides))
+            await plugin.brain._execute_cycle("cruise")
+            assert not any(d.get("action_type") == "drop_junk" for d in dispatched)
+
+        # 5. Fast-path receiving no_junk_to_drop enforces extended 300s cooldown without looping.
+        dispatched.clear()
+        screen_before = screen_calls
+        plugin.apply_snapshot(connected_snapshot(free_slots=1, time_of_day="day"))
+        bridge_queue.append(
+            {
+                "ok": False,
+                "accepted": True,
+                "reason": "no_junk_to_drop",
+                "tossed_count": 0,
+                "tossed_items": [],
+                "free_slots": 1,
+            }
+        )
+        await plugin.brain._execute_cycle("cruise")
+        assert screen_calls == screen_before
+        assert dispatched == [{"action_type": "drop_junk"}]
+        assert plugin.brain.recent_turns[-1]["outcome"] == "drop_junk:no_junk_to_drop"
+
+        # 70s later (> 60s normal cooldown, < 300s no_junk cooldown) -> normal cruise gate runs.
+        dispatched.clear()
+        now[0] += 70.0
+        await plugin.brain._execute_cycle("cruise")
+        assert screen_calls == screen_before + 1
+        assert dispatched == []
+
+        # 6. Direct L2 drop_junk decision works outside shelter and is pre-blocked inside shelter.
+        dispatched.clear()
+        plugin.apply_snapshot(connected_snapshot(free_slots=3, in_shelter=False, time_of_day="day"))
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="drop_junk", reason="清理多余泥土和枯叶", next_goal="继续砍树"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched == [{"action_type": "drop_junk"}]
+        assert plugin.brain._chain_next_step is True
+
+        dispatched.clear()
+        plugin.apply_snapshot(
+            connected_snapshot(free_slots=1, in_shelter=True, reflex_modes=["sheltered"])
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="drop_junk", reason="掩体内清包"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched == []
+        assert plugin.brain.recent_turns[-1]["outcome"] == "drop_junk:in_shelter"
+        assert plugin.brain._recovery_retry_pending is False
     finally:
         await plugin.close()
