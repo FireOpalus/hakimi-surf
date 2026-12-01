@@ -369,6 +369,9 @@ class PluginBusDomainBridgeMixin:
         raw_longnick = frame.get("mood_longnick")
         if raw_longnick is not None and not isinstance(raw_longnick, str):
             raise Rejected("plugin_invalid_schema")
+        raw_write_ledger = frame.get("write_ledger")
+        if raw_write_ledger is not None and not isinstance(raw_write_ledger, bool):
+            raise Rejected("plugin_invalid_schema")
         clean_payload = _sanitize_payload(raw_payload, self.s)
         clean_type = sanitize_sensor_text(raw_type, self.s, max_tokens=24)[:48]
         if not clean_type:
@@ -396,9 +399,15 @@ class PluginBusDomainBridgeMixin:
 
         raw_summary = frame.get("summary")
         if isinstance(raw_summary, str) and raw_summary.strip():
-            safe_summary = _scrub_text_secrets(raw_summary, _secret_candidates(self._all_secrets()))
+            # Two-bus boundary: world.event is a transient global_events pulse (plus optional
+            # owner_recap/chronicle) by default. Persisting a stateful event_ledger TODO requires
+            # explicit opt-in via write_ledger=True so completed recaps never linger as unconsumable
+            # pending rows.
             ledger = getattr(self.service, "event_ledger", None)
-            if ledger is not None and hasattr(ledger, "post"):
+            if raw_write_ledger is True and ledger is not None and hasattr(ledger, "post"):
+                safe_summary = _scrub_text_secrets(
+                    raw_summary, _secret_candidates(self._all_secrets())
+                )
                 visibility = frame.get("visibility", "public")
                 if visibility not in ("public", "owner_private"):
                     visibility = "public"

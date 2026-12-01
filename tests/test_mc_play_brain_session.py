@@ -126,34 +126,39 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         )
         assert "发现diamond_ore" in plugin.brain._session_milestones
 
-        # Explicit mc.disconnect flushes mc_session_recap once across ledger, identity, DualMemory
+        # Explicit mc.disconnect flushes mc_session_recap once across global_events, identity,
+        # DualMemory — and NEVER pollutes event_ledger with an unconsumable pending row.
         await plugin.dispatch_goal({"action_type": "disconnect"})
 
-        async def _recap_count() -> int:
-            items = await svc.event_ledger.read(include_owner_private=True)
-            return sum(1 for it in items if it.event_type == "mc_session_recap")
+        async def _global_recap_rows() -> list[Any]:
+            async with svc.store.lock:
+                return await svc.store.all(
+                    "SELECT * FROM global_events "
+                    "WHERE source_module='minecraft' AND event_type='mc_session_recap' "
+                    "ORDER BY created_at ASC, rowid ASC"
+                )
 
         for _ in range(50):
             latest = await svc.world_state.latest_event("minecraft", "mc_session_recap")
-            if latest is not None and await _recap_count() >= 1:
+            if (
+                latest is not None
+                and len(svc.identity.owner_other_surface_recent("onebot")) >= 1
+                and len((await svc.sessions.dual.view(owner_msg))["entries"]) >= 1
+            ):
                 break
             await asyncio.sleep(0.02)
 
-        recap_items = [
-            it
-            for it in await svc.event_ledger.read(include_owner_private=True)
-            if it.event_type == "mc_session_recap"
-        ]
-        assert len(recap_items) == 1
-        recap_ev = recap_items[0]
+        assert await svc.event_ledger.read(include_owner_private=True) == []
+        recap_rows = await _global_recap_rows()
+        assert len(recap_rows) == 1
+        recap_ev = svc.world_state.event_from_row(recap_rows[0])
         assert recap_ev.source_module == "minecraft"
-        assert recap_ev.visibility == "public"
-        assert recap_ev.expires_at - recap_ev.created_at == pytest.approx(48 * 3600.0, abs=2.0)
-        assert "M1haiier" in recap_ev.summary
-        assert "diamond_ore" in recap_ev.summary
-        assert "我在矿洞口等你们" in recap_ev.summary
-        assert "Mallory" not in recap_ev.summary
-        assert "SECRET_PW" not in recap_ev.summary
+        assert recap_ev.importance == "normal"
+        assert "M1haiier" in recap_ev.payload["summary"]
+        assert "diamond_ore" in recap_ev.payload["summary"]
+        assert "我在矿洞口等你们" in recap_ev.payload["summary"]
+        assert "Mallory" not in recap_ev.payload["summary"]
+        assert "SECRET_PW" not in recap_ev.payload["summary"]
         assert recap_ev.payload["reason"] == "disconnect"
 
         id_recaps = svc.identity.owner_other_surface_recent("onebot")
@@ -180,7 +185,8 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
             }
         )
         await asyncio.sleep(0.05)
-        assert await _recap_count() == 1
+        assert len(await _global_recap_rows()) == 1
+        assert await svc.event_ledger.read(include_owner_private=True) == []
         assert len(svc.identity.owner_other_surface_recent("onebot")) == 1
         assert len((await svc.sessions.dual.view(owner_msg))["entries"]) == 1
 
@@ -218,19 +224,21 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         )
         await wait_until(lambda: plugin.snapshot.connected is False)
         for _ in range(40):
-            if await _recap_count() >= 2:
+            if (
+                len(await _global_recap_rows()) >= 2
+                and len(svc.identity.owner_other_surface_recent("onebot")) >= 2
+                and len((await svc.sessions.dual.view(owner_msg))["entries"]) >= 2
+            ):
                 break
             await asyncio.sleep(0.02)
 
-        recap_items2 = [
-            it
-            for it in await svc.event_ledger.read(include_owner_private=True)
-            if it.event_type == "mc_session_recap"
-        ]
-        assert len(recap_items2) == 2
+        assert await svc.event_ledger.read(include_owner_private=True) == []
+        recap_events2 = [svc.world_state.event_from_row(r) for r in await _global_recap_rows()]
+        assert len(recap_events2) == 2
         assert any(
-            it.payload.get("reason") == "disconnected" and "橡木树屋" in it.summary
-            for it in recap_items2
+            ev.payload.get("reason") == "disconnected"
+            and "橡木树屋" in ev.payload.get("summary", "")
+            for ev in recap_events2
         )
         assert len(svc.identity.owner_other_surface_recent("onebot")) == 2
         assert len((await svc.sessions.dual.view(owner_msg))["entries"]) == 2
@@ -238,7 +246,8 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         # Follow-up mc.disconnect after unexpected drop emits NO duplicate recap
         await plugin.dispatch_goal({"action_type": "disconnect"})
         await asyncio.sleep(0.05)
-        assert await _recap_count() == 2
+        assert len(await _global_recap_rows()) == 2
+        assert await svc.event_ledger.read(include_owner_private=True) == []
 
 
 async def test_mc_session_recap_unit_filters_trivial_and_blocked_sessions(
@@ -325,9 +334,11 @@ async def test_mc_session_recap_unit_filters_trivial_and_blocked_sessions(
         assert kwargs["owner_recap"] is True
         assert str(kwargs["chronicle_topic"]).startswith("MC游玩:")
         assert kwargs["chronicle_tags"] == ["minecraft", "MC游玩", "M1haiier"]
-        assert kwargs["visibility"] == "public"
-        assert kwargs["ttl_seconds"] == 48 * 3600.0
+        assert "visibility" not in kwargs
+        assert "ttl_seconds" not in kwargs
+        assert kwargs.get("write_ledger", False) is False
         assert payload["players"] == ["M1haiier"]
+        assert "M1haiier" in payload["summary"]
         assert await plugin.brain.flush_session_recap(reason="disconnect") is False
 
         # 5. Bus error during emit_world_event fails gracefully (returns False)

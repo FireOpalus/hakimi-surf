@@ -694,6 +694,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             "chat_count": len(self._session_chat_highlights),
             "milestone_count": len(self._session_milestones),
             "reason": clean_reason,
+            "summary": summary,
         }
         return {
             "summary": summary,
@@ -720,8 +721,6 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 importance="normal",
                 business_key=recap["business_key"],
                 summary=recap["summary"],
-                visibility="public",
-                ttl_seconds=48 * 3600.0,
                 owner_recap=True,
                 chronicle_topic=recap["topic"],
                 chronicle_tags=recap["tags"],

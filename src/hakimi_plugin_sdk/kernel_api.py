@@ -230,6 +230,7 @@ class _KernelApiMixin:
         owner_recap: bool = False,
         chronicle_topic: str | None = None,
         chronicle_tags: Sequence[str] | None = None,
+        write_ledger: bool = False,
     ) -> None:
         """Emit a one-way ``world.event`` frame (``sensors`` scope)."""
         frame: dict[str, Any] = {
@@ -256,6 +257,8 @@ class _KernelApiMixin:
             frame["chronicle_topic"] = chronicle_topic
         if chronicle_tags is not None:
             frame["chronicle_tags"] = list(chronicle_tags)
+        if write_ledger:
+            frame["write_ledger"] = True
         await self._send_live_frame(frame)
 
     async def report_activity(

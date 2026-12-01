@@ -79,7 +79,7 @@ INSERT OR IGNORE INTO memory_control(singleton) VALUES (1);
 """
 SLOTS = {"alias", "preferences", "boundaries", "state"}
 MAX_ENTRIES = 512
-FLEX_CAPACITY_DELAYS = (60, 120, 15 * 60, 60 * 60)
+FLEX_CAPACITY_DELAYS = (60, 120)
 REQUEUEABLE_FAILURE_ERRORS = ("flex_capacity_exhausted",)
 # The single archive worker cannot still own a claim from a previous process.
 _PROCESS_STARTED_AT = time.time()
@@ -397,7 +397,11 @@ class DualMemory:
 
     async def _select_pending(self, db, key, epoch, *, now, background=False, expected_ids=None):
         retry = await self._capacity_retry(db, epoch)
-        if retry and now < retry["next_retry_at"]:
+        if (
+            retry
+            and retry["retry_number"] <= len(FLEX_CAPACITY_DELAYS)
+            and now < retry["next_retry_at"]
+        ):
             return {
                 "status": "provider_backoff",
                 "reason": "flex_capacity_busy",

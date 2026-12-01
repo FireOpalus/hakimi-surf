@@ -511,3 +511,78 @@ async def test_planner_consumes_legacy_qq_owner_and_new_owner_chat_ledger_entrie
             "qq_owner:chronicle:legacy1": "consumed",
             "owner_chat:chronicle:new1": "consumed",
         }
+
+
+async def test_transient_mc_session_recap_consumed_once_without_ledger_zombie(settings, store):
+    """Completed MC recaps live in global_events (consumed once), never as event_ledger zombies."""
+    settings.owner_qq_id = "20000"
+    now = [_ts("2026-11-19T10:00:00")]
+
+    async with httpx.AsyncClient() as http:
+        gw = LifeGateway(
+            plan_json=json.dumps(
+                {
+                    "current_module": "idle",
+                    "focus_level": "LOW",
+                    "mood": "calm",
+                    "mood_longnick": "",
+                    "rest_minutes": 0,
+                    "intents": [],
+                    "agenda_changes": [],
+                    "ledger_posts": [],
+                    "ledger_consumes": [],
+                },
+                ensure_ascii=False,
+            )
+        )
+        svc = Service(settings, store, gw, FakeBili(), Sender(settings, http, Wire()))
+        farm = _FarmModule(settings)
+        svc.modules.register(farm)
+        svc.world_state.clock = lambda: now[0]
+        engine = LifeEngine(svc, clock=lambda: now[0])
+        await engine.initialize()
+
+        # Baseline plan sets next_plan_at and signature
+        res1 = await engine.trigger_plan_once(now=now[0])
+        assert res1["status"] == "planned" and len(gw.calls) == 1
+        scheduled_next = res1["next_plan_at"]
+
+        # Publish normal-importance mc_session_recap into global_events ONLY (no event_ledger post)
+        now[0] += 300.0
+        recap_ev = await svc.world_state.publish_event(
+            "minecraft",
+            "mc_session_recap",
+            {
+                "duration_minutes": 15,
+                "players": ["M1haiier"],
+                "reason": "disconnect",
+                "summary": "MC游玩小记（15分钟）：见闻: 食物告急、意外阵亡",
+            },
+            importance="normal",
+            business_key="mc-recap:1700000100",
+            now=now[0],
+        )
+        # Normal-importance global event does not urgently pull forward next_plan_at
+        assert engine.planner.next_plan_at == scheduled_next
+        assert await svc.event_ledger.read(include_owner_private=True, now=now[0]) == []
+
+        # Next automatic tick sees mc_session_recap ONCE in unconsumed_events and consumes it
+        now[0] = scheduled_next
+        await svc.world_state.update_state(boredom=20)
+        res2 = await engine.trigger_plan_once(now=now[0], automatic=True)
+        assert res2["status"] == "planned" and len(gw.calls) == 2
+        payload2 = gw.calls[1][1]
+        assert any(
+            ev["id"] == recap_ev.id
+            and ev["event_type"] == "mc_session_recap"
+            and "食物告急" in ev["payload"]["summary"]
+            for ev in payload2["unconsumed_events"]
+        )
+        assert "pending_ledger_events" not in payload2
+        assert await svc.world_state.unconsumed_events() == []
+
+        # Subsequent automatic tick stays quiet (no unconsumable ledger zombie re-feeding planner)
+        now[0] = res2["next_plan_at"]
+        await svc.world_state.update_state(boredom=20)
+        res3 = await engine.trigger_plan_once(now=now[0], automatic=True)
+        assert res3["reason"] == "unchanged_state" and len(gw.calls) == 2

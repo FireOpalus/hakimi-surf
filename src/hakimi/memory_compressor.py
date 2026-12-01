@@ -119,7 +119,10 @@ class MemoryCompressor:
             if not force:
                 self.wakeup.set()
                 return {"status": "queued"}
-            return await self.extract(message, force=True)
+            result = await self.extract(message, force=True)
+            if isinstance(result, dict) and result.get("status") == "compressed":
+                self.wakeup.set()
+            return result
         lock = self.locks[int(self.sessions.key(message)[:8], 16) % len(self.locks)]
         if lock.locked():
             return {"status": "busy"}
@@ -308,6 +311,7 @@ class MemoryCompressor:
                             or not _supports_kwarg(self.ai.generate, "allow_flex")
                         ):
                             raise
+                        call_stage = 0
                         try:
                             result = await self.ai.generate(
                                 payload,
@@ -322,16 +326,18 @@ class MemoryCompressor:
                         except asyncio.CancelledError:
                             raise
                         except Exception as fallback_exc:
-                            if (
-                                isinstance(fallback_exc, Rejected)
-                                and str(fallback_exc) == "compression_stale"
+                            if not isinstance(fallback_exc, Rejected) or str(fallback_exc) not in {
+                                "gemini_unavailable",
+                                "vertex_unavailable",
+                                "stream_provider_error",
+                            }:
+                                raise
+                            fallback_diags = list(fallback_exc.provider_diagnostics)
+                            if any(
+                                isinstance(d, dict) and d.get("stage") == "decision_output"
+                                for d in fallback_diags
                             ):
                                 raise
-                            fallback_diags = (
-                                list(fallback_exc.provider_diagnostics)
-                                if isinstance(fallback_exc, Rejected)
-                                else []
-                            )
                             if fallback_diags:
                                 flex_exc.provider_diagnostics = (
                                     list(flex_exc.provider_diagnostics) + fallback_diags
@@ -531,7 +537,19 @@ class MemoryCompressor:
             "archive_time": str(self.s.memory_archive_time),
         }
 
-    async def run_pass(self):
+    def _next_wait_seconds(self, *, progressed: bool = False) -> float:
+        dual = getattr(self.sessions, "dual", None)
+        if dual is None:
+            return 60.0
+        if progressed and dual.dirty_sessions:
+            return 1.0
+        deferred = getattr(dual, "deferred_until", None)
+        if not deferred:
+            return 60.0
+        earliest = min(deferred.values())
+        return max(1.0, min(60.0, earliest - self.wall_clock() + 0.1))
+
+    async def run_pass(self) -> bool:
         """Run one background extraction pass across dirty sessions, checking budget once."""
         dual = self.sessions.dual
         now_wall = self.wall_clock()
@@ -547,27 +565,31 @@ class MemoryCompressor:
                 dual.dirty_sessions.add(session_key)
             self._dirty_seeded = True
         if not dual.dirty_sessions:
-            return
+            return False
         budget = await self.store.budget_status()
         if budget["hard_stop"]:
-            return
+            return False
         if all_sessions is None:
             all_sessions = await self.store.runtime.sessions()
         by_key = {session_key: message for session_key, message in all_sessions}
         for stale_key in list(dual.dirty_sessions - set(by_key)):
             dual.dirty_sessions.discard(stale_key)
             dual.deferred_until.pop(stale_key, None)
+        progressed = False
         for session_key, message in all_sessions:
             if session_key not in dual.dirty_sessions:
                 continue
             res = await self.extract(message, background=True, budget_status=budget)
             status = res.get("status") if isinstance(res, dict) else None
             if status == "budget_hard_stop":
-                break
+                return False
+            if status == "compressed":
+                progressed = True
             if status not in {"not_due_or_cooling_down", "provider_backoff", "busy", "disabled"}:
                 budget = await self.store.budget_status()
                 if budget["hard_stop"]:
-                    break
+                    return False
+        return progressed
 
     async def run(self):
         # This worker polls local SQLite only. The LLM runs only for a durable unattempted slice.
@@ -575,18 +597,20 @@ class MemoryCompressor:
         import time
 
         while True:
+            self.wakeup.clear()
+            wait_seconds = 60.0
             try:
                 if self.s.prefix_history_enabled and self.store.runtime.compression.enabled:
                     if time.monotonic() - last_scan >= 3600:
                         await self.nightly()
                         last_scan = time.monotonic()
-                    await self.run_pass()
+                    progressed = await self.run_pass()
+                    wait_seconds = self._next_wait_seconds(progressed=progressed)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 await self.store.runtime.event("memory_worker_failed", "memory")
-            self.wakeup.clear()
             try:
-                await asyncio.wait_for(self.wakeup.wait(), timeout=60)
+                await asyncio.wait_for(self.wakeup.wait(), timeout=wait_seconds)
             except TimeoutError:
                 pass
