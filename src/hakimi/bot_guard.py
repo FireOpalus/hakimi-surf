@@ -62,6 +62,32 @@ class BotInteractionGuard:
     def hard_blocked(self, message: Message) -> bool:
         return is_bot_hard_blocked(message.user_id, self.s)
 
+    def may_observe_context(self, message: Message) -> bool:
+        """Read-only check: whether a soft-threshold group bot may enter passive group context.
+
+        Never mutates ``_events`` or ``bot_dialogue_windows`` and never grants admission/reply
+        authority.
+        """
+        if (
+            message is None
+            or not self.known_bot(message)
+            or self.hard_blocked(message)
+            or message.kind != "group"
+            or str(message.event_id or "").startswith("notice:")
+        ):
+            return False
+        identity = getattr(getattr(self.store, "runtime", None), "identity", None)
+        if identity is not None and callable(getattr(identity, "is_muted", None)):
+            if identity.is_muted(message.platform, message.user_id):
+                return False
+        from .group_pipeline import other_mentions
+
+        if other_mentions(message):
+            return False
+        return bool(
+            authorize(message.model_copy(update={"addressed": True}), self.s, _bot_exempt=True)
+        )
+
     def owner_key(self) -> str:
         return self.store.vault.digest(
             "bot-authorizer", self.s.namespace, self.s.onebot_self_id, self.s.owner_qq_id

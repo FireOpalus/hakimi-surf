@@ -623,7 +623,14 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             if message is None:
                 return "ignored"
             if payload.get("notice_type") in {"group_recall", "friend_recall"}:
-                if not authorize(message.model_copy(update={"addressed": True}), self.s):
+                bot_group_recall = payload.get(
+                    "notice_type"
+                ) == "group_recall" and self.bot_guard.known_bot(message)
+                if not authorize(
+                    message.model_copy(update={"addressed": True}),
+                    self.s,
+                    _bot_exempt=bot_group_recall,
+                ):
                     return "ignored"
                 ref = identifier(payload.get("message_id"))
                 self.hot.recall(message, ref)
@@ -668,6 +675,15 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             return "ignored"
         return await self.accept(message)
 
+    def _has_input_credential(self, text: str) -> bool:
+        if any(secret and len(secret) >= 8 and secret in text for secret in self.secrets):
+            return True
+        try:
+            check_memory_text(text, self.s)
+        except Rejected:
+            return True
+        return False
+
     async def accept(self, message: Message | None) -> str:
         if message is None or not chat_module(self.s, message.platform):
             return "ignored"
@@ -675,9 +691,6 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             self.counters["addressed_to_others"] += 1
             return "ignored"
         message = await self.store.runtime.attention.resolve(message)
-        if message is not None and self.bot_guard.known_bot(message):
-            if not await self.bot_guard.prepare(message):
-                return "ignored"
         if (
             message is not None
             and self.identity is not None
@@ -685,6 +698,20 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         ):
             self.counters["ignored"] += 1
             return "ignored"
+        if message is not None and self.bot_guard.known_bot(message):
+            if not await self.bot_guard.prepare(message):
+                if (
+                    self.bot_guard.may_observe_context(message)
+                    and message.created_at + self.s.event_ttl_seconds > time.time()
+                ):
+                    if self._has_input_credential(message.text):
+                        self.counters["credential_in_input"] += 1
+                        return "ignored"
+                    await self.store.groups.observe(message)
+                    await self.store.runtime.filters.remember_group(message)
+                    self.hot.observe(message)
+                    self.counters["ignored"] += 1
+                return "ignored"
         eligible_context = bool(
             message is not None
             and message.kind == "group"
@@ -721,12 +748,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 }
             )
         await self.proactive.note_activity(message)
-        if any(secret and len(secret) >= 8 and secret in message.text for secret in self.secrets):
-            self.counters["credential_in_input"] += 1
-            return "ignored"
-        try:
-            check_memory_text(message.text, self.s)
-        except Rejected:
+        if self._has_input_credential(message.text):
             self.counters["credential_in_input"] += 1
             return "ignored"
         async with self.ingress_scheduler.hold(self.store.session_scope(message)):
@@ -754,7 +776,9 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             if self.store.runtime.is_resting_for(message):
                 if message.kind == "group":
                     await self.store.groups.observe(message)
-                    if eligible_context and not self.bot_guard.known_bot(message):
+                    if (
+                        eligible_context and not self.bot_guard.known_bot(message)
+                    ) or self.bot_guard.may_observe_context(message):
                         await self.store.runtime.filters.remember_group(message)
                 self.hot.observe(message)
                 self.counters["admission_resting"] += 1
@@ -785,8 +809,10 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 )
             if message.kind == "group" and result in {"accepted", "ignored"}:
                 await self.store.groups.observe(message)
-                if result == "accepted" or (
-                    eligible_context and not self.bot_guard.known_bot(message)
+                if (
+                    result == "accepted"
+                    or (eligible_context and not self.bot_guard.known_bot(message))
+                    or self.bot_guard.may_observe_context(message)
                 ):
                     await self.store.runtime.filters.remember_group(message)
         if result in {"accepted", "ignored"}:

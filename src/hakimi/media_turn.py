@@ -32,6 +32,16 @@ PRIOR_FILE_REF_RE = re.compile(
 )
 
 
+def _is_muted_sender(service: Any, item: Message) -> bool:
+    identity = getattr(service, "identity", None)
+    return bool(identity is not None and identity.is_muted(item.platform, item.user_id))
+
+
+def _is_known_bot(service: Any, item: Message) -> bool:
+    bot_guard = getattr(service, "bot_guard", None)
+    return bool(bot_guard is not None and bot_guard.known_bot(item))
+
+
 def image_sender(service: Any, message: Message) -> str:
     nickname = message.sender_nickname.strip()[:40] or "群友"
     parts = message.subject_parts(service.s.namespace)
@@ -61,12 +71,16 @@ async def load_message_images(
     selected_members: list[Message] | None = None,
 ) -> tuple[list[Any], list[dict[str, Any]]]:
     selected, seen = [], set()
-    for origin, messages in (
-        ("本批消息", reversed(members)),
-        (nearby_origin, reversed(nearby)),
+    for origin, messages, is_nearby in (
+        ("本批消息", reversed(members), False),
+        (nearby_origin, reversed(nearby), True),
     ):
         entries = []
         for item in messages:
+            if is_nearby and _is_known_bot(service, item):
+                continue
+            if _is_muted_sender(service, item):
+                continue
             candidate = (
                 item.model_copy(update={"addressed": True}) if item.kind == "group" else item
             )
@@ -76,7 +90,7 @@ async def load_message_images(
                 if ref.identity not in seen:
                     seen.add(ref.identity)
                     entries.append((ref, item, origin))
-        if origin == nearby_origin and entries:
+        if is_nearby and entries:
             regular = [e for e in entries if not service._is_sticker_candidate(message, e[0])]
             stickers = [e for e in entries if service._is_sticker_candidate(message, e[0])]
             entries = regular + stickers
@@ -163,11 +177,15 @@ async def load_message_audios(
     """Load turn audios without business count/duration caps, bounded by inline byte cap."""
     selected: list[tuple[Any, Message, str]] = []
     seen: set[str] = set()
-    for origin, messages in (
-        ("本批消息", members),
-        (nearby_origin, nearby),
+    for origin, messages, is_nearby in (
+        ("本批消息", members, False),
+        (nearby_origin, nearby, True),
     ):
         for item in messages:
+            if is_nearby and _is_known_bot(service, item):
+                continue
+            if _is_muted_sender(service, item):
+                continue
             candidate = (
                 item.model_copy(update={"addressed": True}) if item.kind == "group" else item
             )
@@ -243,7 +261,11 @@ async def load_turn_files(
     seen_ids: set[str] = set()
     for item in reversed(members):
         check = item.model_copy(update={"addressed": True}) if item.kind == "group" else item
-        if not authorize(check, service.s) or other_mentions(item):
+        if (
+            _is_muted_sender(service, item)
+            or not authorize(check, service.s)
+            or other_mentions(item)
+        ):
             continue
         for ref in item.files:
             if ref.identity not in seen_ids:
@@ -260,13 +282,17 @@ async def load_turn_files(
             else set()
         )
         mention_any = bool(PRIOR_FILE_REF_RE.search(message.text))
-        nearby_pool = [m for m in filtered_nearby if m.files and m.event_id not in consumed]
+        nearby_pool = [
+            m
+            for m in filtered_nearby
+            if m.files and not _is_known_bot(service, m) and m.event_id not in consumed
+        ]
         hot_pool = [
             m
             for m in service.hot.recent_with_files(
                 message, exclude_events={*current_events, *consumed}
             )
-            if m.event_id not in history_events
+            if m.event_id not in history_events and not _is_known_bot(service, m)
         ]
         seen_events: set[str] = set()
         for item in reversed([*hot_pool, *nearby_pool]):
@@ -274,6 +300,8 @@ async def load_turn_files(
                 continue
             seen_events.add(item.event_id)
             if item.user_id != message.user_id and (message.kind != "group" or not mention_any):
+                continue
+            if _is_known_bot(service, item) or _is_muted_sender(service, item):
                 continue
             if await service.recalled([item]):
                 continue
@@ -360,7 +388,12 @@ async def auto_save_meme(
     if not hasattr(service.images, "fetch_raw"):
         return False
     ref = next(
-        (img for item in reversed(candidates) for img in reversed(item.images)),
+        (
+            img
+            for item in reversed(candidates)
+            if not _is_known_bot(service, item) and not _is_muted_sender(service, item)
+            for img in reversed(item.images)
+        ),
         None,
     )
     try:
@@ -372,7 +405,12 @@ async def auto_save_meme(
                     raise
                 except Exception:
                     continue
-                if replied and replied.images:
+                if (
+                    replied
+                    and replied.images
+                    and not _is_known_bot(service, replied)
+                    and not _is_muted_sender(service, replied)
+                ):
                     ref = replied.images[-1]
                     break
         if ref is None:
@@ -409,8 +447,16 @@ async def recall_historical_images(
     )
     valid_candidates = []
     for item in candidates:
-        if not await service.recalled([item]):
-            valid_candidates.append(item)
+        candidate = item.model_copy(update={"addressed": True}) if item.kind == "group" else item
+        if (
+            _is_known_bot(service, item)
+            or _is_muted_sender(service, item)
+            or other_mentions(item)
+            or not authorize(candidate, service.s)
+            or await service.recalled([item])
+        ):
+            continue
+        valid_candidates.append(item)
     if not valid_candidates:
         return [], []
     mentioned_peers = {

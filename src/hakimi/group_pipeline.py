@@ -278,6 +278,7 @@ class GroupPipeline:
             message.kind != "group"
             or other_mentions(message)
             or direct_command(message)
+            or self.store.bot_guard.known_bot(message)
             or not authorize(message.model_copy(update={"addressed": True}), self.s)
             or self.config.group_debounce_seconds <= 0
             or self.config.group_debounce_max_seconds <= 0
@@ -460,12 +461,12 @@ class GroupPipeline:
         )
 
     async def observe(self, message):
-        if (
-            message.kind != "group"
-            or other_mentions(message)
-            or self.store.bot_guard.known_bot(message)
-            or not authorize(message.model_copy(update={"addressed": True}), self.s)
-        ):
+        if message.kind != "group" or other_mentions(message):
+            return
+        if self.store.bot_guard.known_bot(message):
+            if not self.store.bot_guard.may_observe_context(message):
+                return
+        elif not authorize(message.model_copy(update={"addressed": True}), self.s):
             return
         scope, event = self.store.session_scope(message), self.store.event_key(message)
         now = self.clock()
