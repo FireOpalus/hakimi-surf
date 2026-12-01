@@ -473,25 +473,50 @@ async def test_affection_service_lifecycle_commands_gating_farewell_and_unmute(
     assert svc.counters["affection_prob_ignored"] >= 1
     ai.fail_on_call = False
 
-    # Poke at Lv.2 under default config -> 0-Token ignore WITHOUT penalty
+    # Poke at Lv.2 under default config -> 0-Token ignore with escalating penalty (-1, -2)
     ai.fail_on_call = True
     await run_msg(
         _member_msg(
             message,
-            event_id="lv2-poke-default",
+            event_id="lv2-poke-default-1",
             text="[协议事件：戳了戳你]",
             command_text="",
             created_at=now + 31,
         )
     )
+    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 29
+    await run_msg(
+        _member_msg(
+            message,
+            event_id="lv2-poke-default-2",
+            text="[协议事件：戳了戳你]",
+            command_text="",
+            created_at=now + 31.2,
+        )
+    )
     ai.fail_on_call = False
-    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 30
+    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 27
 
-    # Enable penalize_poke_ignored via set_config -> 0-Token ignore AND -3 penalty
+    # Legacy fallback: disabling penalize_silent_poke respects penalize_poke_ignored (-3)
+    await store.runtime.affection.set_user_score("30000", 30, moderation=svc.moderation)
     await store.runtime.affection.set_config(
-        AffectionConfig(enabled=True, penalize_poke_ignored=True)
+        AffectionConfig(enabled=True, penalize_silent_poke=False, penalize_poke_ignored=False)
     )
     ai.fail_on_call = True
+    await run_msg(
+        _member_msg(
+            message,
+            event_id="lv2-poke-legacy-off",
+            text="[协议事件：戳了戳你]",
+            command_text="",
+            created_at=now + 31.4,
+        )
+    )
+    assert (await store.runtime.affection.profile("onebot", "30000"))["score"] == 30
+
+    await store.runtime.affection.set_config(
+        AffectionConfig(enabled=True, penalize_silent_poke=False, penalize_poke_ignored=True)
+    )
     await run_msg(
         _member_msg(
             message,

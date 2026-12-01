@@ -53,6 +53,41 @@ VIOLATION_DELTAS = {
 }
 ANNOYANCE_DELTA = -3
 ANNOYANCE_COOLDOWN_SECONDS = 60.0
+INBOUND_POKE_PREFIX = "[协议事件：戳了戳你]"
+PROTOCOL_EVENT_PREFIX = "[协议事件："
+SILENT_POKE_DEFAULT_PENALTIES: tuple[int, ...] = (1, 2, 3, 4, 5)
+SILENT_POKE_LV4_PENALTIES: tuple[int, ...] = (0, 1, 1, 2, 3)
+SILENT_POKE_LV5_PENALTIES: tuple[int, ...] = (0, 0, 1, 2, 2)
+
+
+def is_inbound_poke_message(message: Any) -> bool:
+    """Return True if `message` is a pure inbound poke notice targeting the bot."""
+    if message is None:
+        return False
+    if (
+        getattr(message, "images", None)
+        or getattr(message, "audios", None)
+        or getattr(message, "files", None)
+    ):
+        return False
+    text = str(getattr(message, "text", "") or "").strip()
+    return text.startswith(INBOUND_POKE_PREFIX)
+
+
+def is_substantive_speech(message: Any) -> bool:
+    """Return True if `message` carries real user speech or media (not a protocol notice)."""
+    if message is None:
+        return False
+    if (
+        getattr(message, "images", None)
+        or getattr(message, "audios", None)
+        or getattr(message, "files", None)
+    ):
+        return True
+    text = str(getattr(message, "text", "") or "").strip()
+    if not text:
+        return False
+    return not text.startswith(PROTOCOL_EVENT_PREFIX)
 
 
 def _sanitize_nickname(value: Any, settings: Settings) -> str:
@@ -109,10 +144,35 @@ class AffectionConfig(BaseModel):
     cooldown_recovery_target: int = Field(default=40, ge=20, le=60)
     penalize_rate_limit: StrictBool = False
     penalize_poke_ignored: StrictBool = False
+    penalize_silent_poke: StrictBool = True
+    silent_poke_ignore_after: int = Field(default=3, ge=1, le=20)
+    silent_poke_reset_minutes: int = Field(default=60, ge=1, le=1440)
+    silent_poke_penalties_default: tuple[int, ...] = SILENT_POKE_DEFAULT_PENALTIES
+    silent_poke_penalties_lv4: tuple[int, ...] = SILENT_POKE_LV4_PENALTIES
+    silent_poke_penalties_lv5: tuple[int, ...] = SILENT_POKE_LV5_PENALTIES
     decouple_safety_violations: StrictBool = True
     violation_injection_delta: int = Field(default=-8, ge=-50, le=0)
     violation_content_delta: int = Field(default=-10, ge=-50, le=0)
     violation_affection_floor: int = Field(default=15, ge=0, le=50)
+
+    @field_validator(
+        "silent_poke_penalties_default",
+        "silent_poke_penalties_lv4",
+        "silent_poke_penalties_lv5",
+        mode="before",
+    )
+    @classmethod
+    def _validate_silent_poke_penalties(cls, value: Any) -> tuple[int, ...]:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("silent_poke_penalties must be a list of 1..10 integers")
+        if not (1 <= len(value) <= 10):
+            raise ValueError("silent_poke_penalties must contain 1..10 items")
+        parsed: list[int] = []
+        for item in value:
+            if isinstance(item, bool) or not isinstance(item, int) or not (0 <= item <= 20):
+                raise ValueError("silent_poke_penalties items must be integers in 0..20")
+            parsed.append(item)
+        return tuple(parsed)
 
     @field_validator("farewell_message")
     @classmethod
@@ -511,6 +571,21 @@ def tier_matrix_rows() -> list[dict[str, Any]]:
     return rows
 
 
+def silent_poke_penalty_for(level: int, streak: int, config: AffectionConfig) -> int:
+    """Return the non-positive affection delta for the Nth consecutive silent poke at `level`."""
+    if level <= 0 or level >= 6 or streak <= 0:
+        return 0
+    if level == 5:
+        curve = config.silent_poke_penalties_lv5
+    elif level == 4:
+        curve = config.silent_poke_penalties_lv4
+    else:
+        curve = config.silent_poke_penalties_default
+    if not curve:
+        return 0
+    return -int(curve[min(streak - 1, len(curve) - 1)])
+
+
 @dataclass(frozen=True)
 class AffectionUpdate:
     user_id: str
@@ -527,3 +602,5 @@ class AffectionUpdate:
     farewell_message: str | None = None
     reason: str = ""
     today_positive_gain: int = 0
+    silent_poke_streak: int = 0
+    silent_poke_ignored: bool = False

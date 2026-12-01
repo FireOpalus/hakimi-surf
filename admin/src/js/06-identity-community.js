@@ -406,7 +406,7 @@ let affectionState=null;
 let affHistoryState=null;
 let affHistoryFilter={mode:'all',user_id:'',platform:'onebot',nickname:''};
 const affHistoryKindLabels={
-  chat:'对话互动',violation:'安全违规',annoyance:'高频打扰',admin:'后台调分',
+  chat:'对话互动',violation:'安全违规',annoyance:'高频打扰',silent_poke:'空戳惩罚',admin:'后台调分',
   admin_reset:'档案重置',unmute_recovery:'解封恢复',cooldown_recovery:'冷静期回暖',merge:'身份合并'
 };
 const defaultAffTiers=[
@@ -578,7 +578,7 @@ function renderAffectionHistory(data){
     const deltaNode=el('strong',delta>0?('+'+delta):String(delta),delta>0?'aff-pos':delta<0?'aff-neg':'muted');
     const kind=String(item.kind||'');
     const kindLabel=affHistoryKindLabels[kind]?(affHistoryKindLabels[kind]+' ('+kind+')'):(kind||'—');
-    const kindVariant=(kind==='violation'||kind==='annoyance')?'err':(kind==='cooldown_recovery'||kind==='unmute_recovery')?'ok':(kind==='admin'||kind==='admin_reset')?'paid':'muted';
+    const kindVariant=(kind==='violation'||kind==='annoyance'||kind==='silent_poke')?'err':(kind==='cooldown_recovery'||kind==='unmute_recovery')?'ok':(kind==='admin'||kind==='admin_reset')?'paid':'muted';
     return[dateTime(item.created_at),userBox,changeNode,deltaNode,pill(kindLabel,kindVariant),item.reason||'—'];
   }));
 }
@@ -603,6 +603,22 @@ async function loadAffectionHistory(filter){
   affHistoryState=d;
   renderAffectionHistory(d);
 }
+function formatPokeCurve(arr,fallback){
+  const list=Array.isArray(arr)&&arr.length?arr:fallback;
+  return list.join(',');
+}
+function parsePokeCurve(raw,label){
+  const parts=String(raw||'').trim().split(/[\s,，]+/).filter(Boolean);
+  if(!parts.length||parts.length>10)throw Error(label+'须包含 1–10 个整数');
+  const out=[];
+  for(const p of parts){
+    if(!/^\d+$/.test(p))throw Error(label+'每项须为 0–20 的整数');
+    const n=Number(p);
+    if(!Number.isInteger(n)||n<0||n>20)throw Error(label+'每项须为 0–20 的整数');
+    out.push(n);
+  }
+  return out;
+}
 function renderAffection(d){
   if(!d||!d.config)return;
   affectionState=d;
@@ -616,6 +632,12 @@ function renderAffection(d){
   $('aff-cooldown-target').value=c.cooldown_recovery_target??40;
   $('aff-penalize-rl').checked=Boolean(c.penalize_rate_limit);
   $('aff-penalize-poke').checked=Boolean(c.penalize_poke_ignored);
+  $('aff-penalize-silent-poke').checked=Boolean(c.penalize_silent_poke??true);
+  $('aff-silent-poke-ignore-after').value=c.silent_poke_ignore_after??3;
+  $('aff-silent-poke-reset-min').value=c.silent_poke_reset_minutes??60;
+  $('aff-silent-poke-default').value=formatPokeCurve(c.silent_poke_penalties_default,[1,2,3,4,5]);
+  $('aff-silent-poke-lv4').value=formatPokeCurve(c.silent_poke_penalties_lv4,[0,1,1,2,3]);
+  $('aff-silent-poke-lv5').value=formatPokeCurve(c.silent_poke_penalties_lv5,[0,0,1,2,2]);
   $('aff-decouple-safety').checked=Boolean(c.decouple_safety_violations??true);
   $('aff-viol-inj').value=c.violation_injection_delta??-8;
   $('aff-viol-blk').value=c.violation_content_delta??-10;
@@ -684,11 +706,15 @@ bindFormSubmit('aff-config-form','aff-save-config',async()=>{
   const violInjRaw=$('aff-viol-inj').value.trim();
   const violBlkRaw=$('aff-viol-blk').value.trim();
   const violFloorRaw=$('aff-viol-floor').value.trim();
+  const pokeIgnoreRaw=$('aff-silent-poke-ignore-after').value.trim();
+  const pokeResetRaw=$('aff-silent-poke-reset-min').value.trim();
   const cooldownDays=Number(cooldownDaysRaw);
   const cooldownTarget=Number(cooldownTargetRaw);
   const violInj=Number(violInjRaw);
   const violBlk=Number(violBlkRaw);
   const violFloor=Number(violFloorRaw);
+  const pokeIgnoreAfter=Number(pokeIgnoreRaw);
+  const pokeResetMin=Number(pokeResetRaw);
   const farewell=$('aff-farewell').value.trim();
   if(!Number.isInteger(initScore)||initScore<1||initScore>100)throw Error('非 Owner 初始分须为 1–100 的整数');
   if(!Number.isInteger(dailyCap)||dailyCap<0||dailyCap>50)throw Error('每日正向加分上限须为 0–50 的整数');
@@ -698,6 +724,11 @@ bindFormSubmit('aff-config-form','aff-save-config',async()=>{
   if(!violInjRaw||!Number.isInteger(violInj)||violInj<-50||violInj>0)throw Error('注入拦截好感扣分须为 -50–0 的整数');
   if(!violBlkRaw||!Number.isInteger(violBlk)||violBlk<-50||violBlk>0)throw Error('内容拦截好感扣分须为 -50–0 的整数');
   if(!violFloorRaw||!Number.isInteger(violFloor)||violFloor<0||violFloor>50)throw Error('安全拦截好感保底分须为 0–50 的整数');
+  if(!pokeIgnoreRaw||!Number.isInteger(pokeIgnoreAfter)||pokeIgnoreAfter<1||pokeIgnoreAfter>20)throw Error('连续空戳静默阈值须为 1–20 的整数');
+  if(!pokeResetRaw||!Number.isInteger(pokeResetMin)||pokeResetMin<1||pokeResetMin>1440)throw Error('空戳连击重置窗口须为 1–1440 的整数');
+  const pokeCurveDefault=parsePokeCurve($('aff-silent-poke-default').value,'Lv.1–Lv.3 空戳扣分阶梯');
+  const pokeCurveLv4=parsePokeCurve($('aff-silent-poke-lv4').value,'Lv.4 熟人空戳扣分阶梯');
+  const pokeCurveLv5=parsePokeCurve($('aff-silent-poke-lv5').value,'Lv.5 死党空戳扣分阶梯');
   if(!farewell||farewell.length>120)throw Error('归零绝交告别语须为 1–120 字');
   const next=await api('affection','PUT',{
     enabled:$('aff-enabled').checked,
@@ -709,6 +740,12 @@ bindFormSubmit('aff-config-form','aff-save-config',async()=>{
     cooldown_recovery_target:cooldownTarget,
     penalize_rate_limit:$('aff-penalize-rl').checked,
     penalize_poke_ignored:$('aff-penalize-poke').checked,
+    penalize_silent_poke:$('aff-penalize-silent-poke').checked,
+    silent_poke_ignore_after:pokeIgnoreAfter,
+    silent_poke_reset_minutes:pokeResetMin,
+    silent_poke_penalties_default:pokeCurveDefault,
+    silent_poke_penalties_lv4:pokeCurveLv4,
+    silent_poke_penalties_lv5:pokeCurveLv5,
     decouple_safety_violations:$('aff-decouple-safety').checked,
     violation_injection_delta:violInj,
     violation_content_delta:violBlk,

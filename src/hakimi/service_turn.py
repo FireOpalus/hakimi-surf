@@ -14,6 +14,11 @@ from typing import Any
 
 from hakimi_plugin_sdk.bili_common import extract_bvid
 
+from .affection_rules import (
+    capabilities_for_score,
+    is_inbound_poke_message,
+    is_substantive_speech,
+)
 from .attention import can_watch_video
 from .audio_media import is_direct_audio
 from .bot_server import is_persona_owner
@@ -90,6 +95,36 @@ def _build_web_search_audit(
     return ws_audit
 
 
+def _build_silent_poke_hint(streak: int, delta: int) -> str:
+    """Build a per-turn tone hint for silent pokes without altering static prompt prefixes."""
+    if delta >= 0:
+        return (
+            f"对方光戳了你没说话（连续第 {streak} 次，熟人暂未扣分）："
+            "可随口短句打趣问对方找你干嘛，绝不提好感度或规则。"
+        )
+    if streak <= 1:
+        return (
+            "对方光戳你却不说话（第 1 次，略感烦躁）："
+            "用 1 句简短口语嫌弃催对方有事直说、别光手痒乱戳，不要回戳讨好，"
+            "绝不提好感度、扣分或规则。"
+        )
+    return (
+        f"对方已连续 {streak} 次只戳你不说话（明显不耐烦）："
+        "直接简短嫌弃吐槽再乱戳就不理人了，不要回戳讨好，"
+        "绝不提好感度、扣分或规则。"
+    )
+
+
+@dataclasses.dataclass
+class _PreGateOutcome:
+    direct: str
+    deep: bool
+    caps: Any
+    silent_poke_settled_users: set[str] = dataclasses.field(default_factory=set)
+    silent_poke_notices: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    silent_poke_only_turn: bool = False
+
+
 @dataclasses.dataclass
 class TurnContext:
     """Mutable per-turn state passed across `_ServiceTurnMixin._handle_message` phases."""
@@ -109,6 +144,9 @@ class TurnContext:
     img_limit: int = 2
     public: bool = True
     verified_owner_turn: bool = False
+    silent_poke_settled_users: set[str] = dataclasses.field(default_factory=set)
+    silent_poke_notices: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    silent_poke_only_turn: bool = False
 
     # Session & payload state
     session: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -290,7 +328,9 @@ class _ServiceTurnMixin:
         )
         if pre_gate is None:
             return None
-        direct, deep = pre_gate
+        direct = pre_gate.direct
+        deep = pre_gate.deep
+        caps = pre_gate.caps
         if direct_chat and platform_supports_typing(self, message):
             await send_platform_typing(self, message)
         img_limit = (
@@ -312,9 +352,114 @@ class _ServiceTurnMixin:
             direct=direct,
             deep=deep,
             img_limit=img_limit,
+            silent_poke_settled_users=pre_gate.silent_poke_settled_users,
+            silent_poke_notices=pre_gate.silent_poke_notices,
+            silent_poke_only_turn=pre_gate.silent_poke_only_turn,
         )
         ctx.guard = self._make_message_guard(ctx)
         return ctx
+
+    async def _evaluate_silent_pokes(
+        self,
+        *,
+        job: dict[str, Any],
+        message: Message,
+        members: list[Message],
+        watermark: str,
+        aff: Any,
+        caps: Any,
+        aff_active: bool,
+    ) -> tuple[bool, Any, set[str], dict[str, dict[str, Any]], bool]:
+        """Settle silent-poke streaks and return (stop, caps, settled_users, notices, pure_turn)."""
+        poke_msgs_by_uid: dict[str, list[Message]] = {}
+        speech_msg_by_uid: dict[str, Message] = {}
+        for m in members:
+            if self.bot_guard.known_bot(m):
+                continue
+            if is_substantive_speech(m):
+                speech_msg_by_uid[m.user_id] = m
+            elif is_inbound_poke_message(m):
+                poke_msgs_by_uid.setdefault(m.user_id, []).append(m)
+
+        if aff_active and hasattr(aff, "clear_silent_poke_streak"):
+            for uid, speech_msg in speech_msg_by_uid.items():
+                if not aff.is_owner_id(speech_msg.platform, uid):
+                    await aff.clear_silent_poke_streak(speech_msg)
+
+        silent_poke_users: list[tuple[str, list[Message]]] = [
+            (uid, pokes)
+            for uid, pokes in poke_msgs_by_uid.items()
+            if uid not in speech_msg_by_uid and not aff.is_owner_id(pokes[-1].platform, uid)
+        ]
+        any_substantive = any(is_substantive_speech(m) for m in members)
+        any_owner = any(aff.is_owner_id(m.platform, m.user_id) for m in members)
+        any_poke = any(is_inbound_poke_message(m) for m in members)
+        is_pure_silent_poke_batch = bool(any_poke and not any_substantive and not any_owner)
+
+        if (
+            aff_active
+            and getattr(aff.config, "penalize_silent_poke", False) is True
+            and silent_poke_users
+            and hasattr(aff, "record_silent_poke")
+        ):
+            settled_users: set[str] = set()
+            notices: dict[str, dict[str, Any]] = {}
+            updates: list[tuple[Message, Any]] = []
+            for uid, u_pokes in silent_poke_users:
+                event_keys = [
+                    self.store.vault.digest("silent-poke", self.store.event_key(pm))
+                    for pm in u_pokes
+                ]
+                update = await aff.record_silent_poke(
+                    u_pokes[-1],
+                    count=len(u_pokes),
+                    event_keys=event_keys,
+                )
+                settled_users.add(uid)
+                notices[uid] = {
+                    "streak": update.silent_poke_streak,
+                    "delta": update.delta,
+                    "level": update.level,
+                    "ignored": update.silent_poke_ignored,
+                }
+                updates.append((u_pokes[-1], update))
+
+            blacklisted = [(m, u) for m, u in updates if u.blacklisted_now]
+            if blacklisted:
+                if is_pure_silent_poke_batch:
+                    bl_msg, bl_upd = blacklisted[0]
+                    await self._enqueue_affection_farewell(
+                        job, bl_msg, members, None, watermark, None, bl_upd
+                    )
+                    for m, u in blacklisted:
+                        await self._alert_affection_blacklisted(m, u)
+                    return True, caps, settled_users, notices, True
+                for m, u in blacklisted:
+                    await self._alert_affection_blacklisted(m, u)
+
+            if is_pure_silent_poke_batch:
+                if updates and all(u.silent_poke_ignored for _, u in updates):
+                    self.counters["affection_silent_poke_ignored"] += 1
+                    return True, caps, settled_users, notices, True
+                active_updates = [u for _, u in updates if not u.silent_poke_ignored]
+                updated_caps = caps
+                if active_updates:
+                    best_upd = max(active_updates, key=lambda u: (u.level, u.new_score))
+                    updated_caps = capabilities_for_score(best_upd.new_score, is_owner=False)
+                return False, updated_caps, settled_users, notices, True
+            return False, caps, settled_users, notices, False
+
+        if aff_active and not caps.allow_poke_inbound and is_inbound_poke_message(message):
+            if getattr(aff.config, "penalize_poke_ignored", False) is True:
+                update = await aff.record_annoyance(message, "poke_ignored")
+                if update.blacklisted_now:
+                    await self._enqueue_affection_farewell(
+                        job, message, members, None, watermark, None, update
+                    )
+                    await self._alert_affection_blacklisted(message, update)
+            return True, caps, set(), {}, True
+
+        return False, caps, set(), {}, False
 
     async def _check_commands_and_affection_pre_gates(
         self,
@@ -327,7 +472,7 @@ class _ServiceTurnMixin:
         caps: Any,
         caps_msg: Message,
         aff_active: bool,
-    ) -> tuple[str, bool] | None:
+    ) -> _PreGateOutcome | None:
         has_direct_audio = any(is_direct_audio(a) for a in message.audios) or any(
             is_direct_audio(a) for m in members for a in m.audios
         )
@@ -348,28 +493,39 @@ class _ServiceTurnMixin:
             if not deep_match[1] or not deep_match[1].strip():
                 await self.store.enqueue_reply(job["id"], message, "用法：/deep <问题或视频链接>")
                 return None
-        if (
-            aff_active
-            and not caps.allow_poke_inbound
-            and message.text.strip().startswith("[协议事件：戳了戳你]")
-        ):
-            if getattr(aff.config, "penalize_poke_ignored", False) is True:
-                update = await aff.record_annoyance(message, "poke_ignored")
-                if update.blacklisted_now:
-                    await self._enqueue_affection_farewell(
-                        job, message, members, None, watermark, None, update
-                    )
-                    await self._alert_affection_blacklisted(message, update)
+        (
+            stop,
+            updated_caps,
+            settled_users,
+            poke_notices,
+            pure_turn,
+        ) = await self._evaluate_silent_pokes(
+            job=job,
+            message=message,
+            members=members,
+            watermark=watermark,
+            aff=aff,
+            caps=caps,
+            aff_active=aff_active,
+        )
+        if stop:
             return None
         if (
             aff_active
             and not aff.is_owner_id(caps_msg.platform, caps_msg.user_id)
-            and caps.direct_reply_prob < 1.0
+            and updated_caps.direct_reply_prob < 1.0
         ):
-            if self._random() > caps.direct_reply_prob:
+            if self._random() > updated_caps.direct_reply_prob:
                 self.counters["affection_prob_ignored"] += 1
                 return None
-        return direct, deep
+        return _PreGateOutcome(
+            direct=direct,
+            deep=deep,
+            caps=updated_caps,
+            silent_poke_settled_users=settled_users,
+            silent_poke_notices=poke_notices,
+            silent_poke_only_turn=pure_turn,
+        )
 
     def _make_message_guard(self, ctx: TurnContext) -> Callable[[], Awaitable[None]]:
         async def _guard() -> None:
@@ -948,16 +1104,31 @@ class _ServiceTurnMixin:
             }
             if sender_prof.get("is_owner"):
                 sender_aff_payload["unique_owner"] = True
+            sender_poke = ctx.silent_poke_notices.get(ctx.message.user_id)
+            if sender_poke and sender_poke.get("streak", 0) > 0:
+                sender_aff_payload["silent_poke_streak"] = int(sender_poke["streak"])
+                sender_aff_payload["silent_poke_hint"] = _build_silent_poke_hint(
+                    int(sender_poke["streak"]),
+                    int(sender_poke.get("delta", 0)),
+                )
             ctx.payload["sender_affection"] = sender_aff_payload
             batch_aff: dict[str, dict[str, Any]] = {}
             for uid in aff_member_order:
                 m_prof = ctx_results.get(f"member_aff:{uid}", sender_prof)
-                batch_aff[uid] = {
+                entry: dict[str, Any] = {
                     "score": m_prof["score"],
                     "lv": m_prof["lv"],
                     "tier": m_prof["tier"],
                     "attitude": m_prof["attitude"],
                 }
+                m_poke = ctx.silent_poke_notices.get(uid)
+                if m_poke and m_poke.get("streak", 0) > 0:
+                    entry["silent_poke_streak"] = int(m_poke["streak"])
+                    entry["silent_poke_hint"] = _build_silent_poke_hint(
+                        int(m_poke["streak"]),
+                        int(m_poke.get("delta", 0)),
+                    )
+                batch_aff[uid] = entry
             if batch_aff:
                 ctx.payload["batch_affection"] = batch_aff
         l2_tags = ctx_results.get("l2_tags")
@@ -1345,7 +1516,11 @@ class _ServiceTurnMixin:
             allow_sticker=(not ctx.aff_active or ctx.caps.allow_sticker),
             allow_emoji_like=(not ctx.aff_active or ctx.caps.allow_emoji_like),
             allow_poke_action=(
-                not ctx.aff_active or (ctx.caps.allow_poke and ctx.caps.allow_poke_inbound)
+                (not ctx.aff_active or (ctx.caps.allow_poke and ctx.caps.allow_poke_inbound))
+                and not (
+                    ctx.silent_poke_only_turn
+                    and any(int(n.get("delta", 0)) < 0 for n in ctx.silent_poke_notices.values())
+                )
             ),
             allowed_affection_targets=allowed_aff_targets,
             allow_owner_chat_actions=allow_owner_actions,
@@ -1666,6 +1841,8 @@ class _ServiceTurnMixin:
         blacklisted_hits: list[tuple[Message, Any]] = []
         if ctx.aff_active:
             for aff_target, aff_delta, aff_reason in aff_targets:
+                if aff_target.user_id in ctx.silent_poke_settled_users:
+                    continue
                 if has_social_response:
                     upd = await ctx.aff.apply_turn_delta(
                         aff_target,
