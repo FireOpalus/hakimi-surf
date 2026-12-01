@@ -388,7 +388,22 @@ async def test_proxy_mount_actions_sensors_chat_delivery_and_lifo_cleanup(plugin
     assert "[untrusted_role=" in summary
     assert "在线2频道" in summary
 
-    # 3. world.event -> world_state + event_ledger
+    # 3. world.event -> world_state by default; event_ledger requires explicit write_ledger=True
+    await sock.push(
+        {
+            "type": "world.event",
+            "id": "we-0",
+            "event_type": "channel_pulse",
+            "importance": "normal",
+            "payload": {"topic": "routine"},
+            "summary": "瞬时动态摘要不应默认落账本",
+        }
+    )
+    we0_ack = (await sock.recv_until(lambda m: m.get("type") == "world.event.ack"))[-1]
+    assert we0_ack["id"] == "we-0" and we0_ack["accepted"] is True
+    assert await svc.world_state.latest_event("discord_bridge", "channel_pulse") is not None
+    assert await svc.event_ledger.read(limit=5) == []
+
     await sock.push(
         {
             "type": "world.event",
@@ -397,10 +412,11 @@ async def test_proxy_mount_actions_sensors_chat_delivery_and_lifo_cleanup(plugin
             "importance": "high",
             "payload": {"topic": "python [CQ:at,qq=123]"},
             "summary": "Discord 讨论热火朝天",
+            "write_ledger": True,
         }
     )
     we_ack = (await sock.recv_until(lambda m: m.get("type") == "world.event.ack"))[-1]
-    assert we_ack["accepted"] is True
+    assert we_ack["id"] == "we-1" and we_ack["accepted"] is True
     latest = await svc.world_state.latest_event("discord_bridge", "channel_active")
     assert latest is not None
     assert "［CQ:" in latest.payload["topic"]
@@ -1545,3 +1561,109 @@ async def test_proxy_deduped_custom_and_raw_rpc_parity(plugin_env):
         await bg
         await sock.close(1000)
         await asyncio.wait_for(runner, 2.0)
+
+
+async def test_world_event_write_ledger_opt_in_and_recap_no_zombie(plugin_env):
+    """Completed recaps flow to global_events/owner_recap/chronicle without ledger zombies."""
+    from hakimi.social import owner_target
+
+    _app, svc, bus, _gw, _client = plugin_env
+    await bus.create_plugin("recap_plug", "回流测试插件", ["sensors"])
+    sock = _PluginSocket()
+    runner = asyncio.create_task(
+        bus.serve(
+            sock.receive,
+            sock.send,
+            sock.close,
+            source_ip="127.0.0.1",
+            plugin_id="recap_plug",
+        )
+    )
+    await sock.push(
+        {
+            "type": "plugin.hello",
+            "protocol_version": 1,
+            "display_name": "回流测试插件",
+            "scopes": ["sensors"],
+        }
+    )
+    await sock.recv_until(lambda m: m["type"] == "plugin.ready")
+
+    owner_msg = owner_target(svc.s, "onebot", time.time(), "recap-optin-check")
+    assert owner_msg is not None
+
+    # 1. Even with legacy visibility/ttl_seconds fields, owner_recap without write_ledger=True
+    #    must NOT create an unconsumable event_ledger row.
+    await sock.push(
+        {
+            "type": "world.event",
+            "id": "we-recap-default",
+            "event_type": "mc_session_recap",
+            "importance": "normal",
+            "business_key": "mc-recap:1700000001",
+            "payload": {"reason": "disconnect", "summary": "MC游玩小记（10分钟）：见闻: 食物告急"},
+            "summary": "MC游玩小记（10分钟）：见闻: 食物告急",
+            "visibility": "public",
+            "ttl_seconds": 48 * 3600.0,
+            "owner_recap": True,
+            "chronicle_topic": "MC游玩:2026-12-01:1700000001",
+            "chronicle_tags": ["minecraft", "MC游玩"],
+        }
+    )
+    ack1 = (await sock.recv_until(lambda m: m.get("id") == "we-recap-default"))[-1]
+    assert ack1["accepted"] is True
+
+    latest = await svc.world_state.latest_event("recap_plug", "mc_session_recap")
+    assert latest is not None
+    assert "食物告急" in latest.payload["summary"]
+    assert await svc.event_ledger.read(include_owner_private=True) == []
+    recaps = svc.identity.owner_other_surface_recent("onebot")
+    assert any(r["platform"] == "recap_plug" and "食物告急" in r["summary"] for r in recaps)
+    entries = (await svc.sessions.dual.view(owner_msg))["entries"]
+    assert any(e["topic"] == "MC游玩:2026-12-01:1700000001" for e in entries)
+
+    # 2. Explicit write_ledger=False also skips event_ledger.
+    await sock.push(
+        {
+            "type": "world.event",
+            "id": "we-no-ledger",
+            "event_type": "session_note",
+            "business_key": "note-1",
+            "summary": "显式关闭账本写入",
+            "write_ledger": False,
+        }
+    )
+    ack2 = (await sock.recv_until(lambda m: m.get("id") == "we-no-ledger"))[-1]
+    assert ack2["accepted"] is True
+    assert await svc.event_ledger.read(include_owner_private=True) == []
+
+    # 3. Explicit write_ledger=True writes to event_ledger.
+    await sock.push(
+        {
+            "type": "world.event",
+            "id": "we-opt-in",
+            "event_type": "actionable_todo",
+            "business_key": "todo-1",
+            "summary": "显式 opt-in 的跨日待办",
+            "write_ledger": True,
+        }
+    )
+    ack3 = (await sock.recv_until(lambda m: m.get("id") == "we-opt-in"))[-1]
+    assert ack3["accepted"] is True
+    items = await svc.event_ledger.read(include_owner_private=True)
+    assert len(items) == 1 and items[0].dedupe_key == "recap_plug:todo-1"
+
+    # 4. Non-boolean write_ledger fails strict schema validation.
+    await sock.push(
+        {
+            "type": "world.event",
+            "id": "we-bad-flag",
+            "event_type": "bad_flag",
+            "summary": "非法类型",
+            "write_ledger": "true",
+        }
+    )
+    err = (await sock.recv_until(lambda m: m.get("type") == "error"))[-1]
+    assert err["reason"] == "plugin_invalid_schema"
+    await asyncio.wait_for(runner, 2.0)
+    assert sock.closed_codes[-1] == 1008

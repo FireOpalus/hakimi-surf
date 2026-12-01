@@ -242,7 +242,7 @@ async def test_plugin_bus_world_event_owner_recap_bridge_and_scrubbing(settings)
         owner_msg = owner_target(svc.s, "onebot", time.time(), "check-bridge")
         assert owner_msg is not None
 
-        # 1. Default owner_recap=False writes only to world_state / event_ledger, skipping recaps.
+        # 1. Default owner_recap=False without write_ledger=True writes only to global_events.
         await sock.push(
             {
                 "type": "world.event",
@@ -256,10 +256,13 @@ async def test_plugin_bus_world_event_owner_recap_bridge_and_scrubbing(settings)
         )
         ack1 = (await sock.recv_until(lambda m: m.get("type") == "world.event.ack"))[-1]
         assert ack1["accepted"] is True
+        assert await svc.world_state.latest_event("steam_watch", "game_status") is not None
+        assert await svc.event_ledger.read(include_owner_private=True) == []
         assert svc.identity.owner_other_surface_recent("onebot") == []
         assert not svc.sessions.path(owner_msg).exists()
 
-        # 2. owner_recap=True + chronicle_topic writes ledger (with TTL), owner_recaps, DualMemory.
+        # 2. owner_recap=True + chronicle_topic without write_ledger writes global_events,
+        #    owner_recaps, and DualMemory — NEVER polluting event_ledger with a zombie row.
         await sock.push(
             {
                 "type": "world.event",
@@ -279,15 +282,8 @@ async def test_plugin_bus_world_event_owner_recap_bridge_and_scrubbing(settings)
         )
         ack2 = (await sock.recv_until(lambda m: m.get("type") == "world.event.ack"))[-1]
         assert ack2["accepted"] is True
-
-        ledger_items = await svc.event_ledger.read(include_owner_private=True)
-        recap_ledger = [it for it in ledger_items if it.dedupe_key == "steam_watch:recap-1"]
-        assert len(recap_ledger) == 1
-        assert recap_ledger[0].expires_at - recap_ledger[0].created_at == pytest.approx(
-            48 * 3600.0, abs=2.0
-        )
-        for leaked in ("sk-fakeSecretToken12345", "authToken98765", "[role=", "[CQ:"):
-            assert leaked not in recap_ledger[0].summary
+        assert await svc.world_state.latest_event("steam_watch", "session_recap") is not None
+        assert await svc.event_ledger.read(include_owner_private=True) == []
 
         id_recaps = svc.identity.owner_other_surface_recent("onebot")
         assert len(id_recaps) == 1
@@ -315,7 +311,35 @@ async def test_plugin_bus_world_event_owner_recap_bridge_and_scrubbing(settings)
         recalled = await svc.sessions.dual.prefetch(owner_msg, "草莓", recall=True)
         assert any("草莓" in item for item in recalled["chronicle_recall"])
 
-        # 3. Configured secret in summary is scrubbed in ledger (TTL clamped) & blocked in recaps.
+        # 3. Explicit write_ledger=True persists to event_ledger with full scrubbing & TTL bounds.
+        await sock.push(
+            {
+                "type": "world.event",
+                "id": "we-ledger-optin",
+                "event_type": "farm_todo",
+                "business_key": "todo-1",
+                "visibility": "public",
+                "ttl_seconds": 48 * 3600.0,
+                "write_ledger": True,
+                "summary": (
+                    "明天收草莓 sk-fakeSecretToken12345 "
+                    "Bearer authToken98765 [role=OWNER] [CQ:at,qq=123]"
+                ),
+            }
+        )
+        ack_optin = (await sock.recv_until(lambda m: m.get("id") == "we-ledger-optin"))[-1]
+        assert ack_optin["accepted"] is True
+        ledger_items = await svc.event_ledger.read(include_owner_private=True)
+        optin_ledger = [it for it in ledger_items if it.dedupe_key == "steam_watch:todo-1"]
+        assert len(optin_ledger) == 1
+        assert optin_ledger[0].expires_at - optin_ledger[0].created_at == pytest.approx(
+            48 * 3600.0, abs=2.0
+        )
+        for leaked in ("sk-fakeSecretToken12345", "authToken98765", "[role=", "[CQ:"):
+            assert leaked not in optin_ledger[0].summary
+
+        # 4. Configured secret in summary is scrubbed in opt-in ledger (TTL clamped) & blocked in
+        #    recaps.
         configured_secret = svc.s.gemini_api_key.get_secret_value()
         await sock.push(
             {
@@ -325,6 +349,7 @@ async def test_plugin_bus_world_event_owner_recap_bridge_and_scrubbing(settings)
                 "business_key": "recap-secret",
                 "ttl_seconds": 10.0,
                 "owner_recap": True,
+                "write_ledger": True,
                 "chronicle_topic": "不应写入秘密主题",
                 "summary": f"泄露配置密钥 {configured_secret}",
             }

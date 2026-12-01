@@ -1090,6 +1090,60 @@ async def test_memory_archive_allow_flex_false_uses_standard_routing_and_extract
     ]
 
 
+@pytest.mark.parametrize("vertex_enabled", [False, True])
+async def test_memory_archive_standard_fallback_resets_gemini_memory_health(
+    routes, store, vertex_enabled
+):
+    gate, calls, replies = routes
+    await gate.routing.set_config(ProviderRoutingConfig(vertex_enabled=vertex_enabled))
+    archive_json = '{"profiles":[],"chronicles":[]}'
+    ok_resp = interaction_response()
+    ok_resp["steps"][0]["content"][0]["text"] = archive_json
+
+    # Flex 503 increments gemini_memory failures without touching gemini_chat.
+    replies["developer"].append(
+        httpx.Response(503, json={"error": {"code": 503, "message": "flex busy"}})
+    )
+    with pytest.raises(Rejected) as exc_info:
+        await gate.generate(
+            {"task": "dual_memory", "recent_messages": []},
+            "mem-sub",
+            scenario=Scenario.MEMORY_COMPRESSION,
+            budget_lane="memory",
+            audit_source="memory",
+            memory_archive=True,
+        )
+    assert exc_info.value.detail == "flex_capacity_busy"
+    assert (
+        await store.one("SELECT failures FROM operational_health WHERE provider='gemini_memory'")
+    )[0] == 1
+    assert (
+        await store.one("SELECT failures FROM operational_health WHERE provider='gemini_chat'")
+    ) is None
+
+    # Successful standard fallback (Vertex or Developer) resets gemini_memory failures to 0.
+    if vertex_enabled:
+        replies["vertex"].append(httpx.Response(200, json=ok_resp))
+    else:
+        replies["developer"].append(httpx.Response(200, json=ok_resp))
+    out = await gate.generate(
+        {"task": "dual_memory", "recent_messages": []},
+        "mem-sub",
+        scenario=Scenario.MEMORY_COMPRESSION,
+        budget_lane="memory",
+        audit_source="memory",
+        memory_archive=True,
+        allow_flex=False,
+    )
+    assert out == archive_json
+    assert (
+        await store.one("SELECT failures FROM operational_health WHERE provider='gemini_memory'")
+    )[0] == 0
+    assert (
+        await store.one("SELECT failures FROM operational_health WHERE provider='gemini_chat'")
+    ) is None
+
+
 async def test_vertex_breaker_exponential_backoff_half_open_probe_and_recovery(
     routes, message, settings, monkeypatch
 ):

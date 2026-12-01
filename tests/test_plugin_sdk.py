@@ -1202,6 +1202,24 @@ async def test_phase3_ai_helpers_notify_telemetry_and_acks():
             "mood_longnick": "沉迷红石电路",
         }
 
+        await client.emit_world_event(
+            "farm_todo",
+            {"plot": "west"},
+            summary="明天收草莓",
+            write_ledger=True,
+        )
+        ev_ledger = await sock.wait_sent(
+            lambda m: m.get("type") == "world.event" and m.get("event_type") == "farm_todo"
+        )
+        assert ev_ledger == {
+            "type": "world.event",
+            "event_type": "farm_todo",
+            "payload": {"plot": "west"},
+            "importance": "normal",
+            "summary": "明天收草莓",
+            "write_ledger": True,
+        }
+
         # 9. Silently ignored ack frames do not break session or pending RPCs
         for ack_type in (
             "plugin.status.ack",

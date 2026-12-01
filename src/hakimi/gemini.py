@@ -856,11 +856,13 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         return kwargs
 
     @staticmethod
-    def _health_provider_key(model_lane: str) -> str:
+    def _health_provider_key(model_lane: str, budget_lane: str = "") -> str:
         if model_lane in FLEX_MODELS:
             return "gemini_memory"
         if model_lane == "decision":
             return "gemini_decision"
+        if budget_lane == "memory":
+            return "gemini_memory"
         return "gemini_chat"
 
     async def _run_leased_operation(
@@ -955,7 +957,7 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         if outcome.kind == "timeout":
             if spec.provider == "gemini_paid":
                 await self.store.runtime.provider_result(
-                    self._health_provider_key(spec.model_lane), True
+                    self._health_provider_key(spec.model_lane, spec.budget_lane), True
                 )
                 if spec.stream_retryable:
                     raise GenerationTimeout() from None
@@ -975,7 +977,7 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         if spec.provider == "gemini_paid":
             if not self._is_client_no_trip_status(status):
                 await self.store.runtime.provider_result(
-                    self._health_provider_key(spec.model_lane), True
+                    self._health_provider_key(spec.model_lane, spec.budget_lane), True
                 )
             self._record_paid_failure(spec.model_lane, spec.budget_lane, status=status)
         elif spec.provider == "gemini_free":
@@ -1021,11 +1023,13 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
             ) as lease:
                 await run_guard(spec.before_call)
                 outcome = await self._run_leased_operation(spec, lease, recorder)
-                if outcome.kind == "success" and spec.provider == "gemini_paid":
-                    self._record_paid_success(spec.model_lane, spec.budget_lane)
-                    await self.store.runtime.provider_result(
-                        self._health_provider_key(spec.model_lane), False
-                    )
+                if outcome.kind == "success":
+                    health_key = self._health_provider_key(spec.model_lane, spec.budget_lane)
+                    if spec.provider == "gemini_paid":
+                        self._record_paid_success(spec.model_lane, spec.budget_lane)
+                        await self.store.runtime.provider_result(health_key, False)
+                    elif spec.provider == "vertex_paid" and health_key == "gemini_memory":
+                        await self.store.runtime.provider_result(health_key, False)
             return await self._finalize_call_outcome(spec, outcome, recorder)
 
     async def _call(
