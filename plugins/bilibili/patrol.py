@@ -21,6 +21,27 @@ import httpx
 from pydantic import ValidationError
 
 from hakimi_plugin_sdk import PluginRpcError
+from hakimi_plugin_sdk.bili_auth import (
+    COOKIE_CONFIRM_PATH,
+    COOKIE_INFO_PATH,
+    COOKIE_REFRESH_CHECK_INTERVAL,
+    COOKIE_REFRESH_PATH,
+    CORRESPOND_PREFIX,
+    PASSPORT_HEADERS,
+    PASSPORT_ORIGIN,
+    QR_GENERATE_PATH,
+    QR_KEY_RE,
+    QR_POLL_PATH,
+    QR_SESSION_TTL_SECONDS,
+    WEB_ORIGIN,
+    correspond_path,
+    encode_qr_matrix,
+    extract_bili_set_cookies,
+    extract_bili_url_cookies,
+    extract_refresh_csrf,
+    is_valid_token_value,
+    validate_qr_url,
+)
 from hakimi_plugin_sdk.bili_common import (
     API_ORIGIN,
     BVID,
@@ -249,6 +270,7 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         self.policy = self.env_policy
         self.overridden = False
         self.creds: dict[str, str] = {key: "" for key in CREDENTIAL_KEYS}
+        self.refresh_token: str = ""
         self.creds_source = "env"
 
         self.blocked_until = 0.0
@@ -256,6 +278,10 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         self.checked_at: float | None = None
         self.account: dict[str, Any] | None = None
         self.buvid4_device: dict[str, Any] | None = None
+        self.last_refresh_check_at: float | None = None
+        self.last_refreshed_at: float | None = None
+        self.refresh_status: str | None = None
+        self._pending_qr: tuple[str, float] | None = None
 
         self.keys: tuple[str, str] | None = None
         self.credentials_epoch = 0
@@ -410,6 +436,9 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
             "checked_at": self.checked_at,
             "account": self.account,
             "buvid4_device": self.buvid4_device,
+            "last_refresh_check_at": self.last_refresh_check_at,
+            "last_refreshed_at": self.last_refreshed_at,
+            "refresh_status": self.refresh_status,
         }
 
     async def _save_account_state(self) -> None:
@@ -512,7 +541,10 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         parsed = {key: str(creds_map.get(key) or "") for key in CREDENTIAL_KEYS}
         for val in parsed.values():
             validate_cookie(val)
+        raw_rt = str(raw_creds.get("refresh_token") or creds_map.get("refresh_token") or "")
+        validate_cookie(raw_rt)
         self.creds = parsed
+        self.refresh_token = raw_rt
         src = str(raw_creds.get("source") or "sqlite").strip()
         self.creds_source = src if src in {"env", "sqlite"} else "sqlite"
 
@@ -542,6 +574,26 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         self.account = dict(raw_acc) if isinstance(raw_acc, dict) and raw_acc.get("mid") else None
         raw_dev = raw_state.get("buvid4_device")
         self.buvid4_device = dict(raw_dev) if isinstance(raw_dev, dict) else None
+        raw_rcheck = raw_state.get("last_refresh_check_at")
+        self.last_refresh_check_at = (
+            float(raw_rcheck)
+            if isinstance(raw_rcheck, (int, float))
+            and not isinstance(raw_rcheck, bool)
+            and math.isfinite(float(raw_rcheck))
+            else None
+        )
+        raw_refreshed = raw_state.get("last_refreshed_at")
+        self.last_refreshed_at = (
+            float(raw_refreshed)
+            if isinstance(raw_refreshed, (int, float))
+            and not isinstance(raw_refreshed, bool)
+            and math.isfinite(float(raw_refreshed))
+            else None
+        )
+        raw_rstatus = raw_state.get("refresh_status")
+        self.refresh_status = (
+            str(raw_rstatus) if isinstance(raw_rstatus, str) and raw_rstatus else None
+        )
 
     async def _import_watched_seed(self, seed: Any) -> None:
         if not isinstance(seed, dict):
@@ -778,15 +830,503 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         )
         async with self.policy_lock, self.network_lock:
             value = merge_credentials(self.creds, update)
-            await self.client.state_set("credentials", {"creds": value, "source": "sqlite"})
+            new_rt = "" if update.clear else (update.refresh_token or self.refresh_token)
+            await self.client.state_set(
+                "credentials",
+                {"creds": value, "refresh_token": new_rt, "source": "sqlite"},
+            )
             self.checked_at = None
             self.account = None
             self.buvid4_device = None
+            if update.clear:
+                self.last_refresh_check_at = None
+                self.last_refreshed_at = None
+                self.refresh_status = None
+            elif update.refresh_token:
+                self.refresh_status = "ready"
+            if update.clear_cooldown:
+                self.blocked_until = 0.0
+                self.last_error = None
             await self._save_account_state()
-            self.creds, self.creds_source, self.keys = value, "sqlite", None
+            self.creds, self.refresh_token, self.creds_source, self.keys = (
+                value,
+                new_rt,
+                "sqlite",
+                None,
+            )
             self.credentials_epoch += 1
         await self._push_runtime_status()
         return await self.status()
+
+    async def _local_passport_http(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        data: dict[str, str] | None = None,
+        headers: dict[str, str],
+        max_bytes: int,
+    ) -> tuple[int, bytes, list[str]]:
+        try:
+            async with self.http.stream(
+                method,
+                url,
+                params=params,
+                data=data,
+                headers=headers,
+                follow_redirects=False,
+            ) as response:
+                if 300 <= response.status_code < 400:
+                    raise BiliClientError("redirect_not_allowed")
+                buf = bytearray()
+                async for chunk in response.aiter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise BiliClientError("upstream_body_too_large")
+                return response.status_code, bytes(buf), response.headers.get_list("set-cookie")
+        except BiliClientError:
+            raise
+        except httpx.HTTPError:
+            raise BiliClientError("bili_account_unavailable") from None
+
+    async def _local_qr_generate(self) -> dict[str, Any]:
+        status_code, body, _ = await self._local_passport_http(
+            "GET",
+            PASSPORT_ORIGIN + QR_GENERATE_PATH,
+            headers=dict(PASSPORT_HEADERS),
+            max_bytes=65_536,
+        )
+        if status_code >= 400:
+            raise BiliClientError("bili_qr_generate_failed")
+        try:
+            obj = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise BiliClientError("bili_qr_generate_failed") from None
+        if (
+            not isinstance(obj, dict)
+            or obj.get("code") != 0
+            or not isinstance(obj.get("data"), dict)
+        ):
+            raise BiliClientError("bili_qr_generate_failed")
+        qr_key = obj["data"].get("qrcode_key")
+        qr_url = validate_qr_url(obj["data"].get("url"))
+        if not isinstance(qr_key, str) or not QR_KEY_RE.fullmatch(qr_key) or qr_url is None:
+            raise BiliClientError("bili_qr_generate_failed")
+        return {"qrcode_key": qr_key, "url": qr_url}
+
+    async def _local_qr_poll(self, qrcode_key: str) -> dict[str, Any]:
+        status_code, body, set_cookies = await self._local_passport_http(
+            "GET",
+            PASSPORT_ORIGIN + QR_POLL_PATH,
+            params={"qrcode_key": qrcode_key},
+            headers=dict(PASSPORT_HEADERS),
+            max_bytes=65_536,
+        )
+        if status_code >= 400:
+            raise BiliClientError("bili_qr_poll_failed")
+        try:
+            obj = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise BiliClientError("bili_qr_poll_failed") from None
+        if (
+            not isinstance(obj, dict)
+            or obj.get("code") != 0
+            or not isinstance(obj.get("data"), dict)
+        ):
+            raise BiliClientError("bili_qr_poll_failed")
+        data = obj["data"]
+        poll_code = data.get("code")
+        if poll_code == 86101:
+            return {"status": "waiting"}
+        if poll_code == 86090:
+            return {"status": "scanned"}
+        if poll_code == 86038:
+            return {"status": "expired"}
+        if poll_code != 0:
+            raise BiliClientError("bili_qr_poll_failed")
+        merged = extract_bili_url_cookies(data.get("url"))
+        merged.update(extract_bili_set_cookies(set_cookies))
+        if not merged.get("sessdata") or not merged.get("bili_jct"):
+            raise BiliClientError("bili_qr_cookies_missing")
+        raw_rt = str(data.get("refresh_token") or "").strip()
+        refresh_token = raw_rt if is_valid_token_value(raw_rt, max_len=256) else ""
+        return {
+            "status": "confirmed",
+            "cookies": {k: merged.get(k, "") for k in CREDENTIAL_KEYS},
+            "refresh_token": refresh_token,
+        }
+
+    async def _local_cookie_refresh(
+        self, cookies: dict[str, str], old_refresh_token: str
+    ) -> dict[str, Any]:
+        old_jct = cookies.get("bili_jct", "")
+        cookie_hdr = "; ".join(
+            f"{COOKIE_NAMES[k]}={cookies[k]}" for k in CREDENTIAL_KEYS if cookies.get(k)
+        )
+        old_headers = {**PASSPORT_HEADERS, "Cookie": cookie_hdr}
+
+        status_code, body, _ = await self._local_passport_http(
+            "GET",
+            PASSPORT_ORIGIN + COOKIE_INFO_PATH,
+            params={"csrf": old_jct},
+            headers=old_headers,
+            max_bytes=65_536,
+        )
+        if status_code == 401:
+            raise BiliClientError("bili_cookie_expired")
+        if status_code in {412, 429}:
+            raise BiliClientError("bili_account_risk")
+        if status_code >= 400:
+            raise BiliClientError("bili_refresh_unavailable")
+        try:
+            info_obj = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise BiliClientError("bili_refresh_unavailable") from None
+        info_code = info_obj.get("code") if isinstance(info_obj, dict) else None
+        if info_code == -101:
+            raise BiliClientError("bili_cookie_expired")
+        if info_code in {-352, -412}:
+            raise BiliClientError("bili_account_risk")
+        if info_code != 0 or not isinstance(info_obj.get("data"), dict):
+            raise BiliClientError("bili_refresh_unavailable")
+        info_data = info_obj["data"]
+        if not info_data.get("refresh"):
+            return {"refreshed": False, "needs_refresh": False, "reason": "fresh"}
+
+        raw_ts = info_data.get("timestamp")
+        ts_ms = (
+            int(raw_ts)
+            if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts > 0
+            else int(self.clock() * 1000)
+        )
+        cpath = correspond_path(ts_ms)
+        c_status, c_body, _ = await self._local_passport_http(
+            "GET",
+            WEB_ORIGIN + CORRESPOND_PREFIX + cpath,
+            headers=old_headers,
+            max_bytes=262_144,
+        )
+        if c_status == 401:
+            raise BiliClientError("bili_cookie_expired")
+        if c_status in {412, 429}:
+            raise BiliClientError("bili_account_risk")
+        if c_status >= 400:
+            raise BiliClientError("bili_refresh_unavailable")
+        refresh_csrf = extract_refresh_csrf(c_body.decode("utf-8", errors="ignore"))
+        if not refresh_csrf:
+            raise BiliClientError("bili_refresh_csrf_missing")
+
+        r_status, r_body, r_set_cookies = await self._local_passport_http(
+            "POST",
+            PASSPORT_ORIGIN + COOKIE_REFRESH_PATH,
+            data={
+                "csrf": old_jct,
+                "refresh_csrf": refresh_csrf,
+                "source": "main_web",
+                "refresh_token": old_refresh_token,
+            },
+            headers=old_headers,
+            max_bytes=65_536,
+        )
+        if r_status == 401:
+            raise BiliClientError("bili_cookie_expired")
+        if r_status in {412, 429}:
+            raise BiliClientError("bili_account_risk")
+        if r_status >= 400:
+            raise BiliClientError("bili_refresh_failed")
+        try:
+            r_obj = json.loads(r_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise BiliClientError("bili_refresh_failed") from None
+        r_code = r_obj.get("code") if isinstance(r_obj, dict) else None
+        if r_code == -101:
+            raise BiliClientError("bili_cookie_expired")
+        if r_code in {-352, -412}:
+            raise BiliClientError("bili_account_risk")
+        if r_code != 0 or not isinstance(r_obj.get("data"), dict):
+            raise BiliClientError("bili_refresh_failed")
+
+        extracted = extract_bili_set_cookies(r_set_cookies)
+        new_sess = extracted.get("sessdata", "")
+        new_jct = extracted.get("bili_jct", "")
+        new_rt = str(r_obj["data"].get("refresh_token") or "").strip()
+        if not new_sess or not new_jct or not is_valid_token_value(new_rt, max_len=256):
+            raise BiliClientError("bili_refresh_incomplete")
+        new_cookies = {
+            "sessdata": new_sess,
+            "bili_jct": new_jct,
+            "buvid3": extracted.get("buvid3") or cookies.get("buvid3", ""),
+            "buvid4": extracted.get("buvid4") or cookies.get("buvid4", ""),
+        }
+        new_hdr = {
+            **PASSPORT_HEADERS,
+            "Cookie": "; ".join(
+                f"{COOKIE_NAMES[k]}={new_cookies[k]}" for k in CREDENTIAL_KEYS if new_cookies.get(k)
+            ),
+        }
+        confirmed = False
+        try:
+            cf_status, cf_body, _ = await self._local_passport_http(
+                "POST",
+                PASSPORT_ORIGIN + COOKIE_CONFIRM_PATH,
+                data={"csrf": new_jct, "refresh_token": old_refresh_token},
+                headers=new_hdr,
+                max_bytes=65_536,
+            )
+            if cf_status < 400:
+                cf_obj = json.loads(cf_body.decode("utf-8"))
+                confirmed = isinstance(cf_obj, dict) and cf_obj.get("code") == 0
+        except (BiliClientError, UnicodeDecodeError, json.JSONDecodeError):
+            confirmed = False
+        return {
+            "refreshed": True,
+            "needs_refresh": True,
+            "confirmed": confirmed,
+            "cookies": new_cookies,
+            "refresh_token": new_rt,
+        }
+
+    async def qr_start(self) -> dict[str, Any]:
+        """Generate a Bilibili Web QR login session via CN node (or local fallback)."""
+        used_node = False
+        async with self.network_lock:
+            if self._can_delegate():
+                try:
+                    raw = await self._node_call("bili.qr_generate", {})
+                    used_node = True
+                except PluginRpcError as exc:
+                    if (
+                        exc.code in PLUGIN_ACCOUNT_POLICY.transport_errors
+                        and self._fallback_local()
+                    ):
+                        raw = await self._local_qr_generate()
+                    else:
+                        raise BiliClientError(exc.code or "bili_qr_generate_failed") from None
+            elif self._fallback_local():
+                raw = await self._local_qr_generate()
+            else:
+                raise BiliClientError("node_disconnected")
+
+        if not isinstance(raw, dict):
+            raise BiliClientError("bili_qr_generate_failed")
+        qr_key = raw.get("qrcode_key")
+        qr_url = validate_qr_url(raw.get("url"))
+        if not isinstance(qr_key, str) or not QR_KEY_RE.fullmatch(qr_key) or qr_url is None:
+            raise BiliClientError("bili_qr_generate_failed")
+
+        qr_modules = encode_qr_matrix(qr_url)
+        now = self.clock()
+        async with self.policy_lock:
+            self._pending_qr = (qr_key, now + QR_SESSION_TTL_SECONDS)
+        return {
+            "qrcode_key": qr_key,
+            "qr_modules": qr_modules,
+            "expires_in": int(QR_SESSION_TTL_SECONDS),
+            "via_cn_node": used_node,
+        }
+
+    async def qr_poll(self, qrcode_key: str) -> dict[str, Any]:
+        """Poll an active server-issued Bilibili QR session and persist credentials on login."""
+        if not isinstance(qrcode_key, str) or not QR_KEY_RE.fullmatch(qrcode_key):
+            raise BiliClientError("invalid_admin_input")
+        now = self.clock()
+        async with self.policy_lock:
+            pending = self._pending_qr
+            if pending is None or pending[0] != qrcode_key:
+                return {"status": "expired"}
+            if pending[1] <= now:
+                self._pending_qr = None
+                return {"status": "expired"}
+
+        async with self.network_lock:
+            if self._can_delegate():
+                try:
+                    raw = await self._node_call("bili.qr_poll", {"qrcode_key": qrcode_key})
+                except PluginRpcError as exc:
+                    if (
+                        exc.code in PLUGIN_ACCOUNT_POLICY.transport_errors
+                        and self._fallback_local()
+                    ):
+                        raw = await self._local_qr_poll(qrcode_key)
+                    else:
+                        raise BiliClientError(exc.code or "bili_qr_poll_failed") from None
+            elif self._fallback_local():
+                raw = await self._local_qr_poll(qrcode_key)
+            else:
+                raise BiliClientError("node_disconnected")
+
+        if not isinstance(raw, dict):
+            raise BiliClientError("bili_qr_poll_failed")
+        status = str(raw.get("status") or "")
+        if status in {"waiting", "scanned"}:
+            return {"status": status}
+        if status == "expired":
+            async with self.policy_lock:
+                if self._pending_qr and self._pending_qr[0] == qrcode_key:
+                    self._pending_qr = None
+            return {"status": "expired"}
+        if status != "confirmed":
+            raise BiliClientError("bili_qr_poll_failed")
+
+        raw_cookies = raw.get("cookies") if isinstance(raw.get("cookies"), dict) else {}
+        new_creds = {key: str(raw_cookies.get(key) or "") for key in CREDENTIAL_KEYS}
+        for val in new_creds.values():
+            validate_cookie(val)
+        if not new_creds["sessdata"] or not new_creds["bili_jct"]:
+            raise BiliClientError("bili_qr_cookies_missing")
+        new_rt = str(raw.get("refresh_token") or "").strip()
+        if new_rt:
+            validate_cookie(new_rt)
+
+        async with self.policy_lock:
+            if self._pending_qr and self._pending_qr[0] == qrcode_key:
+                self._pending_qr = None
+            merged = {
+                key: new_creds[key]
+                or (self.creds.get(key, "") if key in {"buvid3", "buvid4"} else "")
+                for key in CREDENTIAL_KEYS
+            }
+            await self.client.state_set(
+                "credentials",
+                {"creds": merged, "refresh_token": new_rt, "source": "sqlite"},
+            )
+            self.creds = merged
+            self.refresh_token = new_rt
+            self.creds_source = "sqlite"
+            self.keys = None
+            self.account = None
+            self.checked_at = None
+            self.buvid4_device = None
+            self.blocked_until = 0.0
+            self.last_error = None
+            self.last_refresh_check_at = self.clock()
+            self.refresh_status = "ready" if new_rt else "no_refresh_token"
+            self.credentials_epoch += 1
+            await self._save_account_state()
+
+        # Best-effort immediate nav verification to populate account_mask and WBI keys.
+        account_mask: str | None = None
+        try:
+            nav_res = await self.nav()
+            account_mask = nav_res.get("account_mask")
+        except Exception:
+            await self._push_runtime_status()
+        return {
+            "status": "confirmed",
+            "account_mask": account_mask or mask_account_mid(self.account),
+            "has_refresh_token": bool(new_rt),
+        }
+
+    async def maybe_refresh_cookie(self, *, force: bool = False) -> dict[str, Any]:
+        """Check Bilibili cookie refresh status and rotate cookies via refresh_token if needed."""
+        now = self.clock()
+        async with self.policy_lock:
+            creds_snap = dict(self.creds)
+            rt_snap = self.refresh_token
+            epoch_snap = self.credentials_epoch
+            last_check = self.last_refresh_check_at
+
+        if not creds_snap.get("sessdata") or not creds_snap.get("bili_jct"):
+            if force:
+                raise BiliClientError("bili_account_unavailable")
+            return {"status": "skipped", "refreshed": False, "reason": "no_credentials"}
+        if not rt_snap:
+            async with self.policy_lock:
+                if self.credentials_epoch == epoch_snap:
+                    self.refresh_status = "no_refresh_token"
+            return {"status": "skipped", "refreshed": False, "reason": "no_refresh_token"}
+        if (
+            not force
+            and last_check is not None
+            and (now - last_check) < COOKIE_REFRESH_CHECK_INTERVAL
+        ):
+            return {"status": "skipped", "refreshed": False, "reason": "recently_checked"}
+
+        try:
+            async with self.network_lock:
+                if self._can_delegate():
+                    try:
+                        res = await self._node_call(
+                            "bili.cookie_refresh",
+                            {"cookies": creds_snap, "refresh_token": rt_snap},
+                        )
+                    except PluginRpcError as exc:
+                        code = exc.code or "bili_refresh_unavailable"
+                        if code in RISK_CODES:
+                            raise BiliClientError(code) from None
+                        if (
+                            code in PLUGIN_ACCOUNT_POLICY.transport_errors
+                            and self._fallback_local()
+                        ):
+                            res = await self._local_cookie_refresh(creds_snap, rt_snap)
+                        else:
+                            raise BiliClientError(code) from None
+                elif self._fallback_local():
+                    res = await self._local_cookie_refresh(creds_snap, rt_snap)
+                else:
+                    raise BiliClientError("node_disconnected")
+        except BiliClientError as exc:
+            if exc.code in RISK_CODES:
+                await self._risk(exc.code)
+            async with self.policy_lock:
+                if self.credentials_epoch == epoch_snap:
+                    self.refresh_status = exc.code
+                    await self._save_account_state()
+            raise
+
+        if not isinstance(res, dict):
+            raise BiliClientError("bili_refresh_unavailable")
+
+        if not res.get("refreshed"):
+            async with self.policy_lock:
+                if self.credentials_epoch == epoch_snap:
+                    self.last_refresh_check_at = self.clock()
+                    self.refresh_status = "fresh"
+                    await self._save_account_state()
+            return {"status": "fresh", "refreshed": False, "reason": "fresh"}
+
+        raw_new = res.get("cookies") if isinstance(res.get("cookies"), dict) else {}
+        new_creds = {
+            key: str(raw_new.get(key) or creds_snap.get(key, "")) for key in CREDENTIAL_KEYS
+        }
+        for val in new_creds.values():
+            validate_cookie(val)
+        new_rt = str(res.get("refresh_token") or "").strip()
+        if not new_creds["sessdata"] or not new_creds["bili_jct"] or not new_rt:
+            raise BiliClientError("bili_refresh_incomplete")
+        validate_cookie(new_rt)
+
+        async with self.policy_lock:
+            if self.credentials_epoch != epoch_snap:
+                return {"status": "stale", "refreshed": False, "reason": "credentials_changed"}
+            await self.client.state_set(
+                "credentials",
+                {"creds": new_creds, "refresh_token": new_rt, "source": "sqlite"},
+            )
+            now_done = self.clock()
+            self.creds = new_creds
+            self.refresh_token = new_rt
+            self.creds_source = "sqlite"
+            self.keys = None
+            self.blocked_until = 0.0
+            self.last_error = None
+            self.last_refresh_check_at = now_done
+            self.last_refreshed_at = now_done
+            self.refresh_status = "refreshed"
+            self.credentials_epoch += 1
+            await self._save_account_state()
+
+        await self._push_runtime_status()
+        log.info(
+            "event=bili_cookie_refreshed confirmed=%s",
+            bool(res.get("confirmed")),
+        )
+        return {
+            "status": "refreshed",
+            "refreshed": True,
+            "confirmed": bool(res.get("confirmed")),
+        }
 
     async def _risk(self, reason: str) -> None:
         self.blocked_until = self.clock() + RISK_COOLDOWN_SECONDS
@@ -1106,6 +1646,10 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
                 1 for act in self.actions_log if act.get("status") == "uncertain"
             ),
             timezone=self.timezone,
+            has_refresh_token=bool(self.refresh_token),
+            refresh_status=self.refresh_status,
+            last_refresh_check_at=self.last_refresh_check_at,
+            last_refreshed_at=self.last_refreshed_at,
         )
 
     async def _claim_bvid(self, bvid: str, run_id: str, now: float) -> bool:
@@ -1247,6 +1791,16 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
             completed = 0
             token = self.patrol_context.set((self.policy_epoch, self.credentials_epoch))
             try:
+                if self.refresh_token:
+                    try:
+                        refresh_res = await self.maybe_refresh_cookie(force=False)
+                        if refresh_res.get("refreshed"):
+                            # Refresh rotated credentials cleanly; advance patrol context epoch.
+                            self.patrol_context.set((self.policy_epoch, self.credentials_epoch))
+                    except BiliClientError as exc:
+                        if exc.code in RISK_CODES:
+                            raise
+                        log.info("event=bili_patrol_autorefresh_skipped reason=%s", exc.code)
                 epoch = self.credentials_epoch
                 await self.nav()
                 candidates = await self.candidates()

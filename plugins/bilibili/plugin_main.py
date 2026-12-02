@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import os
@@ -22,6 +23,7 @@ from hakimi_plugin_sdk import (
     resolve_plugin_connection_env,
     run_plugin_main,
 )
+from hakimi_plugin_sdk.bili_auth import COOKIE_REFRESH_CHECK_INTERVAL
 
 from .client import BiliClientError, BiliPublicClient
 from .patrol import BiliPatrolEngine, BiliPolicy, CredentialUpdate
@@ -119,6 +121,9 @@ class BilibiliPlugin:
             sleep=sleep,
             public_client=self.public_client,
         )
+        self._sleep = sleep
+        self._refresh_interval = COOKIE_REFRESH_CHECK_INTERVAL
+        self._refresh_task: asyncio.Task[None] | None = None
         self._bind_handlers()
 
     def _bind_handlers(self) -> None:
@@ -144,14 +149,47 @@ class BilibiliPlugin:
         self.client.rpc("bili.account.nav")(self._rpc_account_nav)
         self.client.rpc("bili.account.run_once")(self._rpc_account_run_once)
         self.client.rpc("bili.account.risk")(self._rpc_account_risk)
+        self.client.rpc("bili.account.qr_start")(self._rpc_account_qr_start)
+        self.client.rpc("bili.account.qr_poll")(self._rpc_account_qr_poll)
+        self.client.rpc("bili.account.refresh_cookie")(self._rpc_account_refresh_cookie)
 
         self.client.rpc("context.read")(self._rpc_context_read)
         self.client.rpc("patrol.entry")(self._rpc_patrol_entry)
 
     async def close(self) -> None:
+        if self._refresh_task is not None and not self._refresh_task.done():
+            self._refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._refresh_task
+        self._refresh_task = None
         await self.client.stop()
         if self._owns_http:
             await self.http.aclose()
+
+    def _ensure_refresh_loop(self) -> None:
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+        self._refresh_task = asyncio.create_task(self._cookie_refresh_loop())
+
+    async def _cookie_refresh_loop(self) -> None:
+        while True:
+            await self._sleep(self._refresh_interval)
+            try:
+                if (
+                    not getattr(self.client, "connected", False)
+                    or not self.engine._initialized
+                    or not self.engine._is_module_enabled()
+                    or not self.engine.refresh_token
+                    or not self.engine.creds.get("sessdata")
+                    or not self.engine.creds.get("bili_jct")
+                    or self.engine.blocked_until > self.engine.clock()
+                ):
+                    continue
+                await self.engine.maybe_refresh_cookie(force=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.info("event=bili_bg_cookie_refresh_error err=%s", type(exc).__name__)
 
     async def sensor_summary(self, _params: dict[str, Any] | None = None) -> str:
         """Format sensor line matching built-in BilibiliSurfModule."""
@@ -201,6 +239,7 @@ class BilibiliPlugin:
     async def _on_connect(self, _welcome: dict[str, Any]) -> None:
         await self.engine.initialize()
         await self.engine._push_runtime_status()
+        self._ensure_refresh_loop()
 
     async def _on_switch(self, enabled: bool) -> None:
         flag = bool(enabled)
@@ -378,6 +417,26 @@ class BilibiliPlugin:
     async def _rpc_account_risk(self, params: dict[str, Any]) -> dict[str, Any]:
         reason = str(params.get("reason") or "bili_account_risk")
         return await self.engine.trigger_risk(reason)
+
+    async def _rpc_account_qr_start(self, _params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await self.engine.qr_start()
+        except BiliClientError as exc:
+            raise PluginRpcError(exc.code, exc.code) from None
+
+    async def _rpc_account_qr_poll(self, params: dict[str, Any]) -> dict[str, Any]:
+        qr_key = str(params.get("qrcode_key") or "").strip()
+        try:
+            return await self.engine.qr_poll(qr_key)
+        except BiliClientError as exc:
+            raise PluginRpcError(exc.code, exc.code) from None
+
+    async def _rpc_account_refresh_cookie(self, params: dict[str, Any]) -> dict[str, Any]:
+        force = bool(params.get("force", True))
+        try:
+            return await self.engine.maybe_refresh_cookie(force=force)
+        except BiliClientError as exc:
+            raise PluginRpcError(exc.code, exc.code) from None
 
     async def _rpc_context_read(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_limit = params.get("limit", 4)

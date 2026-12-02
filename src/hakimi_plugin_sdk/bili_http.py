@@ -408,7 +408,11 @@ def format_cookie_header(creds: dict[str, str], *, subtitle: bool = False) -> st
     """Format cookie dictionary into a Cookie header value (empty for subtitles)."""
     if subtitle:
         return ""
-    return "; ".join(COOKIE_NAMES[key] + "=" + value for key, value in creds.items() if value)
+    return "; ".join(
+        COOKIE_NAMES[key] + "=" + value
+        for key, value in creds.items()
+        if value and key in COOKIE_NAMES
+    )
 
 
 def build_bili_headers(
@@ -428,7 +432,7 @@ def select_request_cookies(
     """Select non-empty cookies allowed for a delegated Bilibili request."""
     if subtitle or (public and not creds.get("sessdata")):
         return {}
-    return {k: v for k, v in creds.items() if v}
+    return {k: v for k, v in creds.items() if v and k in COOKIE_NAMES}
 
 
 def merge_credentials(current: dict[str, str], update: CredentialUpdate) -> dict[str, str]:
@@ -914,17 +918,27 @@ def build_account_status(
     watched_counts: dict[str, int],
     uncertain_actions: int,
     timezone: str,
+    has_refresh_token: bool = False,
+    refresh_status: str | None = None,
+    last_refresh_check_at: float | None = None,
+    last_refreshed_at: float | None = None,
 ) -> dict[str, Any]:
     """Build the canonical sanitized admin status dictionary."""
     return {
         "config": policy.model_dump(),
         "source": "sqlite" if overridden else "env",
         "environment": env_policy.model_dump(),
-        "credentials": {key: bool(value) for key, value in creds.items()},
+        "credentials": {key: bool(creds.get(key)) for key in CREDENTIAL_KEYS},
         "credential_source": creds_source,
         "buvid4_autofill": {
             "status": "configured" if creds.get("buvid4") else buvid4_status,
             "attempted_at": buvid4_attempted_at,
+        },
+        "cookie_refresh": {
+            "configured": bool(has_refresh_token),
+            "status": refresh_status or ("ready" if has_refresh_token else "unconfigured"),
+            "last_check_at": last_refresh_check_at,
+            "last_refreshed_at": last_refreshed_at,
         },
         "account_mask": mask_account_mid(account),
         "checked_at": checked_at,
