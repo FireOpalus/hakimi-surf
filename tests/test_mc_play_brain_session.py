@@ -828,3 +828,259 @@ async def test_wave2_node_grace_period_unavailable_actions_and_bridge_transport_
             await dws.close()
     finally:
         await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_recap_wall_clock_non_collision_and_mid_action_disconnect_latch() -> None:
+    """Verify mc-recap uses real wall-clock ts on restart and mid-action disconnects never drop."""
+    wall_clock = [1_776_000_100.0]
+    emitted_keys: list[tuple[str, str | None, dict[str, Any]]] = []
+
+    async def _pass_screen(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"passed": True}
+
+    def _make_plugin() -> Any:
+        p = make_unit_mc_plugin(
+            clock=lambda: wall_clock[0],
+            brain_config=McBrainConfig(
+                cruise_interval_seconds=300.0,
+                solo_cruise_interval_seconds=300.0,
+                pure_virtual_clock=False,
+            ),
+            bridge=lambda _a, _p: _async_val({"ok": True, "accepted": True}),
+            budget=allow_budget,
+            screen=_pass_screen,
+            generate=lambda *_a, **_kw: _async_val(make_decision_json("idle", reason="ok")),
+            mark_client_connected=True,
+        )
+
+        async def _rec_emit(
+            event_type: str,
+            payload: dict[str, Any],
+            *,
+            importance: str = "normal",
+            business_key: str | None = None,
+            **_kw: Any,
+        ) -> bool:
+            emitted_keys.append((event_type, business_key, dict(payload)))
+            return True
+
+        p.client.emit_world_event = _rec_emit  # type: ignore[method-assign]
+        return p
+
+    async def _async_val(val: Any) -> Any:
+        return val
+
+    # Restart #1 with production default pure_virtual_clock=False
+    p1 = _make_plugin()
+    try:
+        await p1.update_snapshot(connected_snapshot(pos=(0.0, 64.0, 0.0)))
+        p1.brain._record_turn_recap(
+            action="mine",
+            action_ok=True,
+            outcome_note="mine:coal_orex4",
+            last_res={"ok": True, "mined": 4},
+        )
+        wall_clock[0] += 180.0
+        await p1.update_snapshot({"connected": False, "bridge_ready": True})
+    finally:
+        await p1.close()
+
+    # Restart #2 later at a different wall-clock timestamp
+    wall_clock[0] += 3600.0
+    p2 = _make_plugin()
+    try:
+        await p2.update_snapshot(connected_snapshot(pos=(10.0, 64.0, 10.0)))
+        p2.brain._record_turn_recap(
+            action="mine",
+            action_ok=True,
+            outcome_note="mine:iron_orex3",
+            last_res={"ok": True, "mined": 3},
+        )
+        wall_clock[0] += 120.0
+        await p2.update_snapshot({"connected": False, "bridge_ready": True})
+    finally:
+        await p2.close()
+
+    recap_keys = [bk for et, bk, _ in emitted_keys if et == "mc_session_recap"]
+    assert len(recap_keys) == 2
+    assert recap_keys[0] != recap_keys[1]
+    assert all(k is not None and not k.endswith(":0") for k in recap_keys)
+    assert recap_keys[0] == "mc-recap:1776000100"
+    assert recap_keys[1] == "mc-recap:1776003880"
+
+    # P0 mid-action disconnect via ingest_rpc_snapshot -> _dispatch_goal_result flushes immediately
+    emitted_keys.clear()
+
+    async def _drop_bridge(action: str, _params: dict[str, Any]) -> dict[str, Any]:
+        if action == "mc.dispatch_goal":
+            return {
+                "ok": False,
+                "reason": "disconnected",
+                "snapshot": {"connected": False, "bridge_ready": True, "activity": "待机"},
+            }
+        return {"ok": True, "bridge_ready": True}
+
+    p3 = make_unit_mc_plugin(
+        clock=lambda: wall_clock[0],
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+        bridge=_drop_bridge,
+        budget=allow_budget,
+        screen=_pass_screen,
+        mark_client_connected=True,
+    )
+
+    async def _rec_emit3(
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        importance: str = "normal",
+        business_key: str | None = None,
+        **_kw: Any,
+    ) -> bool:
+        emitted_keys.append((event_type, business_key, dict(payload)))
+        return True
+
+    p3.client.emit_world_event = _rec_emit3  # type: ignore[method-assign]
+    try:
+        await p3.update_snapshot(connected_snapshot(pos=(0.0, 64.0, 0.0)))
+        p3.brain._record_turn_recap(
+            action="gather",
+            action_ok=True,
+            outcome_note="gather:oak_logx4",
+            last_res={"ok": True, "collected": 4},
+        )
+        wall_clock[0] += 90.0
+        await p3.brain._dispatch_goal_result({"action_type": "explore"})
+        ev_types = [et for et, _, _ in emitted_keys]
+        assert "mc_session_recap" in ev_types
+        assert "mc_disconnected" in ev_types
+        assert p3.snapshot.connected is False
+
+        # Direct sync ingest_rpc_snapshot followed by update_snapshot(connected=False) also fires!
+        emitted_keys.clear()
+        await p3.update_snapshot(connected_snapshot(pos=(5.0, 64.0, 5.0)))
+        p3.brain._record_turn_recap(
+            action="mine",
+            action_ok=True,
+            outcome_note="mine:stonex6",
+            last_res={"ok": True, "mined": 6},
+        )
+        wall_clock[0] += 60.0
+        p3.ingest_rpc_snapshot({"connected": False, "bridge_ready": True})
+        assert p3._pending_disconnect_drop is True
+        await p3.update_snapshot({"connected": False, "bridge_ready": True})
+        ev_types2 = [et for et, _, _ in emitted_keys]
+        assert "mc_session_recap" in ev_types2
+        assert "mc_disconnected" in ev_types2
+        assert p3._pending_disconnect_drop is False
+    finally:
+        await p3.close()
+
+
+@pytest.mark.asyncio
+async def test_flush_progression_milestones_preserves_queue_and_load_waypoints_merges() -> None:
+    """Verify milestone flush retries on disconnect/failure & load_waypoints merges without wipe."""
+    now = [1_776_100_000.0]
+    kv_store: dict[str, Any] = {
+        "mc_waypoints": [
+            {
+                "name": "home",
+                "pos": [10, 64, -20],
+                "dimension": "overworld",
+                "updated_at": 1_700_000_123.0,
+            },
+            {
+                "name": "cave",
+                "pos": [40, 30, -50],
+                "dimension": "overworld",
+                "updated_at": 1_700_000_456.0,
+            },
+        ],
+        "mc_progression_state": {
+            "progression_stage": "iron",
+            "highest_stage": "iron",
+            "visited_dimensions": ["the_nether"],
+            "pending_build_ideas": ["旧塔楼", "树屋"],
+        },
+    }
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        kv_store=kv_store,
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+    )
+    try:
+        # 1. Offline client.connected == False MUST preserve milestone queue (never pop & lose!)
+        plugin.brain._pending_progression_milestones.append(
+            {
+                "business_key": "k1",
+                "summary": "石器阶段",
+                "topic": "MC里程碑:石器阶段",
+                "tags": ["minecraft", "MC里程碑", "stone"],
+                "payload": {"stage": "stone", "summary": "石器"},
+            }
+        )
+        plugin.brain._pending_progression_milestones.append(
+            {
+                "business_key": "k2",
+                "summary": "铁器阶段",
+                "topic": "MC里程碑:铁器阶段",
+                "tags": ["minecraft", "MC里程碑", "iron"],
+                "payload": {"stage": "iron", "summary": "铁器"},
+            }
+        )
+        plugin.client._connected = False  # type: ignore[attr-defined]
+        plugin.client._ws = None  # type: ignore[attr-defined]
+        assert await plugin.brain.flush_progression_milestones() == 0
+        assert len(plugin.brain._pending_progression_milestones) == 2
+
+        # 2. Partial emit failure retains failed items and succeeds on retry
+        plugin.client._ws = object()  # type: ignore[attr-defined]
+        plugin.client._connected = True  # type: ignore[attr-defined]
+        calls = 0
+        succeeded_keys: list[str | None] = []
+
+        async def _flaky_emit(
+            _et: str, _pl: dict[str, Any], *, business_key: str | None = None, **_kw: Any
+        ) -> bool:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("transient_ws_drop")
+            succeeded_keys.append(business_key)
+            return True
+
+        plugin.client.emit_world_event = _flaky_emit  # type: ignore[method-assign]
+        sent1 = await plugin.brain.flush_progression_milestones()
+        assert sent1 == 1
+        assert succeeded_keys == ["k1"]
+        assert len(plugin.brain._pending_progression_milestones) == 1
+        assert plugin.brain._pending_progression_milestones[0]["business_key"] == "k2"
+
+        sent2 = await plugin.brain.flush_progression_milestones()
+        assert sent2 == 1
+        assert succeeded_keys == ["k1", "k2"]
+        assert plugin.brain._pending_progression_milestones == []
+
+        # 3. load_waypoints merges KV with live in-memory state & preserves persisted updated_at
+        plugin.brain._progression.highest_stage = "diamond"
+        plugin.brain._progression.progression_stage = "diamond"
+        plugin.brain._progression.visited_dimensions = ["the_end"]
+        plugin.brain._progression.pending_build_ideas = ["树屋", "灯塔"]
+        plugin.brain.record_waypoint(
+            "home", (99, 70, 99), dimension="overworld", updated_at=1_776_099_999.0
+        )
+
+        await plugin.brain.load_waypoints()
+        # Newer in-memory 'home' is NOT clobbered by older KV entry
+        assert plugin.brain._waypoints["home"]["pos"] == [99, 70, 99]
+        assert plugin.brain._waypoints["home"]["updated_at"] == 1_776_099_999.0
+        # KV 'cave' loaded with its persisted updated_at (NOT overwritten with now[0]!)
+        assert plugin.brain._waypoints["cave"]["pos"] == [40, 30, -50]
+        assert plugin.brain._waypoints["cave"]["updated_at"] == 1_700_000_456.0
+        # Progression merged without regression or clobber
+        assert plugin.brain._progression.highest_stage == "diamond"
+        assert set(plugin.brain._progression.visited_dimensions) == {"the_end", "the_nether"}
+        assert plugin.brain._progression.pending_build_ideas == ["旧塔楼", "树屋", "灯塔"]
+    finally:
+        await plugin.close()

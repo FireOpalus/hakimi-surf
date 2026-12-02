@@ -1253,3 +1253,207 @@ async def test_e2e_soft_bot_accept_flows_through_source_screen_while_hard_bot_st
         assert "硬屏蔽机密内容" not in json.dumps(gen_calls[0][1], ensure_ascii=False)
     finally:
         await svc.stop()
+
+
+async def test_media_turn_blocks_muted_unauthorized_and_bot_fallback_attachments(
+    settings, store, message, monkeypatch
+):
+    """Skipped members/nearby attachments cannot be re-injected via message attachments."""
+    from hakimi.media_turn import load_message_audios, load_message_images, load_turn_files
+
+    settings.bot_qq_ids = {"60002"}
+    settings.bot_reply_thresholds = {"60002": 0.85}
+    gw = _TurnSpyGateway()
+    svc = await _init_service(settings, store, gw, group_policy="smart_reply")
+    try:
+        # Mute user 30099 via identity & settings
+        await svc.identity.set_account_muted("onebot", "30099", True)
+        settings.muted_user_ids.add("30099")
+
+        img_muted = ImageRef(url="https://gchat.qpic.cn/muted-img", file="muted-img")
+        img_other = ImageRef(url="https://gchat.qpic.cn/other-at-img", file="other-at-img")
+        img_bot = ImageRef(url="https://gchat.qpic.cn/bot-near-img", file="bot-near-img")
+        img_fwd = ImageRef(url="https://gchat.qpic.cn/genuine-fwd-img", file="genuine-fwd-img")
+
+        aud_muted = AudioRef(file="aud-muted-1")
+        aud_other = AudioRef(file="aud-other-1")
+        aud_fwd = AudioRef(file="aud-fwd-1")
+
+        file_muted = FileRef(name="muted.txt", file_id="f-muted-1")
+        file_other = FileRef(name="other.txt", file_id="f-other-1")
+        file_fwd = FileRef(name="fwd.txt", file_id="f-fwd-1")
+
+        now = time.time()
+        muted_member = _group_msg(
+            message,
+            "m-muted",
+            user_id="30099",
+            text="静音者发附件",
+            images=[img_muted],
+            audios=[aud_muted],
+            files=[file_muted],
+            created_at=now,
+        )
+        other_at_member = _group_msg(
+            message,
+            "m-other-at",
+            user_id="30001",
+            text="给别人看的",
+            mentioned_ids=["88888"],
+            addressed=False,
+            images=[img_other],
+            audios=[aud_other],
+            files=[file_other],
+            created_at=now + 0.1,
+        )
+        bot_nearby = _group_msg(
+            message,
+            "m-bot-near",
+            user_id="60002",
+            text="机器人附图",
+            addressed=False,
+            images=[img_bot],
+            created_at=now - 2.0,
+        )
+        valid_anchor = _group_msg(
+            message,
+            "m-valid-anchor",
+            user_id="30000",
+            text="帮我看看转发材料",
+            addressed=True,
+            images=[img_muted, img_other, img_bot, img_fwd],
+            audios=[aud_muted, aud_other, aud_fwd],
+            files=[file_muted, file_other, file_fwd],
+            created_at=now + 0.2,
+        )
+
+        loaded_img_ids: list[str] = []
+
+        async def _fake_load_images(refs, **kwargs):
+            loaded_img_ids.extend(r.identity for r in refs)
+            return [normalize_image(_png_bytes(), settings.image_max_pixels) for _ in refs]
+
+        loaded_aud_ids: list[str] = []
+
+        async def _fake_load_audios(refs, **kwargs):
+            loaded_aud_ids.extend(r.identity for r in refs)
+            return [ModelAudio(data=b"ID3" + b"\x00" * 16, duration_sec=2.0) for _ in refs]
+
+        loaded_file_ids: list[str] = []
+
+        async def _fake_load_files(msg, candidates, **kwargs):
+            loaded_file_ids.extend(ref.identity for ref, _, _ in candidates)
+            return [{"name": ref.name} for ref, _, _ in candidates], []
+
+        monkeypatch.setattr(svc.images, "load_results", _fake_load_images)
+        monkeypatch.setattr(svc.audios, "load_results", _fake_load_audios)
+        monkeypatch.setattr(svc.files, "load_for_turn", _fake_load_files)
+
+        await load_message_images(
+            svc, valid_anchor, [muted_member, other_at_member], [bot_nearby], limit=4
+        )
+        assert loaded_img_ids == [img_fwd.identity]
+
+        await load_message_audios(svc, valid_anchor, [muted_member, other_at_member], [])
+        assert loaded_aud_ids == [aud_fwd.identity]
+
+        await load_turn_files(
+            svc, valid_anchor, [muted_member, other_at_member], [], set(), {"m-valid-anchor"}
+        )
+        assert loaded_file_ids == [file_fwd.identity]
+    finally:
+        await svc.stop()
+
+
+async def test_soft_bot_nearby_screen_caches_results_and_propagates_infra_errors(
+    settings, store, message
+):
+    """Soft-bot nearby screening caches results per message and propagates infra/budget errors."""
+    settings.bot_qq_ids = {"60002"}
+    settings.bot_reply_thresholds = {"60002": 0.85}
+
+    screen_mode = ["ok"]
+
+    def _screen_hook(payload, kwargs):
+        if kwargs.get("purpose") == "source":
+            if screen_mode[0] == "budget":
+                raise Rejected("budget_reservation_exceeded")
+            if screen_mode[0] == "provider":
+                raise Rejected("provider_unavailable")
+        return None
+
+    gw = _TurnSpyGateway(screen_hook=_screen_hook)
+    svc = await _init_service(settings, store, gw, group_policy="at_only")
+    try:
+        now = time.time()
+        bot_msg = _group_msg(
+            message,
+            "bot-cache-1",
+            user_id="60002",
+            nickname="群小助手",
+            text="缓存测试播报",
+            addressed=False,
+            created_at=now - 5,
+        )
+        await _seed_raw_recent(store, bot_msg, at=now - 5)
+
+        # 1. Infra/budget Rejected propagates and does NOT increment bot_nearby_context_filtered
+        screen_mode[0] = "budget"
+        ask0 = _group_msg(
+            message,
+            "ask-budget-err",
+            user_id="30000",
+            text="问一下",
+            addressed=True,
+            created_at=now,
+        )
+        assert await svc.accept(ask0) == "accepted"
+        job0 = await store.claim()
+        assert job0 is not None
+        with pytest.raises(Rejected, match="budget_reservation_exceeded"):
+            await svc.handle_message(job0)
+        await store.finish(job0["id"], "rejected")
+        assert svc.counters["bot_nearby_context_filtered"] == 0
+
+        # 2. Safe screen result is cached across consecutive turns (only 1 source screen total)
+        screen_mode[0] = "ok"
+        gw.calls.clear()
+        ask1 = _group_msg(
+            message,
+            "ask-cache-1",
+            user_id="30000",
+            text="第一问",
+            addressed=True,
+            created_at=now + 1,
+        )
+        assert await svc.accept(ask1) == "accepted"
+        await svc.process(await store.claim())
+        while await svc.deliver_once():
+            pass
+        ask2 = _group_msg(
+            message,
+            "ask-cache-2",
+            user_id="30000",
+            text="第二问",
+            addressed=True,
+            created_at=now + 2,
+        )
+        assert await svc.accept(ask2) == "accepted"
+        job2 = await store.claim()
+        assert job2 is not None
+        await svc.process(job2)
+        while await svc.deliver_once():
+            pass
+
+        source_screens = [
+            c for c in gw.calls if c[0] == "screen" and c[3].get("purpose") == "source"
+        ]
+        assert len(source_screens) == 1
+        gen_calls = [c for c in gw.calls if c[0] == "generate"]
+        assert len(gen_calls) == 2
+        assert all(
+            c[1].get("nearby_group_context", [{}])[0].get("text") == "缓存测试播报"
+            for c in gen_calls
+        )
+    finally:
+        await svc.stop()

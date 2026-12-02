@@ -326,11 +326,16 @@ class MemoryCompressor:
                         except asyncio.CancelledError:
                             raise
                         except Exception as fallback_exc:
-                            if not isinstance(fallback_exc, Rejected) or str(fallback_exc) not in {
-                                "gemini_unavailable",
-                                "vertex_unavailable",
-                                "stream_provider_error",
-                            }:
+                            if (
+                                not isinstance(fallback_exc, Rejected)
+                                or str(fallback_exc)
+                                not in {
+                                    "gemini_unavailable",
+                                    "vertex_unavailable",
+                                    "stream_provider_error",
+                                }
+                                or fallback_exc.detail == "rate_limited"
+                            ):
                                 raise
                             fallback_diags = list(fallback_exc.provider_diagnostics)
                             if any(
@@ -414,7 +419,7 @@ class MemoryCompressor:
                     }
                 if (
                     isinstance(exc, Rejected)
-                    and str(exc) == "gemini_unavailable"
+                    and str(exc) in {"gemini_unavailable", "vertex_unavailable"}
                     and exc.detail == "rate_limited"
                 ):
                     prior = self.slice_backoff.get(snapshot["id"], (0, 0.0))[0]
@@ -594,16 +599,15 @@ class MemoryCompressor:
     async def run(self):
         # This worker polls local SQLite only. The LLM runs only for a durable unattempted slice.
         last_scan = float("-inf")
-        import time
 
         while True:
             self.wakeup.clear()
             wait_seconds = 60.0
             try:
                 if self.s.prefix_history_enabled and self.store.runtime.compression.enabled:
-                    if time.monotonic() - last_scan >= 3600:
+                    if self.clock() - last_scan >= 3600:
                         await self.nightly()
-                        last_scan = time.monotonic()
+                        last_scan = self.clock()
                     progressed = await self.run_pass()
                     wait_seconds = self._next_wait_seconds(progressed=progressed)
             except asyncio.CancelledError:

@@ -1739,3 +1739,38 @@ async def test_sdk_runner_env_helpers_and_lifecycle(monkeypatch: pytest.MonkeyPa
         quiet_loggers=("httpx",),
     )
     assert events == ["before_build", "run_forever", "close"]
+
+
+async def test_sdk_ledger_consume_rpc_roundtrip():
+    sock = _FakeSocket()
+    client = HakimiPluginClient(
+        _make_config(),
+        connect_factory=lambda *args, **kwargs: _connect_fake(sock),
+    )
+
+    async def _connect_fake(s):
+        return s
+
+    await client.start()
+    try:
+        await sock.wait_sent(lambda m: m.get("type") == "plugin.hello")
+        await sock.push({"type": "plugin.ready", "plugin_id": "weather_pilot"})
+        assert await client.wait_connected(timeout=2.0)
+
+        # Empty/blank ref returns False immediately without emitting a frame
+        assert await client.ledger_consume("   ") is False
+
+        t = asyncio.create_task(client.ledger_consume("mc-build-plan:abc123"))
+        req = await sock.wait_sent(lambda m: m.get("type") == "ledger.consume")
+        assert req["ref"] == "mc-build-plan:abc123"
+        await sock.push(
+            {
+                "type": "kernel.result",
+                "id": req["id"],
+                "ok": True,
+                "result": {"consumed": True},
+            }
+        )
+        assert await t is True
+    finally:
+        await client.stop()

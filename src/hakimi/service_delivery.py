@@ -180,7 +180,9 @@ class _ServiceDeliveryMixin:
         target, delta, reason = self._select_affection_target(message, members, actions)
         return [(target, delta, reason)]
 
-    async def _alert_affection_blacklisted(self, message: Message, update) -> None:
+    async def _alert_affection_blacklisted(
+        self, message: Message, update, *, farewell_sent: bool = True
+    ) -> None:
         self.record("affection_blacklisted")
         alert_fn = opt_attr(service_proactive(self), "alert")
         if not callable(alert_fn):
@@ -194,9 +196,14 @@ class _ServiceDeliveryMixin:
             if message.platform == "onebot"
             else "如需恢复互动，请前往后台好感度面板调整分值。"
         )
+        action_desc = (
+            "哈基米已发告别语并在应用层静音（绝不删好友）。"
+            if farewell_sent
+            else "哈基米已在应用层静音（绝不删好友）。"
+        )
         text = (
             f"BOISER，{nick}（{message.platform}:{message.user_id}）因「{update.reason}」"
-            f"好感度已降至 0 分，哈基米已发告别语并在应用层静音（绝不删好友）。\n{hint}"
+            f"好感度已降至 0 分，{action_desc}\n{hint}"
         )
         try:
             await alert_fn(code, text)
@@ -204,7 +211,16 @@ class _ServiceDeliveryMixin:
             pass
 
     async def _enqueue_affection_farewell(
-        self, job, message: Message, members: list[Message], session, watermark, audit_id, update
+        self,
+        job,
+        message: Message,
+        members: list[Message],
+        session,
+        watermark,
+        audit_id,
+        update,
+        *,
+        farewell_bypass_user_ids: list[str] | set[str] | None = None,
     ) -> None:
         epoch = (
             session["epoch"] if session is not None else await session_epoch(self.sessions, message)
@@ -212,9 +228,25 @@ class _ServiceDeliveryMixin:
         aff = self.store.runtime.affection
         farewell = self.output(update.farewell_message or aff.config.farewell_message)
         public = not (message.kind == "private" and is_persona_owner(message, self.s))
-        target_id = next(
-            (m.event_id for m in reversed(members) if re.fullmatch(r"-?[0-9]{1,30}", m.event_id)),
-            None,
+        target_id = (
+            message.event_id
+            if re.fullmatch(r"-?[0-9]{1,30}", message.event_id)
+            else next(
+                (
+                    m.event_id
+                    for m in reversed(members)
+                    if m.user_id == message.user_id
+                    and m.platform == message.platform
+                    and re.fullmatch(r"-?[0-9]{1,30}", m.event_id)
+                ),
+                None,
+            )
+        )
+        bypass_uids = sorted(
+            {
+                message.user_id,
+                *(str(u).strip() for u in (farewell_bypass_user_ids or ()) if str(u).strip()),
+            }
         )
         await self.store.enqueue_reply(
             job["id"],
@@ -241,6 +273,7 @@ class _ServiceDeliveryMixin:
                 "public": public,
                 "allow_text_card": False,
                 "farewell_bypass_mute": True,
+                "farewell_bypass_user_ids": bypass_uids,
             },
             consumed_image_events=[],
             consumed_file_events=[],

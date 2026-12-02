@@ -404,3 +404,72 @@ async def test_day_rest_while_mc_active_releases_mc_and_exits_only_on_commit(dm,
     assert sleep_res["status"] == "sleeping"
     assert len(exit_calls) == 1
     assert exit_calls[0]["ticket"]["exit_reason"] == "sleeping"
+
+
+async def test_day_rest_mc_heartbeat_race_and_transient_exit_failure_retry(dm, monkeypatch):
+    """In-flight MC heartbeat must not kill a fresh nap; failed exit stays online & retries."""
+    from hakimi.life_engine import SESSION_EXIT_COOLDOWN_SECONDS
+
+    engine, world = dm.service.life_engine, dm.service.world_state
+    await engine.set_rest_policy(RestHoursConfig(rest_hours="23:00-08:00"))
+    dm.time[0] = stamp("2026-11-15T11:00:00")
+    await world.experience.advance(dm.clock())
+
+    exit_attempts: list[dict] = []
+    fail_first = [True]
+
+    async def flaky_disconnect(call):
+        exit_attempts.append({"now": dm.clock(), "reason": call.ticket.get("exit_reason")})
+        # Simulate an in-flight world.activity heartbeat arriving mid-disconnect!
+        dm.time[0] += 1.0
+        await world.experience.mc_snapshot("mine", dm.clock())
+        if fail_first[0]:
+            fail_first[0] = False
+            return Outcome("failed", "mc_bridge_timeout")
+        await world.experience.mc_snapshot("", dm.clock(), disconnected=True)
+        return Outcome("done", "mc_acknowledged")
+
+    handler(dm, monkeypatch, "mc.disconnect", flaky_disconnect)
+
+    await world.update_state(energy=22)
+    await world.experience.mc_snapshot("mine", dm.clock())
+    assert world.current.current_module == "minecraft"
+
+    # 1. Planner commits day_rest, in-flight heartbeat arrives, disconnect fails transiently:
+    #    nap stays alive (not killed!), day_count not wasted, DB honestly stays current_module=mc!
+    start_ts = dm.clock()
+    choose_rest(dm, 30)
+    res = await engine.trigger_plan_once(now=start_ts)
+    assert res["status"] == "planned"
+    assert len(exit_attempts) == 1
+    assert dm.store.runtime.day_rest_end(dm.clock()) == start_ts + 1800
+    assert world.current.current_module == "minecraft"
+
+    # Another heartbeat while waiting for retry does NOT cancel the nap.
+    dm.time[0] += 20.0
+    await world.experience.mc_snapshot("mine", dm.clock())
+    assert dm.store.runtime.day_rest_end(dm.clock()) == start_ts + 1800
+    assert world.current.current_module == "minecraft"
+
+    # 2. After SESSION_EXIT_COOLDOWN_SECONDS, tick_gatekeeper_once retries mc.disconnect & succeeds!
+    dm.time[0] = start_ts + SESSION_EXIT_COOLDOWN_SECONDS + 2.0
+    await engine.tick_gatekeeper_once(now=dm.clock())
+    assert len(exit_attempts) == 2
+    assert exit_attempts[1]["reason"] == "day_rest"
+    assert dm.store.runtime.day_rest_end(dm.clock()) == start_ts + 1800
+    assert world.current.current_module == "idle"
+    assert world.current.mood == "resting"
+    assert world.mc_until == 0
+
+    # 3. Stale in-flight heartbeat right after disconnect (within grace) does NOT kill the nap
+    dm.time[0] += 3.0
+    await world.experience.mc_snapshot("mine", dm.clock())
+    assert dm.store.runtime.day_rest_end(dm.clock()) == start_ts + 1800
+    assert world.current.current_module == "idle"
+    assert world.current.mood == "resting"
+
+    # 4. A genuine MC restart AFTER grace window expires ends the nap normally
+    dm.time[0] += 120.0
+    await world.experience.mc_snapshot("mine", dm.clock())
+    assert not dm.store.runtime.day_rest_end(dm.clock())
+    assert world.current.current_module == "minecraft"

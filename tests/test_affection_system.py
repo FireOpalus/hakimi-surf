@@ -2533,3 +2533,265 @@ async def test_silent_poke_end_to_end_turn_pipeline_ignore_and_speech_exempt(
     owner_prof = await store.runtime.affection.profile("onebot", settings.owner_qq_id)
     assert owner_prof["score"] == 120 and owner_prof["silent_poke_streak"] == 0
     assert len(ai.generate_payloads) >= 8
+
+
+async def test_mixed_batch_silent_poke_blacklist_preserves_other_member_and_multi_zero_farewell(
+    settings, store, message, monkeypatch
+):
+    """Regression: mixed-batch silent-poke blacklisting must re-anchor and not kill B/Owner's turn;
+    pure multi-user simultaneous blacklist must bypass mute for all blacklisted users and quote
+    message.event_id; legacy multi-poke batch, bot+poke batch, plain-text fallback, person merge
+    streak registration, and rollback/restart dedupe all behave safely."""
+    from hakimi.group_pipeline import record_line
+
+    settings.affection_enabled = True
+    settings.group_policies["onebot:40000"] = "smart_reply"
+    settings.onebot_allowed_groups = {"40000"}
+    settings.bot_qq_ids = {"60002"}
+    settings.bot_reply_thresholds = {"60002": 0.85}
+    await store.runtime.load_config()
+
+    reply_mode = ["json"]
+
+    class _MixedBatchGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.fail_on_call = False
+            self.generate_count = 0
+
+        async def screen(self, payload, subject, **kwargs):
+            if self.fail_on_call:
+                raise AssertionError("screen must not run on 0-token gate")
+            return await super().screen(payload, subject, **kwargs)
+
+        async def generate(self, payload, subject, **kwargs):
+            if self.fail_on_call:
+                raise AssertionError("generate must not run on 0-token gate")
+            self.generate_count += 1
+            await super().generate(payload, subject, **kwargs)
+            if reply_mode[0] == "plain":
+                return "收到啦别乱戳"
+            return json.dumps(
+                {
+                    "abstain": False,
+                    "bubbles": ["正常回复啦"],
+                    "anchor": {"reply_id": None, "mentions": []},
+                    "sticker": {"label": None, "timing": "after_text"},
+                    "image_digest": None,
+                    "emoji_like": None,
+                    "poke_qq": None,
+                    "affection_delta": 0,
+                },
+                ensure_ascii=False,
+            )
+
+    ai = _MixedBatchGateway()
+    sender = ActionSender()
+    svc = Service(settings, store, ai, FakeBili(), sender)
+    await svc.proactive.initialize()
+    await svc.moderation.initialize()
+    if svc.identity is not None:
+        await svc.identity.initialize()
+    alerts: list[tuple[str, str]] = []
+
+    async def _cap_alert(code, text):
+        alerts.append((code, text))
+
+    svc.proactive.alert = _cap_alert  # type: ignore[method-assign]
+    aff = store.runtime.affection
+    now = time.time()
+
+    def _poke(uid: str, eid: str, offset: float):
+        return _member_msg(message, user_id=uid, event_id=eid).model_copy(
+            update={
+                "text": "[协议事件：戳了戳你]",
+                "command_text": "",
+                "addressed": True,
+                "created_at": now + offset,
+            }
+        )
+
+    def _speech(uid: str, eid: str, text: str, offset: float, *, addressed: bool = True):
+        return _member_msg(message, user_id=uid, event_id=eid).model_copy(
+            update={
+                "text": text,
+                "command_text": text,
+                "addressed": addressed,
+                "created_at": now + offset,
+            }
+        )
+
+    async def _run_merged(batch_msgs: list, anchor):
+        assert await svc.accept(batch_msgs[0]) == "accepted"
+        job = await store.claim()
+        assert job is not None
+        merged = anchor.model_copy(
+            update={
+                "text": "\n".join(record_line(m) for m in batch_msgs),
+                "command_text": "",
+                "addressed": any(m.addressed for m in batch_msgs),
+            }
+        )
+        job["batch_messages"] = [m.model_dump() for m in batch_msgs]
+        job["payload"] = merged.model_dump()
+        await svc.process(job)
+        while await svc.deliver_once():
+            pass
+
+    try:
+        # 1. Mixed batch [poke_from_A(score=1), speech_from_Owner] with A as batch anchor:
+        #    A is blacklisted & muted, alert does NOT claim farewell sent, Owner's turn succeeds!
+        await aff.set_user_score("31101", 1, moderation=svc.moderation)
+        poke_a = _poke("31101", "7101", 1.0)
+        owner_speech = _speech(settings.owner_qq_id, "7102", "哈基米帮我看看", 1.2)
+        sent_before = len(sender.sent)
+        await _run_merged([poke_a, owner_speech], anchor=poke_a)
+        assert (await aff.profile("onebot", "31101"))["score"] == 0
+        assert "31101" in settings.muted_user_ids
+        assert len(sender.sent) == sent_before + 1
+        assert "正常回复啦" in str(sender.sent[-1])
+        a_alerts = [t for c, t in alerts if c == "affection_zero_onebot_31101"]
+        assert len(a_alerts) == 1
+        assert "已发告别语" not in a_alerts[0]
+        assert "已在应用层静音" in a_alerts[0]
+
+        # 2. Pure silent-poke batch where 2 users hit 0 simultaneously:
+        #    farewell_bypass_user_ids covers BOTH users, anchor quotes first blacklisted user's
+        #    event_id (not reversed(members)), and farewell delivers cleanly!
+        await aff.set_user_score("31102", 1, moderation=svc.moderation)
+        await aff.set_user_score("31103", 1, moderation=svc.moderation)
+        poke_b1 = _poke("31102", "7201", 2.0)
+        poke_b2 = _poke("31103", "7202", 2.2)
+        sent_before_pure = len(sender.sent)
+        ai.fail_on_call = True
+        assert await svc.accept(poke_b1) == "accepted"
+        job_pure = await store.claim()
+        assert job_pure is not None
+        merged_pure = poke_b2.model_copy(
+            update={
+                "text": "\n".join(record_line(m) for m in (poke_b1, poke_b2)),
+                "command_text": "",
+                "addressed": True,
+            }
+        )
+        job_pure["batch_messages"] = [poke_b1.model_dump(), poke_b2.model_dump()]
+        job_pure["payload"] = merged_pure.model_dump()
+        await svc.process(job_pure)
+        ai.fail_on_call = False
+        # Inspect queued outbox payload before delivery clears payload=NULL
+        out_row = await store.one("SELECT id, payload FROM outbox ORDER BY created DESC LIMIT 1")
+        assert out_row is not None and out_row["payload"] is not None
+        out_data = store.vault.open(out_row["id"], out_row["payload"])
+        assert out_data["actions"]["anchor"]["reply_id"] == "7201"
+        assert sorted(out_data["actions"]["farewell_bypass_user_ids"]) == ["31102", "31103"]
+        while await svc.deliver_once():
+            pass
+        assert "31102" in settings.muted_user_ids
+        assert "31103" in settings.muted_user_ids
+        assert len(sender.sent) == sent_before_pure + 1
+        assert aff.config.farewell_message[:6] in str(sender.sent[-1])
+
+        # 3. Plain-text fallback on silent-poke turn skips apply_turn_delta (no +1 daily bonus)
+        await aff.set_user_score("31104", 50, moderation=svc.moderation)
+        reply_mode[0] = "plain"
+        poke_plain = _poke("31104", "7301", 3.0)
+        assert await svc.accept(poke_plain) == "accepted"
+        await svc.process(await store.claim())
+        while await svc.deliver_once():
+            pass
+        assert (await aff.profile("onebot", "31104"))["score"] == 49
+        reply_mode[0] = "json"
+
+        # 4. Known-bot speech + silent poke at streak>=3 still treated as pure silent-poke batch
+        await aff.set_user_score("31105", 50, moderation=svc.moderation)
+        await aff.record_silent_poke(_poke("31105", "7401", 4.0))
+        await aff.record_silent_poke(_poke("31105", "7402", 4.1))
+        bot_speech = _speech("60002", "7403", "机器人发言", 4.2, addressed=False)
+        poke_3 = _poke("31105", "7404", 4.3)
+        ai.fail_on_call = True
+        assert await svc.accept(poke_3) == "accepted"
+        job_bp = await store.claim()
+        assert job_bp is not None
+        job_bp["batch_messages"] = [bot_speech.model_dump(), poke_3.model_dump()]
+        job_bp["payload"] = poke_3.model_dump()
+        await svc.process(job_bp)
+        ai.fail_on_call = False
+        assert (await aff.profile("onebot", "31105"))["score"] == 44
+
+        # 5. Legacy Lv.1/Lv.2 poke 0-token gate catches multi-poke JSON-joined batch
+        await aff.set_config(AffectionConfig(enabled=True, penalize_silent_poke=False))
+        await aff.set_user_score("31106", 15, moderation=svc.moderation)  # Lv.1
+        lp1 = _poke("31106", "7501", 5.0)
+        lp2 = _poke("31106", "7502", 5.2)
+        ai.fail_on_call = True
+        await _run_merged([lp1, lp2], anchor=lp2)
+        ai.fail_on_call = False
+    finally:
+        await svc.stop()
+
+
+async def test_affection_merge_registers_poke_streak_and_tx_rollback_preserves_caches(
+    settings, store, message, monkeypatch
+):
+    """Person merge registers dst_key in _silent_poke_streaks; failed tx does not pollute caches;
+    multi-poke event keys dedupe across manager restart."""
+    settings.affection_enabled = True
+    clock = [10_000.0]
+    ident = IdentityService(settings, store, clock=lambda: clock[0])
+    await ident.initialize()
+    aff = AffectionManager(store, clock=lambda: clock[0])
+    aff.bind_identity(ident)
+    await aff.initialize()
+
+    # 1. Person merge copies silent_poke_streak into dst_key cache so clear_silent_poke_streak works
+    src_pid = await ident.resolve_person_id("onebot", "32001", "小号", create=True)
+    dst_pid = await ident.resolve_person_id("qq", "qq-32002", "主号", create=True)
+    assert src_pid is not None and dst_pid is not None
+    poke_src = _member_msg(message, user_id="32001", event_id="m-poke-1").model_copy(
+        update={"text": "[协议事件：戳了戳你]", "command_text": "", "addressed": True}
+    )
+    await aff.record_silent_poke(poke_src)
+    assert (await aff.profile("onebot", "32001"))["silent_poke_streak"] == 1
+
+    await ident.merge_persons(src_pid, dst_pid, allow_owner=False, affection=aff)
+    qq_speech = message.model_copy(
+        update={
+            "platform": "qq",
+            "bot_id": settings.qq_app_id,
+            "user_id": "qq-32002",
+            "conversation_id": "qq-32002",
+            "event_id": "m-talk-1",
+            "text": "合并后正常说话",
+        }
+    )
+    assert await aff.clear_silent_poke_streak(qq_speech) is True
+    assert (await aff.profile("qq", "qq-32002"))["silent_poke_streak"] == 0
+
+    # 2. Failed SQLite save inside record_silent_poke & record_annoyance must NOT pollute caches
+    u_fail = _member_msg(message, user_id="32003", event_id="rb-1").model_copy(
+        update={"text": "[协议事件：戳了戳你]", "command_text": "", "addressed": True}
+    )
+    orig_save = aff._save_user_in_tx
+
+    async def _boom_save(*args, **kwargs):
+        raise RuntimeError("sqlite_tx_failed")
+
+    monkeypatch.setattr(aff, "_save_user_in_tx", _boom_save)
+    with pytest.raises(RuntimeError, match="sqlite_tx_failed"):
+        await aff.record_silent_poke(u_fail, event_keys=["ek-rb-1"])
+    with pytest.raises(RuntimeError, match="sqlite_tx_failed"):
+        await aff.record_annoyance(u_fail, "spam")
+    monkeypatch.setattr(aff, "_save_user_in_tx", orig_save)
+
+    assert "ek-rb-1" not in aff._silent_poke_events
+    assert not aff._annoyance_at
+    # Retrying after transient DB failure succeeds (not falsely deduped or cooldown-blocked)
+    upd_ok = await aff.record_silent_poke(u_fail, event_keys=["ek-rb-1", "ek-rb-2"])
+    assert upd_ok.changed is True and upd_ok.silent_poke_streak == 2
+
+    # 3. Persisted recent_silent_poke_event_keys dedupes ALL keys from batch across restart
+    restarted = AffectionManager(store, clock=lambda: clock[0])
+    restarted.bind_identity(ident)
+    await restarted.initialize()
+    dup_first = await restarted.record_silent_poke(u_fail, event_keys=["ek-rb-1"])
+    assert dup_first.changed is False and dup_first.reason == "silent_poke_duplicate"

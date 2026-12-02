@@ -1226,11 +1226,13 @@ class LifeBlockPlanner:
             if not acquired.reasons.get("day_rest_unavailable") and self.store.runtime.day_rest_end(
                 day_rest[0]
             ):
-                await self.engine.exit_active_session(
+                exited = await self.engine.exit_active_session(
                     applied_at,
                     reason="day_rest",
                     active_session=active_before_commit,
                 )
+                if release_mc:
+                    await ws.experience.release_mc_after_day_rest_exit(applied_at, succeeded=exited)
         await self._sync_plan_ledger(
             plan, plan_source=acquired.plan_source, snapshot=snapshot, ts=ts
         )
@@ -2462,7 +2464,12 @@ class LifeEngine:
             if self.store.runtime.is_resting(ts):
                 await self.exit_active_session(ts, reason="sleeping")
             elif self.store.runtime.day_rest_end(ts):
-                await self.exit_active_session(ts, reason="day_rest")
+                active_mc = self.service.world_state.current.current_module == "minecraft"
+                exited = await self.exit_active_session(ts, reason="day_rest")
+                if active_mc and exited:
+                    await self.service.world_state.experience.release_mc_after_day_rest_exit(
+                        ts, succeeded=True
+                    )
             async with self._gate_lock:
                 await self.schedule_due(ts)
         rules = self._start_background("rules", self.rules.catch_up, ts)

@@ -287,7 +287,7 @@ async def test_offline_progression_kv_rich_sensors_context_read_and_fingerprint_
         await wait_until(
             lambda: (
                 proxy1.status_dict().get("connected") is True
-                and proxy1.status_dict().get("progression_stage") == "iron"
+                and proxy1.status_dict().get("brain", {}).get("progression_stage") == "iron"
             )
         )
         online_sensor = await proxy1.get_sensor_summary()
@@ -305,7 +305,10 @@ async def test_offline_progression_kv_rich_sensors_context_read_and_fingerprint_
         bp_res = await plugin1.dispatch_goal({"action_type": "build_plan", "topic": "樱花树屋"})
         assert bp_res["ok"] is True
         await wait_until(
-            lambda: "樱花树屋" in (proxy1.status_dict().get("pending_build_ideas") or [])
+            lambda: (
+                "樱花树屋"
+                in (proxy1.status_dict().get("brain", {}).get("pending_build_ideas") or [])
+            )
         )
         fp_with_idea = proxy1.planning_fingerprint()
         assert fp_with_idea != fp_online
@@ -325,19 +328,29 @@ async def test_offline_progression_kv_rich_sensors_context_read_and_fingerprint_
 
         # Verify status_dict fits comfortably inside _sanitize_payload's 48-key cap!
         raw_st = plugin1.status_dict()
-        assert len(raw_st) <= 44
+        assert len(raw_st) <= 38
         sanitized_st = _sanitize_payload(raw_st, svc.s)
         for req in (
             "nearby_players",
+            "nearby_entities",
+            "recent_chat_or_sign",
+            "nearby_resources",
+            "planning_fingerprint",
+            "brain",
+        ):
+            assert req in sanitized_st, f"missing sanitized top-level status key: {req}"
+        brain_st = sanitized_st["brain"]
+        for req in (
             "progression_stage",
             "pending_build_ideas",
             "last_session_summary",
             "action_log",
+            "brain_busy",
             "brain_screen_blocked_count",
             "brain_cruise_skipped_count",
             "brain_layer1_routed_count",
         ):
-            assert req in sanitized_st, f"missing sanitized status key: {req}"
+            assert req in brain_st, f"missing sanitized brain status key: {req}"
     finally:
         await plugin1.close()
         await pipe1.shutdown()
@@ -369,7 +382,7 @@ async def test_offline_progression_kv_rich_sensors_context_read_and_fingerprint_
         # Offline telemetry NEVER regresses to "wood"!
         assert plugin2.snapshot.connected is False
         assert plugin2.brain.telemetry()["progression_stage"] == "iron"
-        assert proxy2.status_dict()["progression_stage"] == "iron"
+        assert proxy2.status_dict()["brain"]["progression_stage"] == "iron"
         assert "stage=iron" in proxy2.planning_fingerprint()
         assert "players=0" in proxy2.planning_fingerprint()
         assert "ideas=1:" in proxy2.planning_fingerprint()
@@ -455,13 +468,14 @@ async def test_build_plan_offline_kv_event_ledger_brain_awareness_and_availabili
             "矿车站",
         ]
 
-        # EventLedger received public mc_build_plan entries!
+        # EventLedger received public mc_build_plan entries & evicted '刷铁机' was consumed!
         ledger_items = await svc.event_ledger.read(
             source_module="minecraft", event_type="mc_build_plan", now=now_box[0]
         )
-        assert len(ledger_items) >= 5
+        assert len(ledger_items) == 5
         assert all(it.visibility == "public" for it in ledger_items)
         assert any("矿车站" in it.summary for it in ledger_items)
+        assert not any("刷铁机" in it.summary for it in ledger_items)
 
         # L2 McPlayBrain state payload surfaces pending_build_ideas!
         snap = plugin.apply_snapshot(connected_snapshot(nearby_players=[]))
@@ -712,7 +726,7 @@ async def test_status_dict_worst_case_key_budget_and_remote_proxy_survival(
             )
 
         worst_st = plugin.status_dict()
-        assert len(worst_st) <= 48, f"worst-case status_dict exceeded 48 keys: {len(worst_st)}"
+        assert len(worst_st) <= 40, f"worst-case status_dict exceeded 40 keys: {len(worst_st)}"
         sanitized_default = _sanitize_payload(worst_st, svc.s)
         proxy.apply_remote_status(worst_st)
         remote_st = proxy.status_dict()
@@ -725,20 +739,63 @@ async def test_status_dict_worst_case_key_budget_and_remote_proxy_survival(
             "wearing_gold_armor",
             "has_water_bucket",
             "sky_light",
+            "nearby_entities",
+            "recent_chat_or_sign",
+            "nearby_resources",
+            "planning_fingerprint",
+            "brain",
+        ):
+            assert key in sanitized_default, f"default _sanitize_payload dropped {key}"
+            assert key in remote_st, f"RemoteModuleProxy.apply_remote_status dropped {key}"
+        for bkey in (
             "chest_contents",
             "pending_build_ideas",
             "last_session_summary",
             "gear_summary",
             "action_log",
+            "brain_busy",
             "brain_layer1_routed_count",
         ):
-            assert key in sanitized_default, f"default _sanitize_payload dropped {key}"
-            assert key in remote_st, f"RemoteModuleProxy.apply_remote_status dropped {key}"
+            assert bkey in sanitized_default["brain"], (
+                f"default _sanitize_payload dropped brain.{bkey}"
+            )
+            assert bkey in remote_st["brain"], f"RemoteModuleProxy dropped brain.{bkey}"
         assert remote_st["last_death_pos"] == [42.0, 12.0, -99.0]
         assert remote_st["last_death_dimension"] == "the_nether"
         assert remote_st["last_death_at"] == pytest.approx(now_box[0] - 30.0)
-        assert len(remote_st["action_log"]) == 30
+        assert len(remote_st["brain"]["action_log"]) == 30
         fp = proxy.planning_fingerprint()
+        assert fp == worst_st["planning_fingerprint"]
         assert "players=1" in fp
         assert "ideas=1:" in fp
         assert "stage=nether_prep" in fp
+
+        # Verify consume_build_idea & clear_build_ideas consume event_ledger rows end-to-end!
+        await plugin.dispatch_goal({"action_type": "build_plan", "topic": "风车谷仓"})
+        await plugin.dispatch_goal({"action_type": "build_plan", "topic": "海边灯塔"})
+
+        async def _active_build_plan_summaries() -> list[str]:
+            items = await svc.event_ledger.read(
+                source_module="minecraft", event_type="mc_build_plan", now=now_box[0]
+            )
+            return [it.summary for it in items]
+
+        # Wait briefly for WS world.event frames to commit into EventLedger
+        for _ in range(30):
+            cur = await _active_build_plan_summaries()
+            if any("风车谷仓" in s for s in cur) and any("海边灯塔" in s for s in cur):
+                break
+            await asyncio.sleep(0.01)
+        before = await _active_build_plan_summaries()
+        assert any("风车谷仓" in s for s in before)
+        assert any("海边灯塔" in s for s in before)
+
+        assert await plugin.brain.consume_build_idea("风车谷仓") is True
+        mid = await _active_build_plan_summaries()
+        assert not any("风车谷仓" in s for s in mid)
+        assert any("海边灯塔" in s for s in mid)
+
+        cleared = await plugin.brain.clear_build_ideas()
+        assert cleared >= 1
+        after = await _active_build_plan_summaries()
+        assert after == []

@@ -250,7 +250,7 @@ class _PlayBrainCruiseMixin:
         return owned
 
     def _compute_progression_stage(self, snap: Any) -> str:
-        """Compute deterministic survival progression stage from snapshot, camp, and chests."""
+        """Compute deterministic achieved survival tier from snapshot, camp, and chests."""
         dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
         owned = self._owned_item_ids(snap)
         if dim == "the_end":
@@ -273,21 +273,39 @@ class _PlayBrainCruiseMixin:
         )
         if has_nether_prep:
             return "nether_prep"
-        if has_diamond_pick:
+        has_diamond_tier = bool(
+            owned
+            & {
+                "diamond",
+                "diamond_pickaxe",
+                "diamond_sword",
+                "diamond_chestplate",
+                "netherite_pickaxe",
+            }
+        )
+        if has_diamond_tier:
             return "diamond"
         has_iron_pick = "iron_pickaxe" in owned
-        has_iron_combat = bool(
-            owned
-            & {"iron_sword", "diamond_sword", "iron_chestplate", "diamond_chestplate", "shield"}
-        )
+        has_iron_combat = bool(owned & {"iron_sword", "iron_chestplate", "shield"})
         has_camp = "home" in self._waypoints and any(
             k == "chest" or k.startswith("chest_") for k in self._waypoints
         )
-        if has_iron_pick and has_iron_combat:
-            return "diamond" if has_camp else "shelter_camp"
-        if has_iron_pick or "stone_pickaxe" in owned:
+        if has_iron_pick and has_iron_combat and has_camp:
+            return "shelter_camp"
+        has_iron_tier = bool(
+            owned
+            & {
+                "iron_pickaxe",
+                "iron_sword",
+                "iron_chestplate",
+                "iron_helmet",
+                "iron_leggings",
+                "iron_boots",
+            }
+        )
+        if has_iron_tier:
             return "iron"
-        if "wooden_pickaxe" in owned:
+        if "stone_pickaxe" in owned:
             return "stone"
         return "wood"
 
@@ -422,7 +440,6 @@ class _PlayBrainCruiseMixin:
                     chests_view[cname] = list(items[:8])
             if chests_view:
                 payload["camp_chests"] = chests_view
-                payload["chest_contents"] = chests_view
         if self._progression.pending_build_ideas:
             payload["pending_build_ideas"] = list(self._progression.pending_build_ideas[:5])
         return payload

@@ -17,6 +17,7 @@ import httpx
 from hakimi_plugin_sdk.bili_common import extract_bvid as extract_bvid
 
 from . import text_card
+from .affection import LEGACY_AFFECTION_PLATFORMS
 from .affection_rules import is_substantive_speech
 from .audio_media import MAX_INLINE_AUDIO_BYTES, AudioLoader
 from .bili_bridge import (
@@ -867,11 +868,11 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             and opt_attr(self.store.runtime.affection.config, "penalize_rate_limit", False) is True
             and not self.bot_guard.known_bot(message)
             and not self.store.runtime.affection.is_owner_id(message.platform, message.user_id)
-            and (message.platform in {"onebot", "qq"} or self.identity is not None)
+            and (message.platform in LEGACY_AFFECTION_PLATFORMS or self.identity is not None)
         ):
             update = await self.store.runtime.affection.record_annoyance(message, "rate_limit")
             if update.blacklisted_now:
-                await self._alert_affection_blacklisted(message, update)
+                await self._alert_affection_blacklisted(message, update, farewell_sent=False)
         self.counters["admission_" + result] += 1
         return result
 

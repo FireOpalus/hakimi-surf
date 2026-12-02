@@ -577,13 +577,14 @@ async def test_mc_v29_world_actions_waypoints_active_plan_and_action_log() -> No
         )
         assert handled is False
 
-        # 6. Action log persists across disconnect and is exposed in status_dict()
+        # 6. Action log persists across disconnect and is exposed in status_dict()["brain"]
         assert len(plugin.brain.action_log) == 6
         plugin.brain.on_disconnect()
         status = plugin.status_dict()
-        assert len(status["action_log"]) == 6
-        assert status["action_log"][-1]["outcome"] == "mine:need_stone_pickaxe"
-        assert len(status["waypoints"]) >= 4
+        brain_st = status["brain"]
+        assert len(brain_st["action_log"]) == 6
+        assert brain_st["action_log"][-1]["outcome"] == "mine:need_stone_pickaxe"
+        assert len(brain_st["waypoints"]) >= 4
     finally:
         await plugin.close()
 
@@ -1427,7 +1428,7 @@ async def test_wave2_full_game_actions_partial_progress_and_camp_memory() -> Non
         for req_key in (
             "free_slots",
             "progression_stage",
-            "chest_contents",
+            "camp_chests",
             "sky_exposed",
             "cave_entry_pos",
             "wearing_gold_armor",
@@ -1437,8 +1438,9 @@ async def test_wave2_full_game_actions_partial_progress_and_camp_memory() -> Non
             "dimension",
         ):
             assert req_key in full_state, f"missing state key: {req_key}"
+        assert "chest_contents" not in full_state
         assert full_state["cave_entry_pos"] == [10, 64, 10]
-        assert full_state["chest_contents"]["chest"] == ["iron_ingot:16", "coal:32"]
+        assert full_state["camp_chests"]["chest"] == ["iron_ingot:16", "coal:32"]
 
         # Emptying chest_contents & saving persists empty {} to KV so restart doesn't resurrect it.
         plugin.brain._camp.chest_contents.clear()
@@ -1450,5 +1452,99 @@ async def test_wave2_full_game_actions_partial_progress_and_camp_memory() -> Non
             assert reloaded.brain._camp.chest_contents == {}
         finally:
             await reloaded.close()
+    finally:
+        await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_gather_mine_namespace_normalization_and_l2_evade_backoff_alignment() -> None:
+    """Verify gather/mine strip namespace & lowercase, and L2 evade backoff matches L1."""
+    now = [2_000.0]
+    dispatched: list[dict[str, Any]] = []
+    bridge_replies: list[dict[str, Any]] = []
+
+    async def fake_bridge(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "mc.dispatch_goal":
+            dispatched.append(dict(params))
+            if bridge_replies:
+                return bridge_replies.pop(0)
+            return {"ok": True, "accepted": True}
+        return {"ok": True, "bridge_ready": True}
+
+    async def _pass_screen(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {"passed": True}
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        bridge=fake_bridge,
+        budget=allow_budget,
+        screen=_pass_screen,
+    )
+    try:
+        plugin.apply_snapshot(
+            connected_snapshot(
+                combat_mode="evade",
+                nearby_entities=[],
+                inventory_summary=["stone_pickaxe:1"],
+            )
+        )
+
+        # 1. gather & mine normalize minecraft:CamelCase block names
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="gather", block_type="minecraft:Oak_Log", count=3, reason="砍树"
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1]["action_type"] == "gather"
+        assert dispatched[-1]["block_type"] == "oak_log"
+
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="mine", block_type="minecraft:Iron_Ore", count=4, reason="挖铁"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1]["action_type"] == "mine"
+        assert dispatched[-1]["block_type"] == "iron_ore"
+
+        # 2. L2 calm no-op evade (already in evade, no hostiles, no fled_to) -> NO 2.5x backoff
+        bridge_replies.append({"ok": True, "accepted": True, "combat_mode": "evade"})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="evade", reason="确认安全"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._evade_backoff_active is False
+
+        # 3. L2 rejected evade (action_ok=False) -> NO 2.5x backoff
+        bridge_replies.append({"ok": False, "accepted": False, "reason": "rejected"})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="evade", reason="尝试撤退"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._evade_backoff_active is False
+
+        # 4. L2 active flee (fled_to present) -> DOES engage 2.5x backoff
+        bridge_replies.append(
+            {"ok": True, "accepted": True, "combat_mode": "evade", "fled_to": [25, -10]}
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="evade", reason="躲避僵尸"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._evade_backoff_active is True
     finally:
         await plugin.close()

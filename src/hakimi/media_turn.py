@@ -70,7 +70,7 @@ async def load_message_images(
     nearby_origin: str = "紧邻群消息",
     selected_members: list[Message] | None = None,
 ) -> tuple[list[Any], list[dict[str, Any]]]:
-    selected, seen = [], set()
+    selected, seen, blocked = [], set(), set()
     for origin, messages, is_nearby in (
         ("本批消息", reversed(members), False),
         (nearby_origin, reversed(nearby), True),
@@ -78,13 +78,16 @@ async def load_message_images(
         entries = []
         for item in messages:
             if is_nearby and _is_known_bot(service, item):
+                blocked.update(ref.identity for ref in item.images)
                 continue
             if _is_muted_sender(service, item):
+                blocked.update(ref.identity for ref in item.images)
                 continue
             candidate = (
                 item.model_copy(update={"addressed": True}) if item.kind == "group" else item
             )
             if not authorize(candidate, service.s) or other_mentions(item):
+                blocked.update(ref.identity for ref in item.images)
                 continue
             for ref in item.images:
                 if ref.identity not in seen:
@@ -97,7 +100,7 @@ async def load_message_images(
         selected.extend(entries)
     # Expanded forward images can lack an original-user mapping; never invent authorship.
     for ref in message.images if include_current else []:
-        if ref.identity not in seen:
+        if ref.identity not in seen and ref.identity not in blocked:
             selected.append((ref, message, "转发材料，原始作者未核实"))
             seen.add(ref.identity)
     omitted = max(0, len(selected) - limit)
@@ -177,26 +180,30 @@ async def load_message_audios(
     """Load turn audios without business count/duration caps, bounded by inline byte cap."""
     selected: list[tuple[Any, Message, str]] = []
     seen: set[str] = set()
+    blocked: set[str] = set()
     for origin, messages, is_nearby in (
         ("本批消息", members, False),
         (nearby_origin, nearby, True),
     ):
         for item in messages:
             if is_nearby and _is_known_bot(service, item):
+                blocked.update(ref.identity for ref in item.audios if ref.identity)
                 continue
             if _is_muted_sender(service, item):
+                blocked.update(ref.identity for ref in item.audios if ref.identity)
                 continue
             candidate = (
                 item.model_copy(update={"addressed": True}) if item.kind == "group" else item
             )
             if not authorize(candidate, service.s) or other_mentions(item):
+                blocked.update(ref.identity for ref in item.audios if ref.identity)
                 continue
             for ref in item.audios:
                 if ref.identity and ref.identity not in seen:
                     seen.add(ref.identity)
                     selected.append((ref, item, origin))
     for ref in message.audios if include_current else []:
-        if ref.identity and ref.identity not in seen:
+        if ref.identity and ref.identity not in seen and ref.identity not in blocked:
             selected.append((ref, message, "引用或转发材料"))
             seen.add(ref.identity)
     if not selected:
@@ -259,6 +266,7 @@ async def load_turn_files(
 ) -> tuple[list[dict], list[dict], list[str]]:
     candidates: list[tuple] = []
     seen_ids: set[str] = set()
+    blocked_ids: set[str] = set()
     for item in reversed(members):
         check = item.model_copy(update={"addressed": True}) if item.kind == "group" else item
         if (
@@ -266,13 +274,14 @@ async def load_turn_files(
             or not authorize(check, service.s)
             or other_mentions(item)
         ):
+            blocked_ids.update(ref.identity for ref in item.files)
             continue
         for ref in item.files:
             if ref.identity not in seen_ids:
                 seen_ids.add(ref.identity)
                 candidates.append((ref, item, "本批消息"))
     for ref in message.files:
-        if ref.identity not in seen_ids:
+        if ref.identity not in seen_ids and ref.identity not in blocked_ids:
             seen_ids.add(ref.identity)
             candidates.append((ref, message, "引用或转发材料"))
     if not candidates and (message.kind == "group" or PRIOR_FILE_REF_RE.search(message.text)):

@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from pydantic import ValidationError
 
 from hakimi_plugin_sdk import PluginRpcError
+from hakimi_plugin_sdk.mc_common import build_plan_dedupe_key
 
 from .play_brain_actions import _PlayBrainActionsMixin
 from .play_brain_cruise import _PlayBrainCruiseMixin
@@ -149,8 +150,10 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._progression = ProgressionState()
         self._recap = RecapBuffer()
         self._pending_progression_milestones: list[dict[str, Any]] = []
+        self._pending_ledger_consumes: list[str] = []
 
         self._active_plan: str = ""
+        self._cycle_busy: bool = False
         self._chain_next_step: bool = False
         self._recovery_retry_pending: bool = False
         self._first_cruise_pending: bool = True
@@ -455,6 +458,51 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             return ""
         return _sanitize_text(",".join(seen[:5]), max_tokens=20)[:80]
 
+    def _enqueue_ledger_consume(self, dedupe_key: str) -> None:
+        key = str(dedupe_key or "").strip()
+        if not key or key in self._pending_ledger_consumes:
+            return
+        self._pending_ledger_consumes.append(key)
+        if len(self._pending_ledger_consumes) > 16:
+            self._pending_ledger_consumes = self._pending_ledger_consumes[-16:]
+
+    async def _consume_ledger_key(self, dedupe_key: str) -> bool:
+        ledger_consume = getattr(self.plugin.client, "ledger_consume", None)
+        if not callable(ledger_consume) or not getattr(self.plugin.client, "connected", False):
+            return False
+        try:
+            return bool(await ledger_consume(dedupe_key))
+        except Exception as exc:
+            log.warning("event=mc_ledger_consume_failed key=%s err=%s", dedupe_key, exc)
+            return False
+
+    async def flush_pending_ledger_consumes(self) -> int:
+        """Best-effort consume evicted/cleared build-plan ledger rows when bus is online."""
+        if not self._pending_ledger_consumes:
+            return 0
+        ledger_consume = getattr(self.plugin.client, "ledger_consume", None)
+        if not callable(ledger_consume) or not getattr(self.plugin.client, "connected", False):
+            return 0
+        pending = list(self._pending_ledger_consumes)
+        self._pending_ledger_consumes.clear()
+        consumed = 0
+        failed: list[str] = []
+        for key in pending:
+            if not getattr(self.plugin.client, "connected", False):
+                failed.append(key)
+                continue
+            try:
+                await ledger_consume(key)
+                consumed += 1
+            except Exception as exc:
+                log.warning("event=mc_ledger_consume_failed key=%s err=%s", key, exc)
+                failed.append(key)
+        if failed:
+            existing = set(self._pending_ledger_consumes)
+            requeued = [k for k in failed if k not in existing]
+            self._pending_ledger_consumes = (requeued + self._pending_ledger_consumes)[-16:]
+        return consumed
+
     def record_build_idea(self, topic: str) -> str:
         """Record a deduplicated building inspiration in the bounded ring (max 5)."""
         clean = _sanitize_text(str(topic or ""), max_tokens=25)[:80].strip()
@@ -462,8 +510,43 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             return ""
         ring = [item for item in self._progression.pending_build_ideas if item != clean]
         ring.append(clean)
-        self._progression.pending_build_ideas = ring[-_MAX_PENDING_BUILD_IDEAS:]
+        if len(ring) > _MAX_PENDING_BUILD_IDEAS:
+            evicted = ring[:-_MAX_PENDING_BUILD_IDEAS]
+            for old_topic in evicted:
+                self._enqueue_ledger_consume(build_plan_dedupe_key(old_topic))
+            ring = ring[-_MAX_PENDING_BUILD_IDEAS:]
+        self._progression.pending_build_ideas = ring
         return clean
+
+    async def consume_build_idea(self, topic: str) -> bool:
+        """Remove a completed/discarded build idea and best-effort consume its ledger row."""
+        clean = _sanitize_text(str(topic or ""), max_tokens=25)[:80].strip()
+        if not clean:
+            return False
+        before = len(self._progression.pending_build_ideas)
+        self._progression.pending_build_ideas = [
+            item for item in self._progression.pending_build_ideas if item != clean
+        ]
+        removed = len(self._progression.pending_build_ideas) < before
+        if removed:
+            self._enqueue_ledger_consume(build_plan_dedupe_key(clean))
+            await self.save_progression_state()
+            await self.flush_pending_ledger_consumes()
+            await self._push_status_safe(mark_idle=False)
+        return removed
+
+    async def clear_build_ideas(self) -> int:
+        """Clear all pending build ideas and best-effort consume their event_ledger rows."""
+        ideas = list(self._progression.pending_build_ideas)
+        if not ideas:
+            return 0
+        self._progression.pending_build_ideas.clear()
+        for idea in ideas:
+            self._enqueue_ledger_consume(build_plan_dedupe_key(idea))
+        await self.save_progression_state()
+        await self.flush_pending_ledger_consumes()
+        await self._push_status_safe(mark_idle=False)
+        return len(ideas)
 
     def camp_landmarks_summary(self, *, limit: int = 4) -> dict[str, list[int]]:
         """Return compact map of key camp landmarks (name -> [x, y, z])."""
@@ -478,7 +561,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         return out
 
     def telemetry(self) -> dict[str, Any]:
-        """Return bounded telemetry fields exposed in `MinecraftPlugin.status_dict()`."""
+        """Return bounded telemetry fields exposed in `MinecraftPlugin.status_dict()['brain']`."""
         now = self._now()
         self._prune_calls(now)
         active = bool(self._task is not None and not self._task.done() and self.is_ready())
@@ -486,6 +569,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         out: dict[str, Any] = {
             "brain_enabled": bool(self.plugin.enable_brain),
             "brain_active": active,
+            "brain_busy": bool(self._cycle_busy),
             "session_intent": _sanitize_text(self.plugin.session_intent, max_tokens=40),
             "active_plan": self._active_plan,
             "waypoints": self._telemetry_waypoints(),
@@ -530,6 +614,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         entry_pos: Any = None,
         via: str = "",
         despawn_at: float | None = None,
+        updated_at: float | None = None,
     ) -> bool:
         """Record or update a named spatial landmark in bounded memory."""
         clean_name = re.sub(r"[^a-z0-9_]", "_", str(name or "").strip().lower()).strip("_")[:32]
@@ -542,11 +627,20 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             normalize_dimension(dimension or getattr(self.plugin.snapshot, "dimension", ""))
             or "overworld"
         )
+        if (
+            isinstance(updated_at, (int, float))
+            and not isinstance(updated_at, bool)
+            and math.isfinite(float(updated_at))
+            and float(updated_at) >= 0.0
+        ):
+            ts_val = round(float(updated_at), 1)
+        else:
+            ts_val = round(float(self.plugin.clock()), 1)
         entry: dict[str, Any] = {
             "name": clean_name,
             "dimension": dim,
             "pos": coords,
-            "updated_at": round(float(self.plugin.clock()), 1),
+            "updated_at": ts_val,
         }
         coerced_entry = self._coerce_waypoint_pos(entry_pos) if entry_pos is not None else None
         if coerced_entry is not None:
@@ -670,7 +764,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         return "home", self.record_waypoint("home", coords, dimension=dim)
 
     async def load_waypoints(self) -> None:
-        """Best-effort load persisted waypoints and camp chest memory from KV store on connect."""
+        """Best-effort load and merge persisted waypoints, chests, and progression from KV."""
         state_get = getattr(self.plugin.client, "state_get", None)
         if not callable(state_get) or not getattr(self.plugin.client, "connected", False):
             return
@@ -682,13 +776,31 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             for entry in raw[:_MAX_WAYPOINTS]:
                 if not isinstance(entry, dict):
                     continue
+                clean_name = re.sub(
+                    r"[^a-z0-9_]", "_", str(entry.get("name") or "").strip().lower()
+                ).strip("_")[:32]
+                raw_ts = entry.get("updated_at")
+                loaded_ts = (
+                    float(raw_ts)
+                    if isinstance(raw_ts, (int, float))
+                    and not isinstance(raw_ts, bool)
+                    and math.isfinite(float(raw_ts))
+                    and float(raw_ts) >= 0.0
+                    else None
+                )
+                existing_wp = self._waypoints.get(clean_name)
+                if isinstance(existing_wp, dict):
+                    existing_ts = float(existing_wp.get("updated_at") or 0.0)
+                    if loaded_ts is None or existing_ts >= loaded_ts:
+                        continue
                 self.record_waypoint(
-                    str(entry.get("name") or ""),
+                    clean_name,
                     entry.get("pos"),
                     dimension=str(entry.get("dimension") or ""),
                     entry_pos=entry.get("entry_pos"),
                     via=str(entry.get("via") or ""),
                     despawn_at=entry.get("despawn_at"),
+                    updated_at=loaded_ts,
                 )
         try:
             raw_camp = await state_get(_CAMP_MEMORY_STATE_KEY)
@@ -698,13 +810,17 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             raw_chests = raw_camp.get("chest_contents")
             if isinstance(raw_chests, dict):
                 for cname, clist in list(raw_chests.items())[:_MAX_CHEST_RECORDS]:
-                    if isinstance(cname, str) and _WAYPOINT_NAME_RE.fullmatch(cname):
-                        if isinstance(clist, list):
-                            self._camp.chest_contents[cname] = [
-                                _sanitize_text(str(it), max_tokens=8)[:32]
-                                for it in clist[:16]
-                                if isinstance(it, str) and ":" in it
-                            ]
+                    if (
+                        isinstance(cname, str)
+                        and _WAYPOINT_NAME_RE.fullmatch(cname)
+                        and cname not in self._camp.chest_contents
+                        and isinstance(clist, list)
+                    ):
+                        self._camp.chest_contents[cname] = [
+                            _sanitize_text(str(it), max_tokens=8)[:32]
+                            for it in clist[:16]
+                            if isinstance(it, str) and ":" in it
+                        ]
         try:
             raw_prog = await state_get(_PROGRESSION_STATE_KEY)
         except Exception:
@@ -715,28 +831,46 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
     def _apply_loaded_progression(self, raw_prog: dict[str, Any]) -> None:
         raw_stage = str(raw_prog.get("progression_stage") or "").strip().lower()
         if raw_stage in _PROGRESSION_STAGE_ORDER:
-            self._progression.progression_stage = raw_stage
+            if not self._progression.progression_stage or (
+                not getattr(self.plugin.snapshot, "connected", False)
+                and _stage_rank(raw_stage) > _stage_rank(self._progression.progression_stage)
+            ):
+                self._progression.progression_stage = raw_stage
         raw_highest = str(raw_prog.get("highest_stage") or "").strip().lower()
-        if raw_highest in _PROGRESSION_STAGE_ORDER:
+        if raw_highest in _PROGRESSION_STAGE_ORDER and _stage_rank(raw_highest) > _stage_rank(
+            self._progression.highest_stage
+        ):
             self._progression.highest_stage = raw_highest
         if _stage_rank(self._progression.progression_stage) > _stage_rank(
             self._progression.highest_stage
         ):
             self._progression.highest_stage = self._progression.progression_stage
         raw_gear = raw_prog.get("gear_summary")
-        if isinstance(raw_gear, str) and raw_gear.strip():
+        if isinstance(raw_gear, str) and raw_gear.strip() and not self._progression.gear_summary:
             self._progression.gear_summary = _sanitize_text(raw_gear, max_tokens=20)[:80]
-        raw_last = raw_prog.get("last_session_summary")
-        if isinstance(raw_last, str) and raw_last.strip():
-            self._progression.last_session_summary = _sanitize_text(raw_last, max_tokens=40)[:140]
         raw_last_at = raw_prog.get("last_session_at")
-        if (
-            isinstance(raw_last_at, (int, float))
+        loaded_last_at = (
+            float(raw_last_at)
+            if isinstance(raw_last_at, (int, float))
             and not isinstance(raw_last_at, bool)
             and math.isfinite(float(raw_last_at))
             and float(raw_last_at) >= 0.0
-        ):
-            self._progression.last_session_at = float(raw_last_at)
+            else 0.0
+        )
+        raw_last = raw_prog.get("last_session_summary")
+        if isinstance(raw_last, str) and raw_last.strip():
+            if (
+                not self._progression.last_session_summary
+                or loaded_last_at >= self._progression.last_session_at
+            ):
+                self._progression.last_session_summary = _sanitize_text(raw_last, max_tokens=40)[
+                    :140
+                ]
+                self._progression.last_session_at = max(
+                    self._progression.last_session_at, loaded_last_at
+                )
+        elif loaded_last_at > self._progression.last_session_at:
+            self._progression.last_session_at = loaded_last_at
         raw_ideas = raw_prog.get("pending_build_ideas")
         if isinstance(raw_ideas, list):
             loaded_ideas: list[str] = []
@@ -747,16 +881,20 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 if clean and clean not in loaded_ideas:
                     loaded_ideas.append(clean)
             if loaded_ideas:
-                self._progression.pending_build_ideas = loaded_ideas[-_MAX_PENDING_BUILD_IDEAS:]
+                existing_ideas = list(self._progression.pending_build_ideas)
+                merged_ideas = [
+                    it for it in loaded_ideas if it not in existing_ideas
+                ] + existing_ideas
+                self._progression.pending_build_ideas = merged_ideas[-_MAX_PENDING_BUILD_IDEAS:]
         raw_dims = raw_prog.get("visited_dimensions")
         if isinstance(raw_dims, list):
-            dims: list[str] = []
             for d in raw_dims:
                 nd = normalize_dimension(d)
-                if nd in ("the_nether", "the_end") and nd not in dims:
-                    dims.append(nd)
-            if dims:
-                self._progression.visited_dimensions = dims
+                if (
+                    nd in ("the_nether", "the_end")
+                    and nd not in self._progression.visited_dimensions
+                ):
+                    self._progression.visited_dimensions.append(nd)
 
     def _has_progression_data(self) -> bool:
         p = self._progression
@@ -981,14 +1119,16 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
 
     async def flush_progression_milestones(self) -> int:
         """Emit queued `mc_progression_milestone` high-importance world events."""
-        if not self._pending_progression_milestones:
+        if not self._pending_progression_milestones or not self.plugin.client.connected:
             return 0
         pending = list(self._pending_progression_milestones)
         self._pending_progression_milestones.clear()
-        if not self.plugin.client.connected:
-            return 0
         emitted = 0
+        failed: list[dict[str, Any]] = []
         for item in pending:
+            if not self.plugin.client.connected:
+                failed.append(item)
+                continue
             try:
                 await self.plugin._emit_world_event_safe(
                     "mc_progression_milestone",
@@ -1007,6 +1147,13 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                     item.get("business_key"),
                     exc,
                 )
+                failed.append(item)
+        if failed:
+            existing_keys = {it["business_key"] for it in self._pending_progression_milestones}
+            requeued = [it for it in failed if it["business_key"] not in existing_keys]
+            self._pending_progression_milestones = (
+                requeued + self._pending_progression_milestones
+            )[-8:]
         return emitted
 
     def observe_snapshot(self, snap: Any) -> bool:
@@ -1255,9 +1402,16 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._wake()
 
     def note_session_connected(self, now: float | None = None) -> None:
-        """Record active Minecraft session start timestamp if not already set."""
+        """Record active Minecraft session start timestamp (virtual + wall clock) if unset."""
         if self._session_started_at is None:
             self._session_started_at = self._now() if now is None else float(now)
+            if now is not None and math.isfinite(float(now)) and float(now) >= 1_000_000_000:
+                self._recap.session_started_wall_ts = float(now)
+            else:
+                wall_clk = float(self.plugin.clock())
+                self._recap.session_started_wall_ts = (
+                    wall_clk if math.isfinite(wall_clk) and wall_clk >= 0 else time.time()
+                )
             self._first_cruise_pending = True
         self._session_recap_flushed = False
 
@@ -1550,11 +1704,22 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             patrol_summary = patrol_summary[:119].rstrip() + "…"
 
         clock_ts = float(self.plugin.clock())
-        date_ts = started_at if started_at >= 1_000_000_000 else clock_ts
-        if not math.isfinite(date_ts) or date_ts < 0:
-            date_ts = time.time()
+        valid_clock_ts = clock_ts if math.isfinite(clock_ts) and clock_ts >= 0 else time.time()
+        wall_ts = self._recap.session_started_wall_ts
+        if started_at >= 1_000_000_000:
+            started_wall = started_at
+        elif (
+            wall_ts is not None
+            and isinstance(wall_ts, (int, float))
+            and math.isfinite(float(wall_ts))
+            and float(wall_ts) >= 0
+        ):
+            started_wall = float(wall_ts)
+        else:
+            started_wall = max(0.0, valid_clock_ts - elapsed)
+        date_ts = started_wall if started_wall >= 1_000_000_000 else valid_clock_ts
         local_date = datetime.fromtimestamp(date_ts, tz=_SHANGHAI_TZ).strftime("%Y-%m-%d")
-        started_int = int(started_at)
+        started_int = int(started_wall)
         business_key = f"mc-recap:{started_int}"
         topic = f"MC游玩:{local_date}:{started_int}"[:80]
         tags = list(
@@ -1587,6 +1752,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         recap = self.build_session_recap(reason=reason)
         self._session_recap_flushed = True
         self._session_started_at = None
+        self._recap.session_started_wall_ts = None
         self._session_players.clear()
         self._session_chat_highlights.clear()
         self._session_milestones.clear()
@@ -1636,14 +1802,15 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._prev_ready = now_ready
         self._wake()
 
-    def on_snapshot(self, snap: Any) -> None:
+    def on_snapshot(self, snap: Any, *, already_observed: bool = False) -> None:
         """Handle snapshot updates: clear turns on disconnect and wake on connect."""
         connected = bool(getattr(snap, "connected", False))
         if (self._prev_connected and not connected) or (not connected and self.recent_turns):
             self.on_disconnect()
             return
         self._prev_connected = connected
-        self.observe_snapshot(snap)
+        if not already_observed:
+            self.observe_snapshot(snap)
         if getattr(snap, "combat_mode", "evade") == "guard":
             self._evade_backoff_active = False
         now_ready = self.is_ready()
@@ -1870,205 +2037,220 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             if trigger == "milestone_event" and not event_batch:
                 return
 
-            if trigger == "milestone_event":
-                filtered_events: list[dict[str, Any]] = []
-                seen_spotted: set[str] = set()
-                had_suppressed_spotted = False
-                for ev in event_batch:
-                    if ev.get("event_type") == "mc_player_spotted":
-                        ev_player = str(ev.get("player") or "").strip()
-                        ev_key = ev_player.lower()
-                        if (ev_key and ev_key in seen_spotted) or (
-                            self._is_player_spotted_suppressed(ev_player, now)
-                        ):
-                            had_suppressed_spotted = True
-                            continue
-                        if ev_key:
-                            seen_spotted.add(ev_key)
-                    filtered_events.append(ev)
-                event_batch = filtered_events
-                if not event_batch:
-                    if had_suppressed_spotted:
-                        self._last_reason = "suppressed:mc_player_spotted"
-                    return
-                speaking_player = next(
-                    (
-                        str(ev.get("player") or "")
-                        for ev in reversed(event_batch)
-                        if ev.get("player")
-                    ),
-                    "",
-                )
-                for ev_key in seen_spotted:
-                    self._note_player_spotted(ev_key, now)
-                if await self._try_fast_survival_milestone(
-                    event_batch=event_batch, snap=snap, now=now
-                ):
-                    return
-
-            threat_recheck = self._threat_interrupt_pending
-            threat_mob = self._last_threat_mob
-
-            if trigger == "cruise":
-                if await self._try_sheltered_night_hold(snap=snap, threat_recheck=threat_recheck):
-                    self._last_decision_at = now
-                    self._first_cruise_pending = False
-                    return
-                if await self._try_fast_goto_relay_continue(
-                    snap=snap, now=now, threat_recheck=threat_recheck
-                ):
-                    self._last_decision_at = now
-                    self._first_cruise_pending = False
-                    return
-                if await self._try_fast_drop_junk(
-                    snap=snap, now=now, threat_recheck=threat_recheck
-                ):
-                    self._last_decision_at = now
-                    self._first_cruise_pending = False
-                    return
-
-            unavailable_reason = await self._check_budget_and_rate(now, trigger=trigger)
-            if unavailable_reason is not None:
-                if trigger == "cruise":
-                    self._unavailable_backoff_until = now + min(
-                        15.0, max(1.0, float(self.config.recovery_step_interval_seconds) / 2.0)
-                    )
-                await self._handle_unavailable(
-                    chat_batch=chat_batch,
+            self._cycle_busy = True
+            try:
+                await self._execute_cycle_body(
+                    trigger=trigger,
+                    now=now,
                     snap=snap,
+                    chat_batch=chat_batch,
+                    event_batch=event_batch,
                     speaking_player=speaking_player,
-                    reason=unavailable_reason,
                 )
-                return
+            finally:
+                self._cycle_busy = False
 
-            screen_status, screen_reason, screen_parsed = await self._screen_if_needed(
-                trigger=trigger, snap=snap, chat_batch=chat_batch, event_batch=event_batch
+    async def _execute_cycle_body(
+        self,
+        *,
+        trigger: str,
+        now: float,
+        snap: Any,
+        chat_batch: list[tuple[str, str]],
+        event_batch: list[dict[str, Any]],
+        speaking_player: str,
+    ) -> None:
+        if trigger == "milestone_event":
+            filtered_events: list[dict[str, Any]] = []
+            seen_spotted: set[str] = set()
+            had_suppressed_spotted = False
+            for ev in event_batch:
+                if ev.get("event_type") == "mc_player_spotted":
+                    ev_player = str(ev.get("player") or "").strip()
+                    ev_key = ev_player.lower()
+                    if (ev_key and ev_key in seen_spotted) or (
+                        self._is_player_spotted_suppressed(ev_player, now)
+                    ):
+                        had_suppressed_spotted = True
+                        continue
+                    if ev_key:
+                        seen_spotted.add(ev_key)
+                filtered_events.append(ev)
+            event_batch = filtered_events
+            if not event_batch:
+                if had_suppressed_spotted:
+                    self._last_reason = "suppressed:mc_player_spotted"
+                return
+            speaking_player = next(
+                (str(ev.get("player") or "") for ev in reversed(event_batch) if ev.get("player")),
+                "",
             )
-            if screen_status == "blocked":
-                self.screen_blocked_count += 1
+            for ev_key in seen_spotted:
+                self._note_player_spotted(ev_key, now)
+            if await self._try_fast_survival_milestone(event_batch=event_batch, snap=snap, now=now):
+                return
+
+        threat_recheck = self._threat_interrupt_pending
+        threat_mob = self._last_threat_mob
+
+        if trigger == "cruise":
+            if await self._try_sheltered_night_hold(snap=snap, threat_recheck=threat_recheck):
                 self._last_decision_at = now
-                self._last_reason = (
-                    "screen_blocked"
-                    if screen_reason == "passed_false"
-                    else f"screen_blocked:{screen_reason}"[:60]
-                )
-                log.warning(
-                    "event=mc_brain_screen_blocked trigger=%s reason=%s count=%d",
-                    trigger,
-                    screen_reason,
-                    self.screen_blocked_count,
-                )
-                await self._push_status_safe()
+                self._first_cruise_pending = False
                 return
-            if screen_status == "transient":
-                if trigger == "cruise":
-                    self._unavailable_backoff_until = now + min(
-                        15.0, max(1.0, float(self.config.recovery_step_interval_seconds) / 2.0)
-                    )
-                await self._handle_unavailable(
-                    chat_batch=chat_batch,
-                    snap=snap,
-                    speaking_player=speaking_player,
-                    reason=screen_reason,
-                )
+            if await self._try_fast_goto_relay_continue(
+                snap=snap, now=now, threat_recheck=threat_recheck
+            ):
+                self._last_decision_at = now
+                self._first_cruise_pending = False
+                return
+            if await self._try_fast_drop_junk(snap=snap, now=now, threat_recheck=threat_recheck):
+                self._last_decision_at = now
+                self._first_cruise_pending = False
                 return
 
-            routing_hint: dict[str, Any] | None = None
+        unavailable_reason = await self._check_budget_and_rate(now, trigger=trigger)
+        if unavailable_reason is not None:
             if trigger == "cruise":
-                cruise_outcome, routing_hint = await self._route_cruise_decision(
-                    screen_parsed,
-                    snap=snap,
-                    threat_recheck=threat_recheck,
-                    threat_mob=threat_mob,
+                self._unavailable_backoff_until = now + min(
+                    15.0, max(1.0, float(self.config.recovery_step_interval_seconds) / 2.0)
                 )
-                if cruise_outcome in ("skip", "handled"):
-                    self._last_decision_at = now
-                    self._first_cruise_pending = False
-                    self._recovery_retry_pending = False
-                    self._threat_interrupt_pending = False
-                    self._last_threat_mob = ""
-                    if cruise_outcome == "handled":
-                        self._post_death_recovery_pending = False
-                    return
-            elif trigger == "player_chat":
-                chat_outcome, routing_hint = await self._route_chat_intent(
-                    screen_parsed,
-                    snap=snap,
-                    chat_batch=chat_batch,
-                    speaking_player=speaking_player,
-                )
-                if chat_outcome == "handled":
-                    return
-
-            gen_payload = self._build_generate_payload(
-                trigger=trigger,
-                snap=snap,
+            await self._handle_unavailable(
                 chat_batch=chat_batch,
-                event_batch=event_batch,
-                routing_hint=routing_hint,
+                snap=snap,
+                speaking_player=speaking_player,
+                reason=unavailable_reason,
             )
-            call_bucket = (
-                self._urgent_call_times
-                if trigger in ("player_chat", "milestone_event")
-                else self._call_times
-            )
-            call_bucket.append(now)
-            try:
-                raw_out = await self.plugin.client.ai_generate(
-                    "mc.play",
-                    gen_payload,
-                    task_instruction=MC_PLAY_TASK_INSTRUCTION,
-                    response_schema=MC_PLAY_RESPONSE_SCHEMA,
-                    budget_lane="proactive",
-                )
-            except PluginRpcError as exc:
-                if trigger == "cruise":
-                    self._unavailable_backoff_until = now + min(
-                        15.0, max(1.0, float(self.config.recovery_step_interval_seconds) / 2.0)
-                    )
-                await self._handle_unavailable(
-                    chat_batch=chat_batch,
-                    snap=snap,
-                    speaking_player=speaking_player,
-                    reason=exc.code,
-                )
-                return
+            return
 
-            try:
-                parsed = json.loads(_strip_json_fences(str(raw_out or "")))
-                decision = McBrainDecision.model_validate(parsed)
-            except (ValueError, TypeError, ValidationError) as exc:
-                log.warning("event=mc_brain_invalid_decision trigger=%s err=%s", trigger, exc)
-                self._last_decision_at = now
-                self._chain_next_step = False
-                self._recovery_retry_pending = True
-                self._last_reason = "invalid_decision"
-                await self._push_status_safe()
-                return
-
-            self._consecutive_cruise_skips = 0
-            self._unavailable_backoff_until = 0.0
+        screen_status, screen_reason, screen_parsed = await self._screen_if_needed(
+            trigger=trigger, snap=snap, chat_batch=chat_batch, event_batch=event_batch
+        )
+        if screen_status == "blocked":
+            self.screen_blocked_count += 1
             self._last_decision_at = now
-            if trigger != "player_chat" or decision.action != "none":
+            self._last_reason = (
+                "screen_blocked"
+                if screen_reason == "passed_false"
+                else f"screen_blocked:{screen_reason}"[:60]
+            )
+            log.warning(
+                "event=mc_brain_screen_blocked trigger=%s reason=%s count=%d",
+                trigger,
+                screen_reason,
+                self.screen_blocked_count,
+            )
+            await self._push_status_safe()
+            return
+        if screen_status == "transient":
+            if trigger == "cruise":
+                self._unavailable_backoff_until = now + min(
+                    15.0, max(1.0, float(self.config.recovery_step_interval_seconds) / 2.0)
+                )
+            await self._handle_unavailable(
+                chat_batch=chat_batch,
+                snap=snap,
+                speaking_player=speaking_player,
+                reason=screen_reason,
+            )
+            return
+
+        routing_hint: dict[str, Any] | None = None
+        if trigger == "cruise":
+            cruise_outcome, routing_hint = await self._route_cruise_decision(
+                screen_parsed,
+                snap=snap,
+                threat_recheck=threat_recheck,
+                threat_mob=threat_mob,
+            )
+            if cruise_outcome in ("skip", "handled"):
+                self._last_decision_at = now
                 self._first_cruise_pending = False
                 self._recovery_retry_pending = False
                 self._threat_interrupt_pending = False
                 self._last_threat_mob = ""
-                self._post_death_recovery_pending = False
-
-            input_summary = (
-                "; ".join(f"{p}:{m}" for p, m in chat_batch)
-                if chat_batch
-                else ",".join(str(ev.get("event_type") or "") for ev in event_batch)
-                if event_batch
-                else "cruise"
+                if cruise_outcome == "handled":
+                    self._post_death_recovery_pending = False
+                return
+        elif trigger == "player_chat":
+            chat_outcome, routing_hint = await self._route_chat_intent(
+                screen_parsed,
+                snap=snap,
+                chat_batch=chat_batch,
+                speaking_player=speaking_player,
             )
-            await self._apply_decision(
-                decision,
+            if chat_outcome == "handled":
+                return
+
+        gen_payload = self._build_generate_payload(
+            trigger=trigger,
+            snap=snap,
+            chat_batch=chat_batch,
+            event_batch=event_batch,
+            routing_hint=routing_hint,
+        )
+        call_bucket = (
+            self._urgent_call_times
+            if trigger in ("player_chat", "milestone_event")
+            else self._call_times
+        )
+        call_bucket.append(now)
+        try:
+            raw_out = await self.plugin.client.ai_generate(
+                "mc.play",
+                gen_payload,
+                task_instruction=MC_PLAY_TASK_INSTRUCTION,
+                response_schema=MC_PLAY_RESPONSE_SCHEMA,
+                budget_lane="proactive",
+            )
+        except PluginRpcError as exc:
+            if trigger == "cruise":
+                self._unavailable_backoff_until = now + min(
+                    15.0, max(1.0, float(self.config.recovery_step_interval_seconds) / 2.0)
+                )
+            await self._handle_unavailable(
+                chat_batch=chat_batch,
                 snap=snap,
                 speaking_player=speaking_player,
-                trigger=trigger,
-                input_summary=input_summary,
-                chat_batch=chat_batch,
-                event_batch=event_batch,
+                reason=exc.code,
             )
+            return
+
+        try:
+            parsed = json.loads(_strip_json_fences(str(raw_out or "")))
+            decision = McBrainDecision.model_validate(parsed)
+        except (ValueError, TypeError, ValidationError) as exc:
+            log.warning("event=mc_brain_invalid_decision trigger=%s err=%s", trigger, exc)
+            self._last_decision_at = now
+            self._chain_next_step = False
+            self._recovery_retry_pending = True
+            self._last_reason = "invalid_decision"
+            await self._push_status_safe()
+            return
+
+        self._consecutive_cruise_skips = 0
+        self._unavailable_backoff_until = 0.0
+        self._last_decision_at = now
+        if trigger != "player_chat" or decision.action != "none":
+            self._first_cruise_pending = False
+            self._recovery_retry_pending = False
+            self._threat_interrupt_pending = False
+            self._last_threat_mob = ""
+            self._post_death_recovery_pending = False
+
+        input_summary = (
+            "; ".join(f"{p}:{m}" for p, m in chat_batch)
+            if chat_batch
+            else ",".join(str(ev.get("event_type") or "") for ev in event_batch)
+            if event_batch
+            else "cruise"
+        )
+        await self._apply_decision(
+            decision,
+            snap=snap,
+            speaking_player=speaking_player,
+            trigger=trigger,
+            input_summary=input_summary,
+            chat_batch=chat_batch,
+            event_batch=event_batch,
+        )

@@ -50,6 +50,24 @@ class _KernelApiMixin:
         """Delete a plugin-scoped KV key in the kernel."""
         await self._kernel_request({"type": "state.delete", "key": key})
 
+    async def ledger_consume(
+        self,
+        ref: str,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> bool:
+        """Consume a plugin-owned pending `event_ledger` row by event ID or dedupe key."""
+        clean_ref = str(ref or "").strip()
+        if not clean_ref:
+            return False
+        res = await self._kernel_request(
+            {"type": "ledger.consume", "ref": clean_ref},
+            timeout=timeout,
+        )
+        if isinstance(res, dict):
+            return bool(res.get("consumed", False))
+        return bool(res)
+
     async def node_call(
         self,
         action: str,

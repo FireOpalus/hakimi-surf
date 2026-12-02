@@ -471,7 +471,7 @@ class DualMemory:
         max_created = max(item[2] for item in unpacked)
         if not retry and background and expected_ids is None and all(k == "expiry" for k in kinds):
             combined_bytes = len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
-            if len(messages) < 24 and combined_bytes < 4096 and time.time() - min_created < 1800:
+            if len(messages) < 24 and combined_bytes < 4096 and now - min_created < 1800:
                 self.dirty_sessions.discard(key)
                 self.deferred_until[key] = float(min_created + 1800)
                 return None

@@ -41,6 +41,7 @@ MC_WORK_TASKS = frozenset(
     }
 )
 MC_TASKS = MC_WORK_TASKS | MC_ONLINE_TASKS
+MC_DAY_REST_EXIT_GRACE_SECONDS = 45.0
 NEWS_TTL = 48 * 3600
 MC_ROUTINE_NEWS_TTL = 6 * 3600
 _MC_PROACTIVE_RE = re.compile(
@@ -536,6 +537,8 @@ class WorldExperience:
         self.s = world.settings
         self.ready = False
         self.zone = ZoneInfo(self.s.bot_timezone)
+        self._mc_day_rest_exit_pending = False
+        self._mc_day_rest_exit_grace_until = 0.0
 
     async def initialize_tx(self, now):
         cols = {row[1] for row in await self.store.all("PRAGMA table_info(world_rhythm)")}
@@ -627,8 +630,10 @@ class WorldExperience:
             await self.store.db.execute("UPDATE world_social_battery SET active_turns=0 WHERE id=1")
             await self.advance_tx(now)
             row = await self._values()
+            self._mc_day_rest_exit_pending = False
+            self._mc_day_rest_exit_grace_until = 0.0
             if row["mc_task"]:
-                await self._release_mc_tx()
+                await self._release_mc_tx(now)
             if row["bili_until"]:
                 await self.finish_read_tx()
 
@@ -741,12 +746,18 @@ class WorldExperience:
             await self.store.db.execute(
                 "UPDATE world_social_battery SET charge=? WHERE id=1", (charge,)
             )
-        if row["mc_task"] and now >= row["mc_until"]:
-            await self._release_mc_tx()
         sleep = self.store.runtime.is_resting(now)
         napping = (
             self.store.runtime.rest_hours.day_rest_enabled and row["started"] <= now < row["ends"]
         )
+        if not napping:
+            self._mc_day_rest_exit_pending = False
+        if (
+            row["mc_task"]
+            and now >= row["mc_until"]
+            and not (self._mc_day_rest_exit_pending and napping)
+        ):
+            await self._release_mc_tx(now)
         if sleep or napping or row["mood_until"] <= now or row["mood"] in {"sleeping", "resting"}:
             mood = "sleeping" if sleep else "resting" if napping else "calm"
             await self.store.db.execute(
@@ -816,10 +827,17 @@ class WorldExperience:
         row = await self._values()
         if until <= now or not await self._can_rest_tx(row, now, allow_release_mc=release_mc):
             return False
-        if release_mc and (
+        mc_active = bool(
             row["mc_task"] or row["mc_until"] > now or row["current_module"] == "minecraft"
-        ):
-            await self._release_mc_tx()
+        )
+        if release_mc and mc_active:
+            # Defer releasing MC state until exit_active_session succeeds so transient exit
+            # failures never strand MC online while DB reports idle; guard against in-flight
+            # heartbeats killing this freshly committed nap.
+            self._mc_day_rest_exit_pending = True
+            self._mc_day_rest_exit_grace_until = max(
+                self._mc_day_rest_exit_grace_until, now + MC_DAY_REST_EXIT_GRACE_SECONDS
+            )
         today_iso, count_today, _ = self._day_rest_usage(row, now)
         await self.store.db.execute(
             "UPDATE world_day_rest SET started=?,ends=?,source='planner',day_key=?,day_count=? "
@@ -830,6 +848,23 @@ class WorldExperience:
             "UPDATE world_state SET mood='resting' WHERE singleton=1 AND current_module='idle'"
         )
         return True
+
+    async def release_mc_after_day_rest_exit(self, now: float, *, succeeded: bool) -> None:
+        """Finalize or retain MC active state after attempting day_rest session exit."""
+        grace_base = max(float(now), float(self.world.clock()))
+        if succeeded:
+            async with self.store.transaction():
+                await self._release_mc_tx(now)
+            self._mc_day_rest_exit_pending = False
+            self._mc_day_rest_exit_grace_until = max(
+                self._mc_day_rest_exit_grace_until, grace_base + MC_DAY_REST_EXIT_GRACE_SECONDS
+            )
+        else:
+            self._mc_day_rest_exit_pending = True
+            self._mc_day_rest_exit_grace_until = max(
+                self._mc_day_rest_exit_grace_until, grace_base + MC_DAY_REST_EXIT_GRACE_SECONDS
+            )
+        await self.world.refresh()
 
     async def end_day_rest_tx(self, now):
         await self.store.db.execute(
@@ -849,12 +884,25 @@ class WorldExperience:
             )
         await self.world.refresh()
 
-    async def _release_mc_tx(self):
+    async def _release_mc_tx(self, now: float | None = None):
         await self.store.db.execute("UPDATE world_rhythm SET mc_task='',mc_until=0 WHERE id=1")
+        mood = "calm"
+        if now is not None:
+            if self.store.runtime.is_resting(now):
+                mood = "sleeping"
+            else:
+                drow = await self.store.one("SELECT started,ends FROM world_day_rest WHERE id=1")
+                if (
+                    drow is not None
+                    and self.store.runtime.rest_hours.day_rest_enabled
+                    and drow["started"] <= now < drow["ends"]
+                ):
+                    mood = "resting"
         await self.store.db.execute(
-            "UPDATE world_state SET current_module='idle',focus_level='LOW',mood='calm' "
+            "UPDATE world_state SET current_module='idle',focus_level='LOW',mood=? "
             "WHERE singleton=1 AND current_module='minecraft' "
-            "AND focus_level IN ('HIGH','MEDIUM')"
+            "AND focus_level IN ('HIGH','MEDIUM')",
+            (mood,),
         )
 
     async def mc_snapshot(self, task, observed, *, disconnected=False):
@@ -868,31 +916,79 @@ class WorldExperience:
             task = str(task or "").strip().lower()
             if not task and not row["mc_task"] and not disconnected:
                 return
-            await self.advance_tx(now)
-            if task in MC_ONLINE_TASKS and observed + 40 > now and not disconnected:
-                await self.end_day_rest_tx(now)
-                await self.store.db.execute(
-                    "UPDATE world_rhythm SET mc_task=?,mc_until=? WHERE id=1", (task, observed + 40)
-                )
-                await self.store.db.execute(
-                    "UPDATE world_state SET "
-                    "current_module='minecraft',focus_level='MEDIUM',mood='playful',"
-                    "updated_at=? WHERE singleton=1",
-                    (now,),
-                )
-            elif task in MC_TASKS and observed + 40 > now and not disconnected:
-                await self.end_day_rest_tx(now)
-                await self.store.db.execute(
-                    "UPDATE world_rhythm SET mc_task=?,mc_until=? WHERE id=1", (task, observed + 40)
-                )
-                await self.store.db.execute(
-                    "UPDATE world_state SET "
-                    "current_module='minecraft',focus_level='HIGH',mood='focused',"
-                    "updated_at=? WHERE singleton=1",
-                    (now,),
-                )
-            elif row["mc_task"] or disconnected:
-                await self._release_mc_tx()
+            in_day_rest = (
+                self.store.runtime.rest_hours.day_rest_enabled
+                and row["started"] <= now < row["ends"]
+            )
+            if not in_day_rest:
+                self._mc_day_rest_exit_pending = False
+            active_heartbeat = (not disconnected) and (task in MC_TASKS) and (observed + 40 > now)
+            if active_heartbeat and in_day_rest:
+                if self._mc_day_rest_exit_pending:
+                    # Keep MC marked active while day_rest disconnect is in flight or retrying,
+                    # without cancelling the freshly committed nap.
+                    await self.advance_tx(now)
+                    focus = "MEDIUM" if task in MC_ONLINE_TASKS else "HIGH"
+                    mood = "playful" if task in MC_ONLINE_TASKS else "focused"
+                    await self.store.db.execute(
+                        "UPDATE world_rhythm SET mc_task=?,mc_until=? WHERE id=1",
+                        (task, observed + 40),
+                    )
+                    await self.store.db.execute(
+                        "UPDATE world_state SET "
+                        "current_module='minecraft',focus_level=?,mood=?,"
+                        "updated_at=? WHERE singleton=1",
+                        (focus, mood, now),
+                    )
+                elif now < self._mc_day_rest_exit_grace_until:
+                    return
+                else:
+                    self._mc_day_rest_exit_grace_until = 0.0
+                    await self.advance_tx(now)
+                    await self.end_day_rest_tx(now)
+                    focus = "MEDIUM" if task in MC_ONLINE_TASKS else "HIGH"
+                    mood = "playful" if task in MC_ONLINE_TASKS else "focused"
+                    await self.store.db.execute(
+                        "UPDATE world_rhythm SET mc_task=?,mc_until=? WHERE id=1",
+                        (task, observed + 40),
+                    )
+                    await self.store.db.execute(
+                        "UPDATE world_state SET "
+                        "current_module='minecraft',focus_level=?,mood=?,"
+                        "updated_at=? WHERE singleton=1",
+                        (focus, mood, now),
+                    )
+            else:
+                await self.advance_tx(now)
+                if task in MC_ONLINE_TASKS and observed + 40 > now and not disconnected:
+                    self._mc_day_rest_exit_grace_until = 0.0
+                    await self.end_day_rest_tx(now)
+                    await self.store.db.execute(
+                        "UPDATE world_rhythm SET mc_task=?,mc_until=? WHERE id=1",
+                        (task, observed + 40),
+                    )
+                    await self.store.db.execute(
+                        "UPDATE world_state SET "
+                        "current_module='minecraft',focus_level='MEDIUM',mood='playful',"
+                        "updated_at=? WHERE singleton=1",
+                        (now,),
+                    )
+                elif task in MC_TASKS and observed + 40 > now and not disconnected:
+                    self._mc_day_rest_exit_grace_until = 0.0
+                    await self.end_day_rest_tx(now)
+                    await self.store.db.execute(
+                        "UPDATE world_rhythm SET mc_task=?,mc_until=? WHERE id=1",
+                        (task, observed + 40),
+                    )
+                    await self.store.db.execute(
+                        "UPDATE world_state SET "
+                        "current_module='minecraft',focus_level='HIGH',mood='focused',"
+                        "updated_at=? WHERE singleton=1",
+                        (now,),
+                    )
+                elif row["mc_task"] or disconnected:
+                    self._mc_day_rest_exit_pending = False
+                    await self._release_mc_tx(now)
         await self.world.refresh()
 
     async def event_tx(self, event):

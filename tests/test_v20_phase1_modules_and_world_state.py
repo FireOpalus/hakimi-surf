@@ -349,15 +349,16 @@ async def test_sqlite_plaintext_json_and_world_state_operations(settings, store)
             },
         }
     )
-    assert len(seen_events) == 1
+    assert [ev.event_type for ev in seen_events] == ["diamond_found", "mc_connected"]
     row_ev = await store.one("SELECT * FROM global_events WHERE id=?", (seen_events[0].id,))
     assert row_ev is not None
     parsed_ev = json.loads(row_ev["payload_json"])
     assert parsed_ev["count"] == 3
     assert "test-gemini-key-never-live" not in parsed_ev["secret_leak"]
     assert "[role=OWNER]" not in parsed_ev["sign"]
-    assert len(await ws.unconsumed_events()) == 1
-    assert await ws.mark_event_consumed(seen_events[0].id)
+    assert len(await ws.unconsumed_events()) == 2
+    for ev in seen_events:
+        assert await ws.mark_event_consumed(ev.id)
     assert len(await ws.unconsumed_events()) == 0
 
     assert await ws.group_cooldown_ok("onebot:40000", 300.0, now=now)

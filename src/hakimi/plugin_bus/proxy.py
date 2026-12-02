@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import inspect
 import json
 import re
@@ -430,7 +429,7 @@ class RemoteModuleProxy(BaseModule):
             return False
         raw_res = resp.get("result") if "result" in resp else resp.get("data")
         if isinstance(raw_res, dict) and isinstance(raw_res.get("status"), dict):
-            incoming = _sanitize_payload(raw_res["status"], self.settings)
+            incoming = _sanitize_payload(raw_res["status"], self.settings, dict_limit=64)
             if self._status_seq != seq_before:
                 # A fresher plugin.status frame arrived while config.update was in flight.
                 # Preserve the fresher runtime status (e.g. connected=True) and only overlay
@@ -1095,33 +1094,13 @@ class RemoteModuleProxy(BaseModule):
         st = self.status_dict()
         if not isinstance(st, dict):
             return ""
+        raw_fp = st.get("planning_fingerprint")
+        if isinstance(raw_fp, str) and raw_fp.strip():
+            return sanitize_sensor_text(raw_fp.strip(), self.settings, max_tokens=64)[:256]
         parts: list[str] = []
         for key in ("connected", "paused", "bridge_ready"):
             if key in st and isinstance(st[key], bool):
                 parts.append(f"{key}={int(st[key])}")
-        raw_stage = st.get("progression_stage")
-        if isinstance(raw_stage, str) and raw_stage.strip():
-            stage = sanitize_sensor_text(raw_stage.strip(), self.settings, max_tokens=6)[:24]
-            if stage:
-                parts.append(f"stage={stage}")
-        if "has_players" in st and isinstance(st["has_players"], bool):
-            parts.append(f"players={int(st['has_players'])}")
-        elif "nearby_players" in st and isinstance(st["nearby_players"], list):
-            parts.append(f"players={int(bool(st['nearby_players']))}")
-        raw_ideas = st.get("pending_build_ideas")
-        if isinstance(raw_ideas, list):
-            ideas = [str(item).strip() for item in raw_ideas[:10] if str(item or "").strip()]
-            if ideas:
-                digest = hashlib.sha256("\x1f".join(ideas).encode("utf-8")).hexdigest()[:6]
-                parts.append(f"ideas={len(ideas)}:{digest}")
-            else:
-                parts.append("ideas=0")
-        elif (
-            "pending_build_count" in st
-            and isinstance(st["pending_build_count"], int)
-            and not isinstance(st["pending_build_count"], bool)
-        ):
-            parts.append(f"ideas={max(0, st['pending_build_count'])}")
         return ",".join(parts)
 
     async def context_data(self, *, limit: int, now: float, message: Message | None = None) -> dict:

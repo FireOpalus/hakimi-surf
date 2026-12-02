@@ -2767,6 +2767,7 @@ def test_minecraft_v211_telemetry_localization_and_controls():
     find_js_engine("No local JS engine (node/jsc) available for MC v2.11 UI test")
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
     life_js = (ADMIN_DIR / "src" / "js" / "05-life-companion.js").read_text(encoding="utf-8")
+    modules_js = (ADMIN_DIR / "src" / "js" / "08a-modules.js").read_text(encoding="utf-8")
     expected_tasks_json = json.dumps(sorted(MC_TASKS))
 
     harness = f"""
@@ -2782,13 +2783,18 @@ def test_minecraft_v211_telemetry_localization_and_controls():
       return p;
     }};
     const apiCalls = [];
+    let apiResponder = () => Promise.resolve({{
+      status: 'ok', result: {{ ok: true, summary: 'done' }}
+    }});
     App.core.api = (path, method='GET', data) => {{
       apiCalls.push({{ path, method, data }});
-      return Promise.resolve({{ status: 'ok', result: {{ summary: 'done' }} }});
+      return apiResponder(path, method, data);
     }};
     {life_js}
+    {modules_js}
 
-    const {{ renderLife, renderMinecraft, mcTaskLabels }} = App.views;
+    const {{ renderLife, renderMinecraft, mcTaskLabels, mcTriggerLabels, mcControls }} = App.views;
+    const {{ applyModuleDetail }} = App.actions;
     const expectedTasks = {expected_tasks_json};
     function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
 
@@ -2891,6 +2897,7 @@ def test_minecraft_v211_telemetry_localization_and_controls():
         in_water: true,
         in_shelter: true,
         sky_exposed: false,
+        sky_light: 12,
         wearing_gold_armor: true,
         has_water_bucket: true,
         reflex_modes: ['shield_raised', 'hazard_lava'],
@@ -2905,15 +2912,27 @@ def test_minecraft_v211_telemetry_localization_and_controls():
         last_session_summary: '挖到 6 颗钻石并安全回营',
         brain_enabled: true,
         brain_active: true,
+        brain_busy: true,
         brain_calls_recent: 5,
         brain_cruise_skipped_count: 19,
         brain_layer1_routed_count: 7,
         brain_screen_blocked_count: 2,
         brain_last_reason: 'goal_step',
         waypoints: [{{ name: 'portal', pos: [5, 64, 5], dimension: 'the_nether' }}],
-        action_log: [{{
-          ts: 1795780800, trigger: 'plan', action: 'mc.drop_junk', outcome: 'ok', reason: 'bag'
-        }}]
+        action_log: [
+          {{
+            ts: 1795780800, trigger: 'cruise', action: 'mc.drop_junk',
+            outcome: 'ok', reason: 'bag'
+          }},
+          {{ ts: 1795780801, trigger: 'player_chat', action: 'mc.chat', outcome: 'ok' }},
+          {{ ts: 1795780802, trigger: 'milestone_event', action: 'mc.observe', outcome: 'ok' }},
+          {{ ts: 1795780803, trigger: 'threat', action: 'mc.evade', outcome: 'ok' }},
+          {{ ts: 1795780804, trigger: 'recovery', action: 'mc.goto', outcome: 'ok' }},
+          {{ ts: 1795780805, trigger: 'chain', action: 'mc.mine', outcome: 'ok' }},
+          {{ ts: 1795780806, trigger: 'intent', action: 'mc.gather', outcome: 'ok' }},
+          {{ ts: 1795780807, trigger: 'urgent', action: 'mc.shelter', outcome: 'ok' }},
+          {{ ts: 1795780808, trigger: 'idle', action: 'mc.stay', outcome: 'ok' }}
+        ]
       }});
 
       assert($('mc-status-pills').textContent.includes('阶段 · 钻石'), 'stage missing');
@@ -2923,7 +2942,10 @@ def test_minecraft_v211_telemetry_localization_and_controls():
       assert($('life-mc-status').textContent.includes('安全食物 24'), 'safe_food missing');
       assert($('life-mc-status').textContent.includes('空槽 14'), 'free_slots missing');
       const guardTxt = $('mc-guard-pills').textContent;
-      for (const kw of ['涉水', '掩体内', '地下', '金甲护身', '水桶就绪', '举盾格挡', '避岩浆']) {{
+      const guardKeywords = [
+        '涉水', '掩体内', '地下', '天光 12', '金甲护身', '水桶就绪', '举盾格挡', '避岩浆'
+      ];
+      for (const kw of guardKeywords) {{
         assert(guardTxt.includes(kw), 'guard pill missing: ' + kw);
       }}
       const brainTxt = $('mc-brain-stats').textContent;
@@ -2941,21 +2963,218 @@ def test_minecraft_v211_telemetry_localization_and_controls():
       assert($('mc-plan-summary').textContent.includes('凑齐钻石甲'), 'active_plan missing');
       assert($('mc-build-ideas').textContent.includes('自动甘蔗机'), 'pending_build_ideas missing');
       assert($('mc-waypoints-list').textContent.includes('[下界]'), 'waypoint dim missing');
+      const logTxt = $('mc-action-log').textContent;
+      assert(logTxt.includes('清理杂物'), 'action_log task localization missing');
+      const triggerZh = [
+        '巡航', '玩家对话', '里程碑', '威胁', '恢复', '续步', '目标', '紧急', '空闲'
+      ];
+      for (const zh of triggerZh) {{
+        assert(logTxt.includes(zh), 'action_log trigger localization missing: ' + zh);
+      }}
+      assert(mcTriggerLabels.cruise === '巡航', 'mcTriggerLabels exported');
+
+      // 2b. Nested mc.brain.* + offline gear_summary fallback + brain_active vs brain_busy
+      renderMinecraft({{
+        bridge_ready: true,
+        mc_enabled: true,
+        mc_configured: true,
+        connected: false,
+        equipment: {{}},
+        sky_light: 0,
+        brain: {{
+          progression_stage: 'iron',
+          gear_summary: '铁镐 · 铁胸甲 · 盾牌',
+          brain_enabled: true,
+          brain_active: true,
+          brain_busy: false,
+          brain_calls_recent: 3,
+          brain_cruise_skipped_count: 11,
+          brain_layer1_routed_count: 4,
+          brain_screen_blocked_count: 0,
+          brain_last_reason: 'cruise_idle',
+          session_intent: '离线待机测试',
+          active_plan: '准备下矿',
+          last_session_summary: '收集了一箱铁锭',
+          pending_build_ideas: ['自动熔炉'],
+          chest_contents: {{ base: ['coal:16'] }},
+          waypoints: [{{ name: 'home', pos: [0, 64, 0] }}],
+          action_log: [{{ ts: 1795780810, trigger: 'milestone', action: 'mc.mine', outcome: 'ok' }}]
+        }}
+      }});
       assert(
-        $('mc-action-log').textContent.includes('清理杂物'),
-        'action_log task localization missing'
+        $('mc-status-pills').textContent.includes('阶段 · 铁器'),
+        'nested brain stage missing'
       );
+      const gearRow = $('mc-overview').children.find(
+        r => r.children[0]?.textContent === '装备 / 背包'
+      );
+      assert(
+        gearRow && gearRow.children[1]?.textContent === '铁镐 · 铁胸甲 · 盾牌',
+        'empty equipment must fall back to gear_summary, got: ' + gearRow?.children[1]?.textContent
+      );
+      assert($('mc-guard-pills').textContent.includes('天光 0'), 'sky_light=0 pill missing');
+      assert(
+        $('mc-brain-stats').textContent.includes('巡航运行中')
+          && !$('mc-brain-stats').textContent.includes('思考中'),
+        'brain_active && !brain_busy must show 巡航运行中 instead of 思考中'
+      );
+      assert($('mc-brain-stats').textContent.includes('11'), 'nested brain_cruise_skipped_count');
+      assert($('mc-telemetry-details').textContent.includes('收集了一箱铁锭'), 'nested summary');
+      assert($('mc-telemetry-details').textContent.includes('base：coal:16'), 'nested chest');
+      assert($('mc-plan-summary').textContent.includes('离线待机测试'), 'nested session_intent');
+      assert($('mc-build-ideas').textContent.includes('自动熔炉'), 'nested pending_build_ideas');
+      assert($('mc-waypoints-list').textContent.includes('home'), 'nested waypoints');
+      assert($('mc-action-log').textContent.includes('里程碑'), 'nested action_log trigger');
+
+      // Standby brain (brain_active: false, brain_busy: false) -> 待机; sky_light null omitted
+      renderMinecraft({{
+        sky_light: null,
+        brain: {{ brain_enabled: true, brain_active: false, brain_busy: false }}
+      }});
+      assert($('mc-brain-stats').textContent.includes('待机'), 'idle brain must show 待机');
+      assert(!$('mc-guard-pills').textContent.includes('天光'), 'null sky_light must not render');
+
+      // renderLife reads nested mc.brain.progression_stage cleanly
+      renderLife({{
+        timezone: 'Asia/Shanghai',
+        config: {{ enabled: true }},
+        world_state: {{
+          current_module: 'idle',
+          experience: {{ actual: {{ state: 'idle' }}, changes: [], news: [] }}
+        }},
+        nodes: {{
+          shanghai_mc_agent: {{
+            bridge_ready: true,
+            brain: {{ progression_stage: 'shelter_camp' }}
+          }}
+        }},
+        engine: {{ running: true }},
+        desktop_memory: {{}},
+        intents: [],
+        rule_receipts: [],
+        events: [],
+        ledger_events: []
+      }});
+      assert($('life-node-pills').textContent.includes('营地'), 'renderLife nested stage missing');
 
       // Defensive minimal render (null / empty object never throws)
       renderMinecraft(null);
       renderMinecraft({{}});
+      const emptyGearRow = $('mc-overview').children.find(
+        r => r.children[0]?.textContent === '装备 / 背包'
+      );
+      assert(
+        emptyGearRow && emptyGearRow.children[1]?.textContent === '无装备',
+        'empty equipment + no summary -> 无装备'
+      );
       assert(
         $('mc-telemetry-details').textContent.includes('暂无营地箱子记录'),
         'empty chest fallback'
       );
       assert($('mc-build-ideas').textContent.includes('暂无待建灵感'), 'empty ideas fallback');
 
-      // 3. Connect / Disconnect optional intent & sleep_server controls
+      // 2c. mcControls includes topic & chat-msg; enabled offline if module on, disabled if off
+      assert(mcControls.includes('life-mc-topic'), 'mcControls missing life-mc-topic');
+      assert(mcControls.includes('life-mc-chat-msg'), 'mcControls missing life-mc-chat-msg');
+      applyModuleDetail({{
+        id: 'minecraft',
+        enabled: true,
+        region: 'CN',
+        actions: [],
+        status: {{ connected: false, bridge_ready: true }}
+      }});
+      assert(
+        $('life-mc-topic').disabled === false,
+        'life-mc-topic stays enabled when module enabled offline'
+      );
+      assert(
+        $('life-mc-chat-msg').disabled === false,
+        'life-mc-chat-msg enabled when module enabled'
+      );
+      applyModuleDetail({{
+        id: 'minecraft',
+        enabled: false,
+        region: 'CN',
+        actions: [],
+        status: {{ connected: false, bridge_ready: false }}
+      }});
+      assert(
+        $('life-mc-topic').disabled === true,
+        'life-mc-topic must be disabled when module disabled'
+      );
+      assert(
+        $('life-mc-chat-msg').disabled === true,
+        'life-mc-chat-msg must be disabled when module disabled'
+      );
+      applyModuleDetail({{
+        id: 'minecraft',
+        enabled: true,
+        region: 'CN',
+        actions: [],
+        status: {{ connected: true, bridge_ready: true }}
+      }});
+
+      // 3. sendMcGoal failure preserves user inputs; success clears them
+      apiResponder = () => Promise.resolve({{
+        status: 'unavailable', result: {{ ok: false, reason: 'offline' }}
+      }});
+      $('life-mc-topic').value = '自动农田';
+      $('life-mc-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(
+        $('life-mc-topic').value === '自动农田',
+        'failed build_plan must NOT clear life-mc-topic'
+      );
+
+      $('life-mc-chat-msg').value = '大家好呀';
+      $('life-mc-chat-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(
+        $('life-mc-chat-msg').value === '大家好呀',
+        'failed chat must NOT clear life-mc-chat-msg'
+      );
+
+      $('life-mc-intent').value = '去挖铁矿';
+      $('life-mc-connect').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(
+        $('life-mc-intent').value === '去挖铁矿',
+        'failed connect must NOT clear life-mc-intent'
+      );
+
+      $('life-mc-sleep-server').checked = true;
+      $('life-mc-disconnect').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(
+        $('life-mc-sleep-server').checked === true,
+        'failed disconnect must NOT clear sleep_server'
+      );
+
+      apiResponder = () => Promise.resolve({{
+        status: 'ok', ok: false, result: {{ summary: 'soft_fail' }}
+      }});
+      $('life-mc-topic').value = '温室花园';
+      $('life-mc-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(
+        $('life-mc-topic').value === '温室花园',
+        'res.ok===false must NOT clear life-mc-topic'
+      );
+
+      apiResponder = () => Promise.resolve({{
+        status: 'ok', result: {{ ok: true, summary: 'done' }}
+      }});
+      $('life-mc-topic').value = '温室花园';
+      $('life-mc-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert($('life-mc-topic').value === '', 'succeeded build_plan must clear life-mc-topic');
+
+      $('life-mc-chat-msg').value = '上线啦';
+      $('life-mc-chat-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert($('life-mc-chat-msg').value === '', 'succeeded chat must clear life-mc-chat-msg');
+
+      // 3b. Connect / Disconnect optional intent & sleep_server controls
       apiCalls.length = 0;
       $('life-mc-intent').value = '   ';
       $('life-mc-connect').dispatch('click');
@@ -2987,6 +3206,8 @@ def test_minecraft_v211_telemetry_localization_and_controls():
 
       // 4. Logout clears all new MC telemetry panels & inputs
       $('life-mc-intent').value = 'unsent';
+      $('life-mc-topic').value = 'unsent-topic';
+      $('life-mc-chat-msg').value = 'unsent-chat';
       $('life-mc-sleep-server').checked = true;
       for (const fn of logoutHooks) fn();
       const clearedIds = [
@@ -2999,6 +3220,14 @@ def test_minecraft_v211_telemetry_localization_and_controls():
       assert(
         $('life-mc-intent').value === '' && $('life-mc-intent').disabled === true,
         'logout resets intent'
+      );
+      assert(
+        $('life-mc-topic').value === '' && $('life-mc-topic').disabled === true,
+        'logout resets & disables topic'
+      );
+      assert(
+        $('life-mc-chat-msg').value === '' && $('life-mc-chat-msg').disabled === true,
+        'logout resets & disables chat-msg'
       );
       assert(
         $('life-mc-sleep-server').checked === false
@@ -3019,3 +3248,118 @@ def test_minecraft_v211_telemetry_localization_and_controls():
     proc = run_js_harness(harness, cwd=REPO_ROOT)
     assert proc.returncode == 0, f"MC v2.11 UI JS test failed:\n{proc.stderr}\n{proc.stdout}"
     assert "MC_V211_UI_OK" in proc.stdout
+
+
+def test_affection_form_rejects_blank_numeric_inputs():
+    """Verify blank numeric inputs in affection forms are rejected instead of coercing to 0."""
+    html = build_html()
+    assert audit_html(html) == []
+    collector = _IdCollector()
+    collector.feed(html)
+
+    find_js_engine("No local JS engine (node/jsc) available for affection validation test")
+    core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
+    comm_js = (ADMIN_DIR / "src" / "js" / "06-identity-community.js").read_text(encoding="utf-8")
+
+    harness = f"""
+    {load_admin_dom_harness(collector.ids)}
+    {core_js}
+    const {{ $ }} = App.core;
+    App.core.token = 'aff-val-token';
+    const pendingTasks = [];
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
+      const p = origBusy(btn, fn);
+      pendingTasks.push(p);
+      return p;
+    }};
+    const apiCalls = [];
+    App.core.api = (path, method='GET', data) => {{
+      apiCalls.push({{ path, method, data }});
+      if (path === 'moderation') return Promise.resolve({{ muted_users: [], proposals: [] }});
+      return Promise.resolve({{ config: {{ enabled: true }}, source: 'sqlite', users: [] }});
+    }};
+    {comm_js}
+
+    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
+    function seedValidConfig() {{
+      $('aff-enabled').checked = true;
+      $('aff-initial-score').value = '50';
+      $('aff-daily-cap').value = '8';
+      $('aff-unmute-score').value = '25';
+      $('aff-farewell').value = '再见。';
+      $('aff-cooldown-days').value = '7';
+      $('aff-cooldown-target').value = '40';
+      $('aff-viol-inj').value = '-8';
+      $('aff-viol-blk').value = '-10';
+      $('aff-viol-floor').value = '15';
+      $('aff-silent-poke-ignore-after').value = '3';
+      $('aff-silent-poke-reset-min').value = '60';
+      $('aff-silent-poke-default').value = '1,2,3';
+      $('aff-silent-poke-lv4').value = '0,1,2';
+      $('aff-silent-poke-lv5').value = '0,0,1';
+    }}
+
+    (async () => {{
+      // 1. Blank aff-daily-cap must NOT coerce to 0
+      seedValidConfig();
+      $('aff-daily-cap').value = '   ';
+      $('aff-config-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(apiCalls.length === 0, 'blank aff-daily-cap must be rejected without API call');
+      assert(
+        $('notice-text').textContent.includes('每日正向加分上限'),
+        'expected aff-daily-cap error notice, got: ' + $('notice-text').textContent
+      );
+
+      // 2. Blank aff-initial-score and aff-unmute-score rejected too
+      seedValidConfig();
+      $('aff-initial-score').value = '';
+      $('aff-config-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(apiCalls.length === 0, 'blank aff-initial-score must be rejected');
+
+      seedValidConfig();
+      $('aff-unmute-score').value = ' ';
+      $('aff-config-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(apiCalls.length === 0, 'blank aff-unmute-score must be rejected');
+
+      // 3. Explicit "0" for aff-daily-cap IS accepted
+      seedValidConfig();
+      $('aff-daily-cap').value = '0';
+      $('aff-config-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(
+        apiCalls.length === 1 && apiCalls[0].data.daily_positive_cap === 0,
+        'explicit 0 accepted'
+      );
+
+      // 4. Blank aff-set-score must NOT silently coerce to 0 (blacklist!)
+      apiCalls.length = 0;
+      $('aff-set-platform').value = 'onebot';
+      $('aff-set-uid').value = '123456';
+      $('aff-set-score').value = '   ';
+      $('aff-user-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(apiCalls.length === 0, 'blank aff-set-score must NOT submit 0');
+      assert(
+        $('notice-text').textContent.includes('目标好感度'),
+        'expected aff-set-score error notice'
+      );
+
+      if (typeof print === 'function') print('AFF_VALIDATION_OK');
+      else console.log('AFF_VALIDATION_OK');
+    }})().catch(err => {{
+      const detail = String(err) + '\\n' + (err && err.stack ? err.stack : '');
+      if (typeof print === 'function') print('ERR: ' + detail);
+      else console.error(detail);
+      if (typeof process !== 'undefined' && process.exit) process.exit(1);
+      throw err;
+    }});
+    """
+    proc = run_js_harness(harness, cwd=REPO_ROOT)
+    assert proc.returncode == 0, (
+        f"Affection validation JS test failed:\n{proc.stderr}\n{proc.stdout}"
+    )
+    assert "AFF_VALIDATION_OK" in proc.stdout

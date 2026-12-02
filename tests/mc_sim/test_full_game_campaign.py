@@ -18,6 +18,7 @@ import pytest
 from hakimi.modules.mc_node import MinecraftNodeAdapter
 from hakimi.modules.minecraft_slot import MinecraftSlotModule
 from hakimi.world_state import WorldStateManager
+from plugins.minecraft.play_brain_models import _TARGET_Y_UNSET
 from plugins.minecraft.plugin_main import MinecraftPlugin
 from tests.helpers.mc_play_brain import DirectWsBridgeTransport
 
@@ -33,6 +34,7 @@ from .simulated_engine import (
     ProgressionAutopilotPlanner,
     ScriptedPolicyOverlay,
     SimulatedEngineGateway,
+    build_decision_dict,
 )
 
 
@@ -60,6 +62,82 @@ def test_no_external_network_guard_restores_hooks_on_exception() -> None:
         raise RuntimeError("boom")
     assert httpx.AsyncClient.send is orig_async
     assert httpx.Client.send is orig_sync
+
+
+def test_mc_sim_planner_and_bridge_unit_contracts() -> None:
+    """Standalone CI-safe unit checks for mc_sim decision builder, planner, and bridge cleanup."""
+    # 1. build_decision_dict defaults target_y to _TARGET_Y_UNSET (-999), not 0.
+    default_dec = build_decision_dict("mine", block_type="iron_ore", count=3)
+    assert default_dec["target_y"] == _TARGET_Y_UNSET
+    explicit_dec = build_decision_dict("mine", mode="staircase", target_y=54, count=10)
+    assert explicit_dec["target_y"] == 54
+
+    # 2. ProgressionAutopilotPlanner initializes attributes in __init__ (no AttributeError).
+    planner = ProgressionAutopilotPlanner()
+    assert planner._farmed_once is False
+    assert planner._deposited_once is False
+    assert planner._staircase_attempts == 0
+
+    # 3. _recent_partial_smelt matches _format_smelt_outcome's `(rem=N)` and `partial` strings.
+    assert planner._recent_partial_smelt(
+        {"recent_turns": [{"action": "smelt", "outcome": "smelted:iron_ingotx2(rem=3)"}]}
+    )
+    assert planner._recent_partial_smelt(
+        {"recent_turns": [{"action": "smelt", "outcome": "smelt:partial:iron_ingotx1"}]}
+    )
+    assert not planner._recent_partial_smelt(
+        {"recent_turns": [{"action": "smelt", "outcome": "smelted:iron_ingotx4"}]}
+    )
+
+    # 4. decide_l2 recognizes `farmed:harvest` / `farm:harvest` and `camp_chests`, and aligns
+    #    with achieved-tier progression stages (`stone` has stone_pickaxe, `iron` has full kit).
+    farmed_payload = {
+        "state": {
+            "progression_stage": "iron",
+            "dimension": "overworld",
+            "time_of_day": "day",
+            "pos": [0.5, 64.0, 0.5],
+            "safe_food_count": 4,
+            "free_slots": 20,
+            "sky_exposed": True,
+            "equipment": {
+                "main_hand": "iron_pickaxe",
+                "off_hand": "shield",
+                "chest": "iron_chestplate",
+            },
+            "inventory_summary": [
+                "stone_sword:1",
+                "torch:8",
+                "white_bed:1",
+            ],
+            "nearby_resources": ["stone"],
+            "nearby_entities": [],
+            "waypoints": [],
+            "camp_chests": {"chest": ["cobblestone:32"]},
+        },
+        "recent_turns": [{"action": "farm", "outcome": "farmed:harvest:h3/p3"}],
+        "recent_failures": [],
+        "routing_hint": {},
+    }
+    dec_bed = planner.decide_l2(farmed_payload)
+    assert planner._farmed_once is True
+    assert planner._deposited_once is True
+    assert dec_bed["action"] == "place" and dec_bed["item_name"] == "white_bed"
+
+    planner_partial_farm = ProgressionAutopilotPlanner()
+    planner_partial_farm.decide_l2(
+        {
+            **farmed_payload,
+            "recent_turns": [{"action": "farm", "outcome": "farm:harvest:h1/p1(partial)"}],
+        }
+    )
+    assert planner_partial_farm._farmed_once is True
+
+    # 5. SimServerProcess keeps start_sync/close_sync only (dead async start/close removed).
+    assert hasattr(SimServerProcess, "start_sync")
+    assert hasattr(SimServerProcess, "close_sync")
+    assert not hasattr(SimServerProcess, "start")
+    assert not hasattr(SimServerProcess, "close")
 
 
 async def test_s00_zero_api_egress_guard_and_fault_injection(

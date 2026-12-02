@@ -544,8 +544,9 @@ function renderAffectionUsers(){
         confirmLabel:'应用分值'
       });
       if(raw===null)return;
-      const target=Number(raw.trim());
-      if(!Number.isInteger(target)||target<minScore||target>maxScore)throw Error('好感度须为 '+minScore+'～'+maxScore+' 的整数');
+      const trimmed=raw.trim();
+      const target=Number(trimmed);
+      if(!trimmed||!Number.isInteger(target)||target<minScore||target>maxScore)throw Error('好感度须为 '+minScore+'～'+maxScore+' 的整数');
       await saveAffectionUser(u.user_id,plat,target,u.nickname||'','admin_custom');
     });
     const histBtn=button('流水',async()=>{
@@ -698,9 +699,9 @@ $('aff-history-refresh').addEventListener('click',e=>busy(e.target,()=>loadAffec
 const debouncedAffSearch=debounceFn(()=>{if(affectionState)renderAffectionUsers();},150);
 $('aff-search').addEventListener('input',debouncedAffSearch);
 bindFormSubmit('aff-config-form','aff-save-config',async()=>{
-  const initScore=Number($('aff-initial-score').value);
-  const dailyCap=Number($('aff-daily-cap').value);
-  const unmuteScore=Number($('aff-unmute-score').value);
+  const initScoreRaw=$('aff-initial-score').value.trim();
+  const dailyCapRaw=$('aff-daily-cap').value.trim();
+  const unmuteScoreRaw=$('aff-unmute-score').value.trim();
   const cooldownDaysRaw=$('aff-cooldown-days').value.trim();
   const cooldownTargetRaw=$('aff-cooldown-target').value.trim();
   const violInjRaw=$('aff-viol-inj').value.trim();
@@ -708,6 +709,9 @@ bindFormSubmit('aff-config-form','aff-save-config',async()=>{
   const violFloorRaw=$('aff-viol-floor').value.trim();
   const pokeIgnoreRaw=$('aff-silent-poke-ignore-after').value.trim();
   const pokeResetRaw=$('aff-silent-poke-reset-min').value.trim();
+  const initScore=Number(initScoreRaw);
+  const dailyCap=Number(dailyCapRaw);
+  const unmuteScore=Number(unmuteScoreRaw);
   const cooldownDays=Number(cooldownDaysRaw);
   const cooldownTarget=Number(cooldownTargetRaw);
   const violInj=Number(violInjRaw);
@@ -716,9 +720,9 @@ bindFormSubmit('aff-config-form','aff-save-config',async()=>{
   const pokeIgnoreAfter=Number(pokeIgnoreRaw);
   const pokeResetMin=Number(pokeResetRaw);
   const farewell=$('aff-farewell').value.trim();
-  if(!Number.isInteger(initScore)||initScore<1||initScore>100)throw Error('非 Owner 初始分须为 1–100 的整数');
-  if(!Number.isInteger(dailyCap)||dailyCap<0||dailyCap>50)throw Error('每日正向加分上限须为 0–50 的整数');
-  if(!Number.isInteger(unmuteScore)||unmuteScore<1||unmuteScore>60)throw Error('解封恢复分须为 1–60 的整数');
+  if(!initScoreRaw||!Number.isInteger(initScore)||initScore<1||initScore>100)throw Error('非 Owner 初始分须为 1–100 的整数');
+  if(!dailyCapRaw||!Number.isInteger(dailyCap)||dailyCap<0||dailyCap>50)throw Error('每日正向加分上限须为 0–50 的整数');
+  if(!unmuteScoreRaw||!Number.isInteger(unmuteScore)||unmuteScore<1||unmuteScore>60)throw Error('解封恢复分须为 1–60 的整数');
   if(!cooldownDaysRaw||!Number.isInteger(cooldownDays)||cooldownDays<0||cooldownDays>90)throw Error('冷静期自动回暖天数须为 0–90 的整数');
   if(!cooldownTargetRaw||!Number.isInteger(cooldownTarget)||cooldownTarget<20||cooldownTarget>60)throw Error('冷静期回暖目标分须为 20–60 的整数');
   if(!violInjRaw||!Number.isInteger(violInj)||violInj<-50||violInj>0)throw Error('注入拦截好感扣分须为 -50–0 的整数');
@@ -763,14 +767,15 @@ $('aff-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
 bindFormSubmit('aff-user-form','aff-set-submit',async()=>{
   const platform=$('aff-set-platform').value.trim().toLowerCase();
   const uid=$('aff-set-uid').value.trim();
-  const score=Number($('aff-set-score').value);
+  const scoreRaw=$('aff-set-score').value.trim();
+  const score=Number(scoreRaw);
   const nickname=$('aff-set-nickname').value.trim();
   const reason=$('aff-set-reason').value.trim()||'admin_set';
   if(!/^[a-z][a-z0-9_]{0,47}$/.test(platform))throw Error('平台标识须以小写字母开头，仅含小写字母、数字和下划线');
   if(platform==='onebot'&&!/^[1-9][0-9]{0,19}$/.test(uid))throw Error('OneBot QQ 号须为不含前导零的纯数字');
   else if(platform==='qq'&&!/^[A-Za-z0-9_-]{1,128}$/.test(uid))throw Error('QQ 官方 ID 仅支持字母、数字、下划线或短横线');
   else if(platform!=='onebot'&&platform!=='qq'&&!/^[A-Za-z0-9_.:@-]{1,128}$/.test(uid))throw Error('用户 ID 须为 1–128 位字母、数字或 _ . : @ -');
-  if(!Number.isInteger(score)||score<0||score>120)throw Error('目标好感度须为 0–120 的整数');
+  if(!scoreRaw||!Number.isInteger(score)||score<0||score>120)throw Error('目标好感度须为 0–120 的整数');
   await saveAffectionUser(uid,platform,score,nickname,reason);
   $('aff-set-uid').value='';
   $('aff-set-nickname').value='';
