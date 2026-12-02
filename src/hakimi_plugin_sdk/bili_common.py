@@ -45,6 +45,8 @@ COVER_URL_RE = re.compile(
 MAX_COVER_THUMB_BYTES = 98_304
 
 CREDENTIAL_KEYS: tuple[str, ...] = ("sessdata", "bili_jct", "buvid3", "buvid4")
+REFRESH_TOKEN_KEY = "refresh_token"
+ALL_CREDENTIAL_KEYS: tuple[str, ...] = (*CREDENTIAL_KEYS, REFRESH_TOKEN_KEY)
 COOKIE_NAMES: dict[str, str] = {
     "sessdata": "SESSDATA",
     "bili_jct": "bili_jct",
@@ -354,9 +356,11 @@ class CredentialUpdate(BaseModel):
     bili_jct: str = ""
     buvid3: str = ""
     buvid4: str = ""
+    refresh_token: str = ""
     clear: bool = False
+    clear_cooldown: bool = False
 
-    @field_validator(*CREDENTIAL_KEYS)
+    @field_validator(*ALL_CREDENTIAL_KEYS)
     @classmethod
     def valid(cls, value: str) -> str:
         return validate_cookie(value)
@@ -384,6 +388,7 @@ class Selection(BaseModel):
 
 
 __all__ = [
+    "ALL_CREDENTIAL_KEYS",
     "API_ORIGIN",
     "BVID",
     "BVID_RE",
@@ -403,6 +408,7 @@ __all__ = [
     "PUBLIC_DEGRADE_ERRORS",
     "PUBLIC_READ_PATHS",
     "PUBLIC_USER_AGENT",
+    "REFRESH_TOKEN_KEY",
     "RISK_CODES",
     "RISK_COOLDOWN_SECONDS",
     "SHORT_LINK_HOSTS",

@@ -839,3 +839,29 @@ body:not(.authenticated) main {
 .mc-inline-check input[type="checkbox"] {
   margin: 0;
 }
+
+/* B 站扫码登录与 Cookie 自动续期 */
+.bili-qr-panel {
+  margin: 12px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--soft-2) 60%, transparent);
+}
+.bili-qr-box {
+  margin-top: 10px;
+  display: inline-flex;
+  padding: 10px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid var(--line);
+}
+.bili-qr-box[hidden] {
+  display: none;
+}
+.bili-qr-box svg {
+  display: block;
+  width: 196px;
+  height: 196px;
+  shape-rendering: crispEdges;
+}

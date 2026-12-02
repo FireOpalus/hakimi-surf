@@ -312,12 +312,16 @@ class RemoteBiliWatcher:
                 base.append(item)
         return base
 
-    def _protect_secrets(self, creds: dict[str, str]) -> None:
+    def _protect_secrets(self, creds: dict[str, str], *, refresh_token: str = "") -> None:
         cookie_vals = [
             str(creds.get(k) or "")
             for k in CREDENTIAL_KEYS
             if isinstance(creds.get(k), str) and creds.get(k)
         ]
+        if isinstance(refresh_token, str) and refresh_token:
+            cookie_vals.append(refresh_token)
+        elif isinstance(creds.get("refresh_token"), str) and creds.get("refresh_token"):
+            cookie_vals.append(str(creds["refresh_token"]))
         set_runtime_secret_bucket(self.s, "bilibili", cookie_vals)
         refresh = getattr(self.svc, "refresh_secrets", None)
         if callable(refresh):
@@ -477,8 +481,7 @@ class RemoteBiliWatcher:
             self.blocked_until = self.clock() + RISK_COOLDOWN_SECONDS
 
     async def initialize(self) -> None:
-        creds, _ = await self._load_credentials_from_store()
-        self._protect_secrets(creds)
+        await self._protect_stored_credentials()
         state = await self._load_account_state_from_store()
         if isinstance(state, dict):
             val = _finite_float(state.get("blocked_until"))
@@ -528,8 +531,7 @@ class RemoteBiliWatcher:
                     if code in _REVOCATION_ERRORS:
                         raise
 
-            creds, _ = await self._load_credentials_from_store()
-            self._protect_secrets(creds)
+            creds = await self._protect_stored_credentials()
 
             # `buvid4` SPI autofill updates KV `"credentials"` without rotating account session;
             # keep `credentials_epoch` unchanged so an active VideoWatch download stays valid.
@@ -1236,6 +1238,14 @@ class RemoteBiliWatcher:
                     if row is not None:
                         watched_counts = dict(row)
 
+        kv_creds_raw = await self._kv_get("credentials")
+        has_refresh_token = False
+        if isinstance(kv_creds_raw, dict):
+            raw_rt = kv_creds_raw.get("refresh_token")
+            if not raw_rt and isinstance(kv_creds_raw.get("creds"), dict):
+                raw_rt = kv_creds_raw["creds"].get("refresh_token")
+            has_refresh_token = isinstance(raw_rt, str) and bool(raw_rt.strip())
+
         return {
             "config": policy,
             "source": policy_source,
@@ -1245,6 +1255,13 @@ class RemoteBiliWatcher:
             "buvid4_autofill": {
                 "status": buvid4_status,
                 "attempted_at": buvid4_attempted_at,
+            },
+            "cookie_refresh": {
+                "configured": has_refresh_token,
+                "status": account_state.get("refresh_status")
+                or ("ready" if has_refresh_token else "unconfigured"),
+                "last_check_at": _finite_float(account_state.get("last_refresh_check_at")),
+                "last_refreshed_at": _finite_float(account_state.get("last_refreshed_at")),
             },
             "account_mask": account_mask,
             "checked_at": _finite_float(account_state.get("checked_at")),
@@ -1310,18 +1327,71 @@ class RemoteBiliWatcher:
         self.credentials_epoch += 1
         creds, _ = await self._load_credentials_from_store()
         merged_creds = dict(creds)
+        raw_rt = ""
         if isinstance(payload, dict) and not payload.get("clear"):
             for k in CREDENTIAL_KEYS:
                 raw_val = payload.get(k)
                 if isinstance(raw_val, str) and raw_val:
                     merged_creds[k] = raw_val
-        self._protect_secrets(merged_creds)
+            if isinstance(payload.get("refresh_token"), str) and payload.get("refresh_token"):
+                raw_rt = payload["refresh_token"]
+        if isinstance(payload, dict) and payload.get("clear_cooldown"):
+            self.blocked_until = 0.0
+        self._protect_secrets(merged_creds, refresh_token=raw_rt)
         if isinstance(res, dict):
             out = dict(res)
             if isinstance(out.get("credentials"), dict):
                 out["credentials"] = {k: bool(out["credentials"].get(k)) for k in CREDENTIAL_KEYS}
             return out
         return await self.status()
+
+    async def _protect_stored_credentials(self) -> dict[str, str]:
+        creds, _ = await self._load_credentials_from_store()
+        kv_creds = await self._kv_get("credentials")
+        rt = ""
+        if isinstance(kv_creds, dict):
+            raw_rt = kv_creds.get("refresh_token")
+            if isinstance(raw_rt, str) and raw_rt:
+                rt = raw_rt
+        self._protect_secrets(creds, refresh_token=rt)
+        return creds
+
+    async def qr_start(self) -> dict[str, Any]:
+        proxy = self._require_online_proxy(unavailable_code="bilibili_module_unavailable")
+        res = await proxy.call_raw_rpc("bili.account.qr_start", {}, timeout=30.0)
+        return dict(res) if isinstance(res, dict) else {}
+
+    async def qr_poll(self, qrcode_key: str) -> dict[str, Any]:
+        proxy = self._require_online_proxy(unavailable_code="bilibili_module_unavailable")
+        res = await proxy.call_raw_rpc(
+            "bili.account.qr_poll", {"qrcode_key": qrcode_key}, timeout=30.0
+        )
+        out = dict(res) if isinstance(res, dict) else {}
+        if out.get("status") == "confirmed":
+            self._cred_update_seq += 1
+            self.credentials_epoch += 1
+            self.blocked_until = 0.0
+            await self._protect_stored_credentials()
+        return out
+
+    async def refresh_cookie(self, *, force: bool = True) -> dict[str, Any]:
+        proxy = self._require_online_proxy(unavailable_code="bilibili_module_unavailable")
+        try:
+            res = await proxy.call_raw_rpc(
+                "bili.account.refresh_cookie", {"force": bool(force)}, timeout=45.0
+            )
+        except Rejected as exc:
+            code = str(exc)
+            if code in _RISK_CODES or code == "bili_account_cooling_down":
+                await self._sync_cooldown_from_store(default_risk=(code in _RISK_CODES))
+            raise
+        out = dict(res) if isinstance(res, dict) else {}
+        if out.get("refreshed"):
+            self._cred_update_seq += 1
+            self.credentials_epoch += 1
+            self.blocked_until = 0.0
+            await self._protect_stored_credentials()
+        return out
 
     async def nav(self) -> dict[str, Any]:
         proxy = self._require_online_proxy(

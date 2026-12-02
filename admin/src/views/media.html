@@ -230,15 +230,27 @@
     <p class="muted">仅使用独立小号。优先读取推荐、关注动态、简介、字幕和热评；可单独启用受限原片分析。不伪造播放心跳，不发评论、弹幕、私信或自动关注。遇到凭证过期或验证码风控立即暂停 12 小时。</p>
     <p id="bili-state"></p>
     <p id="bili-watch-history"></p>
+    <div class="bili-qr-panel">
+      <div class="row">
+        <button type="button" id="bili-qr-start" class="primary">扫码登录 B 站（推荐，自动续期）</button>
+        <button type="button" id="bili-qr-cancel" class="secondary" hidden>取消扫码</button>
+        <button type="button" id="bili-refresh-cookie" class="secondary">检查并续期 Cookie</button>
+      </div>
+      <p id="bili-qr-status" class="muted" role="status"></p>
+      <div id="bili-qr-box" class="bili-qr-box" hidden aria-label="B 站登录二维码"></div>
+    </div>
     <form id="bili-credentials">
       <div class="grid">
         <div><label for="bili-sessdata">SESSDATA（仅粘贴值）</label><input id="bili-sessdata" type="password" autocomplete="off" maxlength="4096"></div>
         <div><label for="bili-jct">bili_jct（互动需要）</label><input id="bili-jct" type="password" autocomplete="off" maxlength="4096"></div>
         <div><label for="bili-buvid3">buvid3（可选）</label><input id="bili-buvid3" type="password" autocomplete="off" maxlength="4096"></div>
         <div><label for="bili-buvid4">buvid4（可选，缺失自动补全）</label><input id="bili-buvid4" type="password" autocomplete="off" maxlength="4096"></div>
+        <div><label for="bili-refresh-token">refresh_token / ac_time_value（可选，自动续期）</label><input id="bili-refresh-token" type="password" autocomplete="off" maxlength="256"></div>
       </div>
+      <label class="mc-inline-check"><input id="bili-clear-cooldown" type="checkbox"> 保存新凭证时同时解除 12 小时冷却</label>
       <p id="bili-credential-state" class="muted"></p>
-      <p class="muted">后台不回显 Cookie；留空表示保持原值，单独粘贴值，不粘贴完整 Cookie 请求头。</p>
+      <p id="bili-refresh-state" class="muted"></p>
+      <p class="muted">后台不回显 Cookie；留空表示保持原值，单独粘贴值，不粘贴完整 Cookie 请求头。扫码登录会自动写入 refresh_token 并开启每 6 小时静默检查续期。</p>
       <div class="row"><button type="submit" class="primary">加密保存凭证</button><button type="button" id="bili-test" class="secondary">测试凭证有效性（nav）</button><button type="button" id="bili-clear" class="danger push-end">清除保存的凭证</button></div>
     </form>
   </div>

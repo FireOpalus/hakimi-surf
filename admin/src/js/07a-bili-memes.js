@@ -3,11 +3,92 @@ const {$,text,el,dateTime,table,button,trackDirty,clearDirty,onLogout,bindFormSu
 const api=(...a)=>App.core.api(...a),apiRaw=(...a)=>App.core.apiRaw(...a),busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDialog=(...a)=>App.core.confirmDialog(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
 
 const biliRunStatusLabels={ok:'完成',done:'完成',completed:'完成',skipped:'跳过',cooldown:'风控冷却',failed:'失败',uncertain:'结果不确定'};
+const biliRefreshLabels={ready:'已就绪',fresh:'当前有效（无需续期）',refreshed:'已自动续期',unconfigured:'未配置 refresh_token（建议扫码登录开启自动续期）',no_refresh_token:'未配置 refresh_token（建议扫码登录开启自动续期）',bili_cookie_expired:'Cookie 已过期，请重新扫码'};
 const videoStatusLabels={succeeded:'成功',ok:'成功',done:'成功',failed:'失败',uncertain:'结果不确定',working:'处理中'};
+
+let biliQrTimer=null;
+let biliQrKey='';
+let biliQrPolling=false;
+
+function stopBiliQr(msg=''){
+  if(biliQrTimer){clearTimeout(biliQrTimer);biliQrTimer=null;}
+  biliQrKey='';
+  biliQrPolling=false;
+  const box=$('bili-qr-box');
+  if(box){box.replaceChildren();box.hidden=true;}
+  const cancelBtn=$('bili-qr-cancel');
+  if(cancelBtn)cancelBtn.hidden=true;
+  if(msg!==null)text('bili-qr-status',msg);
+}
+
+function renderQrSvg(container,modules){
+  const n=Array.isArray(modules)?modules.length:0;
+  if(!n)return;
+  const ns='http://www.w3.org/2000/svg',quiet=4,total=n+quiet*2;
+  const svg=document.createElementNS(ns,'svg');
+  svg.setAttribute('viewBox',`0 0 ${total} ${total}`);
+  svg.setAttribute('role','img');
+  svg.setAttribute('aria-label','B 站扫码登录二维码');
+  const bg=document.createElementNS(ns,'rect');
+  bg.setAttribute('width',String(total));
+  bg.setAttribute('height',String(total));
+  bg.setAttribute('fill','#ffffff');
+  svg.appendChild(bg);
+  let d='';
+  for(let r=0;r<n;r++){
+    const row=modules[r];
+    for(let c=0;c<row.length;c++){
+      if(row[c]==='1')d+=`M${c+quiet} ${r+quiet}h1v1h-1z`;
+    }
+  }
+  const path=document.createElementNS(ns,'path');
+  path.setAttribute('d',d);
+  path.setAttribute('fill','#000000');
+  svg.appendChild(path);
+  container.replaceChildren(svg);
+  container.hidden=false;
+}
+
+async function pollBiliQr(){
+  if(!biliQrKey||!App.core.token||biliQrPolling)return;
+  biliQrPolling=true;
+  const key=biliQrKey;
+  try{
+    const r=await api('bili-account/qr-poll','POST',{qrcode_key:key});
+    if(!App.core.token||biliQrKey!==key)return;
+    if(r.status==='waiting'){
+      text('bili-qr-status','请使用手机 B 站 App 扫码登录…');
+      biliQrTimer=setTimeout(()=>{biliQrPolling=false;pollBiliQr();},2500);
+      return;
+    }
+    if(r.status==='scanned'){
+      text('bili-qr-status','已扫描，请在手机 B 站上点击「确认登录」…');
+      biliQrTimer=setTimeout(()=>{biliQrPolling=false;pollBiliQr();},2000);
+      return;
+    }
+    if(r.status==='expired'){
+      stopBiliQr('二维码已过期，请重新点击「扫码登录 B 站」。');
+      return;
+    }
+    if(r.status==='confirmed'){
+      const mask=r.account_mask?('（账号 '+r.account_mask+'）'):'';
+      const rtNote=r.has_refresh_token?'，已开启自动续期并解除冷却':'，已解除冷却';
+      stopBiliQr('扫码登录成功'+mask+rtNote+'。');
+      notice('B 站扫码登录成功'+mask+rtNote);
+      await biliAccount();
+      return;
+    }
+    stopBiliQr('扫码状态异常，请重试。');
+  }catch(err){
+    if(biliQrKey===key)stopBiliQr('扫码轮询失败：'+(err?.message||err));
+  }finally{
+    if(!biliQrTimer)biliQrPolling=false;
+  }
+}
 
 async function biliAccount(){
   const d=await api('bili-account');if(!App.core.token)return;
-  const c=d.config,h=d.watch_history_counts;
+  const c=d.config,h=d.watch_history_counts,rf=d.cookie_refresh||{};
   $('bili-enabled').checked=c.enabled;
   $('bili-like').checked=c.allow_like;
   $('bili-favorite').checked=c.allow_favorite;
@@ -16,7 +97,9 @@ async function biliAccount(){
   clearDirty('bili-policy');
   text('bili-state','账号 '+(d.account_mask||'未验证')+' · 时区 '+zoneLabel(d.timezone)+' · 配置来自 '+(cfgSourceLabels[d.source]||d.source)+' · 今日互动尝试 '+d.actions_today+' 次'+(d.uncertain_actions?' · 互动回执待核实 '+d.uncertain_actions+' 条':'')+(d.cooldown_until>Date.now()/1000?' · 冷却至 '+dateTime(d.cooldown_until):'')+(d.last_error?' · '+d.last_error:''));
   text('bili-watch-history','学习完成 '+h.done+' 条 · 处理中 '+h.processing+' 条 · 读取暂时失败 '+h.retryable+' 条'+(h.exhausted?'（其中 '+h.exhausted+' 条已达重试上限）':'')+' · 结果待核实 '+h.uncertain+' 条');
-  text('bili-credential-state','凭证来源 '+(cfgSourceLabels[d.credential_source]||d.credential_source)+' · '+Object.entries(d.credentials).map(([k,v])=>k+': '+(v?'已设置（隐藏）':'未设置')).join(' · '));
+  text('bili-credential-state','凭证来源 '+(cfgSourceLabels[d.credential_source]||d.credential_source)+' · '+Object.entries(d.credentials).map(([k,v])=>k+': '+(v?'已设置（隐藏）':'未设置')).join(' · ')+' · refresh_token: '+(rf.configured?'已设置（隐藏）':'未设置'));
+  const rfLabel=biliRefreshLabels[rf.status]||rf.status||'未知';
+  text('bili-refresh-state','Cookie 自动续期：'+rfLabel+(rf.last_check_at?' · 上次检查 '+dateTime(rf.last_check_at):'')+(rf.last_refreshed_at?' · 上次续期 '+dateTime(rf.last_refreshed_at):''));
   table('bili-runs',['触发来源','状态','时间','原因'],d.recent_runs.map(x=>[x.slot.startsWith('life-')?'世界引擎':x.slot.startsWith('manual')?'手动':x.slot,biliRunStatusLabels[x.status]||x.status,dateTime(x.created),x.reason||'—']));
   await videoWatch();
 }
@@ -47,11 +130,33 @@ $('bili-refresh').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('bili-account','刷新 B 站账号状态')))return;
   await biliAccount();
 }));
+$('bili-qr-start').addEventListener('click',e=>busy(e.target,async()=>{
+  stopBiliQr('正在生成 B 站登录二维码…');
+  const r=await api('bili-account/qr-start','POST');
+  if(!App.core.token)return;
+  biliQrKey=r.qrcode_key||'';
+  renderQrSvg($('bili-qr-box'),r.qr_modules);
+  $('bili-qr-cancel').hidden=false;
+  text('bili-qr-status','请打开手机 B 站 App 扫描二维码（'+(r.via_cn_node?'经境内家宽节点':'本机直连')+'，约 3 分钟有效）…');
+  biliQrTimer=setTimeout(pollBiliQr,2000);
+}));
+$('bili-qr-cancel').addEventListener('click',()=>stopBiliQr('已取消扫码。'));
+$('bili-refresh-cookie').addEventListener('click',e=>busy(e.target,async()=>{
+  notice('正在检查 B 站 Cookie 续期状态…');
+  const r=await api('bili-account/refresh','POST');
+  if(r.refreshed)notice('B 站 Cookie 续期成功并已生效');
+  else if(r.reason==='fresh')notice('当前 B 站 Cookie 仍有效，无需续期');
+  else if(r.reason==='no_refresh_token')notice('尚未配置 refresh_token，请先点击「扫码登录 B 站」开启自动续期',true);
+  else notice('Cookie 续期结果：'+(r.status||r.reason||'ok'));
+  await biliAccount();
+}));
 bindFormSubmit('bili-credentials',async()=>{
-  await api('bili-account/credentials','POST',{sessdata:$('bili-sessdata').value.trim(),bili_jct:$('bili-jct').value.trim(),buvid3:$('bili-buvid3').value.trim(),buvid4:$('bili-buvid4').value.trim()});
-  for(const id of ['bili-sessdata','bili-jct','bili-buvid3','bili-buvid4'])$(id).value='';
+  const clearCooldown=$('bili-clear-cooldown').checked;
+  await api('bili-account/credentials','POST',{sessdata:$('bili-sessdata').value.trim(),bili_jct:$('bili-jct').value.trim(),buvid3:$('bili-buvid3').value.trim(),buvid4:$('bili-buvid4').value.trim(),refresh_token:$('bili-refresh-token').value.trim(),clear_cooldown:clearCooldown});
+  for(const id of ['bili-sessdata','bili-jct','bili-buvid3','bili-buvid4','bili-refresh-token'])$(id).value='';
+  $('bili-clear-cooldown').checked=false;
   clearDirty('bili-credentials');
-  notice('凭证已加密保存；原有风控冷却继续有效');
+  notice(clearCooldown?'凭证已加密保存并解除 12 小时冷却':'凭证已加密保存；原有风控冷却继续有效');
   await biliAccount();
 });
 bindFormSubmit('bili-policy',async()=>{
@@ -61,7 +166,7 @@ bindFormSubmit('bili-policy',async()=>{
 });
 $('bili-clear').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('清除保存的 B 站凭证，停止账号巡逻？',{danger:true,confirmLabel:'清除凭证'})))return;
-  await api('bili-account/credentials','POST',{clear:true});for(const id of ['bili-sessdata','bili-jct','bili-buvid3','bili-buvid4'])$(id).value='';clearDirty('bili-credentials');notice('已清除保存的 B 站凭证');await biliAccount();
+  await api('bili-account/credentials','POST',{clear:true});for(const id of ['bili-sessdata','bili-jct','bili-buvid3','bili-buvid4','bili-refresh-token'])$(id).value='';$('bili-clear-cooldown').checked=false;clearDirty('bili-credentials');notice('已清除保存的 B 站凭证');await biliAccount();
 }));
 $('bili-reset').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复 B 站小号巡逻的 .env 初始设置？',{danger:true,confirmLabel:'恢复 .env 设置'})))return;
@@ -221,10 +326,11 @@ trackDirty('bili-policy','小号巡逻设置');
 trackDirty('video-watch-policy','原片分析设置');
 
 onLogout(()=>{
+  stopBiliQr('');
   clearMemePreviews(true);
   clearMemeQueue();
   text('meme-prompt-count','当前已加载到 Prompt 的有效表情数量：0');
-  for(const id of ['bili-state','bili-watch-history','bili-credential-state','video-watch-state'])text(id,'');
+  for(const id of ['bili-state','bili-watch-history','bili-credential-state','bili-refresh-state','video-watch-state'])text(id,'');
   for(const id of ['bili-runs','video-watch-attempts'])$(id).replaceChildren();
 });
 

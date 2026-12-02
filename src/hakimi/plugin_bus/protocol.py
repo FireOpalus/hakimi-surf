@@ -114,6 +114,9 @@ _NODE_BRIDGE_PLUGIN_ACTIONS: dict[str, frozenset[str]] = {
             "bili.request",
             "bili.cover_thumb",
             "bili.video_storyboard",
+            "bili.qr_generate",
+            "bili.qr_poll",
+            "bili.cookie_refresh",
         }
     ),
 }
