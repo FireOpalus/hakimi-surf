@@ -222,3 +222,51 @@ async def test_active_session_same_module_high_event_uses_15m_coalesce_cooldown(
     # High event from a DIFFERENT module still wakes in 60s
     await ws.publish_event("bilibili_surf", "bili_hot", {}, importance="high", now=dm.clock())
     assert planner.next_plan_at <= dm.clock() + 10
+
+
+async def test_active_session_real_module_object_enforces_45m_cooldown(dm):
+    """active_session_exit() returns (module_obj, spec), not (str, spec)."""
+    from hakimi.life_engine import ACTIVE_SESSION_EVENT_COOLDOWN_SECONDS
+
+    engine = dm.service.life_engine
+    planner = engine.planner
+    ws = dm.service.world_state
+    fake = setup_model(dm, intents=[])
+
+    # Run initial plan to populate last_plan_at
+    await planner.plan_once(now=dm.clock())
+    assert len(fake.calls) == 1
+    base_plan_at = planner.last_plan_at
+
+    # Enter real active MC session (no monkeypatch: active_session_exit() returns (mc_mod, spec))
+    await ws.experience.mc_snapshot("mine", dm.clock())
+    resolved = engine.active_session_exit()
+    assert resolved is not None and getattr(resolved[0], "module_id", None) == "minecraft"
+
+    # Same-module high events (mc_rare_find / mc_progression_milestone) must coalesce to 45m
+    await ws.publish_event(
+        "minecraft",
+        "mc_rare_find",
+        {"block": "diamond_ore"},
+        importance="high",
+        now=dm.clock() + 10,
+    )
+    assert planner.next_plan_at >= base_plan_at + ACTIVE_SESSION_EVENT_COOLDOWN_SECONDS
+
+    dm.time[0] = base_plan_at + 120
+    await ws.experience.mc_snapshot("mine", dm.clock())
+    await ws.publish_event(
+        "minecraft",
+        "mc_progression_milestone",
+        {"stage": "iron", "summary": "迈入铁器时代"},
+        importance="high",
+        now=dm.clock(),
+    )
+    assert planner.next_plan_at >= base_plan_at + ACTIVE_SESSION_EVENT_COOLDOWN_SECONDS
+    skipped = await planner.plan_once(now=dm.clock(), automatic=True)
+    assert skipped["status"] == "not_due"
+    assert len(fake.calls) == 1
+
+    # Different-module high event still wakes within 60s
+    await ws.publish_event("bilibili_surf", "bili_hot", {}, importance="high", now=dm.clock())
+    assert planner.next_plan_at <= dm.clock() + 10

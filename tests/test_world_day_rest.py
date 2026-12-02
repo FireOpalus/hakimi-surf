@@ -342,3 +342,65 @@ async def test_world_day_rest_legacy_table_auto_migrates_day_columns(settings, s
     prefs = await world.experience.preferences(now)
     assert prefs["day_rest_count_today"] == 0
     assert prefs["day_rest_remaining_today"] == MAX_DAY_REST_PER_DAY
+
+
+async def test_day_rest_while_mc_active_releases_mc_and_exits_only_on_commit(dm, monkeypatch):
+    engine, world = dm.service.life_engine, dm.service.world_state
+    await engine.set_rest_policy(RestHoursConfig(rest_hours="23:00-08:00"))
+    dm.time[0] = stamp("2026-11-15T11:00:00")
+    await world.experience.advance(dm.clock())
+
+    mc_mod = dm.service.modules.get("minecraft")
+    assert mc_mod is not None
+    exit_calls: list[dict] = []
+
+    async def fake_disconnect(call):
+        exit_calls.append({"ticket": dict(call.ticket), "args": call.args.model_dump()})
+        await world.experience.mc_snapshot("", dm.clock(), disconnected=True)
+        return Outcome("done", "mc_acknowledged")
+
+    handler(dm, monkeypatch, "mc.disconnect", fake_disconnect)
+
+    # 1. Active MC HIGH-focus session (mc_until > now, low energy) still exposes day_rest_available
+    await world.update_state(energy=22)
+    await world.experience.mc_snapshot("mine", dm.clock())
+    assert world.current.current_module == "minecraft"
+    assert world.current.focus_level == "HIGH"
+    assert world.mc_until > dm.clock()
+
+    fake = choose_rest(dm, 30)
+    res = await engine.trigger_plan_once(now=dm.clock())
+    assert res["status"] == "planned"
+    assert fake.calls[0][1]["current_world_state"]["day_rest_available"] is True
+    assert fake.calls[0][1]["current_world_state"]["active_session_exit_action"] == "mc.disconnect"
+    assert dm.store.runtime.day_rest_end(dm.clock()) == dm.clock() + 1800
+    assert world.current.current_module == "idle"
+    assert world.current.mood == "resting"
+    assert world.mc_until == 0
+    assert len(exit_calls) == 1
+    assert exit_calls[0]["ticket"]["exit_reason"] == "day_rest"
+
+    # 2. Immediately after nap ends (3h cooldown active), active MC session must NOT be evicted
+    #    if planner outputs rest_minutes > 0 and start_day_rest_tx refuses due to cooldown.
+    dm.time[0] += 1800
+    await world.experience.advance(dm.clock())
+    await world.experience.mc_snapshot("online", dm.clock())
+    assert world.current.current_module == "minecraft"
+    assert world.mc_until > dm.clock()
+    exit_calls.clear()
+
+    choose_rest(dm, 30)
+    res_cd = await engine.trigger_plan_once(now=dm.clock())
+    assert res_cd["status"] == "planned"
+    assert not dm.store.runtime.day_rest_end(dm.clock())
+    assert world.current.current_module == "minecraft"
+    assert world.mc_until > dm.clock()
+    assert exit_calls == []
+
+    # 3. Bedtime sleeping still triggers exit_active_session(reason="sleeping") cleanly
+    dm.time[0] = stamp("2026-11-15T23:05:00")
+    await world.experience.mc_snapshot("online", dm.clock())
+    sleep_res = await engine.trigger_plan_once(now=dm.clock())
+    assert sleep_res["status"] == "sleeping"
+    assert len(exit_calls) == 1
+    assert exit_calls[0]["ticket"]["exit_reason"] == "sleeping"

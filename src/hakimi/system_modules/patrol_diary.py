@@ -52,6 +52,34 @@ class Module(SystemModule):
     def public_event_observers(self):
         return {"diary.milestone": self.record_milestone}
 
+    @staticmethod
+    def _format_high_milestone_summary(event) -> str:
+        payload = event.payload if isinstance(event.payload, dict) else {}
+        if event.event_type == "mc_rare_find":
+            raw_block = str(payload.get("block") or "").strip()
+            if raw_block.lower().startswith("minecraft:"):
+                raw_block = raw_block[10:]
+            if raw_block:
+                return trim_complete_text(f"发现稀有矿:{raw_block}", 120)
+            raw_summary = payload.get("summary")
+            if isinstance(raw_summary, str) and raw_summary.strip():
+                return trim_complete_text(raw_summary.strip(), 120)
+            return "发现稀有矿"
+        if event.event_type == "mc_progression_milestone":
+            raw_summary = payload.get("summary")
+            if isinstance(raw_summary, str) and raw_summary.strip():
+                return trim_complete_text(raw_summary.strip(), 120)
+            raw_stage = str(payload.get("stage") or "").strip()
+            if raw_stage:
+                return trim_complete_text(f"MC进度里程碑:{raw_stage}", 120)
+            return "MC进度里程碑"
+        if event.source_module == "minecraft":
+            raw_summary = payload.get("summary")
+            if isinstance(raw_summary, str) and raw_summary.strip():
+                return trim_complete_text(raw_summary.strip(), 120)
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return trim_complete_text(f"重要动态 {event.event_type} {data}", 120)
+
     async def record_milestone(self, event, now):
         if event.payload.get("private_first") or now >= event.created_at + 86400:
             return False
@@ -65,13 +93,15 @@ class Module(SystemModule):
                 return False
             await self.diary.patrol(key, summary, now=event.created_at)
             return True
-        if summary := event.payload.get("patrol_summary"):
-            await self.diary.patrol("milestone:" + event.id, summary, now=event.created_at)
+        raw_patrol = event.payload.get("patrol_summary")
+        if isinstance(raw_patrol, str) and raw_patrol.strip():
+            await self.diary.patrol(
+                "milestone:" + event.id, raw_patrol.strip(), now=event.created_at
+            )
             return True
         if event.importance != "high":
             return False
-        data = json.dumps(event.payload, ensure_ascii=False, separators=(",", ":"))
-        summary = trim_complete_text(f"重要动态 {event.event_type} {data}", 120)
+        summary = self._format_high_milestone_summary(event)
         await self.diary.world_event(
             "milestone:" + event.id,
             event.source_module,

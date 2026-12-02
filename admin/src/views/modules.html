@@ -195,11 +195,19 @@
 
 <section id="minecraft" class="tab" role="tabpanel" aria-labelledby="nav-minecraft" hidden>
   <div class="card"><h2>Minecraft 控制</h2>
+    <div id="mc-status-pills" class="pill-row"></div>
     <dl id="mc-overview" class="node-details"></dl>
     <p id="life-mc-status" class="muted"></p>
+    <div id="mc-guard-pills" class="pill-row"></div>
     <div class="mc-control-bar row">
-      <button id="life-mc-connect" type="button" class="secondary" disabled>上线进服 (connect)</button>
-      <button id="life-mc-disconnect" type="button" class="secondary" disabled>下线待机 (disconnect)</button>
+      <div class="mc-control-group">
+        <input id="life-mc-intent" type="text" maxlength="80" placeholder="可选进服意图（留空默认）" aria-label="进服意图" disabled>
+        <button id="life-mc-connect" type="button" class="secondary" disabled>上线进服 (connect)</button>
+      </div>
+      <div class="mc-control-group">
+        <button id="life-mc-disconnect" type="button" class="secondary" disabled>下线待机 (disconnect)</button>
+        <label class="mc-inline-check" for="life-mc-sleep-server"><input id="life-mc-sleep-server" type="checkbox" disabled> 顺带休眠服</label>
+      </div>
       <button id="life-mc-pause" type="button" class="secondary" disabled>暂停 MC</button>
       <button id="life-mc-resume" type="button" class="secondary" disabled>恢复 MC</button>
       <button id="life-mc-idle" type="button" class="secondary" disabled>MC 待命 (idle)</button>
@@ -218,8 +226,13 @@
       <button id="life-mc-chat-btn" type="submit" class="primary" disabled>公屏喊话 (chat)</button>
     </form>
   </div>
+  <div class="card"><h2>生存护栏、营地箱子与大脑遥测</h2>
+    <div id="mc-brain-stats" class="kpi-strip"></div>
+    <dl id="mc-telemetry-details" class="node-details"></dl>
+  </div>
   <div class="card"><h2>路标与近期动作流水</h2>
     <p id="mc-plan-summary" class="muted">暂无连贯计划或路标记录。</p>
+    <div id="mc-build-ideas" class="pill-row"></div>
     <div id="mc-waypoints-list" class="pill-row"></div>
     <div id="mc-action-log" class="table"></div>
   </div>

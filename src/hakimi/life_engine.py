@@ -471,7 +471,7 @@ class LifeBlockPlanner:
                     planning_context[k] = bool(planning_context.get(k, False)) or v
                 else:
                     planning_context[k] = v
-            fp = sanitize_sensor_text(module.planning_fingerprint(), self.s, max_tokens=32)
+            fp = sanitize_sensor_text(module.planning_fingerprint(), self.s, max_tokens=64)
             if fp:
                 module_fingerprints[module.module_id] = fp
         return planning_context, module_fingerprints
@@ -534,7 +534,12 @@ class LifeBlockPlanner:
         )
 
         budget = await self.store.budget_status()
-        preferences = await ws.experience.preferences(ts)
+        active_session = self.engine.active_session_exit()
+        can_release_mc = (
+            active_session is not None
+            and getattr(active_session[0], "module_id", active_session[0]) == "minecraft"
+        )
+        preferences = await ws.experience.preferences(ts, allow_release_mc=can_release_mc)
         preferences["day_rest_available"] = (
             preferences["day_rest_available"] and self.engine.day_rest_limit(ts) > ts
         )
@@ -544,7 +549,6 @@ class LifeBlockPlanner:
             if not action["budget_lane"] or paid_lane_available(budget, action["budget_lane"])
         ]
         offered = {action["name"] for action in available_actions}
-        active_session = self.engine.active_session_exit()
         agenda_day_iso = preflight.calendar.day.isoformat()
         async with self.store.lock:
             agenda_rows = await agenda_items(self.store, agenda_day_iso)
@@ -1194,6 +1198,13 @@ class LifeBlockPlanner:
             module_fingerprints=snapshot.module_fingerprints,
             near_has_pending=post_near_has_pending,
         )
+        active_before_commit = self.engine.active_session_exit() if day_rest else None
+        release_mc = bool(
+            day_rest
+            and active_before_commit is not None
+            and getattr(active_before_commit[0], "module_id", active_before_commit[0])
+            == "minecraft"
+        )
         enqueued_ids = await self.journal.commit(
             ws,
             acquired.run_id,
@@ -1205,13 +1216,21 @@ class LifeBlockPlanner:
             avoided=False,
             plan=(resolved_module, resolved_focus, resolved_mood),
             day_rest=day_rest,
+            release_mc=release_mc,
             agenda_changes=changes,
             applied_at=applied_at,
             final_signature=final_signature,
         )
         if day_rest:
             await ws.refresh()
-            await self.engine.exit_active_session(applied_at, reason="day_rest")
+            if not acquired.reasons.get("day_rest_unavailable") and self.store.runtime.day_rest_end(
+                day_rest[0]
+            ):
+                await self.engine.exit_active_session(
+                    applied_at,
+                    reason="day_rest",
+                    active_session=active_before_commit,
+                )
         await self._sync_plan_ledger(
             plan, plan_source=acquired.plan_source, snapshot=snapshot, ts=ts
         )
@@ -1394,7 +1413,9 @@ class LifeBlockPlanner:
             # avoid thrashing the macro planner every 60s on intra-session high events.
             active_session = self.engine.active_session_exit()
             same_active_module = (
-                active_session is not None and active_session[0] == event.source_module
+                active_session is not None
+                and getattr(active_session[0], "module_id", active_session[0])
+                == event.source_module
             )
             min_gap = ACTIVE_SESSION_EVENT_COOLDOWN_SECONDS if same_active_module else 60
             wake = max(now + 5, self.last_plan_at + min_gap)
@@ -1913,8 +1934,14 @@ class LifeEngine:
             return None
         return (module, spec)
 
-    async def exit_active_session(self, now: float, *, reason: str) -> bool:
-        resolved = self.active_session_exit()
+    async def exit_active_session(
+        self,
+        now: float,
+        *,
+        reason: str,
+        active_session: tuple[Any, Any] | None = None,
+    ) -> bool:
+        resolved = active_session if active_session is not None else self.active_session_exit()
         if resolved is None:
             return False
         module, spec = resolved

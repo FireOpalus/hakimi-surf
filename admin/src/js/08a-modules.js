@@ -272,8 +272,9 @@ async function loadModule(id){
   }else if(id==='bilibili_surf'){
     text('bili-module-backend','—');text('bili-module-autonomous','—');
   }else if(id==='minecraft'){
-    $('mc-overview').replaceChildren();text('life-mc-status','');
-    text('mc-plan-summary','');$('mc-waypoints-list').replaceChildren();$('mc-action-log').replaceChildren();
+    $('mc-status-pills').replaceChildren();$('mc-overview').replaceChildren();text('life-mc-status','');
+    $('mc-guard-pills').replaceChildren();$('mc-brain-stats').replaceChildren();$('mc-telemetry-details').replaceChildren();
+    text('mc-plan-summary','');$('mc-build-ideas').replaceChildren();$('mc-waypoints-list').replaceChildren();$('mc-action-log').replaceChildren();
     mcControls.forEach(control=>$(control).disabled=true);
   }
   const d=await api('life/modules/'+encodeURIComponent(id));

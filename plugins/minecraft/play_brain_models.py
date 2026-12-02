@@ -179,9 +179,39 @@ _CHAINABLE_ACTIONS = frozenset(
 )
 _WAYPOINTS_STATE_KEY = "mc_waypoints"
 _CAMP_MEMORY_STATE_KEY = "mc_camp_memory"
+_PROGRESSION_STATE_KEY = "mc_progression_state"
 _MAX_WAYPOINTS = 24
 _MAX_CHEST_RECORDS = 8
+_MAX_PENDING_BUILD_IDEAS = 5
 _ACTION_LOG_LIMIT = 30
+_PROGRESSION_STAGE_ORDER: dict[str, int] = {
+    "wood": 0,
+    "stone": 1,
+    "iron": 2,
+    "shelter_camp": 3,
+    "diamond": 4,
+    "nether_prep": 5,
+    "nether": 6,
+    "end_prep": 7,
+    "end_boss": 8,
+}
+_PROGRESSION_STAGE_LABELS: dict[str, str] = {
+    "wood": "木器开荒",
+    "stone": "石器阶段",
+    "iron": "铁器阶段",
+    "shelter_camp": "营地建设",
+    "diamond": "钻石阶段",
+    "nether_prep": "下界筹备",
+    "nether": "下界探索",
+    "end_prep": "末地筹备",
+    "end_boss": "末地决战",
+}
+_MILESTONE_WORTHY_STAGES: frozenset[str] = frozenset(
+    {"stone", "iron", "shelter_camp", "diamond", "nether_prep", "nether", "end_prep", "end_boss"}
+)
+_ROUTINE_RECAP_ACTIONS: frozenset[str] = frozenset(
+    {"observe", "look_signs", "place", "drop_junk", "evade", "sleep", "stay", "none", "idle"}
+)
 _WAYPOINT_NAME_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 _PINNED_WAYPOINTS = frozenset(
     {"home", "camp_bed", "last_death", "chest", "furnace", "workbench", "cave_entry"}
@@ -354,7 +384,8 @@ MC_PLAY_RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 MC_PLAY_TASK_INSTRUCTION = (
-    "结合 state(含 progression_stage/waypoints/camp_chests)、session_intent、active_plan、"
+    "结合 state(含 progression_stage/waypoints/camp_chests/pending_build_ideas)、"
+    "session_intent、active_plan、"
     "recent_turns、recent_chats、routing_hint 与 trigger，"
     "输出唯一符合 JSON Schema 的 Minecraft 决策：\n"
     '- say: 公屏中文短句(<=120字；无玩家或无需发言填""；严禁/指令)。\n'
@@ -616,6 +647,19 @@ class CampMemory:
 
 
 @dataclass
+class ProgressionState:
+    """Persistent cross-session Minecraft progression, recap brief, and build ideas."""
+
+    progression_stage: str = ""
+    highest_stage: str = ""
+    gear_summary: str = ""
+    last_session_summary: str = ""
+    last_session_at: float = 0.0
+    pending_build_ideas: list[str] = field(default_factory=list)
+    visited_dimensions: list[str] = field(default_factory=list)
+
+
+@dataclass
 class RecapBuffer:
     """Session-scoped recap highlights and milestones."""
 
@@ -623,6 +667,7 @@ class RecapBuffer:
     session_players: list[str] = field(default_factory=list)
     session_chat_highlights: list[str] = field(default_factory=list)
     session_milestones: list[str] = field(default_factory=list)
+    session_stage: str = ""
     session_recap_flushed: bool = False
 
     def reset_on_disconnect(self) -> None:
@@ -630,6 +675,7 @@ class RecapBuffer:
         self.session_players.clear()
         self.session_chat_highlights.clear()
         self.session_milestones.clear()
+        self.session_stage = ""
         self.session_recap_flushed = False
 
 

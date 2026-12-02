@@ -423,6 +423,8 @@ class _PlayBrainCruiseMixin:
             if chests_view:
                 payload["camp_chests"] = chests_view
                 payload["chest_contents"] = chests_view
+        if self._progression.pending_build_ideas:
+            payload["pending_build_ideas"] = list(self._progression.pending_build_ideas[:5])
         return payload
 
     def _append_recent_turn(
@@ -658,6 +660,14 @@ class _PlayBrainCruiseMixin:
             outcome=outcome_note,
         )
         self._record_last_turn_snapshot(self.plugin.snapshot, "goto")
+        if exec_res.action_ok and self._goto_relay is None:
+            self._record_turn_recap(
+                action="goto",
+                action_ok=True,
+                outcome_note=outcome_note,
+                last_res=exec_res.last_res,
+            )
+        await self.flush_progression_milestones()
         await self._push_status_safe()
         return True
 

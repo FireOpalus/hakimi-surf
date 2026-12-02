@@ -112,11 +112,12 @@ async def test_scope_origin_arguments_modes_and_readiness(settings, store):
         engine = svc.life_engine
         intents = [
             ticket("mc.pause"),
-            ticket("mc.goto", arguments={"x": True, "y": 1, "z": 1}),
+            ticket("mc.goto", origin="rule", arguments={"x": True, "y": 1, "z": 1}),
             ticket("mc.build_plan", scope="owner:20000"),
             ticket("qq.speak", scope="owner:30000"),
             ticket("mc.build_plan", arguments={"host": "127.0.0.1"}),
             ticket("unknown.read"),
+            ticket("mc.explore", origin="rule"),
             ticket("mc.explore"),
         ]
         ids = [await svc.world_state.enqueue_intent(row) for row in intents]
@@ -133,6 +134,7 @@ async def test_scope_origin_arguments_modes_and_readiness(settings, store):
             "invalid_action_arguments",
             "unknown_action",
             "mc_server_not_connected",
+            "action_origin_forbidden",
         ]
         planner_names = {a["name"] for a in engine.catalog.view({}, planner=True)}
         assert "mc.build_plan" in planner_names
@@ -640,7 +642,7 @@ async def test_rule_source_proof_and_shadow_compare_cannot_escalate(settings, st
             await store.one("SELECT status,result_reason FROM scheduled_intents WHERE id=?", (key,))
         ) == ("pending", "attention_lock")
         await engine.set_config({"action_modes": {"mc.build_plan": "shadow"}})
-        mismatch = ticket("mc.build_plan", verb="idle")
+        mismatch = ticket("mc.build_plan", verb="disconnect")
         key = await svc.world_state.enqueue_intent(mismatch)
         await engine.tick_gatekeeper_once(now=NOW)
         row = await store.one(

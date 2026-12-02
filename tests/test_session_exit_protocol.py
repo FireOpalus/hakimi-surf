@@ -51,7 +51,7 @@ async def exit_bus_env(settings: Any):
 
 
 def test_mc_brain_config_solo_cruise_interval_default() -> None:
-    assert McBrainConfig().solo_cruise_interval_seconds == 150.0
+    assert McBrainConfig().solo_cruise_interval_seconds == 90.0
 
 
 async def test_plugin_bus_session_exit_action_handshake_acceptance_and_rejection(
@@ -414,7 +414,7 @@ async def test_minecraft_plugin_declares_exit_action_goodbye_and_recap(
         assert emitted_recaps[-1][0]["reason"] == "day_rest"
         assert "小憩一会儿" in emitted_recaps[-1][1]["summary"]
 
-        # 3. Solo sleeping (no nearby_players) -> no goodbye chat, disconnect + recap("sleeping")
+        # 3. Solo sleeping (no nearby_players) -> no goodbye chat, auto sleep_server=True + recap
         emitted_recaps.clear()
         await plugin.update_snapshot(
             {
@@ -438,10 +438,35 @@ async def test_minecraft_plugin_declares_exit_action_goodbye_and_recap(
         )
         assert out_solo.status == "done"
         assert [p for a, p in nt.calls if a == "mc.dispatch_goal"] == [
-            {"action_type": "disconnect", "sleep_server": False}
+            {"action_type": "disconnect", "sleep_server": True}
         ]
         assert len(emitted_recaps) == 1
         assert emitted_recaps[-1][0]["reason"] == "sleeping"
+
+        # 3b. Solo sleeping with explicit sleep_server=False respects caller override
+        emitted_recaps.clear()
+        await plugin.update_snapshot(
+            {
+                "connected": True,
+                "bridge_ready": True,
+                "mc_enabled": True,
+                "mc_configured": True,
+                "nearby_players": [],
+                "updated_at": now_box[0],
+            }
+        )
+        nt.calls.clear()
+        out_solo_keep = await disconnect_spec.run(
+            ActionCall(
+                {"origin": "timer", "target_scope": "", "exit_reason": "sleeping"},
+                disconnect_spec.arguments.model_validate({"sleep_server": False}),
+                now_box[0],
+            )
+        )
+        assert out_solo_keep.status == "done"
+        assert [p for a, p in nt.calls if a == "mc.dispatch_goal"] == [
+            {"action_type": "disconnect", "sleep_server": False}
+        ]
 
         # 4. Normal disconnect (no exit_reason) -> no goodbye chat, recap("disconnect")
         emitted_recaps.clear()

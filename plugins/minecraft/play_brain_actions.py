@@ -1739,7 +1739,12 @@ class _PlayBrainActionsMixin:
             chat_batch=chat_batch,
             event_batch=event_batch,
             clean_say=clean_say,
+            action=action,
+            action_ok=exec_res.action_ok,
+            outcome_note=outcome_note,
+            last_res=exec_res.last_res,
         )
+        await self.flush_progression_milestones()
         await self._push_status_safe()
 
     async def _run_local_fallback(
@@ -1802,7 +1807,7 @@ class _PlayBrainActionsMixin:
         if not self.plugin.client.connected:
             return
         try:
-            await self.plugin.client.push_status(self.plugin.status_dict())
+            await self.plugin._push_client_status()
         except Exception:
             pass
 

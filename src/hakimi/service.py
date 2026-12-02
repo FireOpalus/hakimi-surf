@@ -156,20 +156,37 @@ def _build_resonance_topic_key(
         return f"song:{song_token}"
 
     if src == "minecraft" or ev.startswith("mc_"):
+        key_order = (
+            (
+                "stage",
+                "item_name",
+                "target_mob",
+                "block",
+                "item",
+                "crop",
+                "target",
+                "goal",
+                "mode",
+                "action_type",
+            )
+            if ev == "mc_progression_milestone"
+            else (
+                "item_name",
+                "target_mob",
+                "block",
+                "item",
+                "crop",
+                "target",
+                "goal",
+                "stage",
+                "mode",
+                "action_type",
+            )
+        )
         raw_target = next(
             (
                 str(payload.get(key) or "").strip()
-                for key in (
-                    "item_name",
-                    "target_mob",
-                    "block",
-                    "item",
-                    "crop",
-                    "target",
-                    "goal",
-                    "mode",
-                    "action_type",
-                )
+                for key in key_order
                 if str(payload.get(key) or "").strip()
             ),
             "",
@@ -410,6 +427,9 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 return
             if str(payload.get("action_type") or "").strip().lower() in NON_MILESTONE_MC_ACTIONS:
                 return
+        if source == "minecraft" and event_type == "mc_progression_milestone":
+            if importance != "high":
+                return
 
         is_known_experience = (
             payload.get("activity_kind") == "video_learning"
@@ -418,6 +438,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 "bili_video_watched",
                 "mc_goal_completed",
                 "mc_rare_find",
+                "mc_progression_milestone",
                 "song_learned",
                 "patrol_diary_entry",
                 "patrol_summary",
@@ -433,9 +454,15 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             or payload.get("song_title")
             or payload.get("topic")
             or payload.get("block")
+            or payload.get("stage")
             or ""
         ).strip()
-        summary = str(payload.get("summary") or payload.get("detail") or title).strip()
+        summary = str(
+            payload.get("summary")
+            or payload.get("patrol_summary")
+            or payload.get("detail")
+            or title
+        ).strip()
         if not (title or summary):
             return
         effective_title = title or summary[:48]
@@ -445,11 +472,16 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         topic_key = _build_resonance_topic_key(source, event_type, payload, effective_title)
         is_high_value = (
             importance == "high"
-            or event_type in {"mc_rare_find", "bili_video_watched", "song_learned"}
+            or event_type
+            in {"mc_rare_find", "mc_progression_milestone", "bili_video_watched", "song_learned"}
             or payload.get("activity_kind") == "video_learning"
         )
         ttl_seconds = 24 * 3600.0 if is_high_value else 6 * 3600.0
-        novelty = 0.75 if (importance == "high" or event_type == "mc_rare_find") else 0.55
+        novelty = (
+            0.75
+            if (importance == "high" or event_type in {"mc_rare_find", "mc_progression_milestone"})
+            else 0.55
+        )
         if event_type == "bili_video_watched" and importance != "high":
             novelty = 0.62
         try:

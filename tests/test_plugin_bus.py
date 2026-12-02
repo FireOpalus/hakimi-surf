@@ -1667,3 +1667,160 @@ async def test_world_event_write_ledger_opt_in_and_recap_no_zombie(plugin_env):
     assert err["reason"] == "plugin_invalid_schema"
     await asyncio.wait_for(runner, 2.0)
     assert sock.closed_codes[-1] == 1008
+
+
+async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(plugin_env):
+    """Remote plugin ledger writes stay public & bounded; MC progression writes Owner chronicle;
+    RemoteModuleProxy.planning_fingerprint() tracks progression, players, and build ideas."""
+    from hakimi.modules.base import sanitize_sensor_text
+    from hakimi.social import owner_target
+
+    _app, svc, bus, _gw, _client = plugin_env
+    svc.modules.unregister("minecraft")
+    await bus.create_plugin("minecraft", "Minecraft", ["actions", "sensors"])
+    sock = _PluginSocket()
+    runner = asyncio.create_task(
+        bus.serve(
+            sock.receive,
+            sock.send,
+            sock.close,
+            source_ip="127.0.0.1",
+            plugin_id="minecraft",
+        )
+    )
+    await sock.push(
+        {
+            "type": "plugin.hello",
+            "protocol_version": 1,
+            "display_name": "Minecraft",
+            "scopes": ["actions", "sensors"],
+            "initial_status": {
+                "connected": True,
+                "paused": False,
+                "bridge_ready": True,
+                "progression_stage": "wood",
+                "has_players": False,
+                "pending_build_ideas": [],
+            },
+        }
+    )
+    await sock.recv_until(lambda m: m["type"] == "plugin.ready")
+    proxy = svc.modules.get("minecraft")
+    assert proxy is not None
+
+    try:
+        # 1. planning_fingerprint tracks stage, players, and build ideas (content + count)
+        fp0 = proxy.planning_fingerprint()
+        assert (
+            "connected=1" in fp0 and "stage=wood" in fp0 and "players=0" in fp0 and "ideas=0" in fp0
+        )
+
+        proxy.apply_remote_status(
+            {
+                "connected": True,
+                "paused": False,
+                "bridge_ready": True,
+                "progression_stage": "iron",
+                "nearby_players": ["Boiser"],
+                "pending_build_ideas": ["自动甘蔗机", "海边灯塔"],
+            }
+        )
+        fp1 = proxy.planning_fingerprint()
+        assert fp1 != fp0
+        assert "stage=iron" in fp1 and "players=1" in fp1 and "ideas=2:" in fp1
+        assert sanitize_sensor_text(fp1, svc.s, max_tokens=64) == fp1
+
+        # Same count with different build idea text still changes fingerprint digest
+        proxy.apply_remote_status(
+            {
+                "connected": True,
+                "paused": False,
+                "bridge_ready": True,
+                "progression_stage": "iron",
+                "has_players": True,
+                "pending_build_ideas": ["自动甘蔗机", "下界交通站"],
+            }
+        )
+        fp2 = proxy.planning_fingerprint()
+        assert fp2 != fp1
+
+        # pending_build_count fallback when list is omitted
+        proxy.apply_remote_status(
+            {"connected": False, "paused": False, "bridge_ready": True, "pending_build_count": 3}
+        )
+        assert "ideas=3" in proxy.planning_fingerprint()
+
+        # Remote status dict_limit=64 preserves rich >48-key telemetry without truncation
+        rich_status: dict[str, object] = {f"extra_{i}": i for i in range(52)}
+        rich_status.update(
+            {
+                "connected": True,
+                "last_death_pos": [1, 64, 2],
+                "last_death_dimension": "overworld",
+                "last_death_at": 1700000000.0,
+            }
+        )
+        proxy.apply_remote_status(rich_status)
+        preserved = proxy.status_dict()
+        assert len(preserved) == 56
+        assert preserved["last_death_pos"] == [1, 64, 2]
+        assert preserved["last_death_dimension"] == "overworld"
+        assert preserved["last_death_at"] == 1700000000.0
+
+        # 2. write_ledger via payload + oversized payload compaction + forced public visibility
+        await sock.push(
+            {
+                "type": "world.event",
+                "id": "we-build-plan-1",
+                "event_type": "mc_build_plan",
+                "importance": "normal",
+                "business_key": "build:lighthouse",
+                "visibility": "owner_private",
+                "ttl_seconds": 5 * 86400.0,
+                "payload": {
+                    "write_ledger": True,
+                    "topic": "海边灯塔",
+                    "target_module": "minecraft",
+                    "summary": "准备在海边搭一座红石灯塔",
+                    "extra_blob": "x" * 1500,
+                },
+            }
+        )
+        ack_bp = (await sock.recv_until(lambda m: m.get("id") == "we-build-plan-1"))[-1]
+        assert ack_bp["accepted"] is True
+        items = await svc.event_ledger.read(include_owner_private=True)
+        assert len(items) == 1
+        assert items[0].source_module == "minecraft"
+        assert items[0].target_module == "minecraft"
+        assert items[0].visibility == "public"
+        assert items[0].dedupe_key == "minecraft:build:lighthouse"
+        assert "红石灯塔" in items[0].summary
+
+        # 3. High-importance mc_progression_milestone records Owner recap & chronicle without ledger
+        owner_msg = owner_target(svc.s, "onebot", time.time(), "mc-prog-check")
+        assert owner_msg is not None
+        await sock.push(
+            {
+                "type": "world.event",
+                "id": "we-prog-1",
+                "event_type": "mc_progression_milestone",
+                "importance": "high",
+                "business_key": "mc-stage:nether",
+                "payload": {
+                    "stage": "nether",
+                    "patrol_summary": "在方块世界首次进入下界",
+                    "summary": "点亮黑曜石传送门进入下界",
+                },
+            }
+        )
+        ack_pr = (await sock.recv_until(lambda m: m.get("id") == "we-prog-1"))[-1]
+        assert ack_pr["accepted"] is True
+        # No ledger zombie created
+        assert len(await svc.event_ledger.read(include_owner_private=True)) == 1
+        recaps = svc.identity.owner_other_surface_recent("onebot")
+        assert any(r["platform"] == "minecraft" and "下界" in r["summary"] for r in recaps)
+        entries = (await svc.sessions.dual.view(owner_msg))["entries"]
+        assert any(e["topic"] == "MC里程碑:nether" for e in entries)
+    finally:
+        await sock.close(1000)
+        await asyncio.wait_for(runner, 2.0)

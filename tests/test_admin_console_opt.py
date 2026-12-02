@@ -2740,3 +2740,282 @@ def test_admin_bind_form_submit_runtime_and_audit():
     proc = run_js_harness(harness, cwd=REPO_ROOT)
     assert proc.returncode == 0, f"bindFormSubmit JS test failed:\n{proc.stderr}\n{proc.stdout}"
     assert "BIND_FORM_SUBMIT_OK" in proc.stdout
+
+
+def test_minecraft_v211_telemetry_localization_and_controls():
+    """Verify MC v2.11 24-task localization, rich telemetry, defensive rendering, and controls."""
+    import json
+
+    from hakimi.world_experience import MC_TASKS
+
+    html = build_html()
+    assert audit_html(html) == []
+    collector = _IdCollector()
+    collector.feed(html)
+    id_set = set(collector.ids)
+    for req_id in (
+        "mc-status-pills",
+        "mc-guard-pills",
+        "mc-brain-stats",
+        "mc-telemetry-details",
+        "mc-build-ideas",
+        "life-mc-intent",
+        "life-mc-sleep-server",
+    ):
+        assert req_id in id_set, f"Missing MC v2.11 DOM id: {req_id}"
+
+    find_js_engine("No local JS engine (node/jsc) available for MC v2.11 UI test")
+    core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
+    life_js = (ADMIN_DIR / "src" / "js" / "05-life-companion.js").read_text(encoding="utf-8")
+    expected_tasks_json = json.dumps(sorted(MC_TASKS))
+
+    harness = f"""
+    {load_admin_dom_harness(collector.ids)}
+    {core_js}
+    const {{ $, logoutHooks }} = App.core;
+    App.core.token = 'mc-v211-token';
+    const pendingTasks = [];
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
+      const p = origBusy(btn, fn);
+      pendingTasks.push(p);
+      return p;
+    }};
+    const apiCalls = [];
+    App.core.api = (path, method='GET', data) => {{
+      apiCalls.push({{ path, method, data }});
+      return Promise.resolve({{ status: 'ok', result: {{ summary: 'done' }} }});
+    }};
+    {life_js}
+
+    const {{ renderLife, renderMinecraft, mcTaskLabels }} = App.views;
+    const expectedTasks = {expected_tasks_json};
+    function assert(cond, msg) {{ if (!cond) throw new Error('ASSERT FAILED: ' + msg); }}
+
+    (async () => {{
+      // 1. All 24 MC_TASKS are present in mcTaskLabels and localized in renderLife()
+      const actualKeys = Object.keys(mcTaskLabels).sort();
+      assert(
+        JSON.stringify(actualKeys) === JSON.stringify(expectedTasks),
+        'mcTaskLabels keys mismatch: ' + JSON.stringify(actualKeys)
+      );
+      for (const task of expectedTasks) {{
+        const taskState = (task === 'online' || task === 'companion') ? 'mc_play' : 'mc_work';
+        renderLife({{
+          timezone: 'Asia/Shanghai',
+          config: {{ enabled: true }},
+          world_state: {{
+            current_module: 'minecraft',
+            experience: {{
+              actual: {{ state: taskState, mc_task: task }},
+              changes: [],
+              news: []
+            }}
+          }},
+          nodes: {{
+            shanghai_mc_agent: {{
+              connected: true,
+              dimension: 'minecraft:the_nether',
+              progression_stage: 'nether_prep',
+              active_task: task
+            }}
+          }},
+          engine: {{ running: true }},
+          desktop_memory: {{}},
+          intents: [],
+          rule_receipts: [],
+          events: [],
+          ledger_events: []
+        }});
+        const expectedZh = mcTaskLabels[task];
+        assert(
+          $('life-stats').textContent.includes(expectedZh),
+          'renderLife failed to localize mc_task=' + task + ' -> ' + expectedZh
+        );
+        assert(
+          $('life-node-pills').textContent.includes('下界')
+            && $('life-node-pills').textContent.includes('下界筹备')
+            && $('life-node-pills').textContent.includes(expectedZh),
+          'life-node-pills missing localized MC metadata for ' + task
+        );
+      }}
+      // World scheduled sleep stays 定时睡眠 while MC sleep task is 入睡
+      renderLife({{
+        timezone: 'Asia/Shanghai',
+        config: {{ enabled: true }},
+        world_state: {{
+          current_module: 'idle',
+          experience: {{ actual: {{ state: 'sleep' }}, changes: [], news: [] }}
+        }},
+        nodes: {{}},
+        engine: {{ running: true }},
+        desktop_memory: {{}},
+        intents: [],
+        rule_receipts: [],
+        events: [],
+        ledger_events: []
+      }});
+      assert($('life-stats').textContent.includes('定时睡眠'), 'world sleep label regressed');
+
+      // 2. All 9 progression stages & full v2.11 telemetry render cleanly (XSS-safe)
+      const stageExpect = [
+        ['wood', '木器'], ['stone', '石器'], ['iron', '铁器'], ['shelter_camp', '营地'],
+        ['diamond', '钻石'], ['nether_prep', '下界筹备'], ['nether', '下界探索'],
+        ['end_prep', '末地筹备'], ['end_boss', '末地决战']
+      ];
+      for (const [st, zh] of stageExpect) {{
+        renderMinecraft({{ progression_stage: st }});
+        assert(
+          $('mc-status-pills').textContent.includes('阶段 · ' + zh),
+          'stage badge mismatch for ' + st
+        );
+      }}
+
+      renderMinecraft({{
+        bridge_ready: true,
+        mc_enabled: true,
+        mc_configured: true,
+        connected: true,
+        paused: false,
+        progression_stage: 'diamond',
+        dimension: 'minecraft:overworld',
+        pos: [12.0, 64.5, -30.0],
+        health: 18,
+        food: 16,
+        active_task: 'acquire',
+        activity: '筹料合成',
+        nearby_players: ['BOISER', '<img src=x onerror=alert(1)>'],
+        equipment: {{ main_hand: 'diamond_pickaxe', off_hand: 'shield' }},
+        free_slots: 14,
+        safe_food_count: 24,
+        in_water: true,
+        in_shelter: true,
+        sky_exposed: false,
+        wearing_gold_armor: true,
+        has_water_bucket: true,
+        reflex_modes: ['shield_raised', 'hazard_lava'],
+        cave_entry_pos: [10, 63, -28],
+        last_death_pos: [-42, 11, 88],
+        last_death_dimension: 'the_nether',
+        last_death_at: 1795780800,
+        chest_contents: {{ home: ['iron_ingot:12', 'coal:32'], mine: ['diamond:3'] }},
+        session_intent: '探索深板岩矿洞',
+        active_plan: '凑齐钻石甲',
+        pending_build_ideas: ['自动甘蔗机', '星空小屋'],
+        last_session_summary: '挖到 6 颗钻石并安全回营',
+        brain_enabled: true,
+        brain_active: true,
+        brain_calls_recent: 5,
+        brain_cruise_skipped_count: 19,
+        brain_layer1_routed_count: 7,
+        brain_screen_blocked_count: 2,
+        brain_last_reason: 'goal_step',
+        waypoints: [{{ name: 'portal', pos: [5, 64, 5], dimension: 'the_nether' }}],
+        action_log: [{{
+          ts: 1795780800, trigger: 'plan', action: 'mc.drop_junk', outcome: 'ok', reason: 'bag'
+        }}]
+      }});
+
+      assert($('mc-status-pills').textContent.includes('阶段 · 钻石'), 'stage missing');
+      assert($('mc-status-pills').textContent.includes('维度 · 主世界'), 'dim missing');
+      assert($('mc-status-pills').textContent.includes('任务 · 筹料合成'), 'active_task missing');
+      assert($('mc-overview').textContent.includes('BOISER'), 'nearby_players missing');
+      assert($('life-mc-status').textContent.includes('安全食物 24'), 'safe_food missing');
+      assert($('life-mc-status').textContent.includes('空槽 14'), 'free_slots missing');
+      const guardTxt = $('mc-guard-pills').textContent;
+      for (const kw of ['涉水', '掩体内', '地下', '金甲护身', '水桶就绪', '举盾格挡', '避岩浆']) {{
+        assert(guardTxt.includes(kw), 'guard pill missing: ' + kw);
+      }}
+      const brainTxt = $('mc-brain-stats').textContent;
+      for (const kw of ['思考中', '5', '19', '7', '2', '24 / 14']) {{
+        assert(brainTxt.includes(kw), 'brain stat missing: ' + kw);
+      }}
+      const detailTxt = $('mc-telemetry-details').textContent;
+      const detailChecks = [
+        '10, 63, -28', '-42, 11, 88', '下界', 'home：iron_ingot:12, coal:32', '挖到 6 颗钻石'
+      ];
+      for (const kw of detailChecks) {{
+        assert(detailTxt.includes(kw), 'telemetry detail missing: ' + kw);
+      }}
+      assert($('mc-plan-summary').textContent.includes('探索深板岩矿洞'), 'session_intent missing');
+      assert($('mc-plan-summary').textContent.includes('凑齐钻石甲'), 'active_plan missing');
+      assert($('mc-build-ideas').textContent.includes('自动甘蔗机'), 'pending_build_ideas missing');
+      assert($('mc-waypoints-list').textContent.includes('[下界]'), 'waypoint dim missing');
+      assert(
+        $('mc-action-log').textContent.includes('清理杂物'),
+        'action_log task localization missing'
+      );
+
+      // Defensive minimal render (null / empty object never throws)
+      renderMinecraft(null);
+      renderMinecraft({{}});
+      assert(
+        $('mc-telemetry-details').textContent.includes('暂无营地箱子记录'),
+        'empty chest fallback'
+      );
+      assert($('mc-build-ideas').textContent.includes('暂无待建灵感'), 'empty ideas fallback');
+
+      // 3. Connect / Disconnect optional intent & sleep_server controls
+      apiCalls.length = 0;
+      $('life-mc-intent').value = '   ';
+      $('life-mc-connect').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(apiCalls.length === 1, 'default connect call count');
+      assert(!('intent' in apiCalls[0].data), 'blank intent must not be sent');
+
+      apiCalls.length = 0;
+      $('life-mc-intent').value = '  一起挖铁矿  ';
+      $('life-mc-connect').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(apiCalls[0].data.action_type === 'connect', 'connect action_type');
+      assert(apiCalls[0].data.intent === '一起挖铁矿', 'trimmed intent must be sent');
+      assert($('life-mc-intent').value === '', 'intent input cleared after connect');
+
+      apiCalls.length = 0;
+      $('life-mc-sleep-server').checked = false;
+      $('life-mc-disconnect').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(!('sleep_server' in apiCalls[0].data), 'unchecked sleep_server must not be sent');
+
+      apiCalls.length = 0;
+      $('life-mc-sleep-server').checked = true;
+      $('life-mc-disconnect').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(apiCalls[0].data.action_type === 'disconnect', 'disconnect action_type');
+      assert(apiCalls[0].data.sleep_server === true, 'checked sleep_server must send true');
+      assert($('life-mc-sleep-server').checked === false, 'checkbox reset after disconnect');
+
+      // 4. Logout clears all new MC telemetry panels & inputs
+      $('life-mc-intent').value = 'unsent';
+      $('life-mc-sleep-server').checked = true;
+      for (const fn of logoutHooks) fn();
+      const clearedIds = [
+        'mc-status-pills', 'mc-guard-pills', 'mc-brain-stats',
+        'mc-telemetry-details', 'mc-build-ideas'
+      ];
+      for (const cid of clearedIds) {{
+        assert($(cid).children.length === 0, 'logout must clear ' + cid);
+      }}
+      assert(
+        $('life-mc-intent').value === '' && $('life-mc-intent').disabled === true,
+        'logout resets intent'
+      );
+      assert(
+        $('life-mc-sleep-server').checked === false
+          && $('life-mc-sleep-server').disabled === true,
+        'logout resets sleep_server'
+      );
+
+      if (typeof print === 'function') print('MC_V211_UI_OK');
+      else console.log('MC_V211_UI_OK');
+    }})().catch(err => {{
+      const detail = String(err) + '\\n' + (err && err.stack ? err.stack : '');
+      if (typeof print === 'function') print('ERR: ' + detail);
+      else console.error(detail);
+      if (typeof process !== 'undefined' && process.exit) process.exit(1);
+      throw err;
+    }});
+    """
+    proc = run_js_harness(harness, cwd=REPO_ROOT)
+    assert proc.returncode == 0, f"MC v2.11 UI JS test failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "MC_V211_UI_OK" in proc.stdout

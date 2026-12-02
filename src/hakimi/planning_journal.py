@@ -223,6 +223,7 @@ class PlannerJournal:
         avoided,
         plan=(None, None, None),
         day_rest=None,
+        release_mc: bool = False,
         agenda_changes=(),
         applied_at=None,
         final_signature: str | None = None,
@@ -281,7 +282,7 @@ class PlannerJournal:
             if outcome == "accepted" and not ids:
                 outcome = "all_filtered"
             if day_rest:
-                if not await world.experience.start_day_rest_tx(*day_rest):
+                if not await world.experience.start_day_rest_tx(*day_rest, release_mc=release_mc):
                     reasons["day_rest_unavailable"] = 1
                 elif not ids and not edits_applied:
                     outcome = "day_rest"

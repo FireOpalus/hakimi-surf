@@ -709,10 +709,319 @@ def test_admin_dimension_normalization_helper(raw_dim: str, expected: str):
     svc = SimpleNamespace(
         modules=SimpleNamespace(
             get=lambda _name: SimpleNamespace(
-                status_dict=lambda: {"dimension": raw_dim, "last_death_dimension": raw_dim}
+                status_dict=lambda: {
+                    "dimension": raw_dim,
+                    "last_death_dimension": raw_dim,
+                    "pending_build_ideas": ["红石自动门"],
+                    "last_session_summary": "MC游玩小记（15分钟）：进入铁器阶段",
+                    "gear_summary": "铁镐/铁甲/盾牌",
+                }
             )
         )
     )
     st = _collect_mc_agent_status(svc)
     assert st["dimension"] == expected
     assert st["last_death_dimension"] == expected
+    assert st["pending_build_ideas"] == ["红石自动门"]
+    assert st["last_session_summary"] == "MC游玩小记（15分钟）：进入铁器阶段"
+    assert st["gear_summary"] == "铁镐/铁甲/盾牌"
+
+
+async def test_minecraft_slot_origin_parity_args_tactical_downgrade_and_bedtime_sleep_server(
+    settings, store
+):
+    from pydantic import ValidationError
+
+    from hakimi.modules.actions import ActionCall
+    from hakimi.modules.minecraft_slot import (
+        _ADMIN_ONLY_VERBS,
+        _MACRO_PLANNER_VERBS,
+        _MICRO_GAME_VERBS,
+        _OWNER_CHAT_VERBS,
+        MineArgs,
+        PositionArgs,
+    )
+
+    assert len(_MICRO_GAME_VERBS) == 25
+    assert MineArgs().mode == "vein"
+    with pytest.raises(ValidationError):
+        PositionArgs(x=10, z=20)
+    assert PositionArgs(x=10, y=64, z=20).y == 64.0
+    assert PositionArgs(x=10, z=20, xz_only=True).y is None
+
+    ws = WorldStateManager(settings, store)
+    await ws.initialize()
+    dispatched: list[dict[str, Any]] = []
+
+    async def capture_dispatch(ticket: dict[str, Any]) -> dict[str, Any]:
+        dispatched.append(dict(ticket))
+        return {"ok": True, "accepted": True, "connected": False}
+
+    mc = MinecraftSlotModule(
+        settings, world_state=ws, node_online=lambda: True, remote_dispatcher=capture_dispatch
+    )
+    actions_by_name = {a.name: a for a in mc.actions()}
+
+    # Origin partition matches plugin_main.py
+    planner_mc = {name for name, spec in actions_by_name.items() if "planner" in spec.origins}
+    owner_chat_mc = {name for name, spec in actions_by_name.items() if "owner_chat" in spec.origins}
+    assert planner_mc == {"mc.connect", "mc.disconnect", "mc.build_plan"}
+    assert owner_chat_mc == {"mc.connect", "mc.disconnect"}
+    for verb in _MICRO_GAME_VERBS:
+        spec = actions_by_name[f"mc.{verb}"]
+        assert "planner" not in spec.origins
+        assert "owner_chat" not in spec.origins
+        assert spec.origins == frozenset({"rule", "legacy", "admin"})
+    for verb in _ADMIN_ONLY_VERBS:
+        assert actions_by_name[f"mc.{verb}"].origins == frozenset({"admin"})
+    assert _OWNER_CHAT_VERBS == frozenset({"connect", "disconnect"})
+    assert _MACRO_PLANNER_VERBS == frozenset({"build_plan"})
+
+    # Tactical mc_health_alert downgraded to "normal" (both update_snapshot & mc_node.on_event)
+    await mc.update_snapshot({"connected": True, "dimension": "overworld", "health": 20})
+    await mc.update_snapshot({"connected": True, "dimension": "overworld", "health": 3})
+    events = await ws.unconsumed_events()
+    health_ev = next(e for e in events if e.event_type == "mc_health_alert")
+    assert health_ev.importance == "normal"
+
+    adapter = MinecraftNodeAdapter(mc, lambda: None, lambda coro: None)
+    await adapter.on_event(
+        {
+            "event": "mc.milestone",
+            "payload": {
+                "event_type": "mc_health_alert",
+                "importance": "high",
+                "event_id": "node-health-1",
+                "payload": {"health": 2},
+            },
+        }
+    )
+    latest_health = await ws.latest_event("minecraft", "mc_health_alert")
+    assert latest_health is not None and latest_health.importance == "normal"
+
+    # Bedtime disconnect auto-sets sleep_server=True ONLY when solo (no nearby_players)
+    disconnect_spec = actions_by_name["mc.disconnect"]
+    await mc.update_snapshot({"connected": True, "nearby_players": []})
+    dispatched.clear()
+    await disconnect_spec.run(
+        ActionCall(
+            {"origin": "timer", "target_scope": "", "exit_reason": "sleeping"},
+            disconnect_spec.arguments(),
+            100.0,
+        )
+    )
+    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": True}
+
+    # With nearby_players present, sleeping disconnect keeps sleep_server=False
+    await mc.update_snapshot({"connected": True, "nearby_players": ["Boiser"]})
+    dispatched.clear()
+    await disconnect_spec.run(
+        ActionCall(
+            {"origin": "timer", "target_scope": "", "exit_reason": "sleeping"},
+            disconnect_spec.arguments(),
+            101.0,
+        )
+    )
+    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": False}
+
+    # day_rest disconnect keeps sleep_server=False even when solo
+    await mc.update_snapshot({"connected": True, "nearby_players": []})
+    dispatched.clear()
+    await disconnect_spec.run(
+        ActionCall(
+            {"origin": "timer", "target_scope": "", "exit_reason": "day_rest"},
+            disconnect_spec.arguments(),
+            102.0,
+        )
+    )
+    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": False}
+
+    # Explicit sleep_server=False is NEVER overridden even during solo bedtime exit
+    dispatched.clear()
+    await disconnect_spec.run(
+        ActionCall(
+            {"origin": "timer", "target_scope": "", "exit_reason": "sleeping"},
+            disconnect_spec.arguments(sleep_server=False),
+            103.0,
+        )
+    )
+    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": False}
+
+    # Plain disconnect without exit_reason normalizes sleep_server to explicit bool False
+    dispatched.clear()
+    await disconnect_spec.run(
+        ActionCall(
+            {"origin": "planner", "target_scope": ""},
+            disconnect_spec.arguments(),
+            104.0,
+        )
+    )
+    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": False}
+
+
+async def test_patrol_diary_world_experience_and_resonance_v211_mc_events(settings, store, message):
+    from hakimi.world_experience import WorldExperience
+    from hakimi.world_state import MilestoneEvent
+
+    now = _stamp(16, 0)
+    assert {"sleep", "give"} <= NON_MILESTONE_MC_ACTIONS
+
+    # 1. _MC_TITLE_KEYWORDS matches all v2.11 vocabulary
+    v211_pairs = [
+        ("进入下界探索", "刚去下界转了一圈"),
+        ("the_nether 传送门", "我进地狱啦"),
+        ("末地筹备", "准备去末地打龙"),
+        ("收集 obsidian x10", "挖到十块黑曜石"),
+        ("合成 shield x1", "终于做了面盾牌"),
+        ("制作 water_bucket", "装好水桶保命"),
+        ("穿上 iron_chestplate", "换上铁甲稳多了"),
+        ("穿上 diamond_chestplate", "全套钻石甲安排上了"),
+        ("换上 golden_boots", "穿着金甲不怕猪灵"),
+        ("农田种植小麦", "顺手去种田种植了一波"),
+        ("放置 furnace", "把熔炉架好了"),
+        ("整理 camp chest", "物资都收进箱子啦"),
+        ("击败烈焰人掉落 blaze_rod", "刷到烈焰棒啦"),
+        ("合成 ender_eye", "搓出末影之眼了"),
+    ]
+    for title, reply in v211_pairs:
+        assert WorldExperience._news_item_mentioned(
+            {"source": "minecraft", "ref": "", "title": title},
+            [reply],
+            proactive=False,
+        ), (title, reply)
+
+    # 2. _build_resonance_topic_key keys mc_progression_milestone on stage without breaking craft
+    assert (
+        _build_resonance_topic_key(
+            "minecraft",
+            "mc_progression_milestone",
+            {"stage": "nether", "item_name": "obsidian"},
+            "进入下界",
+        )
+        == "mc:mc_progression_milestone:nether"
+    )
+    assert (
+        _build_resonance_topic_key(
+            "minecraft",
+            "mc_goal_completed",
+            {"stage": "iron", "item_name": "shield", "action_type": "craft"},
+            "合成盾牌",
+        )
+        == "mc:mc_goal_completed:shield"
+    )
+
+    # 3. PatrolDiary prefers patrol_summary and formats mc_rare_find without raw JSON
+    async with httpx.AsyncClient() as http:
+        svc = Service(
+            settings,
+            store,
+            LifeGateway(),
+            FakeBili(),
+            Sender(settings, http, Wire()),
+        )
+        svc.world_state.clock = lambda: now
+        await svc.world_state.initialize()
+        await svc.life_engine.initialize()
+        await svc.diary.initialize()
+        observer = svc.modules.systems["patrol_diary"]
+
+        ev_recap = MilestoneEvent(
+            source_module="minecraft",
+            event_type="mc_session_recap",
+            importance="normal",
+            created_at=now,
+            payload={
+                "patrol_summary": "在方块世界逛了15分钟，迈入铁器阶段",
+                "summary": "私密聊天不入公开巡逻",
+            },
+        )
+        assert await observer.record_milestone(ev_recap, now) is True
+
+        ev_rare_raw = MilestoneEvent(
+            source_module="minecraft",
+            event_type="mc_rare_find",
+            importance="high",
+            created_at=now + 10,
+            payload={"block": "minecraft:diamond_ore", "pos": [12, -52, 88]},
+        )
+        assert await observer.record_milestone(ev_rare_raw, now + 10) is True
+
+        ev_prog = MilestoneEvent(
+            source_module="minecraft",
+            event_type="mc_progression_milestone",
+            importance="high",
+            created_at=now + 20,
+            payload={
+                "stage": "diamond",
+                "patrol_summary": "在方块世界迈入钻石阶段",
+                "summary": "合成第一把钻石镐",
+            },
+        )
+        assert await observer.record_milestone(ev_prog, now + 20) is True
+
+        rows = await store.all("SELECT id, payload, event_kind FROM roaming_events ORDER BY rowid")
+        texts = [store.vault.open(r["id"], r["payload"]) for r in rows]
+        assert any("迈入铁器阶段" in t and "私密聊天" not in t for t in texts)
+        assert any("发现稀有矿:diamond_ore" in t and '{"block"' not in t for t in texts)
+        assert any("迈入钻石阶段" in t for t in texts)
+
+        # 4. WorldExperience ingests mc_progression_milestone (48h TTL) & suppresses sleep/give
+        for skip_act in ("sleep", "give"):
+            await svc.world_state.publish_event(
+                "minecraft",
+                "mc_goal_completed",
+                {"action_type": skip_act, "summary": f"routine:{skip_act}"},
+                business_key=f"skip-{skip_act}",
+                now=now + 30,
+            )
+        assert await svc.world_state.experience.news(message, now + 30) == []
+
+        await svc.world_state.publish_event(
+            "minecraft",
+            "mc_progression_milestone",
+            {"stage": "nether", "summary": "点亮传送门进入下界探索"},
+            importance="high",
+            business_key="prog-nether-1",
+            now=now + 40,
+        )
+        news_items = await svc.world_state.experience.news(message, now + 40)
+        assert [n["title"] for n in news_items] == ["点亮传送门进入下界探索"]
+        prefs_after = await svc.world_state.experience.preferences(now + 40)
+        assert "下界" in prefs_after["interest_lingering"]
+        # 48h TTL (still available after 12h)
+        assert len(await svc.world_state.experience.news(message, now + 12 * 3600)) == 1
+        view = await svc.world_state.experience.view(now + 40)
+        assert view["actual"]["last"]["reason"] == "mc_progression_milestone"
+
+        # 5. ShareResonance accepts high mc_progression_milestone and rejects normal
+        recorded: list[dict[str, Any]] = []
+
+        async def spy_on_exp(**kwargs: Any) -> list[dict[str, Any]]:
+            recorded.append(kwargs)
+            return []
+
+        svc.share_resonance.on_public_experience = spy_on_exp  # type: ignore[method-assign]
+        await svc.world_state.publish_event(
+            "minecraft",
+            "mc_progression_milestone",
+            {"stage": "stone", "summary": "普通石器提示"},
+            importance="normal",
+            business_key="prog-normal-skip",
+            now=now + 50,
+        )
+        await svc.world_state.publish_event(
+            "minecraft",
+            "mc_progression_milestone",
+            {"stage": "end_prep", "summary": "集齐末影之眼准备出发末地"},
+            importance="high",
+            business_key="prog-end-high",
+            now=now + 60,
+        )
+        if svc.background_tasks:
+            import asyncio
+
+            await asyncio.gather(*list(svc.background_tasks))
+        assert len(recorded) == 1
+        assert recorded[0]["event_type"] == "mc_progression_milestone"
+        assert recorded[0]["topic_key"] == "mc:mc_progression_milestone:end_prep"
+        await svc.stop()
