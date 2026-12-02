@@ -122,7 +122,7 @@ async def test_qr_login_flow_clears_cooldown_and_saves_refresh_token() -> None:
         if action == "bili.qr_generate":
             return {
                 "qrcode_key": qr_key,
-                "url": f"https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key={qr_key}",
+                "url": f"https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1&qrcode_key={qr_key}",
             }
         if action == "bili.qr_poll":
             assert params["qrcode_key"] == qr_key
