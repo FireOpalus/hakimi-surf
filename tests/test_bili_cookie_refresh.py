@@ -10,6 +10,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
+from hakimi.node_transport import ALLOWED_NODE_ACTIONS
 from hakimi.plugin_bus.protocol import _NODE_BRIDGE_PLUGIN_ACTIONS
 from hakimi_plugin_sdk.bili_auth import (
     COOKIE_REFRESH_CHECK_INTERVAL,
@@ -107,6 +108,7 @@ def test_refresh_token_never_leaks_into_cookie_header_and_allowlist() -> None:
 
     bili_actions = _NODE_BRIDGE_PLUGIN_ACTIONS["bilibili_surf"]
     assert {"bili.qr_generate", "bili.qr_poll", "bili.cookie_refresh"} <= bili_actions
+    assert bili_actions <= ALLOWED_NODE_ACTIONS
     assert "bili.cookie_refresh" not in _NODE_BRIDGE_PLUGIN_ACTIONS["minecraft"]
 
 
