@@ -15,20 +15,34 @@ from .play_brain_models import (
     _COOKABLE_RAW_FOODS,
     _EVADE_FAST_MILESTONES,
     _FAST_SURVIVAL_MILESTONES,
-    _HOSTILE_ENTITY_TOKENS,
     _MC_CHAT_INTENT_TEMPLATE,
     _MC_CRUISE_GATE_TEMPLATE,
     _PLAYER_NAME_RE,
     _READY_SAFE_FOODS,
     McBrainDecision,
+    _is_creeper_guard_blocker,
+    _is_immediate_hostile,
     _is_threat_interrupt_reason,
     _is_transient_ai_error,
+    _parse_nearby_entity,
     _sanitize_text,
     normalize_dimension,
     normalize_item_alias,
 )
 
 log = logging.getLogger("hakimi_plugin_minecraft")
+
+_UNDERGROUND_NAV_FAIL_TOKENS = (
+    "interrupted",
+    "path_stuck",
+    "failed",
+    "no_movement_progress",
+    "relay_stalled",
+    "blocked",
+    "unreachable",
+    "timeout",
+    "stuck",
+)
 
 
 class _PlayBrainCruiseMixin:
@@ -166,7 +180,7 @@ class _PlayBrainCruiseMixin:
         if isinstance(hp, (int, float)) and not isinstance(hp, bool) and hp <= 7:
             return True
         entities = getattr(snap, "nearby_entities", ()) or ()
-        return any("creeper" in str(ent).lower() for ent in entities)
+        return any(_is_creeper_guard_blocker(_parse_nearby_entity(ent)) for ent in entities)
 
     @staticmethod
     def _inventory_count(snap: Any, item_id: str) -> int:
@@ -501,13 +515,12 @@ class _PlayBrainCruiseMixin:
     @staticmethod
     def _has_nearby_hostile(snap: Any) -> bool:
         entities = getattr(snap, "nearby_entities", ()) or ()
-        for ent in entities:
-            lower = str(ent).lower()
-            if "(neutral)" in lower:
-                continue
-            if any(tok in lower for tok in _HOSTILE_ENTITY_TOKENS):
-                return True
-        return False
+        return any(_parse_nearby_entity(ent).is_hostile for ent in entities)
+
+    @staticmethod
+    def _has_immediate_hostile(snap: Any) -> bool:
+        entities = getattr(snap, "nearby_entities", ()) or ()
+        return any(_is_immediate_hostile(_parse_nearby_entity(ent)) for ent in entities)
 
     def _has_actionable_food_option(self, snap: Any) -> bool:
         if (
@@ -614,7 +627,12 @@ class _PlayBrainCruiseMixin:
             return False
         if not self._goto_relay.get("auto_continue"):
             return False
-        if threat_recheck or self._is_sheltered(snap) or self._has_creeper_or_critical_hp(snap):
+        if (
+            threat_recheck
+            or self._is_sheltered(snap)
+            or self._has_creeper_or_critical_hp(snap)
+            or self._is_underground_stalled(snap)
+        ):
             return False
         reflex = set(getattr(snap, "reflex_modes", ()) or ())
         if reflex & {
@@ -665,6 +683,7 @@ class _PlayBrainCruiseMixin:
             is_threat_interrupt=is_threat_interrupt,
             is_shelter_blocked=False,
             is_still_in_water=False,
+            snap=snap,
         )
         self.layer1_routed_count += 1
         self._last_reason = f"cruise_fast:{outcome_note or 'goto_continue'}"[:60]
@@ -957,6 +976,74 @@ class _PlayBrainCruiseMixin:
             "or camp chest (action='chest', mode='deposit') or craft & place a chest."
         )
 
+    def _prune_nav_interrupts(self, now: float) -> None:
+        window = max(0.0, float(self.config.failure_window_seconds))
+        cutoff = now - window
+        q = self._nav.nav_interrupt_times
+        while q and q[0][0] < cutoff:
+            q.popleft()
+
+    def _record_underground_nav_interrupt(self, action: str, reason: str, now: float) -> None:
+        self._prune_nav_interrupts(now)
+        key = _sanitize_text(f"{action}:{reason or 'interrupted'}", max_tokens=16)[:48]
+        self._nav.nav_interrupt_times.append((now, key))
+
+    def _count_recent_underground_nav_failures(self, now: float | None = None) -> int:
+        cur_now = self._now() if now is None else float(now)
+        self._prune_nav_interrupts(cur_now)
+        self._prune_recent_failures(cur_now)
+        total = len(self._nav.nav_interrupt_times)
+        for key, (cnt, _ts) in self._recent_failure_counts.items():
+            if not (key.startswith("goto:") or key.startswith("explore:")):
+                continue
+            reason_part = key.split(":", 1)[1].lower()
+            if any(tok in reason_part for tok in _UNDERGROUND_NAV_FAIL_TOKENS):
+                total += cnt
+        return total
+
+    def _is_underground_overworld(self, snap: Any) -> bool:
+        dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
+        if dim != "overworld":
+            return False
+        if self._is_sheltered(snap):
+            return False
+        return getattr(snap, "sky_exposed", None) is False
+
+    def _is_underground_stalled(self, snap: Any, now: float | None = None) -> bool:
+        if not self._is_underground_overworld(snap):
+            return False
+        return self._count_recent_underground_nav_failures(now) >= 2
+
+    @staticmethod
+    def _attach_underground_escape_advice(hint_payload: dict[str, Any], snap: Any) -> None:
+        pos = getattr(snap, "pos", None)
+        cur_y = (
+            int(math.floor(float(pos[1])))
+            if isinstance(pos, (list, tuple))
+            and len(pos) == 3
+            and isinstance(pos[1], (int, float))
+            and not isinstance(pos[1], bool)
+            and math.isfinite(float(pos[1]))
+            else 64
+        )
+        target_y = min(120, cur_y + 16) if cur_y < 120 else min(320, cur_y + 16)
+        hint_payload["underground_escape_advice"] = (
+            f"Cave exit is blocked or repeatedly interrupted underground (cur_y={cur_y}, "
+            f"sky_exposed=False); use action='mine', mode='staircase', target_y={target_y}, "
+            "count=12 to dig a safe upward staircase away from creepers back to the surface."
+        )
+
+    def _finalize_cruise_escalation_hint(
+        self,
+        hint_payload: dict[str, Any],
+        snap: Any,
+    ) -> dict[str, Any]:
+        if self._is_underground_stalled(snap):
+            self._attach_underground_escape_advice(hint_payload, snap)
+            if not hint_payload.get("hint"):
+                hint_payload["hint"] = "underground_escape_advice"
+        return hint_payload
+
     def _needs_model_judgment_on_idle(self, snap: Any, *, threat_recheck: bool = False) -> str:
         """Return a non-empty escalation reason when Layer 1 should not silently skip Layer 2."""
         if str(getattr(snap, "active_task", "") or "").strip():
@@ -973,6 +1060,12 @@ class _PlayBrainCruiseMixin:
             return "threat_interrupted_reevaluate"
         if getattr(snap, "in_water", False):
             return "in_water_needs_land"
+        if self._is_underground_stalled(snap):
+            return "underground_escape_advice"
+        if self._evade_noop_streak >= 2 or (
+            self._evade_noop_streak >= 1 and self._is_underground_overworld(snap)
+        ):
+            return "evade_stalled_escape_or_reposition"
         if self._has_active_goto_relay(snap):
             return "goto_relay_pending"
         if self._is_bag_full_need_chest(snap):
@@ -1041,27 +1134,81 @@ class _PlayBrainCruiseMixin:
         # 1. High-confidence emergency defensive retreat takes precedence over no-replan skip.
         if stance == "retreat_eat" and stance_conf >= direct_conf:
             has_ready_food = self._has_ready_food(snap)
-            has_hostile = self._has_nearby_hostile(snap)
+            has_immediate_hostile = self._has_immediate_hostile(snap)
             is_night = self._is_night_time(snap)
             in_water = bool(getattr(snap, "in_water", False))
+            cur_hp = getattr(snap, "health", None)
+            cur_food = getattr(snap, "food", None)
+            prev_snap = self._last_turn_snapshot
+            prev_was_evade_or_retreat = (
+                self._last_reason == "cruise_gate:retreat_eat"
+                or (isinstance(prev_snap, dict) and prev_snap.get("action") == "evade")
+                or (bool(self.recent_turns) and self.recent_turns[-1].get("action") == "evade")
+            )
+            prev_hp = prev_snap.get("health") if isinstance(prev_snap, dict) else None
+            prev_food = prev_snap.get("food") if isinstance(prev_snap, dict) else None
+            hp_unchanged = (
+                isinstance(cur_hp, (int, float))
+                and not isinstance(cur_hp, bool)
+                and isinstance(prev_hp, (int, float))
+                and not isinstance(prev_hp, bool)
+                and abs(float(cur_hp) - float(prev_hp)) < 0.05
+            )
+            food_unchanged = (
+                isinstance(cur_food, (int, float))
+                and not isinstance(cur_food, bool)
+                and isinstance(prev_food, (int, float))
+                and not isinstance(prev_food, bool)
+                and abs(float(cur_food) - float(prev_food)) < 0.05
+            )
+            repeated_unchanged_evade = prev_was_evade_or_retreat and hp_unchanged and food_unchanged
+            non_critical_not_hungry = (
+                isinstance(cur_food, (int, float))
+                and not isinstance(cur_food, bool)
+                and float(cur_food) >= 15.0
+                and isinstance(cur_hp, (int, float))
+                and not isinstance(cur_hp, bool)
+                and float(cur_hp) > 14.0
+                and not has_immediate_hostile
+            )
+            underground_nav_fails = (
+                self._count_recent_underground_nav_failures()
+                if self._is_underground_overworld(snap)
+                else 0
+            )
+            underground_stalled = underground_nav_fails >= 2
+            underground_stuck = underground_stalled or (
+                underground_nav_fails >= 1 and not has_immediate_hostile
+            )
             if cur_mode == "evade" and (
-                in_water or (not has_ready_food and (not has_hostile or is_night))
+                in_water
+                or underground_stuck
+                or repeated_unchanged_evade
+                or non_critical_not_hungry
+                or (not has_ready_food and (not has_immediate_hostile or is_night))
             ):
+                if in_water:
+                    hint_code = "in_water_needs_land"
+                elif underground_stalled:
+                    hint_code = "underground_escape_advice"
+                elif repeated_unchanged_evade or non_critical_not_hungry or underground_stuck:
+                    hint_code = "evade_stalled_escape_or_reposition"
+                else:
+                    hint_code = "already_in_evade_choose_shelter_or_gather"
                 hint_payload: dict[str, Any] = {
                     "template": _MC_CRUISE_GATE_TEMPLATE,
                     "stance": "retreat_eat",
                     "already_evading": True,
-                    "hint": (
-                        "in_water_needs_land"
-                        if in_water
-                        else "already_in_evade_choose_shelter_or_gather"
-                    ),
+                    "hint": hint_code,
                 }
                 if in_water and was_still_in_water:
                     hint_payload["still_in_water"] = True
-                return "escalate", hint_payload
+                if underground_stuck:
+                    self._attach_underground_escape_advice(hint_payload, snap)
+                return "escalate", self._finalize_cruise_escalation_hint(hint_payload, snap)
             dispatched_evade = False
-            if cur_mode != "evade" or has_hostile:
+            evade_actually_fled = False
+            if cur_mode != "evade" or has_immediate_hostile:
                 res = await self._dispatch_goal_result({"action_type": "evade"})
                 if not self._receipt_ok(res):
                     reason = str((res or {}).get("reason") or "dispatch_rejected")
@@ -1069,10 +1216,14 @@ class _PlayBrainCruiseMixin:
                     await self._push_status_safe()
                     return "handled", None
                 dispatched_evade = True
+                evade_actually_fled = isinstance(res, dict) and (
+                    bool(res.get("fled_to")) or res.get("threats_nearby") is True
+                )
             self.layer1_routed_count += 1
+            switched_from_guard = cur_mode != "evade" and dispatched_evade
             # Only engage 2.5x evade backoff when we actually evaded a threat or switched mode;
-            # a calm no-op eat wait must not stall progression for 375s.
-            self._evade_backoff_active = bool(dispatched_evade or has_hostile)
+            # a calm or confirmed no-op eat wait must not stall progression for 375s.
+            self._evade_backoff_active = bool(switched_from_guard or evade_actually_fled)
             self._chain_next_step = False
             self._recovery_retry_pending = False
             self._last_reason = "cruise_gate:retreat_eat"
@@ -1084,6 +1235,7 @@ class _PlayBrainCruiseMixin:
                     action="evade",
                     reason="cruise_gate:retreat_eat",
                 )
+            self._record_last_turn_snapshot(self.plugin.snapshot, "evade")
             await self._push_status_safe()
             return "handled", None
 
@@ -1102,7 +1254,7 @@ class _PlayBrainCruiseMixin:
                     hint_payload["threat_mob"] = threat_mob
                 if escalate_hint == "bag_full_need_chest":
                     self._attach_bag_full_advice(hint_payload)
-                return "escalate", hint_payload
+                return "escalate", self._finalize_cruise_escalation_hint(hint_payload, snap)
             self._chain_next_step = False
             self._recovery_retry_pending = False
             self._consecutive_cruise_skips += 1
@@ -1199,7 +1351,7 @@ class _PlayBrainCruiseMixin:
             elif self._is_bag_full_need_chest(snap):
                 hint_payload["hint"] = "bag_full_need_chest"
                 self._attach_bag_full_advice(hint_payload)
-            return "escalate", hint_payload
+            return "escalate", self._finalize_cruise_escalation_hint(hint_payload, snap)
 
         # 5. Low-confidence stance degradation: escalate if should_replan is confident True,
         # otherwise fall back to conservative mode without spending Layer 2 tokens.
@@ -1216,7 +1368,7 @@ class _PlayBrainCruiseMixin:
             elif self._is_bag_full_need_chest(snap):
                 hint_payload["hint"] = "bag_full_need_chest"
                 self._attach_bag_full_advice(hint_payload)
-            return "escalate", hint_payload
+            return "escalate", self._finalize_cruise_escalation_hint(hint_payload, snap)
 
         hp = getattr(snap, "health", None)
         if (
@@ -1245,7 +1397,7 @@ class _PlayBrainCruiseMixin:
                 hint_payload["threat_mob"] = threat_mob
             if escalate_hint == "bag_full_need_chest":
                 self._attach_bag_full_advice(hint_payload)
-            return "escalate", hint_payload
+            return "escalate", self._finalize_cruise_escalation_hint(hint_payload, snap)
         self._consecutive_cruise_skips += 1
         self.cruise_skipped_count += 1
         self._last_reason = "cruise_gate:low_confidence_conservative"
@@ -1380,8 +1532,14 @@ class _PlayBrainCruiseMixin:
             payload["player_chats"] = [{"player": p, "message": m} for p, m in chat_batch]
         if event_batch:
             payload["events"] = event_batch
-        if routing_hint:
-            payload["routing_hint"] = dict(routing_hint)
+        eff_hint = dict(routing_hint) if routing_hint else {}
+        if trigger == "cruise" and self._is_underground_stalled(snap):
+            if "underground_escape_advice" not in eff_hint:
+                self._attach_underground_escape_advice(eff_hint, snap)
+            if not eff_hint.get("hint"):
+                eff_hint["hint"] = "underground_escape_advice"
+        if eff_hint:
+            payload["routing_hint"] = eff_hint
         return payload
 
     async def _handle_unavailable(

@@ -784,7 +784,7 @@ class MinecraftPlugin:
             "nearby_entities": [
                 clean
                 for item in snap.nearby_entities[:5]
-                if (clean := _sanitize_text(item, max_tokens=10))
+                if (clean := _sanitize_text(item, max_tokens=20))
             ],
             "nearby_players": [
                 clean

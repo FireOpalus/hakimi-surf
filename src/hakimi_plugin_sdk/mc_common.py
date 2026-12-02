@@ -527,6 +527,7 @@ _ARTIFACT_BOOL_KEYS: tuple[str, ...] = (
     "already_owned",
     "threats_nearby",
     "interrupted",
+    "reached_surface",
 )
 _ARTIFACT_POS_KEYS: tuple[str, ...] = (
     "pos",
@@ -985,11 +986,11 @@ def sanitize_snapshot_dict(
     if connected:
         if isinstance(raw_entities, (list, tuple)):
             for item in raw_entities[:5]:
-                clean_item = _apply_text_sanitizer(item, 10, text_sanitizer)
+                clean_item = _apply_text_sanitizer(item, 20, text_sanitizer)
                 if clean_item:
                     entities.append(clean_item)
         elif isinstance(raw_entities, str) and raw_entities.strip():
-            clean_item = _apply_text_sanitizer(raw_entities, 12, text_sanitizer)
+            clean_item = _apply_text_sanitizer(raw_entities, 20, text_sanitizer)
             if clean_item:
                 entities.append(clean_item)
 
@@ -1154,11 +1155,21 @@ def sanitize_goal_artifacts(
 
     if data.get("mode") in ALL_GOAL_MODES:
         artifacts["mode"] = data["mode"]
+    if data.get("direction") in ("up", "down"):
+        artifacts["direction"] = data["direction"]
 
     for int_key in _ARTIFACT_INT_KEYS:
         raw_int = data.get(int_key)
         if isinstance(raw_int, int) and not isinstance(raw_int, bool) and raw_int >= 0:
             artifacts[int_key] = raw_int
+
+    raw_current_y = data.get("current_y")
+    if (
+        isinstance(raw_current_y, int)
+        and not isinstance(raw_current_y, bool)
+        and -2048 <= raw_current_y <= 2048
+    ):
+        artifacts["current_y"] = raw_current_y
 
     for float_key in _ARTIFACT_FLOAT_KEYS:
         raw_flt = data.get(float_key)
@@ -1185,10 +1196,13 @@ def sanitize_goal_artifacts(
         if isinstance(data.get(bool_key), bool):
             artifacts[bool_key] = data[bool_key]
 
-    if isinstance(data.get("steps_completed"), (list, tuple)):
+    raw_steps = data.get("steps_completed")
+    if isinstance(raw_steps, int) and not isinstance(raw_steps, bool) and raw_steps >= 0:
+        artifacts["steps_completed"] = raw_steps
+    elif isinstance(raw_steps, (list, tuple)):
         artifacts["steps_completed"] = [
             _apply_text_sanitizer(step, 10, text_sanitizer)[:36]
-            for step in data["steps_completed"][:8]
+            for step in raw_steps[:8]
             if str(step or "").strip()
         ]
 

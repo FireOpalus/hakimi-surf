@@ -545,9 +545,54 @@ class _PlayBrainActionsMixin:
         return dirty
 
     @staticmethod
-    def _format_gather_outcome(res: dict[str, Any] | None, action: str, block: str) -> str:
+    def _format_gather_outcome(
+        res: dict[str, Any] | None,
+        action: str,
+        block: str,
+        *,
+        upward_staircase: bool = False,
+    ) -> str:
         if not isinstance(res, dict):
             return ""
+        res_dir = str(res.get("direction") or "").strip().lower()
+        is_upward = action == "mine" and (
+            upward_staircase or res.get("reached_surface") is True or res_dir == "up"
+        )
+        if is_upward:
+            steps = res.get("steps_completed")
+            steps_int = (
+                steps
+                if isinstance(steps, int) and not isinstance(steps, bool) and steps > 0
+                else None
+            )
+            cy = res.get("current_y")
+            cy_int = cy if isinstance(cy, int) and not isinstance(cy, bool) else None
+            if res.get("ok") is True:
+                if res.get("reached_surface") is True:
+                    if cy_int is not None:
+                        return f"mine:ascend_surface(Y={cy_int})"[:80]
+                    return "mine:ascend_surface"
+                parts: list[str] = []
+                if steps_int is not None:
+                    parts.append(f"{steps_int}steps")
+                if cy_int is not None:
+                    parts.append(f"Y={cy_int}")
+                detail = ",".join(parts) if parts else "ok"
+                return f"mine:staircase_up({detail})"[:80]
+            collected_raw = res.get("collected_count")
+            has_progress = steps_int is not None or (
+                isinstance(collected_raw, int)
+                and not isinstance(collected_raw, bool)
+                and collected_raw > 0
+            )
+            if res.get("partial") is True and has_progress:
+                parts = []
+                if steps_int is not None:
+                    parts.append(f"{steps_int}steps")
+                if cy_int is not None:
+                    parts.append(f"Y={cy_int}")
+                parts.append("partial")
+                return f"mine:staircase_up({','.join(parts)})"[:80]
         collected = res.get("collected_count")
         has_collected = (
             isinstance(collected, int) and not isinstance(collected, bool) and collected > 0
@@ -1026,18 +1071,57 @@ class _PlayBrainActionsMixin:
         if ctx.decision.count > 0:
             max_cnt = 16 if action == "mine" else 8
             params["count"] = max(1, min(max_cnt, ctx.decision.count))
+        cur_pos = self._extract_pos_tuple(getattr(ctx.snap, "pos", None))
+        cur_y = int(math.floor(cur_pos[1])) if cur_pos is not None else None
+        mine_mode = ""
+        requested_target_y: int | None = None
         if action == "mine":
             if ctx.decision.mode in _MINE_MODES:
-                params["mode"] = ctx.decision.mode
+                mine_mode = ctx.decision.mode
+                params["mode"] = mine_mode
             if ctx.decision.target_y != _TARGET_Y_UNSET and -64 <= ctx.decision.target_y <= 320:
-                params["target_y"] = ctx.decision.target_y
+                requested_target_y = ctx.decision.target_y
+                params["target_y"] = requested_target_y
         gather_res = await self._dispatch_goal_result(params)
         action_ok = self._receipt_ok(gather_res)
-        partial_progress = self._has_partial_progress(gather_res, count_keys=("collected_count",))
+        res_dir = (
+            str(gather_res.get("direction") or "").strip().lower()
+            if isinstance(gather_res, dict)
+            else ""
+        )
+        reached_surface = (
+            action == "mine"
+            and isinstance(gather_res, dict)
+            and gather_res.get("reached_surface") is True
+        )
+        is_upward_staircase = action == "mine" and (
+            reached_surface
+            or res_dir == "up"
+            or (
+                res_dir != "down"
+                and mine_mode == "staircase"
+                and requested_target_y is not None
+                and cur_y is not None
+                and requested_target_y > cur_y
+            )
+        )
+        if action == "mine" and action_ok and reached_surface:
+            self._underground_active = False
+            self._active_cave_entry = None
+            self._active_cave_dim = ""
+            self._nav.nav_interrupt_times.clear()
+            self._clear_failures_for_action("goto")
+            self._clear_failures_for_action("explore")
+        count_keys = (
+            ("collected_count", "steps_completed") if action == "mine" else ("collected_count",)
+        )
+        partial_progress = self._has_partial_progress(gather_res, count_keys=count_keys)
         return _ActionExecutionResult(
             action_ok=action_ok,
             partial_progress=partial_progress,
-            outcome_note=self._format_gather_outcome(gather_res, action, block),
+            outcome_note=self._format_gather_outcome(
+                gather_res, action, block, upward_staircase=is_upward_staircase
+            ),
             last_res=gather_res,
         )
 
@@ -1490,10 +1574,10 @@ class _PlayBrainActionsMixin:
                 getattr(ctx.snap, "combat_mode", "") == "evade"
             )
             fled = bool(res.get("fled_to"))
-            if already and prev_action == "evade":
-                outcome_note = "evade:already_active_try_shelter_or_gather"
-            elif fled:
+            if fled:
                 outcome_note = "evade:fled"
+            elif already and prev_action == "evade":
+                outcome_note = "evade:already_active_try_shelter_or_gather"
             elif already:
                 outcome_note = "evade:already_active_no_threat"
             else:
@@ -1599,6 +1683,7 @@ class _PlayBrainActionsMixin:
         is_threat_interrupt: bool,
         is_shelter_blocked: bool,
         is_still_in_water: bool,
+        snap: Any = None,
     ) -> str:
         outcome_note = exec_res.outcome_note
         last_res = exec_res.last_res
@@ -1608,14 +1693,55 @@ class _PlayBrainActionsMixin:
         is_partial_continue = exec_res.partial_progress and (
             action == "goto" or res_reason_norm in _PARTIAL_PROGRESS_REASONS
         )
-        if exec_res.action_ok or exec_res.partial_progress:
+        fled = isinstance(last_res, dict) and bool(last_res.get("fled_to"))
+        threats_flag = isinstance(last_res, dict) and last_res.get("threats_nearby") is True
+        already_evading = action == "evade" and (
+            (isinstance(last_res, dict) and bool(last_res.get("already_evading")))
+            or outcome_note
+            in (
+                "evade:already_active_no_threat",
+                "evade:already_active_try_shelter_or_gather",
+            )
+        )
+        is_noop_evade = (
+            action == "evade"
+            and exec_res.action_ok
+            and already_evading
+            and not fled
+            and not threats_flag
+        )
+        if is_noop_evade:
+            now = self._now()
+            self._failures.clear_streak()
+            self._threat_interrupt_pending = False
+            self._last_threat_mob = ""
+            self._evade_noop_streak += 1
+            if self._evade_noop_streak == 1:
+                self._prune_recent_failures(now)
+                prev_cnt, _ = self._recent_failure_counts.get("evade:noop_stall", (0, 0.0))
+                self._recent_failure_counts["evade:noop_stall"] = (prev_cnt + 1, now)
+            else:
+                self._record_action_failure("evade", "evade:noop_stall", now)
+        elif exec_res.action_ok or exec_res.partial_progress:
             self._failures.clear_streak()
             self._clear_failures_for_action(action)
+            if action != "evade":
+                self._clear_failures_for_action("evade")
+            self._evade_noop_streak = 0
             self._threat_interrupt_pending = False
             self._last_threat_mob = ""
         elif is_threat_interrupt:
             # Survival interruption: re-evaluate threat/evade promptly without failure backoff.
+            self._evade_noop_streak = 0
             self._threat_interrupt_pending = True
+            if action in ("goto", "explore"):
+                check_snap = snap if snap is not None else self.plugin.snapshot
+                if self._is_underground_overworld(check_snap) or self._is_underground_overworld(
+                    self.plugin.snapshot
+                ):
+                    self._record_underground_nav_interrupt(
+                        action, res_reason_norm or "interrupted_by_threat", self._now()
+                    )
             raw_tm = (
                 _strip_mc_namespace(str(last_res.get("threat_mob") or "").strip().lower())
                 if isinstance(last_res, dict)
@@ -1630,32 +1756,25 @@ class _PlayBrainActionsMixin:
             ):
                 await self._dispatch_goal_safe({"action_type": "evade"})
         elif is_shelter_blocked:
+            self._evade_noop_streak = 0
             self._threat_interrupt_pending = False
             self._last_threat_mob = ""
         elif action not in ("none", "idle", "stay", "observe"):
+            self._evade_noop_streak = 0
             self._consecutive_failures += 1
             self._record_action_failure(action, outcome_note, self._now())
             self._threat_interrupt_pending = False
             self._last_threat_mob = ""
+        else:
+            self._evade_noop_streak = 0
 
         if is_threat_interrupt:
             self._evade_backoff_active = False
         elif action == "evade":
-            if not exec_res.action_ok:
+            if not exec_res.action_ok or is_noop_evade:
                 self._evade_backoff_active = False
             else:
-                fled = isinstance(last_res, dict) and bool(last_res.get("fled_to"))
-                threats_flag = isinstance(last_res, dict) and last_res.get("threats_nearby") is True
-                already_evading = (
-                    isinstance(last_res, dict) and bool(last_res.get("already_evading"))
-                ) or outcome_note in (
-                    "evade:already_active_no_threat",
-                    "evade:already_active_try_shelter_or_gather",
-                )
-                has_hostile = self._has_nearby_hostile(self.plugin.snapshot)
-                self._evade_backoff_active = bool(
-                    fled or threats_flag or has_hostile or not already_evading
-                )
+                self._evade_backoff_active = bool(fled or threats_flag or not already_evading)
         else:
             self._evade_backoff_active = False
         self._chain_next_step = bool(
@@ -1664,6 +1783,8 @@ class _PlayBrainActionsMixin:
             and (bool(self._active_plan) or is_partial_continue)
         )
         if is_threat_interrupt:
+            self._recovery_retry_pending = True
+        elif is_noop_evade and self._evade_noop_streak >= 2:
             self._recovery_retry_pending = True
         elif is_shelter_blocked or exec_res.relay_terminated or is_partial_continue:
             self._recovery_retry_pending = False
@@ -1742,6 +1863,7 @@ class _PlayBrainActionsMixin:
             is_threat_interrupt=is_threat_interrupt,
             is_shelter_blocked=is_shelter_blocked,
             is_still_in_water=is_still_in_water,
+            snap=snap,
         )
         if exec_res.waypoints_dirty:
             await self._save_waypoints_safe()
