@@ -22,6 +22,7 @@ from plugins.minecraft.play_brain_models import (
     MC_PLAY_ALLOWED_ACTIONS,
     MC_PLAY_RESPONSE_SCHEMA,
     McBrainDecision,
+    _parse_nearby_entity,
 )
 
 _INJECTION_RE = re.compile(
@@ -126,7 +127,7 @@ class SurvivalPolicyPlanner:
         food = state.get("food")
         safe_food = state.get("safe_food_count")
         in_shelter = bool(state.get("in_shelter", False))
-        entities = [str(e).lower() for e in (state.get("nearby_entities") or ())]
+        entities = [_parse_nearby_entity(e).name for e in (state.get("nearby_entities") or ())]
         has_hostile = any(
             h in e for e in entities for h in ("zombie", "skeleton", "creeper", "spider", "drowned")
         )
@@ -826,7 +827,7 @@ class ProgressionAutopilotPlanner(SurvivalPolicyPlanner):
         sky_exposed = state.get("sky_exposed")
         inv = _parse_inv(state)
         resources = set(state.get("nearby_resources") or ())
-        entities = [str(e).lower() for e in (state.get("nearby_entities") or ())]
+        entities = [_parse_nearby_entity(e).name for e in (state.get("nearby_entities") or ())]
         hint = payload.get("routing_hint") or {}
 
         # Track genuine milestones visible in sanitized recent_turns / waypoints / camp_chests

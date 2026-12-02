@@ -49,11 +49,13 @@ from .play_brain_models import (
     McBrainConfig,
     McBrainDecision,
     NavigationState,
+    ParsedNearbyEntity,
     ProgressionState,
     RecapBuffer,
     ShelterState,
     _clean_text,
     _is_near_duplicate_say,
+    _parse_nearby_entity,
     _sanitize_text,
     _scrub_patterns,
     _strip_json_fences,
@@ -74,9 +76,11 @@ __all__ = [
     "McBrainDecision",
     "McPlayBrain",
     "NavigationState",
+    "ParsedNearbyEntity",
     "ProgressionState",
     "RecapBuffer",
     "ShelterState",
+    "_parse_nearby_entity",
     "_sanitize_text",
     "normalize_dimension",
 ]
@@ -297,6 +301,14 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
     @_evade_backoff_active.setter
     def _evade_backoff_active(self, value: bool) -> None:
         self._shelter.evade_backoff_active = value
+
+    @property
+    def _evade_noop_streak(self) -> int:
+        return self._shelter.evade_noop_streak
+
+    @_evade_noop_streak.setter
+    def _evade_noop_streak(self, value: int) -> None:
+        self._shelter.evade_noop_streak = value
 
     @property
     def _threat_interrupt_pending(self) -> bool:
@@ -1253,6 +1265,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             self._underground_active = False
             self._active_cave_entry = None
             self._active_cave_dim = ""
+            self._nav.nav_interrupt_times.clear()
             if dirty_l0:
                 self._schedule_waypoints_save()
             return dirty_l0
@@ -1486,6 +1499,12 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 raw_out = normalize_item_alias(note.split(":", 1)[1].split("x", 1)[0].split("(")[0])
             return f"熔炼{raw_out}"[:28] if raw_out else "熔炼物资"
         if act == "mine":
+            if res.get("reached_surface") is True or note.startswith("mine:ascend_surface"):
+                return "阶梯脱困重返地表"
+            if str(res.get("direction") or "").strip().lower() == "up" or note.startswith(
+                "mine:staircase_up"
+            ):
+                return "向上掘进阶梯"
             raw_blk = normalize_item_alias(str(res.get("block") or ""))
             if not raw_blk and note.startswith("mine:"):
                 raw_blk = normalize_item_alias(note.split(":", 1)[1].split("x", 1)[0].split("(")[0])
@@ -1813,6 +1832,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             self.observe_snapshot(snap)
         if getattr(snap, "combat_mode", "evade") == "guard":
             self._evade_backoff_active = False
+            self._evade_noop_streak = 0
         now_ready = self.is_ready()
         if not self._prev_ready and now_ready:
             self._last_decision_at = self._now()
