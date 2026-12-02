@@ -113,6 +113,7 @@ _MC_BRAIN_TELEMETRY_KEYS = frozenset(
     {
         "brain_enabled",
         "brain_active",
+        "brain_busy",
         "session_intent",
         "active_plan",
         "waypoints",
@@ -127,6 +128,9 @@ _MC_BRAIN_TELEMETRY_KEYS = frozenset(
         "brain_screen_blocked_count",
         "brain_cruise_skipped_count",
         "brain_layer1_routed_count",
+        "brain_l1_calls",
+        "brain_l2_calls",
+        "brain_l1_skips",
     }
 )
 
@@ -291,8 +295,17 @@ def _collect_mc_agent_status(svc: Any) -> dict[str, Any]:
         "has_water_bucket": bool(raw.get("has_water_bucket", False)),
         "updated_at": float(raw.get("updated_at", 0.0) or 0.0),
     }
+    raw_brain = raw.get("brain") if isinstance(raw.get("brain"), dict) else {}
+    brain_out: dict[str, Any] = {}
     for key, value in raw.items():
         if key not in out and (key in _MC_BRAIN_TELEMETRY_KEYS or key.startswith("brain_")):
+            brain_out[key] = value
+    for key, value in raw_brain.items():
+        if isinstance(key, str) and (key in _MC_BRAIN_TELEMETRY_KEYS or key.startswith("brain_")):
+            brain_out[key] = value
+    out["brain"] = dict(brain_out)
+    for key, value in brain_out.items():
+        if key not in out:
             out[key] = value
     return out
 

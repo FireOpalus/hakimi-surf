@@ -114,7 +114,6 @@ class SimServerProcess:
     ) -> None:
         self.mc_agent_dir = resolve_mc_agent_dir(mc_agent_dir)
         self.token = token
-        self.proc: asyncio.subprocess.Process | None = None
         self._sync_proc: subprocess.Popen[bytes] | None = None
         self.bridge_port: int = 0
         self.control_port: int = 0
@@ -177,62 +176,6 @@ class SimServerProcess:
         if proc.stderr is not None:
             with contextlib.suppress(Exception):
                 proc.stderr.close()
-
-    async def start(self, *, ready_timeout: float = 10.0) -> None:
-        node_bin = shutil.which("node")
-        if not node_bin:
-            raise RuntimeError("node binary not found in PATH")
-        script = self.mc_agent_dir / "test" / "sim" / "sim_server.mjs"
-        if not script.is_file():
-            raise FileNotFoundError(f"Tier-1 sim_server.mjs not found at {script}")
-
-        env = dict(os.environ)
-        env["SIM_BRIDGE_TOKEN"] = self.token
-        env["SIM_BRIDGE_PORT"] = "0"
-        env["SIM_CONTROL_PORT"] = "0"
-
-        self.proc = await asyncio.create_subprocess_exec(
-            node_bin,
-            str(script),
-            cwd=str(self.mc_agent_dir),
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        assert self.proc.stdout is not None
-        try:
-            raw_line = await asyncio.wait_for(self.proc.stdout.readline(), timeout=ready_timeout)
-        except TimeoutError as exc:
-            await self.close()
-            raise TimeoutError("Timed out waiting for sim_server.mjs ready line") from exc
-
-        if not raw_line:
-            stderr_text = ""
-            if self.proc.stderr is not None:
-                stderr_text = (await self.proc.stderr.read()).decode("utf-8", errors="replace")
-            await self.close()
-            raise RuntimeError(f"sim_server.mjs exited early: {stderr_text}")
-
-        info = json.loads(raw_line.decode("utf-8"))
-        self.bridge_port = int(info["bridgePort"])
-        self.control_port = int(info["controlPort"])
-        self.bridge_ws_url = str(info["bridgeWsUrl"])
-        self.control_url = str(info["controlUrl"])
-        self.token = str(info["token"])
-
-    async def close(self) -> None:
-        proc = self.proc
-        self.proc = None
-        if proc is None:
-            return
-        if proc.returncode is None:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except TimeoutError:
-                proc.kill()
-                with contextlib.suppress(Exception):
-                    await proc.wait()
 
 
 class SimWorldController:

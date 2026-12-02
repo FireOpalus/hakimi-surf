@@ -1707,3 +1707,39 @@ if (typeof print === 'function') print(out); else console.log(out);
     assert "本次未发出请求" in rendered
     assert "95.2 秒" in rendered
     assert "回退成功" in rendered
+
+
+async def test_vertex_chat_success_resets_health_and_stream_provider_error_records_failure(
+    routes, store, message
+):
+    """Vertex chat success resets gemini_chat operational health; gemini_paid stream error
+    increments operational health consistently with HTTP/timeout errors."""
+    gate, _calls, replies = routes
+
+    # 1. Seed a prior gemini_chat operational_health failure, then succeed on vertex_paid chat
+    await store.runtime.provider_result("gemini_chat", True)
+    assert (
+        await store.one("SELECT failures FROM operational_health WHERE provider='gemini_chat'")
+    )[0] == 1
+    replies["vertex"].append(httpx.Response(200, json=interaction_response()))
+    out = await gate.generate({"current_message": "你好"}, "sub-chat-ok", message=message)
+    assert json.loads(out)["bubbles"]
+    assert (
+        await store.one("SELECT failures FROM operational_health WHERE provider='gemini_chat'")
+    )[0] == 0
+
+    # 2. Switch to Developer API (vertex disabled) and hit a stream_provider_error (503/internal):
+    #    gemini_chat operational_health failures must increment.
+    await gate.routing.set_config(ProviderRoutingConfig(vertex_enabled=False))
+    replies["developer"].append(
+        sse(
+            {"event_type": "step.start", "index": 0, "step": {"type": "model_output"}},
+            {"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": ""}},
+            stream_error("internal_error"),
+        )
+    )
+    with pytest.raises(Rejected, match="stream_provider_error"):
+        await gate.generate({"current_message": "出错测试"}, "sub-stream-err", message=message)
+    assert (
+        await store.one("SELECT failures FROM operational_health WHERE provider='gemini_chat'")
+    )[0] == 1

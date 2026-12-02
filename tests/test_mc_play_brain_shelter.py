@@ -175,12 +175,18 @@ async def test_mc_action_log_not_truncated_by_plugin_bus_and_evade_shelter_backo
             )
         raw_status = plugin.status_dict()
         sanitized = _sanitize_payload(raw_status, None)
-        assert len(sanitized["action_log"]) == 30
-        assert sanitized["action_log"][-1]["ts"] == 1290.0
-        assert sanitized["action_log"][-1]["reason"] == "step_29"
-        assert "brain_screen_blocked_count" in sanitized
-        assert "brain_cruise_skipped_count" in sanitized
-        assert "brain_layer1_routed_count" in sanitized
+        assert "nearby_entities" in sanitized
+        assert "recent_chat_or_sign" in sanitized
+        assert "nearby_resources" in sanitized
+        assert "planning_fingerprint" in sanitized
+        brain_sanitized = sanitized["brain"]
+        assert len(brain_sanitized["action_log"]) == 30
+        assert brain_sanitized["action_log"][-1]["ts"] == 1290.0
+        assert brain_sanitized["action_log"][-1]["reason"] == "step_29"
+        assert "brain_screen_blocked_count" in brain_sanitized
+        assert "brain_cruise_skipped_count" in brain_sanitized
+        assert "brain_layer1_routed_count" in brain_sanitized
+        assert brain_sanitized["brain_busy"] is False
 
         # 2. Normal peaceful state (default combat_mode="evade") keeps standard 60s solo interval.
         plugin.brain._first_cruise_pending = False

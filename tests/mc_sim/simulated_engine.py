@@ -18,6 +18,7 @@ from typing import Any
 from hakimi.decision_templates import MC_CHAT_INTENT_TEMPLATE, MC_CRUISE_GATE_TEMPLATE
 from hakimi.security import Rejected
 from plugins.minecraft.play_brain_models import (
+    _TARGET_Y_UNSET,
     MC_PLAY_ALLOWED_ACTIONS,
     MC_PLAY_RESPONSE_SCHEMA,
     McBrainDecision,
@@ -52,7 +53,7 @@ def build_decision_dict(action: str = "none", **overrides: Any) -> dict[str, Any
         if ptype == "string":
             base[key] = ""
         elif ptype in ("integer", "number"):
-            base[key] = 0
+            base[key] = _TARGET_Y_UNSET if key == "target_y" else 0
         elif ptype == "boolean":
             base[key] = False
         else:
@@ -757,11 +758,18 @@ class ProgressionAutopilotPlanner(SurvivalPolicyPlanner):
     """Unscripted, ZERO-magic-intent autonomous Survival planner for S13 & S14.
 
     Reads STRICTLY sanitized `gen_payload` (`state["progression_stage"]`, `inventory_summary`,
-    `equipment`, `nearby_resources`, `nearby_entities`, `waypoints`, `chest_contents`,
+    `equipment`, `nearby_resources`, `nearby_entities`, `waypoints`, `camp_chests`,
     `recent_turns`, `recent_failures`, `routing_hint`, `time_of_day`, `health`, `food`,
     `free_slots`, `sky_exposed`, `cave_entry_pos`, `dimension`). NEVER inspects `session_intent`
     or any ground-truth Node world state.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._farmed_once: bool = False
+        self._deposited_once: bool = False
+        self._staircase_attempts: int = 0
+        self.reset()
 
     def reset(self) -> None:
         super().reset()
@@ -801,7 +809,7 @@ class ProgressionAutopilotPlanner(SurvivalPolicyPlanner):
         if not isinstance(last, dict):
             return False
         out = str(last.get("outcome") or "").lower()
-        return last.get("action") == "smelt" and ("partial" in out or "remaining" in out)
+        return last.get("action") == "smelt" and ("partial" in out or "(rem=" in out)
 
     def decide_l2(self, payload: dict[str, Any]) -> dict[str, Any]:  # noqa: PLR0911, PLR0912
         """Purely state-driven survival decision from sanitized `gen_payload` only."""
@@ -821,10 +829,14 @@ class ProgressionAutopilotPlanner(SurvivalPolicyPlanner):
         entities = [str(e).lower() for e in (state.get("nearby_entities") or ())]
         hint = payload.get("routing_hint") or {}
 
-        # Track genuine milestones visible in sanitized recent_turns / waypoints / chest_contents
-        if self._has_turn_outcome(payload, "farm:harvest") or inv.get("wheat", 0) >= 2:
+        # Track genuine milestones visible in sanitized recent_turns / waypoints / camp_chests
+        if (
+            self._has_turn_outcome(payload, "farmed:harvest")
+            or self._has_turn_outcome(payload, "farm:harvest")
+            or inv.get("wheat", 0) >= 2
+        ):
             self._farmed_once = True
-        chest_contents = state.get("chest_contents") or {}
+        chest_contents = state.get("camp_chests") or state.get("chest_contents") or {}
         has_chest_wp = any(
             isinstance(w, dict)
             and (
@@ -984,8 +996,8 @@ class ProgressionAutopilotPlanner(SurvivalPolicyPlanner):
                     reason="返回营地补充木材",
                 )
 
-        # 5. Stage wood / stone -> stone_pickaxe, stone_sword, torches, safe food, bed
-        if stage in ("wood", "stone") or not has_stone_pick:
+        # 5. Achieved stage wood (no stone_pickaxe yet) -> stone_pickaxe, stone_sword, torches, food
+        if stage == "wood" or not has_stone_pick:
             if log_count < 3 and plank_count < 8:
                 log_type = next((r for r in resources if r.endswith("_log")), "oak_log")
                 return build_decision_dict(
@@ -1074,8 +1086,8 @@ class ProgressionAutopilotPlanner(SurvivalPolicyPlanner):
                     "hunt", target_mob="sheep", count=1, reason="狩猎绵羊收集羊毛做床"
                 )
 
-        # 6. Stage iron -> iron_pickaxe, shield, iron_chestplate
-        if stage == "iron" or not (has_iron_pick and has_shield and has_iron_chest):
+        # 6. Iron kit -> iron_pickaxe, shield, iron_chestplate
+        if not (has_iron_pick and has_shield and has_iron_chest):
             have_ingots = inv.get("iron_ingot", 0)
             if not has_iron_pick and have_ingots >= 3:
                 return build_decision_dict(
@@ -1193,25 +1205,24 @@ class ProgressionAutopilotPlanner(SurvivalPolicyPlanner):
                     z=int(anchor_pos[2]),
                     reason="返回营地附近收割成熟麦田",
                 )
-        if stage == "shelter_camp" or not self._deposited_once:
+        if not self._deposited_once:
             if not has_chest_wp and "chest" not in resources and (log_count * 4 + plank_count) < 8:
                 log_type = next((r for r in resources if r.endswith("_log")), "oak_log")
                 return build_decision_dict(
                     "gather", block_type=log_type, count=3, reason="砍树准备制作营地储物箱"
                 )
-            if not self._deposited_once:
+            return build_decision_dict(
+                "chest",
+                mode="deposit",
+                reason="建立营地储物箱并存入盈余物资",
+                next_goal="进入钻石开采阶段",
+            )
+        if _find_waypoint(state, "home") is None:
+            bed_item = next((k for k in inv if k.endswith(_BED_SUFFIX)), "")
+            if bed_item:
                 return build_decision_dict(
-                    "chest",
-                    mode="deposit",
-                    reason="建立营地储物箱并存入盈余物资",
-                    next_goal="进入钻石开采阶段",
+                    "place", item_name=bed_item, reason="安放营地床铺记录家路标"
                 )
-            if _find_waypoint(state, "home") is None:
-                bed_item = next((k for k in inv if k.endswith(_BED_SUFFIX)), "")
-                if bed_item:
-                    return build_decision_dict(
-                        "place", item_name=bed_item, reason="安放营地床铺记录家路标"
-                    )
 
         # 8. Stage diamond: staircase -> cave_entry -> diamond_ore -> surface -> diamond_pickaxe
         if not has_diamond_pick:

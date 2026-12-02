@@ -99,7 +99,7 @@ async def test_mc_play_brain_decisions_cruise_gate_chat_intent_and_survival_mile
         assert len(generate_calls) == 0
         assert dispatched == []
         assert plugin.brain.cruise_skipped_count == 1
-        assert plugin.status_dict()["brain_cruise_skipped_count"] == 1
+        assert plugin.status_dict()["brain"]["brain_cruise_skipped_count"] == 1
 
         # 2. Cruise high-confidence guard_player -> direct Layer 1 mode switch (0 Layer 2 calls).
         screen_response.append(
@@ -408,7 +408,7 @@ async def test_mc_play_brain_no_replan_skip_emergency_retreat_and_receipt_checks
         assert generate_calls == 0
         assert dispatched == []
         assert plugin.brain.cruise_skipped_count == 1
-        assert plugin.status_dict()["brain_last_reason"] == "cruise_gate:no_replan"
+        assert plugin.status_dict()["brain"]["brain_last_reason"] == "cruise_gate:no_replan"
 
         # 2. High-confidence emergency retreat_eat overrides should_replan=False and switches evade.
         screen_responses.append(
@@ -438,7 +438,7 @@ async def test_mc_play_brain_no_replan_skip_emergency_retreat_and_receipt_checks
         assert dispatched == [{"action_type": "guard", "target_player": "Stranger"}]
         assert plugin.brain.layer1_routed_count == routed_before
         assert (
-            plugin.status_dict()["brain_last_reason"]
+            plugin.status_dict()["brain"]["brain_last_reason"]
             == "chat_intent:guard_rejected:player_not_allowed"
         )
 
@@ -454,7 +454,7 @@ async def test_mc_play_brain_no_replan_skip_emergency_retreat_and_receipt_checks
         assert dispatched == [{"action_type": "evade"}]
         assert plugin.brain.layer1_routed_count == routed_before
         assert (
-            plugin.status_dict()["brain_last_reason"]
+            plugin.status_dict()["brain"]["brain_last_reason"]
             == "chat_intent:evade_rejected:dispatch_rejected"
         )
     finally:
@@ -531,6 +531,6 @@ async def test_cruise_gate_retreat_eat_escalates_when_evading_with_zero_food() -
         )
         await plugin.brain._execute_cycle("cruise")
         assert generate_calls == 1
-        assert plugin.status_dict()["brain_last_reason"] == "cruise_gate:retreat_eat"
+        assert plugin.status_dict()["brain"]["brain_last_reason"] == "cruise_gate:retreat_eat"
     finally:
         await plugin.close()

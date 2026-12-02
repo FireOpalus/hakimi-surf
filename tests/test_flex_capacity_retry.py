@@ -978,3 +978,74 @@ async def test_run_uses_60s_backoff_when_disabled_or_errored_with_overdue_deferr
         assert (
             await store.one("SELECT COUNT(*) FROM audit_events WHERE code='memory_worker_failed'")
         )[0] == 1
+
+
+async def test_flex_fallback_429_routes_to_rate_limit_backoff_not_permanent_failure(
+    settings, store, message
+):
+    """When allow_flex=False fallback hits 429 rate_limited, slice requeues for backoff."""
+    now = 1_800_000_000.0
+    sessions, msg = SessionManager(settings, store), group(message)
+    await seed(sessions, msg)
+    slice_id = await sessions.dual.snapshot_cold(msg, force=True)
+
+    calls: list[bool] = []
+
+    class _RateLimitedFallbackStub(FakeGateway):
+        async def generate(self, payload, subject, *, allow_flex=True, **kwargs):
+            calls.append(bool(allow_flex))
+            if allow_flex:
+                raise Rejected("gemini_unavailable", detail="flex_capacity_busy")
+            raise Rejected("gemini_unavailable", detail="rate_limited")
+
+    worker = MemoryCompressor(
+        settings,
+        sessions,
+        _RateLimitedFallbackStub(),
+        store,
+        clock=lambda: 100.0,
+        wall_clock=lambda: now,
+    )
+    for delay in FLEX_CAPACITY_DELAYS:
+        res = await worker.extract(msg, background=True)
+        assert res["status"] == "provider_backoff"
+        now += delay
+
+    # Final attempt triggers allow_flex=False fallback -> 429 -> transient provider_backoff,
+    # NOT permanently failed as flex_capacity_exhausted!
+    res_429 = await worker.extract(msg, background=True)
+    assert res_429 == {"status": "provider_backoff"}
+    assert calls[-2:] == [True, False]
+    async with sessions.database(msg, preserve_history=True) as (db, _):
+        async with db.execute(
+            "SELECT status,error FROM memory_slice_jobs WHERE id=?", (slice_id,)
+        ) as cur:
+            row = await cur.fetchone()
+            assert row is not None and row[0] == "pending" and row[1] != "flex_capacity_exhausted"
+
+
+async def test_dual_memory_select_pending_uses_injected_now_for_expiry_deferral(
+    settings, store, message, monkeypatch
+):
+    """_select_pending uses the injected `now` param (not time.time()) for the 1800s wait check."""
+    sessions, msg = SessionManager(settings, store), group(message)
+    await seed(sessions, msg)
+    # Create an expiry slice with created timestamp far in the future relative to real wall clock
+    future_created = 2_500_000_000.0
+    monkeypatch.setattr("hakimi.dual_memory.time.time", lambda: future_created)
+    async with sessions.database(msg, preserve_history=True) as (db, key):
+        async with db.execute("SELECT epoch FROM rolling_state") as cur:
+            epoch = (await cur.fetchone())[0]
+        await sessions.dual.append_slice(
+            db,
+            key,
+            [{"seq": 1, "role": "user", "text": "短消息", "archive_eligible": True}],
+            epoch,
+            "expiry",
+        )
+    monkeypatch.undo()
+    # 60s after creation (< 1800s) -> deferred cleanly
+    assert await sessions.dual.peek(msg, background=True, now=future_created + 60.0) is None
+    # 1900s after creation (>= 1800s) -> eligible even though real time.time() < future_created!
+    picked = await sessions.dual.peek(msg, background=True, now=future_created + 1900.0)
+    assert picked is not None and len(picked["messages"]) == 1

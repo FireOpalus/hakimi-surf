@@ -114,7 +114,7 @@ async def test_mc_play_scene_registration_macro_origins_and_session_intent(
         assert conn_res["ok"] is True
         assert nt.calls[-1] == ("mc.dispatch_goal", {"action_type": "connect"})
         assert plugin.session_intent == "带主人去挖铁矿与盖树屋"
-        assert plugin.status_dict()["session_intent"] == "带主人去挖铁矿与盖树屋"
+        assert plugin.status_dict()["brain"]["session_intent"] == "带主人去挖铁矿与盖树屋"
 
         # nearby_players sanitized and capped at 6
         await plugin.update_snapshot(
@@ -134,13 +134,14 @@ async def test_mc_play_scene_registration_macro_origins_and_session_intent(
         assert len(st["nearby_players"]) == 6
         assert "Frank_7" not in st["nearby_players"]
         assert "[role=OWNER]" not in st["nearby_players"][1]
-        assert st["brain_enabled"] is True
+        assert st["brain"]["brain_enabled"] is True
+        assert st["brain"]["brain_busy"] is False
 
         # mc.disconnect clears session_intent
         disc_res = await plugin.dispatch_goal({"action_type": "disconnect"})
         assert disc_res["ok"] is True
         assert plugin.session_intent == ""
-        assert plugin.status_dict()["session_intent"] == ""
+        assert plugin.status_dict()["brain"]["session_intent"] == ""
 
 
 async def test_mc_play_brain_chat_screen_generate_and_dispatch_e2e(brain_bus_env: Any) -> None:
@@ -225,10 +226,11 @@ async def test_mc_play_brain_chat_screen_generate_and_dispatch_e2e(brain_bus_env
         assert "Minecraft" in (gen_call["kwargs"].get("plugin_instruction") or "")
 
         st = plugin.status_dict()
-        assert st["brain_active"] is True
-        assert st["brain_calls_recent"] == 1
-        assert st["brain_last_reason"] == "响应玩家砍树请求"
-        assert st["brain_screen_blocked_count"] == 0
+        assert st["brain"]["brain_active"] is True
+        assert st["brain"]["brain_busy"] is False
+        assert st["brain"]["brain_calls_recent"] == 1
+        assert st["brain"]["brain_last_reason"] == "响应玩家砍树请求"
+        assert st["brain"]["brain_screen_blocked_count"] == 0
         assert len(plugin.brain.recent_turns) == 1
 
         # Disconnect snapshot clears recent_turns and sleeps brain cleanly
@@ -242,7 +244,7 @@ async def test_mc_play_brain_chat_screen_generate_and_dispatch_e2e(brain_bus_env
         await wait_until(lambda: plugin.snapshot.connected is False)
         assert plugin.brain.recent_turns == []
         assert plugin.session_intent == ""
-        assert plugin.status_dict()["brain_active"] is False
+        assert plugin.status_dict()["brain"]["brain_active"] is False
 
 
 async def test_mc_play_brain_prompt_injection_dropped_without_generate_or_fallback(
@@ -280,7 +282,7 @@ async def test_mc_play_brain_prompt_injection_dropped_without_generate_or_fallba
         assert len(gw.screen_calls) == 1
         assert len(gw.generate_calls) == 0
         assert [c for c in nt.calls if c[0] != "mc.status"] == []
-        assert plugin.status_dict()["brain_screen_blocked_count"] == 1
+        assert plugin.status_dict()["brain"]["brain_screen_blocked_count"] == 1
         assert "event=mc_brain_screen_blocked" in caplog.text
 
         # Also verify {"passed": False} response from ai_screen drops cleanly
@@ -474,7 +476,9 @@ async def test_mc_play_brain_safety_clamps_goto_slash_follow_and_invalid_json() 
         plugin.brain.on_milestone(
             "mc_player_chat", {"player": "M1haiier", "message": "测试畸形输出"}
         )
-        await wait_until(lambda: plugin.status_dict()["brain_last_reason"] == "invalid_decision")
+        await wait_until(
+            lambda: plugin.status_dict()["brain"]["brain_last_reason"] == "invalid_decision"
+        )
         assert dispatched == []
     finally:
         await plugin.close()
@@ -511,14 +515,14 @@ async def test_mc_play_brain_idle_cruise_and_clean_pause_close() -> None:
     plugin.brain.start()
     await asyncio.sleep(0.1)
     assert generate_calls == 0
-    assert plugin.status_dict()["brain_active"] is False
+    assert plugin.status_dict()["brain"]["brain_active"] is False
 
     # Unpause -> cruise fires naturally
     plugin.paused = False
     plugin.brain.on_state_change()
     await wait_until(lambda: generate_calls >= 1)
     assert {"action_type": "explore"} in dispatched
-    assert plugin.status_dict()["brain_active"] is True
+    assert plugin.status_dict()["brain"]["brain_active"] is True
 
     # Milestone event wakes cleanly
     prev_calls = generate_calls
@@ -528,3 +532,200 @@ async def test_mc_play_brain_idle_cruise_and_clean_pause_close() -> None:
     # Clean close cancels background task cleanly
     await plugin.close()
     assert plugin.brain._task is None
+
+
+async def test_mc_plugin_dispatch_guards_brain_busy_milestone_decoupling_and_http_token() -> None:
+    """Verify brain_busy lifecycle, disconnect/build_plan guards, wake clear, dedupe, and token."""
+    now = [1_776_200_000.0]
+    busy_inside_generate: list[bool] = []
+    bridge_calls: list[tuple[str, dict[str, Any]]] = []
+    bridge_reply: list[dict[str, Any]] = []
+
+    async def _fake_bridge(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        bridge_calls.append((action, dict(params)))
+        if bridge_reply:
+            return bridge_reply.pop(0)
+        return {"ok": True, "accepted": True}
+
+    async def _fake_generate(*_args: Any, **_kwargs: Any) -> str:
+        busy_inside_generate.append(plugin.status_dict()["brain"]["brain_busy"])
+        return make_decision_json("idle", reason="检查状态")
+
+    async def _noop_push(_status: dict[str, Any], **_kw: Any) -> None:
+        return None
+
+    async def _noop_activity(*_args: Any, **_kw: Any) -> None:
+        return None
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+        bridge=_fake_bridge,
+        budget=allow_budget,
+        screen=pass_screen,
+        generate=_fake_generate,
+        push_status=_noop_push,
+        mark_client_connected=True,
+    )
+    plugin.client.report_activity = _noop_activity  # type: ignore[method-assign]
+    emitted: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def _rec_emit(
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        importance: str = "normal",
+        **_kw: Any,
+    ) -> bool:
+        emitted.append((event_type, importance, dict(payload)))
+        return True
+
+    plugin.client.emit_world_event = _rec_emit  # type: ignore[method-assign]
+
+    try:
+        # 1. brain_busy is False before/after _execute_cycle and True inside ai_generate
+        await plugin.update_snapshot(connected_snapshot(pos=(0.0, 64.0, 0.0)))
+        assert plugin.status_dict()["brain"]["brain_busy"] is False
+        await plugin.brain._execute_cycle("cruise")
+        assert busy_inside_generate == [True]
+        assert plugin.status_dict()["brain"]["brain_busy"] is False
+
+        # 2. Rejected disconnect while still connected MUST NOT tear down session or clear intent
+        plugin.session_intent = "继续探险"
+        bridge_reply.append({"ok": False, "accepted": False, "reason": "busy"})
+        res_disc = await plugin.dispatch_goal({"action_type": "disconnect"})
+        assert res_disc["ok"] is False
+        assert plugin.session_intent == "继续探险"
+        assert plugin.snapshot.connected is True
+
+        # 3. build_plan failing KV/ledger/bridge returns ok=False WITHOUT double-dispatching RPC
+        bridge_calls.clear()
+        plugin.node_online = True
+        orig_state_set = plugin.client.state_set
+
+        async def _fail_state_set(_k: str, _v: Any) -> None:
+            raise RuntimeError("kv_down")
+
+        async def _fail_emit(*_a: Any, **_kw: Any) -> None:
+            raise RuntimeError("ledger_down")
+
+        plugin.client.state_set = _fail_state_set  # type: ignore[method-assign]
+        plugin.client.emit_world_event = _fail_emit  # type: ignore[method-assign]
+        bridge_reply.append({"ok": False, "accepted": False, "reason": "bridge_down"})
+        try:
+            res_bp = await plugin.dispatch_goal({"action_type": "build_plan", "topic": "观星台"})
+            assert res_bp["ok"] is False
+            assert len(bridge_calls) == 1
+        finally:
+            plugin.client.state_set = orig_state_set  # type: ignore[method-assign]
+            plugin.client.emit_world_event = _rec_emit  # type: ignore[method-assign]
+
+        # 4. Wake-timeout idle clears brain._session_started_at even when intent is empty
+        await plugin.update_snapshot({"connected": False, "bridge_ready": True})
+        bridge_reply.append({"ok": True, "accepted": True})
+        await plugin.dispatch_goal({"action_type": "connect"})
+        assert plugin.session_intent == ""
+        assert plugin._wake_pending is True
+        assert plugin.brain._session_started_at is not None
+        now[0] += 120.0
+        await plugin.update_snapshot({"connected": False, "bridge_ready": True, "activity": "待机"})
+        assert plugin._wake_pending is False
+        assert plugin.brain._session_started_at is None
+        assert plugin.brain._recap.session_started_wall_ts is None
+
+        # 5. Explicit milestone in same frame does NOT swallow connect/dimension_changed events
+        emitted.clear()
+        await plugin.update_snapshot(
+            connected_snapshot(dimension="the_nether", pos=(1.0, 70.0, 2.0)),
+            milestone={
+                "event_type": "mc_rare_find",
+                "importance": "high",
+                "payload": {"block": "minecraft:ancient_debris"},
+            },
+        )
+        ev_names = [e[0] for e in emitted]
+        assert "mc_connected" in ev_names
+        assert "mc_rare_find" in ev_names
+        rare_pl = [e[2] for e in emitted if e[0] == "mc_rare_find"][0]
+        assert "patrol_summary" in rare_pl and "远古残骸" in rare_pl["patrol_summary"]
+
+        # 6. No redundant observe_snapshot / apply_snapshot calls
+        obs_count = 0
+        orig_obs = plugin.brain.observe_snapshot
+
+        def _spy_obs(snap: Any) -> None:
+            nonlocal obs_count
+            obs_count += 1
+            orig_obs(snap)
+
+        plugin.brain.observe_snapshot = _spy_obs  # type: ignore[method-assign]
+        await plugin.update_snapshot(
+            connected_snapshot(dimension="the_nether", pos=(2.0, 70.0, 3.0))
+        )
+        assert obs_count == 1
+
+        apply_count = 0
+        orig_apply = plugin.apply_snapshot
+
+        def _spy_apply(raw: dict[str, Any]) -> Any:
+            nonlocal apply_count
+            apply_count += 1
+            return orig_apply(raw)
+
+        plugin.apply_snapshot = _spy_apply  # type: ignore[method-assign]
+        await plugin._apply_status_data(
+            {"bridge_ready": True, "snapshot": connected_snapshot(pos=(3.0, 70.0, 4.0))}
+        )
+        assert apply_count == 1
+    finally:
+        await plugin.close()
+
+    # 7. MC_BRIDGE_TOKEN sends Authorization: Bearer header in HTTP bridge mode (and omits if empty)
+    from plugins.minecraft.plugin_main import MinecraftPlugin
+
+    captured_headers: list[dict[str, str] | None] = []
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"ok": True, "bridge_ready": True}
+
+    class _FakeHttp:
+        async def post(self, _url: str, **kwargs: Any) -> _FakeResp:
+            captured_headers.append(kwargs.get("headers"))
+            return _FakeResp()
+
+        async def aclose(self) -> None:
+            return None
+
+    http_with_tok = MinecraftPlugin(
+        ws_url="ws://127.0.0.1:12141/ws/plugin",
+        token="bus-tok",
+        mc_bridge_url="http://127.0.0.1:18791",
+        mc_bridge_token="mc-secret-bearer",
+        enable_brain=False,
+    )
+    http_with_tok.http = _FakeHttp()  # type: ignore[assignment]
+    try:
+        res_tok = await http_with_tok._call_bridge("mc.status", {})
+        assert res_tok["ok"] is True
+        assert captured_headers[-1] == {"Authorization": "Bearer mc-secret-bearer"}
+    finally:
+        await http_with_tok.close()
+
+    http_no_tok = MinecraftPlugin(
+        ws_url="ws://127.0.0.1:12141/ws/plugin",
+        token="bus-tok",
+        mc_bridge_url="http://127.0.0.1:18791",
+        mc_bridge_token="",
+        enable_brain=False,
+    )
+    http_no_tok.http = _FakeHttp()  # type: ignore[assignment]
+    try:
+        res_plain = await http_no_tok._call_bridge("mc.status", {})
+        assert res_plain["ok"] is True
+        assert captured_headers[-1] is None
+    finally:
+        await http_no_tok.close()

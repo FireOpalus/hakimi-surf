@@ -1004,7 +1004,7 @@ async def test_wave2_dimension_safety_death_reset_progression_and_rate_isolation
         )
         assert plugin.brain._waypoints["last_death"]["pos"] == [99, 40, -33]
 
-        # 4. Progression stages advance smoothly & solo mid-game progression never freezes!
+        # 4. Progression stages advance strictly by achieved tier & solo progression never freezes!
         plugin.apply_snapshot(
             connected_snapshot(
                 nearby_players=[],
@@ -1012,13 +1012,54 @@ async def test_wave2_dimension_safety_death_reset_progression_and_rate_isolation
                 time_of_day="day",
             )
         )
-        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "stone"
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "wood"
         plugin.brain._post_death_recovery_pending = False
         plugin.brain._consecutive_cruise_skips = 3
         assert (
             plugin.brain._needs_model_judgment_on_idle(plugin.snapshot)
             == "solo_progression_after_skips"
         )
+
+        # Stone -> iron -> shelter_camp -> diamond -> nether_prep achieved tiers
+        plugin.apply_snapshot(
+            connected_snapshot(
+                nearby_players=[],
+                inventory_summary=["stone_pickaxe:1", "cobblestone:12"],
+                time_of_day="day",
+            )
+        )
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "stone"
+
+        plugin.apply_snapshot(
+            connected_snapshot(
+                nearby_players=[],
+                inventory_summary=["iron_pickaxe:1", "iron_sword:1"],
+                time_of_day="day",
+            )
+        )
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "iron"
+
+        plugin.brain.record_waypoint("home", (10, 64, -20), dimension="overworld")
+        plugin.brain.record_waypoint("chest", (12, 64, -18), dimension="overworld")
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "shelter_camp"
+
+        plugin.apply_snapshot(
+            connected_snapshot(
+                nearby_players=[],
+                inventory_summary=["iron_pickaxe:1", "diamond:2"],
+                time_of_day="day",
+            )
+        )
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "diamond"
+
+        plugin.apply_snapshot(
+            connected_snapshot(
+                nearby_players=[],
+                inventory_summary=["diamond_pickaxe:1", "obsidian:10"],
+                time_of_day="day",
+            )
+        )
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "nether_prep"
 
         plugin.apply_snapshot(
             connected_snapshot(
@@ -1056,6 +1097,14 @@ async def test_wave2_dimension_safety_death_reset_progression_and_rate_isolation
         )
         assert plugin.snapshot.inventory_summary == ["ender_eye:2"]
         assert plugin.brain._compute_progression_stage(plugin.snapshot) == "end_prep"
+
+        plugin.apply_snapshot(
+            connected_snapshot(
+                dimension="the_end",
+                inventory_summary=["diamond_sword:1"],
+            )
+        )
+        assert plugin.brain._compute_progression_stage(plugin.snapshot) == "end_boss"
 
         # 5. Cruise quota exhaustion does NOT starve urgent player_chat lane!
         plugin.apply_snapshot(connected_snapshot(nearby_players=["BOISER"], time_of_day="day"))

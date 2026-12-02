@@ -721,6 +721,7 @@ async def test_expiry_coalescing_background_debounce_and_memory_health(
 
     future = time.time() + 2000
     monkeypatch.setattr("hakimi.dual_memory.time.time", lambda: future)
+    compressor.wall_clock = lambda: future
     res = await compressor.extract(msg, background=True)
     assert res["status"] == "compressed" and res["compressed_messages"] == 4
     assert len([c for c in ai.calls if c[0] == "generate"]) == 1

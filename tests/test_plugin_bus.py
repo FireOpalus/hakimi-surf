@@ -1670,10 +1670,14 @@ async def test_world_event_write_ledger_opt_in_and_recap_no_zombie(plugin_env):
 
 
 async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(plugin_env):
-    """Remote plugin ledger writes stay public & bounded; MC progression writes Owner chronicle;
-    RemoteModuleProxy.planning_fingerprint() tracks progression, players, and build ideas."""
+    """Remote plugin ledger writes stay public & bounded; owner recap uses explicit frame fields;
+    RemoteModuleProxy.planning_fingerprint() reads plugin-owned fingerprint or generic booleans;
+    ledger.consume RPC enforces per-plugin public ownership; patrol_diary & life_world_admin
+    support plugin-owned patrol_summary and nested brain telemetry."""
+    from hakimi.life_world_admin import _collect_mc_agent_status
     from hakimi.modules.base import sanitize_sensor_text
     from hakimi.social import owner_target
+    from hakimi.world_state import MilestoneEvent
 
     _app, svc, bus, _gw, _client = plugin_env
     svc.modules.unregister("minecraft")
@@ -1698,9 +1702,9 @@ async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(p
                 "connected": True,
                 "paused": False,
                 "bridge_ready": True,
-                "progression_stage": "wood",
-                "has_players": False,
-                "pending_build_ideas": [],
+                "planning_fingerprint": (
+                    "connected=1,paused=0,bridge_ready=1,stage=wood,players=0,ideas=0"
+                ),
             },
         }
     )
@@ -1709,7 +1713,7 @@ async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(p
     assert proxy is not None
 
     try:
-        # 1. planning_fingerprint tracks stage, players, and build ideas (content + count)
+        # 1. planning_fingerprint uses plugin-owned string when provided, else generic booleans only
         fp0 = proxy.planning_fingerprint()
         assert (
             "connected=1" in fp0 and "stage=wood" in fp0 and "players=0" in fp0 and "ideas=0" in fp0
@@ -1720,35 +1724,27 @@ async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(p
                 "connected": True,
                 "paused": False,
                 "bridge_ready": True,
-                "progression_stage": "iron",
-                "nearby_players": ["Boiser"],
-                "pending_build_ideas": ["自动甘蔗机", "海边灯塔"],
+                "planning_fingerprint": (
+                    "connected=1,paused=0,bridge_ready=1,stage=iron,players=1,ideas=2:abc123"
+                ),
             }
         )
         fp1 = proxy.planning_fingerprint()
         assert fp1 != fp0
-        assert "stage=iron" in fp1 and "players=1" in fp1 and "ideas=2:" in fp1
+        assert "stage=iron" in fp1 and "players=1" in fp1 and "ideas=2:abc123" in fp1
         assert sanitize_sensor_text(fp1, svc.s, max_tokens=64) == fp1
 
-        # Same count with different build idea text still changes fingerprint digest
+        # Without explicit planning_fingerprint, proxy falls back ONLY to generic booleans
         proxy.apply_remote_status(
             {
-                "connected": True,
-                "paused": False,
+                "connected": False,
+                "paused": True,
                 "bridge_ready": True,
-                "progression_stage": "iron",
-                "has_players": True,
-                "pending_build_ideas": ["自动甘蔗机", "下界交通站"],
+                "progression_stage": "diamond",
+                "pending_build_count": 3,
             }
         )
-        fp2 = proxy.planning_fingerprint()
-        assert fp2 != fp1
-
-        # pending_build_count fallback when list is omitted
-        proxy.apply_remote_status(
-            {"connected": False, "paused": False, "bridge_ready": True, "pending_build_count": 3}
-        )
-        assert "ideas=3" in proxy.planning_fingerprint()
+        assert proxy.planning_fingerprint() == "connected=0,paused=1,bridge_ready=1"
 
         # Remote status dict_limit=64 preserves rich >48-key telemetry without truncation
         rich_status: dict[str, object] = {f"extra_{i}": i for i in range(52)}
@@ -1758,16 +1754,36 @@ async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(p
                 "last_death_pos": [1, 64, 2],
                 "last_death_dimension": "overworld",
                 "last_death_at": 1700000000.0,
+                "brain": {
+                    "brain_enabled": True,
+                    "brain_active": True,
+                    "brain_busy": True,
+                    "progression_stage": "iron",
+                    "gear_summary": "铁镐/铁剑",
+                    "last_session_summary": "刚刚挖到铁矿",
+                    "brain_calls_recent": 4,
+                    "brain_last_reason": "cruise",
+                },
             }
         )
         proxy.apply_remote_status(rich_status)
         preserved = proxy.status_dict()
-        assert len(preserved) == 56
+        assert len(preserved) == 57
         assert preserved["last_death_pos"] == [1, 64, 2]
         assert preserved["last_death_dimension"] == "overworld"
         assert preserved["last_death_at"] == 1700000000.0
 
-        # 2. write_ledger via payload + oversized payload compaction + forced public visibility
+        # _collect_mc_agent_status exposes both nested `brain` and flat admin keys
+        admin_mc = _collect_mc_agent_status(svc)
+        assert admin_mc["brain"]["brain_busy"] is True
+        assert admin_mc["brain"]["gear_summary"] == "铁镐/铁剑"
+        assert admin_mc["brain_busy"] is True
+        assert admin_mc["brain_active"] is True
+        assert admin_mc["progression_stage"] == "iron"
+        assert admin_mc["gear_summary"] == "铁镐/铁剑"
+        assert admin_mc["last_session_summary"] == "刚刚挖到铁矿"
+
+        # 2. write_ledger strips control keys, compacts generically, and forces public visibility
         await sock.push(
             {
                 "type": "world.event",
@@ -1779,8 +1795,9 @@ async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(p
                 "ttl_seconds": 5 * 86400.0,
                 "payload": {
                     "write_ledger": True,
-                    "topic": "海边灯塔",
+                    "business_key": "build:lighthouse",
                     "target_module": "minecraft",
+                    "topic": "海边灯塔",
                     "summary": "准备在海边搭一座红石灯塔",
                     "extra_blob": "x" * 1500,
                 },
@@ -1795,10 +1812,77 @@ async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(p
         assert items[0].visibility == "public"
         assert items[0].dedupe_key == "minecraft:build:lighthouse"
         assert "红石灯塔" in items[0].summary
+        assert "business_key" not in items[0].payload
+        assert "target_module" not in items[0].payload
+        assert "write_ledger" not in items[0].payload
+        assert items[0].payload.get("topic") == "海边灯塔"
 
-        # 3. High-importance mc_progression_milestone records Owner recap & chronicle without ledger
+        # 3. ledger.consume RPC: consumes own row only, denies foreign and owner_private rows
+        other_ev = await svc.event_ledger.post(
+            "weather", "rain_alert", "下午有雨", dedupe_key="rain:1", visibility="public"
+        )
+        priv_ev = await svc.event_ledger.post(
+            "minecraft",
+            "secret_memo",
+            "私密备忘",
+            dedupe_key="priv:1",
+            visibility="owner_private",
+        )
+        await sock.push({"type": "ledger.consume", "id": "lc-other", "ref": other_ev.id})
+        res_other = (await sock.recv_until(lambda m: m.get("id") == "lc-other"))[-1]
+        assert res_other == {
+            "type": "kernel.result",
+            "id": "lc-other",
+            "ok": True,
+            "result": {"consumed": False},
+        }
+
+        await sock.push({"type": "ledger.consume", "id": "lc-priv", "ref": priv_ev.id})
+        res_priv = (await sock.recv_until(lambda m: m.get("id") == "lc-priv"))[-1]
+        assert res_priv == {
+            "type": "kernel.result",
+            "id": "lc-priv",
+            "ok": True,
+            "result": {"consumed": False},
+        }
+
+        await sock.push({"type": "ledger.consume", "id": "lc-own", "ref": "build:lighthouse"})
+        res_own = (await sock.recv_until(lambda m: m.get("id") == "lc-own"))[-1]
+        assert res_own == {
+            "type": "kernel.result",
+            "id": "lc-own",
+            "ok": True,
+            "result": {"consumed": True},
+        }
+
+        # Second consume of same ref returns consumed=False
+        await sock.push({"type": "ledger.consume", "id": "lc-own-2", "ref": "build:lighthouse"})
+        res_own2 = (await sock.recv_until(lambda m: m.get("id") == "lc-own-2"))[-1]
+        assert res_own2 == {
+            "type": "kernel.result",
+            "id": "lc-own-2",
+            "ok": True,
+            "result": {"consumed": False},
+        }
+
+        # 4. Explicit owner_recap=True with chronicle_topic/tags writes Owner recap & chronicle;
+        #    without owner_recap=True, NO MC hardcoding implicitly writes Owner recap!
         owner_msg = owner_target(svc.s, "onebot", time.time(), "mc-prog-check")
         assert owner_msg is not None
+        await sock.push(
+            {
+                "type": "world.event",
+                "id": "we-prog-no-optin",
+                "event_type": "mc_progression_milestone",
+                "importance": "high",
+                "business_key": "mc-stage:iron",
+                "payload": {"stage": "iron", "summary": "没有声明 owner_recap 不写入"},
+            }
+        )
+        assert (await sock.recv_until(lambda m: m.get("id") == "we-prog-no-optin"))[-1]["accepted"]
+        entries_before = (await svc.sessions.dual.view(owner_msg))["entries"]
+        assert not any("铁" in e["topic"] or "没有声明" in e["text"] for e in entries_before)
+
         await sock.push(
             {
                 "type": "world.event",
@@ -1806,6 +1890,9 @@ async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(p
                 "event_type": "mc_progression_milestone",
                 "importance": "high",
                 "business_key": "mc-stage:nether",
+                "owner_recap": True,
+                "chronicle_topic": "MC里程碑:nether",
+                "chronicle_tags": ["MC进度"],
                 "payload": {
                     "stage": "nether",
                     "patrol_summary": "在方块世界首次进入下界",
@@ -1815,12 +1902,58 @@ async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(p
         )
         ack_pr = (await sock.recv_until(lambda m: m.get("id") == "we-prog-1"))[-1]
         assert ack_pr["accepted"] is True
-        # No ledger zombie created
-        assert len(await svc.event_ledger.read(include_owner_private=True)) == 1
         recaps = svc.identity.owner_other_surface_recent("onebot")
         assert any(r["platform"] == "minecraft" and "下界" in r["summary"] for r in recaps)
         entries = (await svc.sessions.dual.view(owner_msg))["entries"]
         assert any(e["topic"] == "MC里程碑:nether" for e in entries)
+
+        # 5. patrol_diary generic formatting (trimmed patrol_summary <=220, generic summary <=120)
+        diary_mod = svc.modules.systems["patrol_diary"]
+        long_ev = MilestoneEvent(
+            source_module="custom_mod",
+            event_type="custom_high",
+            importance="high",
+            created_at=time.time(),
+            payload={"summary": "通用高重要度动态摘要"},
+        )
+        assert diary_mod._format_high_milestone_summary(long_ev) == "通用高重要度动态摘要"
     finally:
         await sock.close(1000)
         await asyncio.wait_for(runner, 2.0)
+
+
+async def test_ledger_consume_rejects_plugin_without_sensors_scope(plugin_env):
+    """`ledger.consume` requires `sensors` scope and rejects plugins without it."""
+    _app, _svc, bus, _gw, _client = plugin_env
+    await bus.create_plugin("action_only_plug", "Action Only", ["actions"])
+    sock = _PluginSocket()
+    runner = asyncio.create_task(
+        bus.serve(
+            sock.receive,
+            sock.send,
+            sock.close,
+            source_ip="127.0.0.1",
+            plugin_id="action_only_plug",
+        )
+    )
+    await sock.push(
+        {
+            "type": "plugin.hello",
+            "protocol_version": 1,
+            "display_name": "Action Only",
+            "scopes": ["actions"],
+        }
+    )
+    await sock.recv_until(lambda m: m["type"] == "plugin.ready")
+    await sock.push({"type": "ledger.consume", "id": "lc-deny", "ref": "some-key"})
+    msgs = await sock.recv_until(lambda m: m.get("type") == "error")
+    assert any(
+        m.get("type") == "kernel.result"
+        and m.get("id") == "lc-deny"
+        and m.get("ok") is False
+        and m.get("error") == "plugin_scope_rejected"
+        for m in msgs
+    )
+    assert msgs[-1]["reason"] == "plugin_scope_rejected"
+    await asyncio.wait_for(runner, 2.0)
+    assert sock.closed_codes[-1] == 1008

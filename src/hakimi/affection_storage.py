@@ -198,6 +198,16 @@ class _AffectionStorageMixin:
                     last_silent_poke_event_key = str(
                         latest_poke_entry.get("last_silent_poke_event_key", "") or ""
                     )[:128]
+                    recent_poke_keys: list[str] = []
+                    for entry in all_entries:
+                        for raw_ek in (
+                            *(entry.get("recent_silent_poke_event_keys") or ()),
+                            entry.get("last_silent_poke_event_key", ""),
+                        ):
+                            ek_s = str(raw_ek or "").strip()[:128]
+                            if ek_s and ek_s not in recent_poke_keys:
+                                recent_poke_keys.append(ek_s)
+                    recent_poke_keys = recent_poke_keys[-24:]
                     updated_at = max(
                         (float(e.get("updated_at", 0.0) or 0.0) for e in all_entries),
                         default=now,
@@ -217,6 +227,7 @@ class _AffectionStorageMixin:
                             "silent_poke_streak": silent_poke_streak,
                             "last_silent_poke_at": last_silent_poke_at,
                             "last_silent_poke_event_key": last_silent_poke_event_key,
+                            "recent_silent_poke_event_keys": recent_poke_keys,
                             "updated_at": updated_at,
                         },
                         rep_platform,
@@ -320,6 +331,7 @@ class _AffectionStorageMixin:
             "silent_poke_streak": 0,
             "last_silent_poke_at": 0.0,
             "last_silent_poke_event_key": "",
+            "recent_silent_poke_event_keys": [],
             "last_reason": "init",
             "last_delta": 0,
             "updated_at": 0.0,
@@ -351,6 +363,20 @@ class _AffectionStorageMixin:
             else _sanitize_nickname(data.get("nickname", ""), self.s)
         )
         resolved_pid = person_id or (str(data["person_id"]) if data.get("person_id") else None)
+        raw_recent_pokes = data.get("recent_silent_poke_event_keys")
+        recent_poke_keys: list[str] = []
+        if not owner_flag:
+            if isinstance(raw_recent_pokes, list):
+                for raw_ek in raw_recent_pokes:
+                    ek_s = str(raw_ek or "").strip()[:128]
+                    if ek_s and ek_s not in recent_poke_keys:
+                        recent_poke_keys.append(ek_s)
+            last_ek_str = str(data.get("last_silent_poke_event_key", "") or "").strip()[:128]
+            if last_ek_str and last_ek_str not in recent_poke_keys:
+                recent_poke_keys.append(last_ek_str)
+            recent_poke_keys = recent_poke_keys[-24:]
+        else:
+            last_ek_str = ""
         record: dict[str, Any] = {
             "user_id": user_id,
             "platform": platform,
@@ -370,9 +396,8 @@ class _AffectionStorageMixin:
             "last_silent_poke_at": (
                 0.0 if owner_flag else max(0.0, float(data.get("last_silent_poke_at", 0.0) or 0.0))
             ),
-            "last_silent_poke_event_key": (
-                "" if owner_flag else str(data.get("last_silent_poke_event_key", "") or "")[:128]
-            ),
+            "last_silent_poke_event_key": last_ek_str,
+            "recent_silent_poke_event_keys": recent_poke_keys,
             "last_reason": _sanitize_reason(data.get("last_reason", "chat"), self.s),
             "last_delta": int(data.get("last_delta", 0) or 0),
             "updated_at": float(data.get("updated_at", 0.0) or 0.0),
@@ -680,6 +705,8 @@ class _AffectionStorageMixin:
                         (int(hrow["id"]),),
                     )
 
+        merged_silent_poke_streak = 0
+        merged_last_silent_poke_at = 0.0
         if merged_score is not None:
             base = (
                 dst_data
@@ -726,11 +753,24 @@ class _AffectionStorageMixin:
                 if last_silent_poke_at > 0 and not is_owner
                 else 0
             )
+            merged_silent_poke_streak = silent_poke_streak
+            merged_last_silent_poke_at = last_silent_poke_at
             last_silent_poke_event_key = (
                 ""
                 if is_owner
                 else str(latest_poke.get("last_silent_poke_event_key", "") or "")[:128]
             )
+            recent_poke_keys: list[str] = []
+            if not is_owner:
+                for entry in existing:
+                    for raw_ek in (
+                        *(entry.get("recent_silent_poke_event_keys") or ()),
+                        entry.get("last_silent_poke_event_key", ""),
+                    ):
+                        ek_s = str(raw_ek or "").strip()[:128]
+                        if ek_s and ek_s not in recent_poke_keys:
+                            recent_poke_keys.append(ek_s)
+                recent_poke_keys = recent_poke_keys[-24:]
             merge_reason = (
                 "merged_blacklist" if force_zero else str(base.get("last_reason", "merged"))
             )
@@ -745,6 +785,7 @@ class _AffectionStorageMixin:
                     "silent_poke_streak": silent_poke_streak,
                     "last_silent_poke_at": last_silent_poke_at,
                     "last_silent_poke_event_key": last_silent_poke_event_key,
+                    "recent_silent_poke_event_keys": recent_poke_keys,
                     "last_reason": merge_reason,
                     "updated_at": ts,
                 },
@@ -813,6 +854,8 @@ class _AffectionStorageMixin:
             _cache_out["rep_plat"] = rep_plat
             _cache_out["rep_uid"] = rep_uid
             _cache_out["is_owner"] = is_owner
+            _cache_out["silent_poke_streak"] = merged_silent_poke_streak
+            _cache_out["last_silent_poke_at"] = merged_last_silent_poke_at
 
         return (
             merged_score
@@ -830,10 +873,17 @@ class _AffectionStorageMixin:
     ) -> None:
         ident = identity if identity is not None else self._get_identity()
         src_key = self._person_key(source_person_id)
+        dst_key = self._person_key(target_person_id)
         self._user_scores.pop(src_key, None)
         self._person_scores.pop(source_person_id, None)
         self._annoyance_at.pop(src_key, None)
         self._silent_poke_streaks.pop(src_key, None)
+        merged_streak = int(cache_meta.get("silent_poke_streak") or 0)
+        merged_poke_at = float(cache_meta.get("last_silent_poke_at") or 0.0)
+        if merged_streak > 0 and not bool(cache_meta.get("is_owner", target_person_id == "owner")):
+            self._put_silent_poke_streak(dst_key, merged_streak, merged_poke_at)
+        else:
+            self._silent_poke_streaks.pop(dst_key, None)
         merged_score = cache_meta.get("merged_score")
         if merged_score is not None:
             self._update_caches(

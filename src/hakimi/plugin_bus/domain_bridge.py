@@ -49,6 +49,17 @@ log = logging.getLogger("hakimi")
 
 _MC_DISPATCH_GOAL_RPC_TIMEOUT = 50.0
 _MAX_UNAVAILABLE_ACTIONS_PER_STATUS = 64
+_WORLD_EVENT_CONTROL_KEYS = frozenset(
+    {
+        "write_ledger",
+        "ttl_seconds",
+        "due_at",
+        "dedupe_key",
+        "business_key",
+        "target_module",
+    }
+)
+_LEDGER_COMPACT_KEYS = ("topic", "title", "reason", "summary")
 
 _CORE_FRAME_TYPES = frozenset(
     {
@@ -64,6 +75,7 @@ _CORE_FRAME_TYPES = frozenset(
         "state.get",
         "state.set",
         "state.delete",
+        "ledger.consume",
         "world.event",
         "chat.inbound",
         "owner.notify",
@@ -354,6 +366,210 @@ class PluginBusDomainBridgeMixin:
         """Check whether a SQLite table exists in the primary store."""
         return await self._table_exists(table_name)
 
+    def _parse_world_event_controls(
+        self, frame: dict[str, Any], raw_payload: dict[str, Any]
+    ) -> tuple[bool, str | None]:
+        """Parse top-level control fields with legacy payload fallback for `world.event`."""
+        raw_write_ledger = frame.get("write_ledger")
+        if raw_write_ledger is not None and not isinstance(raw_write_ledger, bool):
+            raise Rejected("plugin_invalid_schema")
+        payload_write_ledger = raw_payload.get("write_ledger")
+        if raw_write_ledger is None and payload_write_ledger is not None:
+            if not isinstance(payload_write_ledger, bool):
+                raise Rejected("plugin_invalid_schema")
+            want_write_ledger = payload_write_ledger
+        else:
+            want_write_ledger = raw_write_ledger is True
+
+        raw_key = (
+            frame.get("business_key")
+            or frame.get("dedupe_key")
+            or raw_payload.get("business_key")
+            or raw_payload.get("dedupe_key")
+        )
+        clean_key = (
+            sanitize_sensor_text(str(raw_key), self.s, max_tokens=40)[:128]
+            if isinstance(raw_key, str) and raw_key.strip()
+            else None
+        )
+        return want_write_ledger, clean_key
+
+    async def _post_world_event_ledger(
+        self,
+        session: _PluginSession,
+        *,
+        frame: dict[str, Any],
+        raw_payload: dict[str, Any],
+        clean_payload: dict[str, Any],
+        clean_type: str,
+        clean_key: str | None,
+        importance: str,
+        raw_summary: str,
+    ) -> None:
+        ledger = getattr(self.service, "event_ledger", None)
+        if ledger is None or not hasattr(ledger, "post"):
+            return
+        safe_summary = _scrub_text_secrets(raw_summary, _secret_candidates(self._all_secrets()))
+        due_at = frame.get("due_at")
+        if due_at is None:
+            due_at = raw_payload.get("due_at")
+        if due_at is not None and (
+            isinstance(due_at, bool)
+            or not isinstance(due_at, int | float)
+            or not math.isfinite(float(due_at))
+        ):
+            due_at = None
+
+        raw_ttl = frame.get("ttl_seconds")
+        if raw_ttl is None:
+            raw_ttl = raw_payload.get("ttl_seconds")
+        ttl_seconds: float | None = None
+        if (
+            raw_ttl is not None
+            and not isinstance(raw_ttl, bool)
+            and isinstance(raw_ttl, int | float)
+            and math.isfinite(float(raw_ttl))
+        ):
+            ttl_seconds = max(300.0, min(float(raw_ttl), 7 * 86400.0))
+
+        raw_target_mod = frame.get("target_module") or clean_payload.get("target_module")
+        target_module = (
+            sanitize_sensor_text(str(raw_target_mod), self.s, max_tokens=16)[:64].strip()
+            if isinstance(raw_target_mod, str) and raw_target_mod.strip()
+            else ""
+        )
+        ledger_payload: dict[str, Any] = {
+            k: v for k, v in clean_payload.items() if k not in _WORLD_EVENT_CONTROL_KEYS
+        }
+        encoded_lp = json.dumps(ledger_payload, ensure_ascii=False, separators=(",", ":"))
+        if len(encoded_lp) > 960:
+            ledger_payload = {
+                k: (v[:120] if isinstance(v, str) else v)
+                for k in _LEDGER_COMPACT_KEYS
+                if k in ledger_payload
+                for v in (ledger_payload[k],)
+            }
+            compact_encoded = json.dumps(ledger_payload, ensure_ascii=False, separators=(",", ":"))
+            if len(compact_encoded) > 960:
+                ledger_payload = {}
+
+        # Remote plugins are untrusted: event_ledger entries written via the bus are
+        # always scoped to safe public visibility.
+        post_kwargs: dict[str, Any] = {
+            "payload": ledger_payload,
+            "target_module": target_module,
+            "dedupe_key": clean_key,
+            "due_at": float(due_at) if due_at is not None else None,
+            "visibility": "public",
+            "wake_planner": importance == "high" or due_at is not None,
+        }
+        if ttl_seconds is not None:
+            post_kwargs["ttl_seconds"] = ttl_seconds
+        try:
+            await ledger.post(session.plugin_id, clean_type, safe_summary, **post_kwargs)
+        except ValueError as exc:
+            log.warning(
+                "event=plugin_ledger_post_rejected plugin=%s event_type=%s err=%s",
+                session.plugin_id,
+                clean_type,
+                exc,
+            )
+
+    async def _record_world_event_owner_recap(
+        self,
+        session: _PluginSession,
+        *,
+        frame: dict[str, Any],
+        clean_type: str,
+        clean_key: str | None,
+        raw_summary: str,
+    ) -> None:
+        if not (self.s.owner_qq_id or getattr(self.s, "social_owner_bindings", None)):
+            return
+        now = self.clock()
+        raw_topic = frame.get("chronicle_topic")
+        topic_arg = raw_topic if isinstance(raw_topic, str) and raw_topic.strip() else None
+        raw_tags = frame.get("chronicle_tags")
+        clean_tags: list[str] = []
+        if isinstance(raw_tags, list | tuple):
+            for raw_tag in raw_tags:
+                if not isinstance(raw_tag, str):
+                    continue
+                clean_tag = sanitize_sensor_text(clean_text(raw_tag), self.s, max_tokens=10)[
+                    :24
+                ].strip()
+                if clean_tag and clean_tag not in clean_tags:
+                    clean_tags.append(clean_tag)
+                    if len(clean_tags) >= 6:
+                        break
+        if session.plugin_id not in clean_tags:
+            clean_tags = clean_tags[:5] + [session.plugin_id]
+
+        memory_hub = getattr(self.service, "memory_hub", None)
+        if memory_hub is not None and hasattr(memory_hub, "record_experience"):
+            await memory_hub.record_experience(
+                session.plugin_id,
+                raw_summary,
+                visibility="owner_private",
+                event_type=clean_type,
+                dedupe_key=clean_key,
+                write_recap=True,
+                recap_platform=session.plugin_id,
+                write_ledger=False,
+                chronicle_topic=topic_arg,
+                chronicle_tags=clean_tags,
+                chronicle_source_id=f"plugin:{session.plugin_id}:{clean_key or clean_type}",
+                now=now,
+            )
+            return
+
+        try:
+            scrubbed = safe_output(clean_text(raw_summary), self._all_secrets(), limit=260)
+        except Rejected:
+            scrubbed = ""
+        clean_recap = sanitize_sensor_text(scrubbed, self.s, max_tokens=90) if scrubbed else ""
+        if not clean_recap:
+            return
+        identity = getattr(self.service, "identity", None)
+        if identity is not None and hasattr(identity, "record_owner_recap"):
+            identity.record_owner_recap(
+                session.plugin_id,
+                clean_recap,
+                now=now,
+                private_owner=True,
+            )
+        if topic_arg is None:
+            return
+        clean_topic = sanitize_sensor_text(clean_text(topic_arg), self.s, max_tokens=24)[
+            :80
+        ].strip()
+        owner_msg = owner_target(
+            self.s,
+            getattr(self.s, "owner_delivery_platform", "onebot"),
+            now,
+            f"plugin-recap:{session.plugin_id}",
+        )
+        sessions = getattr(self.service, "sessions", None)
+        dual_mem = getattr(sessions, "dual", None) if sessions is not None else None
+        if (
+            owner_msg is not None
+            and dual_mem is not None
+            and hasattr(dual_mem, "record_chronicle")
+            and clean_topic
+        ):
+            try:
+                await dual_mem.record_chronicle(
+                    owner_msg,
+                    topic=clean_topic,
+                    text=clean_recap,
+                    category="event",
+                    tags=clean_tags,
+                    source_id=f"plugin:{session.plugin_id}:{clean_key or clean_type}",
+                    created_at=now,
+                )
+            except Exception:
+                pass
+
     async def _handle_world_event(self, session: _PluginSession, frame: dict[str, Any]) -> None:
         if "sensors" not in session.scopes:
             raise Rejected("plugin_scope_rejected")
@@ -372,32 +588,12 @@ class PluginBusDomainBridgeMixin:
         raw_longnick = frame.get("mood_longnick")
         if raw_longnick is not None and not isinstance(raw_longnick, str):
             raise Rejected("plugin_invalid_schema")
-        raw_write_ledger = frame.get("write_ledger")
-        if raw_write_ledger is not None and not isinstance(raw_write_ledger, bool):
-            raise Rejected("plugin_invalid_schema")
-        payload_write_ledger = raw_payload.get("write_ledger")
-        if raw_write_ledger is None and payload_write_ledger is not None:
-            if not isinstance(payload_write_ledger, bool):
-                raise Rejected("plugin_invalid_schema")
-            want_write_ledger = payload_write_ledger
-        else:
-            want_write_ledger = raw_write_ledger is True
+
+        want_write_ledger, clean_key = self._parse_world_event_controls(frame, raw_payload)
         clean_payload = _sanitize_payload(raw_payload, self.s)
         clean_type = sanitize_sensor_text(raw_type, self.s, max_tokens=24)[:48]
         if not clean_type:
             raise Rejected("plugin_invalid_schema")
-
-        raw_key = (
-            frame.get("business_key")
-            or frame.get("dedupe_key")
-            or raw_payload.get("business_key")
-            or raw_payload.get("dedupe_key")
-        )
-        clean_key = (
-            sanitize_sensor_text(str(raw_key), self.s, max_tokens=40)[:128]
-            if isinstance(raw_key, str) and raw_key.strip()
-            else None
-        )
 
         ws = getattr(self.service, "world_state", None)
         if ws is not None and hasattr(ws, "publish_event"):
@@ -412,16 +608,7 @@ class PluginBusDomainBridgeMixin:
                 business_key=clean_key,
             )
 
-        explicit_owner_recap = frame.get("owner_recap")
-        is_mc_progression = (
-            session.plugin_id == "minecraft"
-            and clean_type == "mc_progression_milestone"
-            and importance == "high"
-        )
-        want_owner_recap = (explicit_owner_recap is True) or (
-            is_mc_progression and explicit_owner_recap is not False
-        )
-
+        want_owner_recap = frame.get("owner_recap") is True
         raw_summary = frame.get("summary")
         if not (isinstance(raw_summary, str) and raw_summary.strip()) and (
             want_write_ledger or want_owner_recap
@@ -436,188 +623,25 @@ class PluginBusDomainBridgeMixin:
             # owner_recap/chronicle) by default. Persisting a stateful event_ledger TODO requires
             # explicit opt-in via write_ledger=True so completed recaps never linger as unconsumable
             # pending rows.
-            ledger = getattr(self.service, "event_ledger", None)
-            if want_write_ledger and ledger is not None and hasattr(ledger, "post"):
-                safe_summary = _scrub_text_secrets(
-                    raw_summary, _secret_candidates(self._all_secrets())
+            if want_write_ledger:
+                await self._post_world_event_ledger(
+                    session,
+                    frame=frame,
+                    raw_payload=raw_payload,
+                    clean_payload=clean_payload,
+                    clean_type=clean_type,
+                    clean_key=clean_key,
+                    importance=importance,
+                    raw_summary=raw_summary,
                 )
-                # Remote plugins are untrusted: event_ledger entries written via the bus are
-                # always scoped to safe public visibility.
-                visibility = "public"
-                due_at = frame.get("due_at")
-                if due_at is None:
-                    due_at = raw_payload.get("due_at")
-                if due_at is not None and (
-                    isinstance(due_at, bool)
-                    or not isinstance(due_at, int | float)
-                    or not math.isfinite(float(due_at))
-                ):
-                    due_at = None
-                raw_ttl = frame.get("ttl_seconds")
-                if raw_ttl is None:
-                    raw_ttl = raw_payload.get("ttl_seconds")
-                ttl_seconds: float | None = None
-                if (
-                    raw_ttl is not None
-                    and not isinstance(raw_ttl, bool)
-                    and isinstance(raw_ttl, int | float)
-                    and math.isfinite(float(raw_ttl))
-                ):
-                    ttl_seconds = max(300.0, min(float(raw_ttl), 7 * 86400.0))
-                raw_target_mod = frame.get("target_module") or clean_payload.get("target_module")
-                target_module = (
-                    sanitize_sensor_text(str(raw_target_mod), self.s, max_tokens=16)[:64].strip()
-                    if isinstance(raw_target_mod, str) and raw_target_mod.strip()
-                    else ""
+            if want_owner_recap:
+                await self._record_world_event_owner_recap(
+                    session,
+                    frame=frame,
+                    clean_type=clean_type,
+                    clean_key=clean_key,
+                    raw_summary=raw_summary,
                 )
-                ledger_payload: dict[str, Any] = {
-                    k: v
-                    for k, v in clean_payload.items()
-                    if k not in {"write_ledger", "ttl_seconds", "due_at", "dedupe_key"}
-                }
-                encoded_lp = json.dumps(ledger_payload, ensure_ascii=False, separators=(",", ":"))
-                if len(encoded_lp) > 960:
-                    compact_keys = (
-                        "topic",
-                        "stage",
-                        "block",
-                        "action_type",
-                        "reason",
-                        "summary",
-                    )
-                    ledger_payload = {
-                        k: (v[:120] if isinstance(v, str) else v)
-                        for k in compact_keys
-                        if k in ledger_payload
-                        for v in (ledger_payload[k],)
-                    }
-                    compact_encoded = json.dumps(
-                        ledger_payload, ensure_ascii=False, separators=(",", ":")
-                    )
-                    if len(compact_encoded) > 960:
-                        ledger_payload = {}
-                post_kwargs: dict[str, Any] = {
-                    "payload": ledger_payload,
-                    "target_module": target_module,
-                    "dedupe_key": clean_key,
-                    "due_at": float(due_at) if due_at is not None else None,
-                    "visibility": visibility,
-                    "wake_planner": importance == "high" or due_at is not None,
-                }
-                if ttl_seconds is not None:
-                    post_kwargs["ttl_seconds"] = ttl_seconds
-                try:
-                    await ledger.post(
-                        session.plugin_id,
-                        clean_type,
-                        safe_summary,
-                        **post_kwargs,
-                    )
-                except ValueError:
-                    pass
-
-            if want_owner_recap and bool(
-                self.s.owner_qq_id or getattr(self.s, "social_owner_bindings", None)
-            ):
-                now = self.clock()
-                raw_topic = frame.get("chronicle_topic")
-                topic_arg = raw_topic if isinstance(raw_topic, str) and raw_topic.strip() else None
-                if topic_arg is None and is_mc_progression:
-                    stage_val = sanitize_sensor_text(
-                        str(clean_payload.get("stage") or ""), self.s, max_tokens=8
-                    )[:24].strip()
-                    topic_arg = (
-                        f"MC里程碑:{stage_val}"
-                        if stage_val
-                        else f"MC里程碑:{clean_key or clean_type}"
-                    )
-                raw_tags = frame.get("chronicle_tags")
-                clean_tags: list[str] = []
-                if isinstance(raw_tags, list | tuple):
-                    for raw_tag in raw_tags:
-                        if not isinstance(raw_tag, str):
-                            continue
-                        clean_tag = sanitize_sensor_text(
-                            clean_text(raw_tag), self.s, max_tokens=10
-                        )[:24].strip()
-                        if clean_tag and clean_tag not in clean_tags:
-                            clean_tags.append(clean_tag)
-                            if len(clean_tags) >= 6:
-                                break
-                if is_mc_progression and "MC进度" not in clean_tags and len(clean_tags) < 5:
-                    clean_tags.append("MC进度")
-                if session.plugin_id not in clean_tags:
-                    clean_tags = clean_tags[:5] + [session.plugin_id]
-                memory_hub = getattr(self.service, "memory_hub", None)
-                if memory_hub is not None and hasattr(memory_hub, "record_experience"):
-                    await memory_hub.record_experience(
-                        session.plugin_id,
-                        raw_summary,
-                        visibility="owner_private",
-                        event_type=clean_type,
-                        dedupe_key=clean_key,
-                        write_recap=True,
-                        recap_platform=session.plugin_id,
-                        write_ledger=False,
-                        chronicle_topic=topic_arg,
-                        chronicle_tags=clean_tags,
-                        chronicle_source_id=f"plugin:{session.plugin_id}:{clean_key or clean_type}",
-                        now=now,
-                    )
-                else:
-                    try:
-                        scrubbed = safe_output(
-                            clean_text(raw_summary), self._all_secrets(), limit=260
-                        )
-                    except Rejected:
-                        scrubbed = ""
-                    clean_recap = (
-                        sanitize_sensor_text(scrubbed, self.s, max_tokens=90) if scrubbed else ""
-                    )
-                    if clean_recap:
-                        identity = getattr(self.service, "identity", None)
-                        if identity is not None and hasattr(identity, "record_owner_recap"):
-                            identity.record_owner_recap(
-                                session.plugin_id,
-                                clean_recap,
-                                now=now,
-                                private_owner=True,
-                            )
-                        if topic_arg is not None:
-                            clean_topic = sanitize_sensor_text(
-                                clean_text(topic_arg), self.s, max_tokens=24
-                            )[:80].strip()
-                            owner_msg = owner_target(
-                                self.s,
-                                getattr(self.s, "owner_delivery_platform", "onebot"),
-                                now,
-                                f"plugin-recap:{session.plugin_id}",
-                            )
-                            sessions = getattr(self.service, "sessions", None)
-                            dual_mem = (
-                                getattr(sessions, "dual", None) if sessions is not None else None
-                            )
-                            if (
-                                owner_msg is not None
-                                and dual_mem is not None
-                                and hasattr(dual_mem, "record_chronicle")
-                                and clean_topic
-                            ):
-                                try:
-                                    source_id = (
-                                        f"plugin:{session.plugin_id}:{clean_key or clean_type}"
-                                    )
-                                    await dual_mem.record_chronicle(
-                                        owner_msg,
-                                        topic=clean_topic,
-                                        text=clean_recap,
-                                        category="event",
-                                        tags=clean_tags,
-                                        source_id=source_id,
-                                        created_at=now,
-                                    )
-                                except Exception:
-                                    pass
 
         hook = self._get_domain_hook(session.plugin_id)
         if hook is not None and hook.on_world_event is not None:
@@ -627,6 +651,67 @@ class PluginBusDomainBridgeMixin:
             await self._send_frame(
                 session, {"type": "world.event.ack", "id": frame["id"], "accepted": True}
             )
+
+    async def _handle_ledger_consume(self, session: _PluginSession, frame: dict[str, Any]) -> None:
+        req_id = frame.get("id")
+        if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 128:
+            raise Rejected("plugin_invalid_schema")
+        if "sensors" not in session.scopes:
+            await self._send_frame(
+                session,
+                {
+                    "type": "kernel.result",
+                    "id": req_id,
+                    "ok": False,
+                    "error": "plugin_scope_rejected",
+                },
+            )
+            raise Rejected("plugin_scope_rejected")
+        raw_ref = frame.get("ref")
+        if not isinstance(raw_ref, str) or not raw_ref.strip() or len(raw_ref) > 256:
+            await self._send_frame(
+                session,
+                {
+                    "type": "kernel.result",
+                    "id": req_id,
+                    "ok": False,
+                    "error": "invalid_ledger_ref",
+                },
+            )
+            return
+        clean_ref = sanitize_sensor_text(raw_ref.strip(), self.s, max_tokens=40)[:128].strip()
+        if not clean_ref:
+            await self._send_frame(
+                session,
+                {
+                    "type": "kernel.result",
+                    "id": req_id,
+                    "ok": False,
+                    "error": "invalid_ledger_ref",
+                },
+            )
+            return
+        ledger = getattr(self.service, "event_ledger", None)
+        consumed = False
+        if ledger is not None and hasattr(ledger, "consume"):
+            consumed = bool(
+                await ledger.consume(
+                    clean_ref,
+                    consumer=session.plugin_id,
+                    allow_owner_private=False,
+                    allowed_sources={session.plugin_id},
+                    now=self.clock(),
+                )
+            )
+        await self._send_frame(
+            session,
+            {
+                "type": "kernel.result",
+                "id": req_id,
+                "ok": True,
+                "result": {"consumed": consumed},
+            },
+        )
 
     async def _handle_chat_inbound(self, session: _PluginSession, frame: dict[str, Any]) -> None:
         if "chat" not in session.scopes or session.proxy is None:

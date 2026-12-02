@@ -900,10 +900,15 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
                     elapsed,
                 )
                 exc.provider_diagnostics = recorder.snapshot()
-                if spec.provider == "gemini_paid" and stream_status is not None:
-                    self._record_paid_failure(
-                        spec.model_lane, spec.budget_lane, status=stream_status
-                    )
+                if spec.provider == "gemini_paid":
+                    if not self._is_client_no_trip_status(stream_status):
+                        await self.store.runtime.provider_result(
+                            self._health_provider_key(spec.model_lane, spec.budget_lane), True
+                        )
+                    if stream_status is not None:
+                        self._record_paid_failure(
+                            spec.model_lane, spec.budget_lane, status=stream_status
+                        )
                 stream_non_billable = (
                     spec.stream_progress is not None
                     and not spec.stream_progress.has_emitted_output
@@ -1028,7 +1033,7 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
                     if spec.provider == "gemini_paid":
                         self._record_paid_success(spec.model_lane, spec.budget_lane)
                         await self.store.runtime.provider_result(health_key, False)
-                    elif spec.provider == "vertex_paid" and health_key == "gemini_memory":
+                    elif spec.provider == "vertex_paid":
                         await self.store.runtime.provider_result(health_key, False)
             return await self._finalize_call_outcome(spec, outcome, recorder)
 

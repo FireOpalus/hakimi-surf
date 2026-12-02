@@ -1643,6 +1643,7 @@ class PluginBus(
         }
         domain_handlers: dict[str, _FrameHandler] = {
             "world.event": self._handle_world_event,
+            "ledger.consume": self._handle_ledger_consume,
             "chat.inbound": self._handle_chat_inbound,
             "owner.notify": self._handle_owner_notify,
             "plugin.status": self._handle_plugin_status,
@@ -1693,7 +1694,7 @@ class PluginBus(
         domain_queue: asyncio.Queue[_DomainQueueItem],
     ) -> None:
         queued_handler = domain_handlers.get(ftype)
-        reply_on_bp = False
+        reply_on_bp = ftype == "ledger.consume"
         if queued_handler is None:
             ext_spec = self._resolve_domain_frame_spec(ftype)
             if ext_spec is None:

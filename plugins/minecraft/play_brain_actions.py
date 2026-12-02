@@ -476,6 +476,8 @@ class _PlayBrainActionsMixin:
             res = await self.plugin._call_bridge("mc.dispatch_goal", params)
             if isinstance(res, dict):
                 self.plugin.ingest_rpc_snapshot(res)
+                if getattr(self.plugin, "_pending_disconnect_drop", False):
+                    await self.plugin.flush_pending_disconnect()
                 return res
             return {}
         except PluginRpcError as exc:
@@ -1013,9 +1015,10 @@ class _PlayBrainActionsMixin:
 
     async def _handle_action_gather_or_mine(self, ctx: _ActionContext) -> _ActionExecutionResult:
         action = ctx.decision.action
-        block = ctx.decision.block_type.strip()
-        if not (_BLOCK_TYPE_RE.fullmatch(block) and len(block) <= 48):
-            log.warning("event=mc_brain_block_rejected block=%r", block)
+        raw_block = ctx.decision.block_type.strip()
+        block = _strip_mc_namespace(raw_block).lower() if raw_block else ""
+        if (raw_block and not block) or not (_BLOCK_TYPE_RE.fullmatch(block) and len(block) <= 48):
+            log.warning("event=mc_brain_block_rejected block=%r", raw_block)
             return _ActionExecutionResult(outcome_note=f"{action}:invalid_block")
         params: dict[str, Any] = {"action_type": action}
         if block:
@@ -1635,7 +1638,26 @@ class _PlayBrainActionsMixin:
             self._threat_interrupt_pending = False
             self._last_threat_mob = ""
 
-        self._evade_backoff_active = False if is_threat_interrupt else (action == "evade")
+        if is_threat_interrupt:
+            self._evade_backoff_active = False
+        elif action == "evade":
+            if not exec_res.action_ok:
+                self._evade_backoff_active = False
+            else:
+                fled = isinstance(last_res, dict) and bool(last_res.get("fled_to"))
+                threats_flag = isinstance(last_res, dict) and last_res.get("threats_nearby") is True
+                already_evading = (
+                    isinstance(last_res, dict) and bool(last_res.get("already_evading"))
+                ) or outcome_note in (
+                    "evade:already_active_no_threat",
+                    "evade:already_active_try_shelter_or_gather",
+                )
+                has_hostile = self._has_nearby_hostile(self.plugin.snapshot)
+                self._evade_backoff_active = bool(
+                    fled or threats_flag or has_hostile or not already_evading
+                )
+        else:
+            self._evade_backoff_active = False
         self._chain_next_step = bool(
             (exec_res.action_ok or is_partial_continue)
             and action in _CHAINABLE_ACTIONS
@@ -1803,7 +1825,9 @@ class _PlayBrainActionsMixin:
         self._record_turn_recap(chat_batch=chat_batch, clean_say=clean_say)
         await self._push_status_safe()
 
-    async def _push_status_safe(self) -> None:
+    async def _push_status_safe(self, *, mark_idle: bool = True) -> None:
+        if mark_idle:
+            self._cycle_busy = False
         if not self.plugin.client.connected:
             return
         try:

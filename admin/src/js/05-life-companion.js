@@ -338,8 +338,9 @@ function renderLife(d){
     (battery.last_reply_at?' · 最近一次成功回复 '+lifeFmt(battery.last_reply_at,tz):' · 尚无成功回复'):'');
   table('life-news',['来源','待分享见闻','发生时间'],(exp.news||[]).map(r=>[name(r.source),r.label,lifeFmt(r.at,tz)]));
   const nap=nodes.onebot_cn_napcat||{},sh=nodes.shanghai_node_agent||{},mc=nodes.shanghai_mc_agent||{};
+  const mcBrain=(mc&&typeof mc.brain==='object'&&mc.brain)?mc.brain:{};
   const mcDim=mcDimInfo(mc.dimension)?.label||'';
-  const mcStage=mcStageInfo(mc.progression_stage)?.label||'';
+  const mcStage=mcStageInfo(mc.progression_stage!==undefined?mc.progression_stage:mcBrain.progression_stage)?.label||'';
   const mcTask=mc.active_task?mcTaskLabel(mc.active_task):'';
   const nodePills=[
     nap.connected?pill('NapCat CN 在线 ('+(nap.mode||'http')+')','ok'):pill('NapCat CN 未连接 ('+(nap.mode||'http')+')','warn'),
@@ -510,12 +511,33 @@ $('social-schedule-reset').addEventListener('click',e=>busy(e.target,async()=>{
   notice('已恢复默认共享社交主动排程');
 }));
 
-const mcControls=['life-mc-build','life-mc-intent','life-mc-connect','life-mc-disconnect','life-mc-sleep-server','life-mc-chat-btn','life-mc-status-btn','life-mc-idle','life-mc-pause','life-mc-resume'];
+const mcControls=['life-mc-topic','life-mc-build','life-mc-intent','life-mc-connect','life-mc-disconnect','life-mc-sleep-server','life-mc-chat-msg','life-mc-chat-btn','life-mc-status-btn','life-mc-idle','life-mc-pause','life-mc-resume'];
 const mcTodLabels={day:'白天',sunset:'黄昏',night:'夜晚',sunrise:'黎明'};
+const mcTriggerLabels={
+  cruise:'巡航',
+  player_chat:'玩家对话',
+  milestone:'里程碑',
+  milestone_event:'里程碑',
+  threat:'威胁',
+  recovery:'恢复',
+  chain:'续步',
+  intent:'目标',
+  urgent:'紧急',
+  idle:'空闲',
+  plan:'规划',
+  manual:'手动'
+};
+const mcTriggerLabel=raw=>{
+  const value=String(raw||'').trim();
+  if(!value)return '—';
+  return mcTriggerLabels[value.toLowerCase()]||value;
+};
 function renderMinecraft(rawMc){
   const mc=(rawMc&&typeof rawMc==='object')?rawMc:{};
+  const brain=(mc&&typeof mc.brain==='object'&&mc.brain)?mc.brain:{};
+  const bget=k=>(mc[k]!==undefined?mc[k]:brain[k]);
   const tz=App.core.displayZone;
-  const stage=mcStageInfo(mc.progression_stage);
+  const stage=mcStageInfo(bget('progression_stage'));
   const dim=mcDimInfo(mc.dimension);
   const taskLabel=mc.active_task?mcTaskLabel(mc.active_task):'';
   const statusPills=[
@@ -528,7 +550,10 @@ function renderMinecraft(rawMc){
   $('mc-status-pills').replaceChildren(...statusPills);
 
   const eq=(mc.equipment&&typeof mc.equipment==='object')?mc.equipment:{};
-  const gear=[eq.main_hand,eq.off_hand,eq.head,eq.chest,eq.legs,eq.feet].filter(Boolean).join(', ')||'无装备';
+  const eqItems=[eq.main_hand,eq.off_hand,eq.head,eq.chest,eq.legs,eq.feet].filter(Boolean);
+  const rawGearSummary=bget('gear_summary');
+  const gearSummary=typeof rawGearSummary==='string'?rawGearSummary.trim():'';
+  const gear=eqItems.length?eqItems.join(', '):(gearSummary||'无装备');
   const modeText=mc.combat_mode==='guard'?'护卫'+(mc.guard_target?' ('+mc.guard_target+')':''):'躲避';
   const todText=mcTodLabels[mc.time_of_day]||'—';
   const players=Array.isArray(mc.nearby_players)?mc.nearby_players.map(p=>String(p||'').trim()).filter(Boolean):[];
@@ -569,6 +594,10 @@ function renderMinecraft(rawMc){
   if(mc.in_shelter)guardPills.push(pill('掩体内','ok'));
   if(mc.sky_exposed===true)guardPills.push(pill('露天','free'));
   else if(mc.sky_exposed===false)guardPills.push(pill('地下','paid'));
+  if(mc.sky_light!=null&&mc.sky_light!==''&&typeof mc.sky_light!=='boolean'&&Number.isFinite(Number(mc.sky_light))){
+    const sl=Number(mc.sky_light);
+    guardPills.push(pill('天光 '+sl,sl<=4?'warn':sl>=12?'free':'muted'));
+  }
   if(mc.wearing_gold_armor)guardPills.push(pill('金甲护身','paid'));
   if(mc.has_water_bucket)guardPills.push(pill('水桶就绪','ok'));
   const reflexes=Array.isArray(mc.reflex_modes)?mc.reflex_modes.map(m=>String(m||'').trim()).filter(Boolean):[];
@@ -579,16 +608,22 @@ function renderMinecraft(rawMc){
   }
   $('mc-guard-pills').replaceChildren(...(guardPills.length?guardPills:[pill('安全护栏：默认待命','muted')]));
 
-  const brainStateText=mc.brain_active
+  const brainEnabled=bget('brain_enabled');
+  const brainActive=bget('brain_active')===true;
+  const brainBusy=bget('brain_busy')===true;
+  const brainStateText=brainBusy
     ?'思考中'
-    :(mc.brain_enabled===false?'已停用':(mc.brain_enabled===true?'待机':'—'));
-  const brainNoteText=mc.brain_enabled===false?'大脑总开关已关闭':(mc.brain_enabled===true?'大脑总开关已启用':'等待大脑状态');
-  const brainBlocked=mc.brain_screen_blocked_count;
+    :(brainActive?'巡航运行中':(brainEnabled===false?'已停用':'待机'));
+  const brainNoteText=brainEnabled===false?'大脑总开关已关闭':(brainEnabled===true?'大脑总开关已启用':'等待大脑状态');
+  const brainCallsRecent=bget('brain_calls_recent')??bget('brain_l2_calls');
+  const brainCruiseSkipped=bget('brain_cruise_skipped_count')??bget('brain_l1_skips');
+  const brainLayer1Routed=bget('brain_layer1_routed_count')??bget('brain_l1_calls');
+  const brainBlocked=bget('brain_screen_blocked_count');
   const brainCards=[
-    mcKpiCard('L2 大脑状态',brainStateText,brainNoteText,mc.brain_active?'kpi-ok':''),
-    mcKpiCard('近期 L2 调用',mc.brain_calls_recent??'—','滑动窗口调用数'),
-    mcKpiCard('巡航跳过 (0-Token)',mc.brain_cruise_skipped_count??'—','L0 自主巡航省下'),
-    mcKpiCard('L1 路由决策',mc.brain_layer1_routed_count??'—','轻量门控直达'),
+    mcKpiCard('L2 大脑状态',brainStateText,brainNoteText,(brainBusy||brainActive)?'kpi-ok':''),
+    mcKpiCard('近期 L2 调用',brainCallsRecent??'—','滑动窗口调用数'),
+    mcKpiCard('巡航跳过 (0-Token)',brainCruiseSkipped??'—','L0 自主巡航省下'),
+    mcKpiCard('L1 路由决策',brainLayer1Routed??'—','轻量门控直达'),
     mcKpiCard('门卫拦截',brainBlocked??'—','公屏 / 安全拦截',Number(brainBlocked)>0?'kpi-warn':''),
     mcKpiCard('安全食物 / 空槽',(mc.safe_food_count??'—')+' / '+(mc.free_slots??'—'),'生存补给与背包余量')
   ];
@@ -598,11 +633,12 @@ function renderMinecraft(rawMc){
   const deathPos=mcPosText(mc.last_death_pos);
   const deathDim=mcDimInfo(mc.last_death_dimension)?.label||'';
   const deathParts=[deathPos,deathDim,mc.last_death_at?lifeFmt(mc.last_death_at,tz):''].filter(Boolean);
-  const lastSummary=typeof mc.last_session_summary==='string'?mc.last_session_summary.trim():'';
+  const rawLastSummary=bget('last_session_summary');
+  const lastSummary=typeof rawLastSummary==='string'?rawLastSummary.trim():'';
   const detailRows=[
     ['洞口坐标',cavePos||'无'],
     ['上次阵亡点',deathParts.length?deathParts.join(' · '):'无'],
-    ['营地箱子',mcChestSummary(mc.chest_contents)],
+    ['营地箱子',mcChestSummary(bget('chest_contents'))],
     ['上次游玩总结',lastSummary||'暂无记录']
   ];
   $('mc-telemetry-details').replaceChildren(...detailRows.map(([k,v])=>{
@@ -610,17 +646,21 @@ function renderMinecraft(rawMc){
   }));
 
   const planParts=[];
-  if(mc.session_intent)planParts.push('会话意图：'+mc.session_intent);
-  if(mc.active_plan)planParts.push('连贯计划：'+mc.active_plan);
-  if(mc.brain_last_reason)planParts.push('最近决策：'+mc.brain_last_reason);
+  const sessionIntent=bget('session_intent');
+  const activePlan=bget('active_plan');
+  const brainLastReason=bget('brain_last_reason');
+  if(sessionIntent)planParts.push('会话意图：'+sessionIntent);
+  if(activePlan)planParts.push('连贯计划：'+activePlan);
+  if(brainLastReason)planParts.push('最近决策：'+brainLastReason);
   text('mc-plan-summary',planParts.length?planParts.join(' · '):'暂无连贯计划或决策记录。');
 
-  const ideas=mcBuildIdeasList(mc.pending_build_ideas);
+  const ideas=mcBuildIdeasList(bget('pending_build_ideas'));
   $('mc-build-ideas').replaceChildren(...(ideas.length
     ?ideas.map(idea=>pill('待建灵感 · '+idea,'free'))
     :[pill('暂无待建灵感','muted')]));
 
-  const wps=Array.isArray(mc.waypoints)?mc.waypoints.filter(Boolean):[];
+  const rawWaypoints=bget('waypoints');
+  const wps=Array.isArray(rawWaypoints)?rawWaypoints.filter(Boolean):[];
   $('mc-waypoints-list').replaceChildren(...(wps.length?wps.map(w=>{
     if(typeof w!=='object')return pill(String(w),'muted');
     const posStr=mcPosText(w.pos);
@@ -629,10 +669,11 @@ function renderMinecraft(rawMc){
     return pill((w.name||'wp')+dimTag+(posStr?' ('+posStr+')':''),'muted');
   }):[pill('暂无已记录路标','muted')]));
 
-  const logs=Array.isArray(mc.action_log)?mc.action_log.filter(item=>item&&typeof item==='object').slice().reverse():[];
+  const rawActionLog=bget('action_log');
+  const logs=Array.isArray(rawActionLog)?rawActionLog.filter(item=>item&&typeof item==='object').slice().reverse():[];
   table('mc-action-log',['时间','触发','动作','执行结果','理由 / 公屏'],logs.map(item=>[
     lifeFmt(item.ts,tz),
-    item.trigger||'—',
+    mcTriggerLabel(item.trigger),
     mcActionLabel(item.action),
     item.outcome||'—',
     [item.reason,item.say?'「'+item.say+'」':''].filter(Boolean).join(' · ')||'—'
@@ -648,32 +689,30 @@ async function sendMcGoal(actionType,topic='',message='',extra={}){
     if(extra.sleep_server===true)body.sleep_server=true;
   }
   const res=await api('life/mc/goal','POST',body);
-  if(res.mc_status)renderMinecraft(res.mc_status);
+  if(res?.mc_status)renderMinecraft(res.mc_status);
+  const ok=Boolean(res&&res.status==='ok'&&res.ok!==false&&res.result?.ok!==false);
   const summary=res?.result?.summary||res?.result?.reason||res?.status||'ok';
-  notice('MC 指令 ['+actionType+']：'+(res?.status==='ok'?'成功':'不可用')+' · '+summary,res?.status!=='ok');
+  notice('MC 指令 ['+actionType+']：'+(ok?'成功':'不可用')+' · '+summary,!ok);
+  return ok;
 }
 bindFormSubmit('life-mc-form','life-mc-build',async()=>{
   const topic=$('life-mc-topic').value.trim();
   if(!topic)throw Error('请输入建造或活动目标');
-  await sendMcGoal('build_plan',topic);
-  $('life-mc-topic').value='';
+  if(await sendMcGoal('build_plan',topic))$('life-mc-topic').value='';
 });
 bindFormSubmit('life-mc-chat-form','life-mc-chat-btn',async()=>{
   const msg=$('life-mc-chat-msg').value.trim();
   if(!msg)throw Error('请输入公屏发言内容');
   if(msg.startsWith('/'))throw Error('禁止在公屏发送以 / 开头的斜杠指令');
-  await sendMcGoal('chat','',msg);
-  $('life-mc-chat-msg').value='';
+  if(await sendMcGoal('chat','',msg))$('life-mc-chat-msg').value='';
 });
 $('life-mc-connect').addEventListener('click',e=>busy(e.target,async()=>{
   const intent=($('life-mc-intent').value||'').trim();
-  await sendMcGoal('connect','','',intent?{intent}:{});
-  if(intent)$('life-mc-intent').value='';
+  if(await sendMcGoal('connect','','',intent?{intent}:{})&&intent)$('life-mc-intent').value='';
 }));
 $('life-mc-disconnect').addEventListener('click',e=>busy(e.target,async()=>{
   const sleepServer=Boolean($('life-mc-sleep-server').checked);
-  await sendMcGoal('disconnect','','',sleepServer?{sleep_server:true}:{});
-  if(sleepServer)$('life-mc-sleep-server').checked=false;
+  if(await sendMcGoal('disconnect','','',sleepServer?{sleep_server:true}:{})&&sleepServer)$('life-mc-sleep-server').checked=false;
 }));
 $('life-mc-status-btn').addEventListener('click',e=>busy(e.target,()=>sendMcGoal('status')));
 $('life-mc-idle').addEventListener('click',e=>busy(e.target,()=>sendMcGoal('idle')));
@@ -1079,11 +1118,13 @@ onLogout(()=>{
   for(const id of ['proactive-stats','proactive-queue','proactive-alerts','world-day-stats','world-agenda','world-daily-actions','world-plans','world-days','world-evenings','life-digests','life-stats','life-changes','life-news','life-node-pills','life-module-options','life-intents-table','life-events-table','life-rules-table','mc-status-pills','mc-overview','mc-guard-pills','mc-brain-stats','mc-telemetry-details','mc-build-ideas','mc-waypoints-list','mc-action-log','life-ledger-table','ledger-module-options','vc-pills','vc-sessions-table','vc-gw-pills','vc-gw-brz-voice-select','sw-pills','sw-commentary-table'])$(id).replaceChildren();
   $('vc-gw-brz-voice-select').hidden=true;
   $('life-mc-intent').value='';
+  $('life-mc-topic').value='';
+  $('life-mc-chat-msg').value='';
   $('life-mc-sleep-server').checked=false;
   for(const id of ['proactive-state','proactive-budget','world-morning','world-next','world-quiet','world-day-coverage','world-evening-coverage','rest-hours-status','wake-window','life-battery-status','life-world-status','life-node-status','life-desktop-status','life-source','social-schedule-status','life-mc-status','event-ledger-state','vc-state','vc-gw-state','sw-state'])text(id,'');
   text('mc-plan-summary','暂无连贯计划或路标记录。');
   ['vc-gw-brz-key-state','vc-gw-fish-key-state','vc-gw-sf-key-state','vc-gw-oai-key-state'].forEach(id=>text(id,'未读取'));
-  for(const id of ['life-world-save','life-save-config','life-reset-config','life-plan-now','life-gatekeeper-now','social-schedule-save','social-schedule-reset','life-mc-build','life-mc-intent','life-mc-connect','life-mc-disconnect','life-mc-sleep-server','life-mc-chat-btn','life-mc-status-btn','life-mc-idle','life-mc-pause','life-mc-resume','vc-disconnect','vc-save','vc-reset','vc-gw-save','vc-gw-reset','vc-gw-test','vc-gw-brz-fetch-voices','sw-clear','sw-disconnect','sw-save','sw-reset'])$(id).disabled=true;
+  for(const id of ['life-world-save','life-save-config','life-reset-config','life-plan-now','life-gatekeeper-now','social-schedule-save','social-schedule-reset',...mcControls,'vc-disconnect','vc-save','vc-reset','vc-gw-save','vc-gw-reset','vc-gw-test','vc-gw-brz-fetch-voices','sw-clear','sw-disconnect','sw-save','sw-reset'])$(id).disabled=true;
 });
 
 Object.defineProperties(App.views,{
@@ -1092,7 +1133,7 @@ Object.defineProperties(App.views,{
 
 Object.assign(App.views,{
   dmStatus,deliveryStages,proactive,renderWorldObservation,renderSocialSchedule,renderLife,life,
-  mcTaskLabels,mcControls,renderMinecraft,renderEventLedger,eventLedger,renderVoiceCompanion,
+  mcTaskLabels,mcTriggerLabels,mcControls,renderMinecraft,renderEventLedger,eventLedger,renderVoiceCompanion,
   renderVoiceGatewayConfig,voiceGatewayConfig,voiceCompanion,renderScreenWatch,screenWatch
 });
 
