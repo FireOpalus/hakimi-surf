@@ -861,7 +861,17 @@ body:not(.authenticated) main {
 }
 .bili-qr-box svg {
   display: block;
-  width: 196px;
-  height: 196px;
+  width: 216px;
+  height: 216px;
+  fill: none;
+  stroke: none;
   shape-rendering: crispEdges;
+}
+.bili-qr-box svg rect {
+  fill: #ffffff;
+  stroke: none;
+}
+.bili-qr-box svg path {
+  fill: #000000;
+  stroke: none;
 }
