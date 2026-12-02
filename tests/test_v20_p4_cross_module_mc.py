@@ -732,7 +732,8 @@ async def test_bili_mc_inspiration_zero_token_closed_loop(settings, store, messa
         assert mc_mod.bridge_ready is True
         assert "筹备建造:" in await mc_mod.get_sensor_summary()
 
-        # Verify plan_once() accepts internal minecraft goals with empty target_scope.
+        # Verify plan_once() accepts internal minecraft macro goals with empty target_scope
+        # and rejects micro-game verbs from planner origin.
         class McPlanGateway(CrossLoopGateway):
             async def generate(self, payload, subject, **kwargs):
                 if kwargs.get("life_plan"):
@@ -748,12 +749,22 @@ async def test_bili_mc_inspiration_zero_token_closed_loop(settings, store, messa
                                 {
                                     "target_module": "minecraft",
                                     "target_scope": "",
-                                    "action_type": "explore",
+                                    "action_type": "build_plan",
+                                    "arguments_json": '{"topic": "草原观景台"}',
                                     "delay_minutes": 2,
                                     "ttl_minutes": 30,
-                                    "intent_note": "想让MC躯干在附近草原逛一圈看看地形",
+                                    "intent_note": "先在记事本里记下草原观景台的建造计划",
                                     "allow_desktop_care": False,
-                                }
+                                },
+                                {
+                                    "target_module": "minecraft",
+                                    "target_scope": "",
+                                    "action_type": "explore",
+                                    "delay_minutes": 3,
+                                    "ttl_minutes": 30,
+                                    "intent_note": "微观动作不应由宏观规划器直接排程",
+                                    "allow_desktop_care": False,
+                                },
                             ],
                         },
                         ensure_ascii=False,
@@ -773,7 +784,7 @@ async def test_bili_mc_inspiration_zero_token_closed_loop(settings, store, messa
         assert len(planned_rows) == 1
         assert planned_rows[0]["target_module"] == "minecraft"
         assert planned_rows[0]["target_scope"] == ""
-        assert planned_rows[0]["action_type"] == "explore"
+        assert planned_rows[0]["action_type"] == "build_plan"
 
         # Disconnected internal MC ticket near expiry (<120s left) becomes gated_skip.
         nt._connected = False

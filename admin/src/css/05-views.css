@@ -813,3 +813,29 @@ body:not(.authenticated) main {
   padding: 6px 12px;
   font-size: var(--fs-sm);
 }
+.mc-control-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.mc-control-bar input[type="text"] {
+  width: 196px;
+  max-width: 100%;
+  min-height: 33px;
+  padding: 5px 10px;
+  font-size: var(--fs-sm);
+}
+.mc-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mc-inline-check input[type="checkbox"] {
+  margin: 0;
+}

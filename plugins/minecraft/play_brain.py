@@ -29,9 +29,15 @@ from .play_brain_models import (
     _HANDLED_MILESTONE_EVENTS,
     _HOME_BED_OVERWRITE_RADIUS,
     _MAX_CHEST_RECORDS,
+    _MAX_PENDING_BUILD_IDEAS,
     _MAX_WAYPOINTS,
+    _MILESTONE_WORTHY_STAGES,
     _PINNED_WAYPOINTS,
     _PLAYER_NAME_RE,
+    _PROGRESSION_STAGE_LABELS,
+    _PROGRESSION_STAGE_ORDER,
+    _PROGRESSION_STATE_KEY,
+    _ROUTINE_RECAP_ACTIONS,
     _WAYPOINT_NAME_RE,
     _WAYPOINTS_STATE_KEY,
     MC_PLAY_ALLOWED_ACTIONS,
@@ -42,6 +48,7 @@ from .play_brain_models import (
     McBrainConfig,
     McBrainDecision,
     NavigationState,
+    ProgressionState,
     RecapBuffer,
     ShelterState,
     _clean_text,
@@ -50,6 +57,7 @@ from .play_brain_models import (
     _scrub_patterns,
     _strip_json_fences,
     normalize_dimension,
+    normalize_item_alias,
 )
 
 if TYPE_CHECKING:
@@ -65,6 +73,7 @@ __all__ = [
     "McBrainDecision",
     "McPlayBrain",
     "NavigationState",
+    "ProgressionState",
     "RecapBuffer",
     "ShelterState",
     "_sanitize_text",
@@ -73,6 +82,47 @@ __all__ = [
 
 log = logging.getLogger("hakimi_plugin_minecraft")
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_GEAR_SUMMARY_PRIORITY: tuple[str, ...] = (
+    "netherite_pickaxe",
+    "diamond_pickaxe",
+    "iron_pickaxe",
+    "stone_pickaxe",
+    "wooden_pickaxe",
+    "diamond_sword",
+    "iron_sword",
+    "shield",
+    "diamond_chestplate",
+    "iron_chestplate",
+    "golden_helmet",
+    "golden_boots",
+    "water_bucket",
+    "flint_and_steel",
+    "ender_eye",
+    "blaze_rod",
+    "obsidian",
+)
+_INTERACT_MILESTONE_LABELS: dict[str, str] = {
+    "light_portal": "点燃下界传送门",
+    "enter_portal": "穿越传送门",
+    "throw_eye": "投掷末影之眼",
+    "fill_water": "打满水桶",
+    "place_water": "放置水源",
+    "pickup_water": "收回水源",
+    "reclaim_bed": "收回床铺",
+    "reclaim_station": "收回工作站",
+}
+_CAMP_LANDMARK_ORDER: tuple[str, ...] = (
+    "home",
+    "camp_bed",
+    "chest",
+    "furnace",
+    "workbench",
+    "cave_entry",
+)
+
+
+def _stage_rank(stage: str) -> int:
+    return _PROGRESSION_STAGE_ORDER.get(str(stage or "").strip(), -1)
 
 
 class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
@@ -96,7 +146,9 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._failures = FailureTracker()
         self._shelter = ShelterState()
         self._camp = CampMemory()
+        self._progression = ProgressionState()
         self._recap = RecapBuffer()
+        self._pending_progression_milestones: list[dict[str, Any]] = []
 
         self._active_plan: str = ""
         self._chain_next_step: bool = False
@@ -371,18 +423,74 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             return False
         return str(snap.activity or "").strip() != "等待复活"
 
+    def current_progression_stage(self, snap: Any | None = None) -> str:
+        """Return live progression stage when online, or persisted cached stage when offline."""
+        target = self.plugin.snapshot if snap is None else snap
+        if bool(getattr(target, "connected", False)):
+            return self._compute_progression_stage(target)
+        if self._progression.progression_stage in _PROGRESSION_STAGE_ORDER:
+            return self._progression.progression_stage
+        if self._progression.highest_stage in _PROGRESSION_STAGE_ORDER:
+            return self._progression.highest_stage
+        return self._compute_progression_stage(target)
+
+    def _build_gear_summary(self, snap: Any) -> str:
+        """Build a concise, canonical-ID-only gear summary from equipment and inventory."""
+        seen: list[str] = []
+        raw_eq = getattr(snap, "equipment", None)
+        if isinstance(raw_eq, dict):
+            for slot in ("main_hand", "off_hand", "chest", "head", "legs", "feet"):
+                raw_item = raw_eq.get(slot)
+                if isinstance(raw_item, str) and raw_item.strip():
+                    item_id = normalize_item_alias(raw_item)
+                    if item_id and item_id not in seen:
+                        seen.append(item_id)
+        owned = self._owned_item_ids(snap)
+        for notable in _GEAR_SUMMARY_PRIORITY:
+            if len(seen) >= 5:
+                break
+            if notable in owned and notable not in seen:
+                seen.append(notable)
+        if not seen:
+            return ""
+        return _sanitize_text(",".join(seen[:5]), max_tokens=20)[:80]
+
+    def record_build_idea(self, topic: str) -> str:
+        """Record a deduplicated building inspiration in the bounded ring (max 5)."""
+        clean = _sanitize_text(str(topic or ""), max_tokens=25)[:80].strip()
+        if not clean:
+            return ""
+        ring = [item for item in self._progression.pending_build_ideas if item != clean]
+        ring.append(clean)
+        self._progression.pending_build_ideas = ring[-_MAX_PENDING_BUILD_IDEAS:]
+        return clean
+
+    def camp_landmarks_summary(self, *, limit: int = 4) -> dict[str, list[int]]:
+        """Return compact map of key camp landmarks (name -> [x, y, z])."""
+        out: dict[str, list[int]] = {}
+        cap = max(1, min(6, int(limit)))
+        for name in _CAMP_LANDMARK_ORDER:
+            if len(out) >= cap:
+                break
+            wp = self._waypoints.get(name)
+            if isinstance(wp, dict) and isinstance(wp.get("pos"), list) and len(wp["pos"]) == 3:
+                out[name] = [int(v) for v in wp["pos"]]
+        return out
+
     def telemetry(self) -> dict[str, Any]:
         """Return bounded telemetry fields exposed in `MinecraftPlugin.status_dict()`."""
         now = self._now()
         self._prune_calls(now)
         active = bool(self._task is not None and not self._task.done() and self.is_ready())
-        return {
+        pending_ideas = list(self._progression.pending_build_ideas[:_MAX_PENDING_BUILD_IDEAS])
+        out: dict[str, Any] = {
             "brain_enabled": bool(self.plugin.enable_brain),
             "brain_active": active,
             "session_intent": _sanitize_text(self.plugin.session_intent, max_tokens=40),
             "active_plan": self._active_plan,
             "waypoints": self._telemetry_waypoints(),
-            "progression_stage": self._compute_progression_stage(self.plugin.snapshot),
+            "progression_stage": self.current_progression_stage(self.plugin.snapshot),
+            "pending_build_ideas": pending_ideas,
             "chest_contents": {k: list(v) for k, v in self._camp.chest_contents.items()},
             "action_log": list(self.action_log)[-_ACTION_LOG_LIMIT:],
             "brain_calls_recent": len(self._call_times) + len(self._urgent_call_times),
@@ -391,6 +499,11 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             "brain_cruise_skipped_count": int(self.cruise_skipped_count),
             "brain_layer1_routed_count": int(self.layer1_routed_count),
         }
+        if self._progression.last_session_summary:
+            out["last_session_summary"] = self._progression.last_session_summary
+        if self._progression.gear_summary:
+            out["gear_summary"] = self._progression.gear_summary
+        return out
 
     @staticmethod
     def _coerce_waypoint_pos(raw: Any) -> list[int] | None:
@@ -592,6 +705,103 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                                 for it in clist[:16]
                                 if isinstance(it, str) and ":" in it
                             ]
+        try:
+            raw_prog = await state_get(_PROGRESSION_STATE_KEY)
+        except Exception:
+            raw_prog = None
+        if isinstance(raw_prog, dict):
+            self._apply_loaded_progression(raw_prog)
+
+    def _apply_loaded_progression(self, raw_prog: dict[str, Any]) -> None:
+        raw_stage = str(raw_prog.get("progression_stage") or "").strip().lower()
+        if raw_stage in _PROGRESSION_STAGE_ORDER:
+            self._progression.progression_stage = raw_stage
+        raw_highest = str(raw_prog.get("highest_stage") or "").strip().lower()
+        if raw_highest in _PROGRESSION_STAGE_ORDER:
+            self._progression.highest_stage = raw_highest
+        if _stage_rank(self._progression.progression_stage) > _stage_rank(
+            self._progression.highest_stage
+        ):
+            self._progression.highest_stage = self._progression.progression_stage
+        raw_gear = raw_prog.get("gear_summary")
+        if isinstance(raw_gear, str) and raw_gear.strip():
+            self._progression.gear_summary = _sanitize_text(raw_gear, max_tokens=20)[:80]
+        raw_last = raw_prog.get("last_session_summary")
+        if isinstance(raw_last, str) and raw_last.strip():
+            self._progression.last_session_summary = _sanitize_text(raw_last, max_tokens=40)[:140]
+        raw_last_at = raw_prog.get("last_session_at")
+        if (
+            isinstance(raw_last_at, (int, float))
+            and not isinstance(raw_last_at, bool)
+            and math.isfinite(float(raw_last_at))
+            and float(raw_last_at) >= 0.0
+        ):
+            self._progression.last_session_at = float(raw_last_at)
+        raw_ideas = raw_prog.get("pending_build_ideas")
+        if isinstance(raw_ideas, list):
+            loaded_ideas: list[str] = []
+            for item in raw_ideas:
+                if not isinstance(item, str):
+                    continue
+                clean = _sanitize_text(item, max_tokens=25)[:80].strip()
+                if clean and clean not in loaded_ideas:
+                    loaded_ideas.append(clean)
+            if loaded_ideas:
+                self._progression.pending_build_ideas = loaded_ideas[-_MAX_PENDING_BUILD_IDEAS:]
+        raw_dims = raw_prog.get("visited_dimensions")
+        if isinstance(raw_dims, list):
+            dims: list[str] = []
+            for d in raw_dims:
+                nd = normalize_dimension(d)
+                if nd in ("the_nether", "the_end") and nd not in dims:
+                    dims.append(nd)
+            if dims:
+                self._progression.visited_dimensions = dims
+
+    def _has_progression_data(self) -> bool:
+        p = self._progression
+        return bool(
+            p.progression_stage
+            or p.highest_stage
+            or p.gear_summary
+            or p.last_session_summary
+            or p.pending_build_ideas
+            or p.visited_dimensions
+        )
+
+    async def save_progression_state(self) -> bool:
+        """Persist cross-session MC progression, recap summary, and build ideas to KV."""
+        state_set = getattr(self.plugin.client, "state_set", None)
+        if not callable(state_set) or not getattr(self.plugin.client, "connected", False):
+            return False
+        p = self._progression
+        payload = {
+            "progression_stage": p.progression_stage,
+            "highest_stage": p.highest_stage,
+            "gear_summary": p.gear_summary,
+            "last_session_summary": p.last_session_summary,
+            "last_session_at": float(p.last_session_at or 0.0),
+            "pending_build_ideas": list(p.pending_build_ideas[:_MAX_PENDING_BUILD_IDEAS]),
+            "visited_dimensions": list(p.visited_dimensions[:4]),
+        }
+        try:
+            await state_set(_PROGRESSION_STATE_KEY, payload)
+            return True
+        except Exception:
+            return False
+
+    def _schedule_progression_save(self) -> None:
+        if not getattr(self.plugin.client, "connected", False):
+            return
+        if not callable(getattr(self.plugin.client, "state_set", None)):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self.save_progression_state(), name="mc-save-progression")
+        except RuntimeError:
+            return
+        self._waypoint_save_tasks.add(task)
+        task.add_done_callback(self._waypoint_save_tasks.discard)
 
     async def _save_waypoints_safe(self) -> None:
         state_set = getattr(self.plugin.client, "state_set", None)
@@ -607,6 +817,8 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                     )
                 },
             )
+            if self._has_progression_data():
+                await self.save_progression_state()
         except Exception:
             pass
 
@@ -683,12 +895,127 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         ranked.sort(key=lambda entry: (entry[0], entry[1]))
         return [entry[2] for entry in ranked[:8]]
 
+    def _track_progression_from_snapshot(self, snap: Any, cur_dim: str) -> None:
+        """Update persisted progression state and enqueue high-importance stage/dim milestones."""
+        cur_stage = self._compute_progression_stage(snap)
+        cur_gear = self._build_gear_summary(snap)
+        prog_dirty = False
+        if cur_stage != self._progression.progression_stage:
+            self._progression.progression_stage = cur_stage
+            prog_dirty = True
+        if cur_gear != self._progression.gear_summary:
+            self._progression.gear_summary = cur_gear
+            prog_dirty = True
+
+        if not self._recap.session_stage:
+            self._recap.session_stage = cur_stage
+        elif _stage_rank(cur_stage) > _stage_rank(self._recap.session_stage):
+            self._recap.session_stage = cur_stage
+            stage_label = _PROGRESSION_STAGE_LABELS.get(cur_stage, cur_stage)
+            self._append_milestone(f"晋升{stage_label}")
+
+        prev_highest = self._progression.highest_stage
+        stage_upgraded = cur_stage in _MILESTONE_WORTHY_STAGES and _stage_rank(
+            cur_stage
+        ) > _stage_rank(prev_highest)
+        first_dim = (
+            cur_dim in ("the_nether", "the_end")
+            and cur_dim not in self._progression.visited_dimensions
+        )
+        if first_dim:
+            self._progression.visited_dimensions.append(cur_dim)
+            dim_zh = "下界" if cur_dim == "the_nether" else "末地"
+            self._append_milestone(f"首次踏入{dim_zh}")
+            prog_dirty = True
+        if stage_upgraded:
+            self._progression.highest_stage = cur_stage
+            prog_dirty = True
+
+        if stage_upgraded or first_dim:
+            stage_label = _PROGRESSION_STAGE_LABELS.get(cur_stage, cur_stage)
+            if first_dim:
+                dim_zh = "下界" if cur_dim == "the_nether" else "末地"
+                title = f"MC首次踏入{dim_zh}"
+                patrol_raw = (
+                    f"在Minecraft首次踏入{dim_zh}，进入{stage_label}！"
+                    if stage_upgraded
+                    else f"在Minecraft首次踏入{dim_zh}！"
+                )
+                bkey = f"mc-stage:{cur_stage}" if stage_upgraded else f"mc-dim:{cur_dim}"
+            else:
+                title = f"MC生存晋升：{stage_label}"
+                patrol_raw = f"在Minecraft生存晋升至{stage_label}！"
+                bkey = f"mc-stage:{cur_stage}"
+            patrol_summary = _COLLAPSE_WS_RE.sub(
+                " ", _scrub_patterns(_clean_text(patrol_raw))
+            ).strip()[:120]
+            summary_raw = f"{patrol_summary}（装备:{cur_gear}）" if cur_gear else patrol_summary
+            summary_text = _COLLAPSE_WS_RE.sub(
+                " ", _scrub_patterns(_clean_text(summary_raw))
+            ).strip()[:140]
+            existing_keys = {item["business_key"] for item in self._pending_progression_milestones}
+            if bkey not in existing_keys:
+                self._pending_progression_milestones.append(
+                    {
+                        "business_key": bkey,
+                        "summary": summary_text,
+                        "topic": f"MC里程碑:{stage_label}"[:80],
+                        "tags": ["minecraft", "MC里程碑", cur_stage],
+                        "payload": {
+                            "stage": cur_stage,
+                            "stage_label": stage_label,
+                            "previous_stage": prev_highest or "wood",
+                            "dimension": cur_dim,
+                            "first_dimension_entry": bool(first_dim),
+                            "title": title,
+                            "summary": summary_text,
+                            "patrol_summary": patrol_summary,
+                        },
+                    }
+                )
+                if len(self._pending_progression_milestones) > 8:
+                    self._pending_progression_milestones = self._pending_progression_milestones[-8:]
+
+        if prog_dirty:
+            self._schedule_progression_save()
+
+    async def flush_progression_milestones(self) -> int:
+        """Emit queued `mc_progression_milestone` high-importance world events."""
+        if not self._pending_progression_milestones:
+            return 0
+        pending = list(self._pending_progression_milestones)
+        self._pending_progression_milestones.clear()
+        if not self.plugin.client.connected:
+            return 0
+        emitted = 0
+        for item in pending:
+            try:
+                await self.plugin._emit_world_event_safe(
+                    "mc_progression_milestone",
+                    item["payload"],
+                    importance="high",
+                    business_key=item["business_key"],
+                    summary=item["summary"],
+                    owner_recap=True,
+                    chronicle_topic=item["topic"],
+                    chronicle_tags=item["tags"],
+                )
+                emitted += 1
+            except Exception as exc:
+                log.warning(
+                    "event=mc_progression_milestone_emit_failed key=%s err=%s",
+                    item.get("business_key"),
+                    exc,
+                )
+        return emitted
+
     def observe_snapshot(self, snap: Any) -> bool:
-        """Track open-surface -> underground cave descent and record `cave_entry` landmark."""
+        """Track progression, open-surface -> cave descent, and `cave_entry` landmark."""
         if not bool(getattr(snap, "connected", False)):
             return False
         cur_dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
         self._nav.reset_on_dimension_change(cur_dim)
+        self._track_progression_from_snapshot(snap, cur_dim)
 
         # Ingest explicit L0 cave_entry_pos & last_death_pos if reported on snapshot.
         dirty_l0 = False
@@ -960,13 +1287,96 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             self._session_chat_highlights = self._session_chat_highlights[-8:]
 
     def _append_milestone(self, text: str) -> None:
-        if not text:
+        clean = _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(str(text or "")))).strip()[:40]
+        if not clean:
             return
-        if self._session_milestones and self._session_milestones[-1] == text:
+        if clean in self._session_milestones:
             return
-        self._session_milestones.append(text)
-        if len(self._session_milestones) > 6:
-            self._session_milestones = self._session_milestones[-6:]
+        self._session_milestones.append(clean)
+        if len(self._session_milestones) > 8:
+            self._session_milestones = self._session_milestones[-8:]
+
+    @staticmethod
+    def _format_completed_action_milestone(
+        action: str,
+        outcome_note: str = "",
+        last_res: dict[str, Any] | None = None,
+    ) -> str:
+        """Format a concise, public-safe Chinese milestone for a meaningful completed MC goal."""
+        act = str(action or "").strip().lower()
+        if not act or act in _ROUTINE_RECAP_ACTIONS:
+            return ""
+        res = last_res if isinstance(last_res, dict) else {}
+        note = str(outcome_note or "").strip()
+        if act == "acquire":
+            if res.get("already_owned") is True or ":already_owned" in note:
+                return ""
+            raw_item = normalize_item_alias(str(res.get("item_name") or ""))
+            if not raw_item and note.startswith("acquired:"):
+                raw_item = normalize_item_alias(
+                    note.split(":", 1)[1].split("x", 1)[0].split("(")[0]
+                )
+            return f"获取{raw_item}"[:28] if raw_item else "筹料合成"
+        if act == "craft":
+            raw_item = normalize_item_alias(str(res.get("item_name") or ""))
+            if not raw_item and note.startswith("crafted:"):
+                raw_item = normalize_item_alias(note.split(":", 1)[1].split("x", 1)[0])
+            return f"合成{raw_item}"[:28] if raw_item else "合成物品"
+        if act == "smelt":
+            if res.get("mode") == "status" or note.startswith("smelt:status"):
+                return ""
+            raw_out = normalize_item_alias(
+                str(res.get("output_item") or res.get("item_name") or "")
+            )
+            if not raw_out and note.startswith("smelted:"):
+                raw_out = normalize_item_alias(note.split(":", 1)[1].split("x", 1)[0].split("(")[0])
+            return f"熔炼{raw_out}"[:28] if raw_out else "熔炼物资"
+        if act == "mine":
+            raw_blk = normalize_item_alias(str(res.get("block") or ""))
+            if not raw_blk and note.startswith("mine:"):
+                raw_blk = normalize_item_alias(note.split(":", 1)[1].split("x", 1)[0].split("(")[0])
+            return f"挖矿{raw_blk}"[:28] if raw_blk else "下矿挖掘"
+        if act == "gather":
+            raw_blk = normalize_item_alias(str(res.get("block") or ""))
+            if not raw_blk and note.startswith("gather:"):
+                raw_blk = normalize_item_alias(note.split(":", 1)[1].split("x", 1)[0].split("(")[0])
+            return f"采集{raw_blk}"[:28] if raw_blk else "采集资源"
+        if act == "hunt":
+            raw_mob = normalize_item_alias(str(res.get("target_mob") or ""))
+            if not raw_mob and note.startswith("hunted:"):
+                raw_mob = normalize_item_alias(note.split(":", 1)[1].split("x", 1)[0])
+            return f"狩猎{raw_mob}"[:28] if raw_mob else "野外狩猎"
+        if act == "attack":
+            raw_mob = normalize_item_alias(str(res.get("target_mob") or ""))
+            if not raw_mob and note.startswith("attacked:"):
+                raw_mob = normalize_item_alias(note.split(":", 1)[1].split("x", 1)[0])
+            return f"击败{raw_mob}"[:28] if raw_mob else "迎战敌怪"
+        if act == "farm":
+            return "耕作农田"
+        if act == "interact":
+            mode = str(res.get("mode") or "").strip().lower()
+            if not mode and note.startswith("interact:"):
+                parts = note.split(":")
+                if len(parts) >= 2:
+                    mode = parts[1].strip().lower()
+            return _INTERACT_MILESTONE_LABELS.get(mode, "世界交互")
+        if act == "chest":
+            if res.get("mode") == "inspect" or note.startswith("chest:empty"):
+                return ""
+            return "整理营地箱子"
+        if act == "shelter":
+            return "离开掩体" if note == "shelter:exited" else "搭建避险掩体"
+        if act == "give":
+            return "分享物资"
+        if act == "guard":
+            return "护卫同行"
+        if act == "follow":
+            return "结伴同行"
+        if act == "explore":
+            return "外出探索"
+        if act == "goto":
+            return "长途赶路"
+        return f"完成{act}"[:28]
 
     def record_direct_chat(self, text: str) -> None:
         """Record an outbound direct MC chat line into session recap highlights."""
@@ -1038,6 +1448,10 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         chat_batch: list[tuple[str, str]] | None = None,
         event_batch: list[dict[str, Any]] | None = None,
         clean_say: str = "",
+        action: str = "",
+        action_ok: bool = False,
+        outcome_note: str = "",
+        last_res: dict[str, Any] | None = None,
     ) -> None:
         say_safe = _sanitize_text(clean_say, max_tokens=40) if clean_say else ""
         chats = list(chat_batch or ())
@@ -1054,6 +1468,11 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                     self._append_chat_highlight(f"{speaker}:{msg_clean[:40]}")
         elif say_safe:
             self._append_chat_highlight(f"我:{say_safe[:44]}")
+
+        if action_ok and action:
+            goal_note = self._format_completed_action_milestone(action, outcome_note, last_res)
+            if goal_note:
+                self._append_milestone(goal_note)
 
         for ev in event_batch or ():
             etype = str(ev.get("event_type") or "")
@@ -1092,12 +1511,14 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             return None
 
         mins = max(1, round(elapsed / 60.0))
+        stage = self.current_progression_stage(self.plugin.snapshot)
+        stage_label = _PROGRESSION_STAGE_LABELS.get(stage, stage)
 
         def _format_summary(players: Sequence[str], chats: Sequence[str]) -> str:
             if players:
-                header = f"MC游玩小记（{mins}分钟，同服: {'、'.join(players)}）"
+                header = f"MC游玩小记（{mins}分钟，{stage_label}，同服: {'、'.join(players)}）"
             else:
-                header = f"MC游玩小记（{mins}分钟）"
+                header = f"MC游玩小记（{mins}分钟，{stage_label}）"
             body_parts: list[str] = []
             if chats:
                 body_parts.append(f"聊了「{' / '.join(chats)}」")
@@ -1113,6 +1534,21 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         if len(summary) > 240:
             summary = summary[:239].rstrip() + "…"
 
+        # Public-safe Chinese patrol_summary: NEVER includes private player chat text.
+        patrol_header = (
+            f"MC联机游玩{mins}分钟（{stage_label}）"
+            if self._session_players
+            else f"MC独自游玩{mins}分钟（{stage_label}）"
+        )
+        raw_patrol = (
+            f"{patrol_header}：{'、'.join(self._session_milestones[:5])}"
+            if self._session_milestones
+            else patrol_header
+        )
+        patrol_summary = _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(raw_patrol))).strip()
+        if len(patrol_summary) > 120:
+            patrol_summary = patrol_summary[:119].rstrip() + "…"
+
         clock_ts = float(self.plugin.clock())
         date_ts = started_at if started_at >= 1_000_000_000 else clock_ts
         if not math.isfinite(date_ts) or date_ts < 0:
@@ -1127,32 +1563,52 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         clean_reason = _sanitize_text(reason, max_tokens=16)[:32] or "disconnect"
         payload = {
             "duration_minutes": mins,
+            "progression_stage": stage,
+            "stage_label": stage_label,
             "players": list(self._session_players),
             "chat_count": len(self._session_chat_highlights),
             "milestone_count": len(self._session_milestones),
+            "milestones": list(self._session_milestones),
             "reason": clean_reason,
             "summary": summary,
+            "patrol_summary": patrol_summary,
         }
         return {
             "summary": summary,
+            "patrol_summary": patrol_summary,
             "business_key": business_key,
             "topic": topic,
             "tags": tags,
             "payload": payload,
         }
 
-    async def flush_session_recap(self, *, reason: str = "disconnect") -> bool:
-        """Emit session recap world event once and clear session recap buffers."""
+    def prepare_session_recap(self, *, reason: str = "disconnect") -> dict[str, Any] | None:
+        """Build recap, update persisted progression brief, and clear session recap buffers."""
         recap = self.build_session_recap(reason=reason)
         self._session_recap_flushed = True
         self._session_started_at = None
         self._session_players.clear()
         self._session_chat_highlights.clear()
         self._session_milestones.clear()
+        self._recap.session_stage = ""
+        if recap is None:
+            return None
+        self._progression.last_session_summary = recap["patrol_summary"]
+        self._progression.last_session_at = round(float(self.plugin.clock()), 1)
+        recap_stage = str(recap["payload"].get("progression_stage") or "")
+        if recap_stage in _PROGRESSION_STAGE_ORDER:
+            self._progression.progression_stage = recap_stage
+        self._schedule_progression_save()
+        return recap
+
+    async def emit_prepared_session_recap(
+        self, recap: dict[str, Any] | None, *, reason: str = "disconnect"
+    ) -> bool:
+        """Emit a previously prepared session recap world event."""
         if recap is None or not self.plugin.client.connected:
             return False
         try:
-            await self.plugin.client.emit_world_event(
+            await self.plugin._emit_world_event_safe(
                 "mc_session_recap",
                 recap["payload"],
                 importance="normal",
@@ -1166,6 +1622,11 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         except Exception as exc:
             log.warning("event=mc_session_recap_emit_failed reason=%s err=%s", reason, exc)
             return False
+
+    async def flush_session_recap(self, *, reason: str = "disconnect") -> bool:
+        """Emit session recap world event once and clear session recap buffers."""
+        recap = self.prepare_session_recap(reason=reason)
+        return await self.emit_prepared_session_recap(recap, reason=reason)
 
     def on_state_change(self) -> None:
         """Notify the loop of enabled/paused/bridge state transitions."""

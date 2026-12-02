@@ -44,8 +44,9 @@ MC_TASKS = MC_WORK_TASKS | MC_ONLINE_TASKS
 NEWS_TTL = 48 * 3600
 MC_ROUTINE_NEWS_TTL = 6 * 3600
 _MC_PROACTIVE_RE = re.compile(
-    r"方块世界|minecraft|\bmc\b|原木|木头|木板|木棍|木镐|石镐|铁镐|木剑|石剑|铁剑|"
-    r"挖矿|采矿|矿洞|工作台|熔炉|烤肉|苦力怕|骷髅|僵尸|末影人|蜘蛛|小木屋|掩体|出生点|重生点",
+    r"方块世界|minecraft|\bmc\b|原木|木头|木板|木棍|木镐|石镐|铁镐|钻石镐|木剑|石剑|铁剑|钻石剑|"
+    r"挖矿|采矿|矿洞|工作台|熔炉|箱子|烤肉|苦力怕|骷髅|僵尸|末影人|蜘蛛|小木屋|掩体|出生点|重生点|"
+    r"下界|地狱|末地|黑曜石|盾牌|水桶|铁甲|钻石甲|金甲|种植|烈焰棒|末影之眼",
     re.I,
 )
 _MC_TITLE_KEYWORDS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
@@ -57,13 +58,34 @@ _MC_TITLE_KEYWORDS: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     (re.compile(r"coal", re.I), re.compile(r"煤")),
     (re.compile(r"iron", re.I), re.compile(r"铁")),
     (re.compile(r"diamond", re.I), re.compile(r"钻")),
-    (re.compile(r"furnace", re.I), re.compile(r"熔炉")),
-    (re.compile(r"crafting_table", re.I), re.compile(r"工作台")),
+    (re.compile(r"furnace|熔炉", re.I), re.compile(r"熔炉")),
+    (re.compile(r"crafting_table|工作台", re.I), re.compile(r"工作台")),
+    (re.compile(r"chest|barrel|箱子", re.I), re.compile(r"箱子|木桶")),
     (re.compile(r"bread|wheat|hay_block", re.I), re.compile(r"面包|小麦|干草")),
     (
         re.compile(r"beef|pork|mutton|chicken|steak", re.I),
         re.compile(r"烤肉|牛排|猪排|羊肉|鸡肉|肉"),
     ),
+    (re.compile(r"nether|the_nether|下界|地狱", re.I), re.compile(r"下界|地狱")),
+    (re.compile(r"the_end|end_prep|end_boss|ender_dragon|末地", re.I), re.compile(r"末地|末影龙")),
+    (re.compile(r"obsidian|黑曜石", re.I), re.compile(r"黑曜石")),
+    (re.compile(r"shield|盾牌", re.I), re.compile(r"盾牌|盾")),
+    (re.compile(r"water_bucket|bucket|水桶", re.I), re.compile(r"水桶")),
+    (
+        re.compile(r"iron_(?:helmet|chestplate|leggings|boots|armor)|铁甲|铁护甲|铁套", re.I),
+        re.compile(r"铁甲|铁护甲|铁套"),
+    ),
+    (
+        re.compile(r"diamond_(?:helmet|chestplate|leggings|boots|armor)|钻石甲|钻甲|钻石套", re.I),
+        re.compile(r"钻石甲|钻甲|钻石套"),
+    ),
+    (
+        re.compile(r"golden_(?:helmet|chestplate|leggings|boots|armor)|金甲|金靴|金护甲", re.I),
+        re.compile(r"金甲|金靴|金护甲"),
+    ),
+    (re.compile(r"farm|seed|crop|plant|种植|种田|农田", re.I), re.compile(r"种植|种田|农田")),
+    (re.compile(r"blaze_rod|blaze|烈焰棒", re.I), re.compile(r"烈焰棒|烈焰人")),
+    (re.compile(r"ender_eye|eye_of_ender|末影之眼", re.I), re.compile(r"末影之眼")),
 )
 _URL_RE = re.compile(r"https?://\S+", re.I)
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -429,6 +451,8 @@ NON_MILESTONE_MC_ACTIONS = frozenset(
         "farm",
         "interact",
         "evade",
+        "sleep",
+        "give",
     }
 )
 
@@ -644,7 +668,8 @@ class WorldExperience:
 
     async def _values(self):
         return await self.store.one(
-            "SELECT r.*,w.energy,w.boredom,w.focus_level,w.mood,d.started,d.ends,d.source,"
+            "SELECT r.*,w.current_module,w.energy,w.boredom,w.focus_level,w.mood,"
+            "d.started,d.ends,d.source,"
             "d.day_key,d.day_count,s.charge,s.last_reply_at,s.active_turns "
             "FROM world_rhythm r JOIN world_state w ON w.singleton=r.id "
             "JOIN world_day_rest d ON d.id=r.id "
@@ -761,13 +786,17 @@ class WorldExperience:
         mins_until_sleep = (sleep_min - cur_min) % 1440
         return 0 < mins_until_sleep <= DAY_REST_PRE_SLEEP_MINUTES
 
-    async def _can_rest_tx(self, row, now):
+    async def _can_rest_tx(self, row, now, *, allow_release_mc: bool = False):
+        mc_blocking = (not allow_release_mc) and row["mc_until"] > now
+        focus_blocking = row["focus_level"] == "HIGH" and not (
+            allow_release_mc and row["current_module"] == "minecraft"
+        )
         if (
             now < row["settled"]
             or row["started"] <= now < row["ends"]
-            or row["mc_until"] > now
+            or mc_blocking
             or row["bili_until"] > now
-            or row["focus_level"] == "HIGH"
+            or focus_blocking
             or not self.store.runtime.rest_hours.day_rest_enabled
             or self.store.runtime.is_resting(now)
             or self._near_bedtime_for_day_rest(now)
@@ -781,12 +810,16 @@ class WorldExperience:
             (now,),
         )
 
-    async def start_day_rest_tx(self, now, until):
+    async def start_day_rest_tx(self, now, until, *, release_mc: bool = False):
         """The caller owns the transaction and has bounded the nap to the active window."""
         await self.advance_tx(now)
         row = await self._values()
-        if until <= now or not await self._can_rest_tx(row, now):
+        if until <= now or not await self._can_rest_tx(row, now, allow_release_mc=release_mc):
             return False
+        if release_mc and (
+            row["mc_task"] or row["mc_until"] > now or row["current_module"] == "minecraft"
+        ):
+            await self._release_mc_tx()
         today_iso, count_today, _ = self._day_rest_usage(row, now)
         await self.store.db.execute(
             "UPDATE world_day_rest SET started=?,ends=?,source='planner',day_key=?,day_count=? "
@@ -871,6 +904,7 @@ class WorldExperience:
         mc = event.source_module == "minecraft" and event.event_type in {
             "mc_goal_completed",
             "mc_rare_find",
+            "mc_progression_milestone",
         }
         if not (video or mc):
             return
@@ -903,7 +937,14 @@ class WorldExperience:
         private = bool(data.get("private_first"))
         audience = data.get("audience", "") if private else ""
         if not private:
-            raw_topic = str(data.get("title") or data.get("summary") or data.get("block") or "")
+            raw_topic = str(
+                data.get("title")
+                or data.get("summary")
+                or data.get("patrol_summary")
+                or data.get("block")
+                or data.get("stage")
+                or ""
+            )
             topic = sanitize_sensor_text(raw_topic, self.s, max_tokens=20)
             if topic:
                 await self.store.db.execute(
@@ -915,7 +956,14 @@ class WorldExperience:
         title = (
             ""
             if private
-            else str(data.get("title") or data.get("summary") or data.get("block") or "")[:100]
+            else str(
+                data.get("title")
+                or data.get("summary")
+                or data.get("patrol_summary")
+                or data.get("block")
+                or data.get("stage")
+                or ""
+            )[:100]
         )
         news_ttl = MC_ROUTINE_NEWS_TTL if event.event_type == "mc_goal_completed" else NEWS_TTL
         await self.store.db.execute(
@@ -1453,10 +1501,10 @@ class WorldExperience:
             "circadian_tag": self.circadian_tag(now, energy=row["energy"]),
         }
 
-    async def preferences(self, now):
+    async def preferences(self, now, *, allow_release_mc: bool = False):
         async with self.store.lock:
             row = await self._values()
-            can_rest = await self._can_rest_tx(row, now)
+            can_rest = await self._can_rest_tx(row, now, allow_release_mc=allow_release_mc)
             charge = round(self._charge_at(row, now), 1)
             count = (
                 await self.store.one(
@@ -1536,7 +1584,7 @@ class WorldExperience:
             )[0]
             last = await self.store.one(
                 "SELECT reason,at FROM world_changes WHERE reason IN "
-                "('video_learned','mc_goal_completed','mc_rare_find',"
+                "('video_learned','mc_goal_completed','mc_rare_find','mc_progression_milestone',"
                 "'qq_delivered','chat_delivered') "
                 "ORDER BY at DESC,rowid DESC LIMIT 1"
             )

@@ -375,12 +375,24 @@ class PluginBusDomainBridgeMixin:
         raw_write_ledger = frame.get("write_ledger")
         if raw_write_ledger is not None and not isinstance(raw_write_ledger, bool):
             raise Rejected("plugin_invalid_schema")
+        payload_write_ledger = raw_payload.get("write_ledger")
+        if raw_write_ledger is None and payload_write_ledger is not None:
+            if not isinstance(payload_write_ledger, bool):
+                raise Rejected("plugin_invalid_schema")
+            want_write_ledger = payload_write_ledger
+        else:
+            want_write_ledger = raw_write_ledger is True
         clean_payload = _sanitize_payload(raw_payload, self.s)
         clean_type = sanitize_sensor_text(raw_type, self.s, max_tokens=24)[:48]
         if not clean_type:
             raise Rejected("plugin_invalid_schema")
 
-        raw_key = frame.get("business_key") or frame.get("dedupe_key")
+        raw_key = (
+            frame.get("business_key")
+            or frame.get("dedupe_key")
+            or raw_payload.get("business_key")
+            or raw_payload.get("dedupe_key")
+        )
         clean_key = (
             sanitize_sensor_text(str(raw_key), self.s, max_tokens=40)[:128]
             if isinstance(raw_key, str) and raw_key.strip()
@@ -400,21 +412,41 @@ class PluginBusDomainBridgeMixin:
                 business_key=clean_key,
             )
 
+        explicit_owner_recap = frame.get("owner_recap")
+        is_mc_progression = (
+            session.plugin_id == "minecraft"
+            and clean_type == "mc_progression_milestone"
+            and importance == "high"
+        )
+        want_owner_recap = (explicit_owner_recap is True) or (
+            is_mc_progression and explicit_owner_recap is not False
+        )
+
         raw_summary = frame.get("summary")
+        if not (isinstance(raw_summary, str) and raw_summary.strip()) and (
+            want_write_ledger or want_owner_recap
+        ):
+            for fallback_key in ("summary", "patrol_summary", "topic"):
+                candidate = clean_payload.get(fallback_key)
+                if isinstance(candidate, str) and candidate.strip():
+                    raw_summary = candidate
+                    break
         if isinstance(raw_summary, str) and raw_summary.strip():
             # Two-bus boundary: world.event is a transient global_events pulse (plus optional
             # owner_recap/chronicle) by default. Persisting a stateful event_ledger TODO requires
             # explicit opt-in via write_ledger=True so completed recaps never linger as unconsumable
             # pending rows.
             ledger = getattr(self.service, "event_ledger", None)
-            if raw_write_ledger is True and ledger is not None and hasattr(ledger, "post"):
+            if want_write_ledger and ledger is not None and hasattr(ledger, "post"):
                 safe_summary = _scrub_text_secrets(
                     raw_summary, _secret_candidates(self._all_secrets())
                 )
-                visibility = frame.get("visibility", "public")
-                if visibility not in ("public", "owner_private"):
-                    visibility = "public"
+                # Remote plugins are untrusted: event_ledger entries written via the bus are
+                # always scoped to safe public visibility.
+                visibility = "public"
                 due_at = frame.get("due_at")
+                if due_at is None:
+                    due_at = raw_payload.get("due_at")
                 if due_at is not None and (
                     isinstance(due_at, bool)
                     or not isinstance(due_at, int | float)
@@ -422,6 +454,8 @@ class PluginBusDomainBridgeMixin:
                 ):
                     due_at = None
                 raw_ttl = frame.get("ttl_seconds")
+                if raw_ttl is None:
+                    raw_ttl = raw_payload.get("ttl_seconds")
                 ttl_seconds: float | None = None
                 if (
                     raw_ttl is not None
@@ -430,8 +464,41 @@ class PluginBusDomainBridgeMixin:
                     and math.isfinite(float(raw_ttl))
                 ):
                     ttl_seconds = max(300.0, min(float(raw_ttl), 7 * 86400.0))
+                raw_target_mod = frame.get("target_module") or clean_payload.get("target_module")
+                target_module = (
+                    sanitize_sensor_text(str(raw_target_mod), self.s, max_tokens=16)[:64].strip()
+                    if isinstance(raw_target_mod, str) and raw_target_mod.strip()
+                    else ""
+                )
+                ledger_payload: dict[str, Any] = {
+                    k: v
+                    for k, v in clean_payload.items()
+                    if k not in {"write_ledger", "ttl_seconds", "due_at", "dedupe_key"}
+                }
+                encoded_lp = json.dumps(ledger_payload, ensure_ascii=False, separators=(",", ":"))
+                if len(encoded_lp) > 960:
+                    compact_keys = (
+                        "topic",
+                        "stage",
+                        "block",
+                        "action_type",
+                        "reason",
+                        "summary",
+                    )
+                    ledger_payload = {
+                        k: (v[:120] if isinstance(v, str) else v)
+                        for k in compact_keys
+                        if k in ledger_payload
+                        for v in (ledger_payload[k],)
+                    }
+                    compact_encoded = json.dumps(
+                        ledger_payload, ensure_ascii=False, separators=(",", ":")
+                    )
+                    if len(compact_encoded) > 960:
+                        ledger_payload = {}
                 post_kwargs: dict[str, Any] = {
-                    "payload": clean_payload,
+                    "payload": ledger_payload,
+                    "target_module": target_module,
                     "dedupe_key": clean_key,
                     "due_at": float(due_at) if due_at is not None else None,
                     "visibility": visibility,
@@ -449,12 +516,21 @@ class PluginBusDomainBridgeMixin:
                 except ValueError:
                     pass
 
-            if frame.get("owner_recap") is True and bool(
+            if want_owner_recap and bool(
                 self.s.owner_qq_id or getattr(self.s, "social_owner_bindings", None)
             ):
                 now = self.clock()
                 raw_topic = frame.get("chronicle_topic")
                 topic_arg = raw_topic if isinstance(raw_topic, str) and raw_topic.strip() else None
+                if topic_arg is None and is_mc_progression:
+                    stage_val = sanitize_sensor_text(
+                        str(clean_payload.get("stage") or ""), self.s, max_tokens=8
+                    )[:24].strip()
+                    topic_arg = (
+                        f"MC里程碑:{stage_val}"
+                        if stage_val
+                        else f"MC里程碑:{clean_key or clean_type}"
+                    )
                 raw_tags = frame.get("chronicle_tags")
                 clean_tags: list[str] = []
                 if isinstance(raw_tags, list | tuple):
@@ -468,6 +544,8 @@ class PluginBusDomainBridgeMixin:
                             clean_tags.append(clean_tag)
                             if len(clean_tags) >= 6:
                                 break
+                if is_mc_progression and "MC进度" not in clean_tags and len(clean_tags) < 5:
+                    clean_tags.append("MC进度")
                 if session.plugin_id not in clean_tags:
                     clean_tags = clean_tags[:5] + [session.plugin_id]
                 memory_hub = getattr(self.service, "memory_hub", None)

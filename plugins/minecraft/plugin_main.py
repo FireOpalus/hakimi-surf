@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import logging
 import math
@@ -191,6 +192,22 @@ _STATUS_SYNC_KEYS = (
     "combat_mode",
     "guard_target",
 )
+_WAKE_FAILED_IDLE_ACTIVITIES = frozenset({"待机", "已暂停", "连接已断开", "离线"})
+_RARE_BLOCK_LABELS: dict[str, str] = {
+    "diamond_ore": "钻石矿",
+    "deepslate_diamond_ore": "深层钻石矿",
+    "emerald_ore": "绿宝石矿",
+    "deepslate_emerald_ore": "深层绿宝石矿",
+    "ancient_debris": "远古残骸",
+    "spawner": "刷怪笼",
+    "obsidian": "黑曜石",
+    "gold_ore": "金矿",
+    "deepslate_gold_ore": "深层金矿",
+    "iron_ore": "铁矿",
+    "deepslate_iron_ore": "深层铁矿",
+    "nether_quartz_ore": "下界石英矿",
+    "end_portal_frame": "末地传送门框架",
+}
 
 
 def _fmt_num(val: int | float) -> str:
@@ -541,7 +558,7 @@ class ChatArgs(NoArgs):
 
 
 class DisconnectArgs(NoArgs):
-    sleep_server: bool = False
+    sleep_server: bool | None = None
 
 
 class HuntArgs(NoArgs):
@@ -768,7 +785,7 @@ _CHAT_SCHEMA: dict[str, Any] = {
 _DISCONNECT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "sleep_server": {"type": "boolean", "default": False},
+        "sleep_server": {"type": "boolean"},
     },
     "required": [],
     "additionalProperties": False,
@@ -1068,6 +1085,7 @@ class MinecraftPlugin:
         self.bridge_ready: bool = False
         self.mc_enabled: bool = False
         self.mc_configured: bool = False
+        self._has_bridge_config_flags: bool = False
         self.paused: bool = False
         self.enable_brain: bool = bool(enable_brain)
         self.session_intent: str = ""
@@ -1107,6 +1125,7 @@ class MinecraftPlugin:
             display_name="Minecraft",
             description="游戏连接、活动目标与建造计划",
             scopes=scopes,
+            capabilities=("context_data",),
             node_region="CN",
             admin_panel="minecraft",
             attention_level="HIGH",
@@ -1168,6 +1187,7 @@ class MinecraftPlugin:
         self.client.on_connect(self._on_connect)
         self.client.sensor(self._sensor_summary)
         self.client.rpc("mc.goal")(self._rpc_goal)
+        self.client.rpc("context.read")(self._rpc_context_read)
         self.client.on_node_event(self._on_node_event)
         self.client.on_node_state(self._on_node_state)
         self.client.on_switch(self._on_switch)
@@ -1196,9 +1216,13 @@ class MinecraftPlugin:
             for key in _BRIDGE_FLAG_KEYS:
                 if key in nested:
                     setattr(self, key, bool(nested[key]))
+                    if key in ("mc_enabled", "mc_configured"):
+                        self._has_bridge_config_flags = True
         for key in _BRIDGE_FLAG_KEYS:
             if key in raw:
                 setattr(self, key, bool(raw[key]))
+                if key in ("mc_enabled", "mc_configured"):
+                    self._has_bridge_config_flags = True
 
     def _sanitize_snapshot(self, raw: dict[str, Any] | MinecraftSnapshot) -> MinecraftSnapshot:
         raw_dict = raw.model_dump() if isinstance(raw, MinecraftSnapshot) else dict(raw)
@@ -1450,6 +1474,63 @@ class MinecraftPlugin:
             return "normal"
         return raw_importance
 
+    def _enrich_rare_find_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Attach a safe, public-ready Chinese `patrol_summary` to `mc_rare_find` payloads."""
+        out = dict(payload)
+        if not str(out.get("patrol_summary") or "").strip():
+            blk = (
+                _normalize_item_id(out.get("block"))
+                or _sanitize_text(str(out.get("block") or ""), max_tokens=12)[:32]
+            )
+            dim = normalize_dimension(out.get("dimension") or self.snapshot.dimension)
+            dim_prefix = {"the_nether": "在Minecraft下界", "the_end": "在Minecraft末地"}.get(
+                dim, "在Minecraft"
+            )
+            blk_label = _RARE_BLOCK_LABELS.get(blk, blk)
+            patrol_summary = (
+                f"{dim_prefix}发现了稀有方块：{blk_label}"
+                if blk_label
+                else f"{dim_prefix}发现了稀有方块"
+            )
+            out["patrol_summary"] = patrol_summary
+            if not str(out.get("summary") or "").strip():
+                out["summary"] = patrol_summary
+        return out
+
+    async def _emit_world_event_safe(
+        self,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        importance: Literal["low", "normal", "high"] = "normal",
+        business_key: str | None = None,
+        **extra: Any,
+    ) -> None:
+        if not self.client.connected:
+            return
+        out_payload = dict(payload) if payload is not None else {}
+        if event_type == "mc_rare_find":
+            out_payload = self._enrich_rare_find_payload(out_payload)
+        emit_fn = self.client.emit_world_event
+        kwargs: dict[str, Any] = {
+            "importance": importance,
+            "business_key": business_key,
+        }
+        if extra:
+            try:
+                sig = inspect.signature(emit_fn)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is None or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs.update(extra)
+            else:
+                for k, v in extra.items():
+                    if k in sig.parameters:
+                        kwargs[k] = v
+        await emit_fn(event_type, out_payload, **kwargs)
+
     async def _emit_milestone(
         self,
         event_type: str,
@@ -1461,21 +1542,69 @@ class MinecraftPlugin:
         if not self.client.connected:
             return
         macro_imp = self._macro_importance(event_type, importance)
-        await self.client.emit_world_event(
+        await self._emit_world_event_safe(
             event_type,
             payload if payload is not None else {},
             importance=macro_imp,
             business_key=business_key,
         )
 
+    def _clear_stale_wake_intent_if_idle(self, activity: str) -> None:
+        """Clear stale `session_intent` when a wake/connect attempt falls back to idle offline."""
+        if (
+            not self.snapshot.connected
+            and not self._in_node_disconnect_grace
+            and self.session_intent
+            and str(activity or "").strip() in _WAKE_FAILED_IDLE_ACTIVITIES
+        ):
+            self.session_intent = ""
+            if (
+                self.brain._session_started_at is not None
+                and not self.brain._session_chat_highlights
+                and not self.brain._session_milestones
+            ):
+                self.brain._session_started_at = None
+
+    async def _handle_idle_disconnected_milestone(
+        self, event_data: dict[str, Any], *, had_players: bool
+    ) -> None:
+        """Preserve exact idle-disconnect recap reason and sleep Paper cleanly when solo."""
+        idle_reason = (
+            _sanitize_text(str(event_data.get("reason") or ""), max_tokens=16)[:32]
+            or "idle_disconnected"
+        )
+        await self.brain.flush_session_recap(reason=idle_reason)
+        if (
+            not had_players
+            and not self.snapshot.nearby_players
+            and self.bridge_ready
+            and self.node_online
+        ):
+            try:
+                await self.dispatch_goal(
+                    {
+                        "action_type": "disconnect",
+                        "sleep_server": True,
+                        "recap_reason": idle_reason,
+                    }
+                )
+            except Exception as exc:
+                log.warning(
+                    "event=mc_idle_disconnect_sleep_server_failed reason=%s err=%s",
+                    idle_reason,
+                    exc,
+                )
+
     async def update_snapshot(
         self,
         raw: dict[str, Any] | MinecraftSnapshot,
         *,
         milestone: dict[str, Any] | None = None,
+        clear_wake_intent: bool = True,
     ) -> MinecraftSnapshot:
         """Sanitize snapshot, update local state, and emit transition milestones."""
         prev = self.snapshot
+        prev_players = prev.nearby_players
         was_initialized = self._has_snapshot
         had_grace = self._grace_prev_connected
         effective_prev_connected = prev.connected or had_grace
@@ -1493,8 +1622,28 @@ class MinecraftPlugin:
             self._grace_prev_connected = False
             self._cancel_node_disconnect_grace()
             self.session_intent = ""
+        elif clear_wake_intent:
+            self._clear_stale_wake_intent_if_idle(curr.activity)
 
         explicit = milestone or (raw.get("milestone") if isinstance(raw, dict) else None)
+        is_disconnect_drop = (
+            (was_initialized or had_grace) and effective_prev_connected and not curr.connected
+        )
+        prepared_recap: dict[str, Any] | None = None
+        prepared_recap_reason = "disconnected"
+        if is_disconnect_drop:
+            if (
+                isinstance(explicit, dict)
+                and _sanitize_text(str(explicit.get("event_type") or ""), max_tokens=16)
+                == "mc_idle_disconnected"
+            ):
+                ep = explicit.get("payload") if isinstance(explicit.get("payload"), dict) else {}
+                prepared_recap_reason = (
+                    _sanitize_text(str(ep.get("reason") or ""), max_tokens=16)[:32]
+                    or "idle_disconnected"
+                )
+            prepared_recap = self.brain.prepare_session_recap(reason=prepared_recap_reason)
+            self.brain.on_disconnect()
         if isinstance(explicit, dict) and explicit.get("event_type"):
             imp_raw = explicit.get("importance", "normal")
             imp: Literal["low", "normal", "high"] = (
@@ -1510,7 +1659,15 @@ class MinecraftPlugin:
                 importance=imp,
                 business_key=explicit.get("event_id"),
             )
-            if exp_type in _BRAIN_MILESTONE_EVENTS:
+            if exp_type == "mc_idle_disconnected":
+                await self.brain.emit_prepared_session_recap(
+                    prepared_recap, reason=prepared_recap_reason
+                )
+                prepared_recap = None
+                await self._handle_idle_disconnected_milestone(
+                    exp_payload, had_players=bool(prev_players)
+                )
+            elif exp_type in _BRAIN_MILESTONE_EVENTS:
                 self.brain.on_milestone(exp_type, exp_payload)
         elif not effective_prev_connected and curr.connected and not resumed_from_grace:
             await self._emit_milestone(
@@ -1518,7 +1675,7 @@ class MinecraftPlugin:
                 {"dimension": curr.dimension, "activity": curr.activity},
                 importance="normal",
             )
-        elif (was_initialized or had_grace) and effective_prev_connected and not curr.connected:
+        elif is_disconnect_drop:
             await self._emit_milestone(
                 "mc_disconnected",
                 {"activity": curr.activity},
@@ -1553,11 +1710,13 @@ class MinecraftPlugin:
                     importance="normal",
                 )
                 self.brain.on_milestone("mc_health_alert", alert_payload)
-        if (was_initialized or had_grace) and effective_prev_connected and not curr.connected:
-            await self.brain.flush_session_recap(reason="disconnected")
-            if had_grace:
-                self.brain.on_disconnect()
-        self.brain.on_snapshot(curr)
+        if prepared_recap is not None:
+            await self.brain.emit_prepared_session_recap(
+                prepared_recap, reason=prepared_recap_reason
+            )
+        if not is_disconnect_drop:
+            self.brain.on_snapshot(curr)
+        await self.brain.flush_progression_milestones()
         return curr
 
     def status_dict(self) -> dict[str, Any]:
@@ -1569,7 +1728,7 @@ class MinecraftPlugin:
             pos_val = _sanitize_text(snap.pos, max_tokens=16) or None
         else:
             pos_val = None
-        return {
+        out: dict[str, Any] = {
             "bridge_ready": bool(self.bridge_ready),
             "mc_enabled": bool(self.mc_enabled),
             "mc_configured": bool(self.mc_configured),
@@ -1581,17 +1740,11 @@ class MinecraftPlugin:
             "food": snap.food,
             "activity": _sanitize_text(snap.activity, max_tokens=20),
             "active_task": _sanitize_text(snap.active_task, max_tokens=16),
-            "nearby_entities": [
-                clean
-                for item in snap.nearby_entities[:5]
-                if (clean := _sanitize_text(item, max_tokens=10))
-            ],
             "nearby_players": [
                 clean
                 for item in snap.nearby_players[:6]
                 if (clean := _sanitize_text(item, max_tokens=10))
             ],
-            "recent_chat_or_sign": _sanitize_text(snap.recent_chat_or_sign, max_tokens=20),
             "equipment": dict(snap.equipment),
             "inventory_summary": list(snap.inventory_summary[:16]),
             "free_slots": snap.free_slots,
@@ -1599,43 +1752,75 @@ class MinecraftPlugin:
             "in_water": bool(snap.in_water),
             "in_shelter": bool(snap.in_shelter),
             "sky_exposed": snap.sky_exposed,
-            "sky_light": snap.sky_light,
             "combat_mode": snap.combat_mode,
-            "guard_target": snap.guard_target,
             "time_of_day": snap.time_of_day,
-            "nearby_resources": list(snap.nearby_resources[:12]),
             "reflex_modes": list(snap.reflex_modes[:8]),
-            "last_death_pos": (
-                [float(v) for v in snap.last_death_pos]
-                if isinstance(snap.last_death_pos, tuple)
-                else None
-            ),
-            "last_death_dimension": snap.last_death_dimension,
-            "last_death_at": snap.last_death_at,
-            "cave_entry_pos": (
-                [float(v) for v in snap.cave_entry_pos]
-                if isinstance(snap.cave_entry_pos, tuple)
-                else None
-            ),
-            "wearing_gold_armor": bool(snap.wearing_gold_armor),
-            "has_water_bucket": bool(snap.has_water_bucket),
             "updated_at": float(snap.updated_at),
             **self.brain.telemetry(),
         }
+        if snap.sky_light is not None:
+            out["sky_light"] = snap.sky_light
+        if snap.guard_target:
+            out["guard_target"] = snap.guard_target
+        if snap.wearing_gold_armor:
+            out["wearing_gold_armor"] = True
+        if snap.has_water_bucket:
+            out["has_water_bucket"] = True
+        if isinstance(snap.cave_entry_pos, tuple):
+            out["cave_entry_pos"] = [float(v) for v in snap.cave_entry_pos]
+        if isinstance(snap.last_death_pos, tuple):
+            out["last_death_pos"] = [float(v) for v in snap.last_death_pos]
+        if snap.last_death_dimension:
+            out["last_death_dimension"] = snap.last_death_dimension
+        if snap.last_death_at is not None:
+            out["last_death_at"] = snap.last_death_at
+        return out
 
     def format_sensor_summary(self) -> str:
-        """Format sensor text identically to MinecraftSlotModule._raw_sensor_summary()."""
+        """Format rich macro-visible sensor text for both offline and online Minecraft states."""
         snap = self.snapshot
         if not snap.connected:
+            cached_stage = (
+                self.brain._progression.progression_stage or self.brain._progression.highest_stage
+            )
+            camp_keys = list(self.brain.camp_landmarks_summary(limit=3).keys())
+            last_brief = self.brain._progression.last_session_summary
+            pending_ideas = self.brain._progression.pending_build_ideas
+            extra: list[str] = []
+            if cached_stage:
+                extra.append(f"阶段:{cached_stage}")
+            if camp_keys:
+                extra.append(f"营地:{','.join(camp_keys)}")
+            if last_brief:
+                extra.append(f"上次:{last_brief[:36]}")
+            if pending_ideas:
+                extra.append(f"待建:{pending_ideas[-1][:24]}")
             if self.bridge_ready:
-                if not snap.activity or snap.activity == "待机":
-                    return "MC躯干就绪(待机)"
-                return f"MC待机 {snap.activity}".strip()
+                if not extra:
+                    if not snap.activity or snap.activity == "待机":
+                        return "MC躯干就绪(待机)"
+                    return f"MC待机 {snap.activity}".strip()
+                base = (
+                    "MC待机"
+                    if (not snap.activity or snap.activity == "待机")
+                    else f"MC待机 {snap.activity}".strip()
+                )
+                return _sanitize_text(" ".join([base, *extra]), max_tokens=90)
+            if extra:
+                base = (
+                    "MC离线"
+                    if (not snap.activity or snap.activity == "离线")
+                    else f"MC离线 {snap.activity}".strip()
+                )
+                return _sanitize_text(" ".join([base, *extra]), max_tokens=90)
             if snap.activity:
                 return "MC离线" if snap.activity == "离线" else f"MC离线 {snap.activity}".strip()
             return "MC离线" if self._has_snapshot else ""
 
         parts = ["MC在线"]
+        stage = self.brain.current_progression_stage(snap)
+        if stage:
+            parts.append(f"阶段:{stage}")
         if snap.dimension:
             parts.append(f"维度:{snap.dimension}")
         if snap.pos is not None:
@@ -1650,6 +1835,16 @@ class MinecraftPlugin:
             parts.append(f"正在:{snap.activity}")
         if snap.food is not None:
             parts.append(f"饱食:{_fmt_num(snap.food)}/20")
+        if snap.nearby_players:
+            parts.append(f"玩家:{','.join(snap.nearby_players[:3])}")
+        if self.session_intent:
+            clean_intent = _sanitize_text(self.session_intent, max_tokens=16)[:24]
+            if clean_intent:
+                parts.append(f"意图:{clean_intent}")
+        if self.brain._active_plan:
+            clean_plan = _sanitize_text(self.brain._active_plan, max_tokens=16)[:24]
+            if clean_plan:
+                parts.append(f"计划:{clean_plan}")
         if snap.nearby_entities:
             parts.append(f"附近:{','.join(snap.nearby_entities)}")
         if snap.recent_chat_or_sign:
@@ -1662,6 +1857,41 @@ class MinecraftPlugin:
 
     async def _sensor_summary(self, _params: dict[str, Any] | None = None) -> str:
         return self.format_sensor_summary()
+
+    def build_context_data(self, *, limit: int = 4) -> dict[str, Any]:
+        """Return compact, privacy-safe MC state for planner and chat context (online/offline)."""
+        if not self.enabled:
+            return {}
+        try:
+            lim = max(1, min(5, int(limit)))
+        except (TypeError, ValueError):
+            lim = 4
+        snap = self.snapshot
+        ctx: dict[str, Any] = {
+            "connected": bool(snap.connected),
+            "progression_stage": self.brain.current_progression_stage(snap),
+            "gear_summary": self.brain._progression.gear_summary,
+            "last_session_summary": self.brain._progression.last_session_summary,
+            "pending_build_ideas": list(self.brain._progression.pending_build_ideas[-lim:]),
+            "camp_waypoints": self.brain.camp_landmarks_summary(limit=min(lim, 4)),
+            "nearby_players": list(snap.nearby_players[:6]) if snap.connected else [],
+        }
+        if self.brain._progression.highest_stage:
+            ctx["highest_stage"] = self.brain._progression.highest_stage
+        if snap.connected:
+            if snap.dimension:
+                ctx["dimension"] = _sanitize_text(snap.dimension, max_tokens=12)
+            if snap.activity:
+                ctx["activity"] = _sanitize_text(snap.activity, max_tokens=16)[:32]
+            if self.session_intent:
+                ctx["session_intent"] = _sanitize_text(self.session_intent, max_tokens=20)[:40]
+            if self.brain._active_plan:
+                ctx["active_plan"] = _sanitize_text(self.brain._active_plan, max_tokens=20)[:40]
+        return ctx
+
+    async def _rpc_context_read(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        raw_limit = params.get("limit", 4) if isinstance(params, dict) else 4
+        return self.build_context_data(limit=raw_limit)
 
     def compute_unavailable_actions(self) -> dict[str, str | None]:
         """Compute macro-visible session availability for `PluginBus` `unavailable_actions`."""
@@ -1683,9 +1913,19 @@ class MinecraftPlugin:
         else:
             disconnect_reason = None
 
+        if not self.enabled:
+            build_plan_reason: str | None = "module_disabled"
+        elif self._has_bridge_config_flags and not self.mc_enabled:
+            build_plan_reason = "mc_disabled"
+        elif self._has_bridge_config_flags and not self.mc_configured:
+            build_plan_reason = "mc_unconfigured"
+        else:
+            build_plan_reason = None
+
         return {
             "mc.connect": connect_reason,
             "mc.disconnect": disconnect_reason,
+            "mc.build_plan": build_plan_reason,
         }
 
     async def _push_client_status(self) -> None:
@@ -1721,7 +1961,11 @@ class MinecraftPlugin:
         )
 
     async def _apply_status_data(
-        self, data: dict[str, Any], *, allow_snapshot: bool = True
+        self,
+        data: dict[str, Any],
+        *,
+        allow_snapshot: bool = True,
+        clear_wake_intent: bool = True,
     ) -> None:
         if allow_snapshot:
             prev_connected = self.snapshot.connected
@@ -1733,7 +1977,7 @@ class MinecraftPlugin:
                 for flag in _BRIDGE_FLAG_KEYS:
                     if flag in data:
                         snap[flag] = data[flag]
-                await self.update_snapshot(snap)
+                await self.update_snapshot(snap, clear_wake_intent=clear_wake_intent)
             self.apply_status(data)
             if not has_nested:
                 if self.snapshot.connected:
@@ -1742,12 +1986,15 @@ class MinecraftPlugin:
                     self._cancel_node_disconnect_grace()
                     self.brain.note_session_connected()
                     self.brain.note_players(self.snapshot.nearby_players)
+                    await self.brain.flush_progression_milestones()
                 elif effective_prev_connected and not self.snapshot.connected:
                     self._in_node_disconnect_grace = False
                     self._grace_prev_connected = False
                     self._cancel_node_disconnect_grace()
                     await self._execute_disconnect_teardown(reason="disconnected")
                     self.brain.on_snapshot(self.snapshot)
+                elif clear_wake_intent and "activity" in data:
+                    self._clear_stale_wake_intent_if_idle(self.snapshot.activity)
         else:
             self._update_bridge_flags(data)
         self.brain.on_state_change()
@@ -1876,7 +2123,11 @@ class MinecraftPlugin:
                 importance=importance,
                 business_key=str(business_key) if business_key else None,
             )
-            if clean_type in _BRAIN_MILESTONE_EVENTS:
+            if clean_type == "mc_idle_disconnected":
+                await self._handle_idle_disconnected_milestone(
+                    event_data, had_players=bool(self.snapshot.nearby_players)
+                )
+            elif clean_type in _BRAIN_MILESTONE_EVENTS:
                 self.brain.on_milestone(clean_type, event_data)
 
     async def _execute_disconnect_teardown(self, *, reason: str) -> None:
@@ -2047,8 +2298,95 @@ class MinecraftPlugin:
             )
 
         recap_reason = str(ticket.get("recap_reason") or "").strip() or "disconnect"
+        exit_reason = str(ticket.get("exit_reason") or "").strip()
         clean_ticket = {**ticket, **validated.model_dump()}
         clean_ticket.pop("recap_reason", None)
+        clean_ticket.pop("exit_reason", None)
+        if verb == "disconnect" and isinstance(validated, DisconnectArgs):
+            effective_sleep = (
+                validated.sleep_server
+                if validated.sleep_server is not None
+                else (exit_reason == "sleeping" and not self.snapshot.nearby_players)
+            )
+            clean_ticket["sleep_server"] = bool(effective_sleep)
+
+        if verb == "build_plan" and isinstance(validated, BuildArgs):
+            clean_topic = self.brain.record_build_idea(validated.topic)
+            if clean_topic:
+                clean_ticket["topic"] = clean_topic
+            if self.client.connected and clean_topic:
+                persisted_kv = await self.brain.save_progression_state()
+                persisted_ledger = False
+                dedupe_hash = hashlib.sha256(clean_topic.encode("utf-8")).hexdigest()[:12]
+                try:
+                    await self._emit_world_event_safe(
+                        "mc_build_plan",
+                        {
+                            "topic": clean_topic,
+                            "pending_build_ideas": list(
+                                self.brain._progression.pending_build_ideas
+                            ),
+                            "summary": f"记下MC建造灵感：{clean_topic}",
+                            "patrol_summary": f"记下了新的Minecraft建造点子：{clean_topic}",
+                        },
+                        importance="normal",
+                        business_key=f"mc-build-plan:{dedupe_hash}",
+                        summary=f"MC待建灵感：{clean_topic}",
+                        visibility="public",
+                        ttl_seconds=3 * 86400.0,
+                        write_ledger=True,
+                    )
+                    persisted_ledger = True
+                except Exception as exc:
+                    log.warning(
+                        "event=mc_build_plan_ledger_emit_failed topic=%r err=%s",
+                        clean_topic,
+                        exc,
+                    )
+                await self._push_client_status()
+                bridge_forwarded = False
+                can_forward = bool(
+                    self.node_online
+                    and (
+                        self.bridge_ready or self.mc_bridge_url or self.bridge_transport is not None
+                    )
+                )
+                if can_forward:
+                    try:
+                        bridge_data = await self._call_bridge(
+                            "mc.dispatch_goal",
+                            {"action_type": "build_plan", "topic": clean_topic},
+                        )
+                        if isinstance(bridge_data, dict):
+                            bridge_forwarded = (
+                                bridge_data.get("ok") is True
+                                and bridge_data.get("accepted", True) is True
+                            )
+                            if any(k in bridge_data for k in _STATUS_SYNC_KEYS):
+                                await self._apply_status_data(bridge_data)
+                    except PluginRpcError as exc:
+                        if exc.code in {"node_disconnected", "node_not_dispatched"}:
+                            self.node_online = False
+                if persisted_kv or persisted_ledger or bridge_forwarded:
+                    artifacts_bp: dict[str, Any] = {k: getattr(self, k) for k in _BRIDGE_FLAG_KEYS}
+                    artifacts_bp.update(
+                        {
+                            "connected": self.snapshot.connected,
+                            "topic": clean_topic,
+                            "persisted_kv": persisted_kv,
+                            "persisted_ledger": persisted_ledger,
+                            "bridge_forwarded": bridge_forwarded,
+                            "pending_build_ideas": list(
+                                self.brain._progression.pending_build_ideas
+                            ),
+                        }
+                    )
+                    return self._goal_result(
+                        ok=True,
+                        summary=f"已记下MC建造灵感：{clean_topic}",
+                        artifacts=artifacts_bp,
+                    )
+
         was_node_online = self.node_online
         try:
             if verb in _ADMIN_ONLY_VERBS:
@@ -2119,7 +2457,7 @@ class MinecraftPlugin:
             self.brain.on_disconnect()
 
         if any(k in data for k in _STATUS_SYNC_KEYS):
-            await self._apply_status_data(data)
+            await self._apply_status_data(data, clear_wake_intent=(verb != "connect"))
         elif verb in ("connect", "disconnect") and self.client.connected:
             await self._push_client_status()
 
@@ -2360,6 +2698,8 @@ class MinecraftPlugin:
         goal_ticket: dict[str, Any] = {"action_type": verb, **args}
         if verb == "disconnect":
             goal_ticket["recap_reason"] = recap_reason
+            if exit_reason:
+                goal_ticket["exit_reason"] = exit_reason
         res = await self.dispatch_goal(goal_ticket)
         reason = res.get("reason")
         artifacts = res.get("artifacts") if isinstance(res.get("artifacts"), dict) else {}

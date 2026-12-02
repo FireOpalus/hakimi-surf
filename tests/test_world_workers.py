@@ -112,17 +112,17 @@ async def test_live_reservation_refund_and_conservative_completion(dm, monkeypat
         return Outcome("done", "confirmed")
 
     handler(dm, monkeypatch, "bili.patrol", first)
-    handler(dm, monkeypatch, "mc.idle", second, quotas=(ActivityQuota(),))
+    handler(dm, monkeypatch, "mc.build_plan", second, quotas=(ActivityQuota(),))
     first_id = await enqueue(dm, "bili.patrol")
     await engine.tick_gatekeeper_once(wait=False)
     async with asyncio.timeout(5):
         await started.wait()
-        second_id = await enqueue(dm, "mc.idle")
+        second_id = await enqueue(dm, "mc.build_plan")
         await engine.tick_gatekeeper_once()
         assert not second_calls
         assert await state(dm, second_id) == ("pending", "daily_capacity_reserved")
         assert not await engine.gatekeeper.daily_limit_allows(
-            "mc.idle", "", dm.clock(), engine.config
+            "mc.build_plan", "", dm.clock(), engine.config
         )
         release.set()
         await asyncio.gather(*(t for _, t in engine.gatekeeper.workers.active.values()))

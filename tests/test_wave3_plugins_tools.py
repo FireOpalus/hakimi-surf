@@ -832,8 +832,7 @@ async def test_mc_play_brain_tracks_and_flushes_waypoint_save_tasks_on_stop() ->
     await brain.stop()
     await releaser
 
-    assert len(saved_calls) == 1
-    assert saved_calls[0][0] == "mc_waypoints"
+    assert [key for key, _ in saved_calls] == ["mc_waypoints", "mc_camp_memory"]
     assert brain._waypoint_save_tasks == set()
 
 

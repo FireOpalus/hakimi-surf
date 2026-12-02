@@ -636,15 +636,15 @@ def test_minecraft_action_specs_declare_timeout_seconds() -> None:
     actions = plugin.client.actions
     assert actions, "expected registered Minecraft ActionSpecs"
 
-    for verb in ("connect", "acquire", "smelt", "craft"):
+    for verb in ("connect", "acquire", "smelt", "craft", "goto", "mine"):
+        spec = actions[f"mc.{verb}"]
+        assert spec.timeout_seconds == 55.0
+        assert spec.to_hello_dict()["timeout_seconds"] == 55.0
+
+    for verb in ("explore", "gather", "disconnect", "hunt", "sleep", "shelter"):
         spec = actions[f"mc.{verb}"]
         assert spec.timeout_seconds == 50.0
         assert spec.to_hello_dict()["timeout_seconds"] == 50.0
-
-    for verb in ("explore", "mine", "gather", "disconnect", "hunt", "sleep", "shelter"):
-        spec = actions[f"mc.{verb}"]
-        assert spec.timeout_seconds == 45.0
-        assert spec.to_hello_dict()["timeout_seconds"] == 45.0
 
     for verb in ("status", "pause", "resume"):
         spec = actions[f"mc.{verb}"]
