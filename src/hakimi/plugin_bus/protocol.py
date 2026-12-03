@@ -112,6 +112,7 @@ _NODE_BRIDGE_PLUGIN_ACTIONS: dict[str, frozenset[str]] = {
             "bili.public_get",
             "bili.resolve_short",
             "bili.request",
+            "bili.danmaku_sample",
             "bili.cover_thumb",
             "bili.video_storyboard",
             "bili.qr_generate",

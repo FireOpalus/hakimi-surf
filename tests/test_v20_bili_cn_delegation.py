@@ -285,6 +285,15 @@ async def test_bili_watcher_delegates_buvid4_and_material_with_cookie_isolation(
     http_calls = []
 
     def node_handler(action, params, _timeout):
+        if action == "bili.danmaku_sample":
+            assert params["cid"] == 200
+            return {
+                "total_sampled": 12,
+                "density_peaks": [
+                    {"time": "00:15", "start_sec": 15, "count": 6, "samples": ["666"]}
+                ],
+                "top_danmaku": ["[00:15] 666 (x6)"],
+            }
         assert action == "bili.request"
         rpc_log.append(params)
         path = params["path"]
@@ -338,6 +347,7 @@ async def test_bili_watcher_delegates_buvid4_and_material_with_cookie_isolation(
     assert res == {"status": "valid", "account_mask": "…3456"}
     assert w.creds["buvid4"] == "cn-buvid4-val"
     assert mat["subtitle_excerpt"] == "CN节点字幕"
+    assert mat["danmaku_highlights"]["total_sampled"] == 12
     assert not http_calls
     spi_req = next(r for r in rpc_log if r["path"] == SPI_PATH)
     assert "buvid4" not in spi_req["cookies"]
@@ -350,8 +360,11 @@ async def test_bili_watcher_delegates_buvid4_and_material_with_cookie_isolation(
 async def test_bili_watcher_public_material_anonymous_sends_empty_cookies(settings, store, message):
     rpc_log = []
 
-    def node_handler(_action, params, _timeout):
+    def node_handler(action, params, _timeout):
         rpc_log.append(params)
+        if action == "bili.danmaku_sample":
+            assert params["cookies"] == {}
+            return {"total_sampled": 0, "density_peaks": [], "top_danmaku": []}
         if params["path"] == "/x/web-interface/nav":
             return {"envelope": {"code": -101, "data": {**NAV, "isLogin": False}}}
         if params["path"] == "/x/web-interface/view":
@@ -945,3 +958,50 @@ async def test_video_watch_storyboard_failure_logged_and_long_video_uses_videosh
     assert res_long.mode == "cn_storyboard" and res_long.reason is None
     assert not downloader.calls
     assert nt.calls[0][1]["videoshot_only"] is True
+
+
+async def test_bili_watcher_delegates_multi_origin_live_and_vc_requests(settings, store, message):
+    seen: list[tuple[str, dict]] = []
+
+    def node_handler(action, params, _timeout):
+        seen.append((action, params))
+        if action == "bili.request" and params.get("origin") == "live":
+            return {
+                "envelope": {
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {
+                                "roomid": 667788,
+                                "uid": 112233,
+                                "uname": "开播UP",
+                                "title": "直播写代码",
+                                "area_name_v2": "科技",
+                                "live_status": 1,
+                            }
+                        ]
+                    },
+                }
+            }
+        if action == "bili.request" and params.get("origin") == "vc":
+            return {"envelope": {"code": 0, "data": {"messages": []}}}
+        raise AssertionError((action, params))
+
+    nt = FakeNodeTransport(is_connected=True, handler=node_handler)
+    svc, _ = _make_watcher_service(settings, store, message, nt)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(500))) as h:
+        w = BiliWatcher(svc, h, sleep=lambda _: asyncio.sleep(0))
+        await w.initialize()
+        await w.update_credentials(
+            CredentialUpdate(sessdata="s", bili_jct="j", buvid3="b3", buvid4="b4")
+        )
+        res = await w.browse("live_following")
+        assert res["items"][0]["room_id"] == "667788"
+        await w._request(
+            "/svr_sync/v1/svr_sync/fetch_session_msgs",
+            {"talker_id": "99999", "session_type": 1},
+            origin="vc",
+        )
+
+    assert seen[0][1]["origin"] == "live"
+    assert seen[1][1]["origin"] == "vc"

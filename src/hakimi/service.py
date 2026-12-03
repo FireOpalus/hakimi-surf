@@ -25,6 +25,7 @@ from .bili_bridge import (
     RemoteBiliWatcher,
     register_bili_plugin_bus_hooks,
 )
+from .bili_drafts import BiliDraftStore
 from .bot_server import is_persona_owner, untrusted_input
 from .commands import (
     HELP as HELP,
@@ -271,6 +272,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             if is_external_plugin(settings, "bilibili_surf")
             else BiliWatcher(self)
         )
+        self.bili_drafts = BiliDraftStore(self)
         self._lurk_react_at: dict[str, float] = {}
         self._last_aff_recovery_at: float = 0.0
         self._last_session_prune_at: float = 0.0
@@ -877,6 +879,8 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         return result
 
     def start(self):
+        if getattr(self, "bili_drafts", None) is not None and not self.bili_drafts.initialized:
+            self.background(self.bili_drafts.initialize())
         self.recovery_task = asyncio.create_task(
             self.resume_compression(), name="compression-recovery"
         )
@@ -909,6 +913,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         await asyncio.gather(*tasks, return_exceptions=True)
         await close_optional(service_life_engine(self))
         await close_optional(self.compressor)
+        await close_optional(self.bili_drafts)
         await close_optional(self.bili_watcher)
         await close_optional(self.node_transport)
         if self.kernel is not None:

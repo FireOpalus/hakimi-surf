@@ -49,16 +49,22 @@ from hakimi_plugin_sdk.bili_common import (
     COVER_URL_RE,
     CREDENTIAL_KEYS,
     GET_PATHS,
+    LIVE_AUTH_GET_PATHS,
     MAX_COVER_THUMB_BYTES,
+    MID_RE,
     POST_PATHS,
     PRIVATE_SHARE_PRIORITY_SECONDS,
     PUBLIC_DEGRADE_ERRORS,
     PUBLIC_READ_PATHS,
+    RANKING_ALLOWED_RIDS,
     RISK_CODES,
     RISK_COOLDOWN_SECONDS,
     SPI_PATH,
     SUBTITLE_HOSTS,
     USER_AGENT,
+    VC_API_ORIGIN,
+    VC_GET_PATHS,
+    VC_POST_PATHS,
     BiliPolicy,
     CredentialUpdate,
     Pick,
@@ -73,9 +79,15 @@ from hakimi_plugin_sdk.bili_common import (
     validate_subtitle_url as _common_validate_subtitle_url,
 )
 from hakimi_plugin_sdk.bili_http import (
+    ACCOUNT_UNAVAILABLE_ERRORS,
     CDN_DECOUPLED_RISK_HTTP_STATUSES,
+    MSGFEED_AT_PATH,
+    MSGFEED_LIKE_PATH,
+    MSGFEED_REPLY_PATH,
     PLUGIN_ACCOUNT_POLICY,
+    RELATION_MODIFY_PATH,
     SILENT_PATROL_FAILURE_REASONS,
+    VC_FETCH_MSGS_PATH,
     BiliAccountProtocolMixin,
     build_account_status,
     build_watched_event_payload,
@@ -84,6 +96,8 @@ from hakimi_plugin_sdk.bili_http import (
     mask_account_mid,
     merge_credentials,
     normalize_cover_url,
+    parse_inbox_notifications,
+    parse_owner_dm_messages,
     parse_patrol_selection,
     strip_legacy_policy_fields,
 )
@@ -132,6 +146,7 @@ __all__ = [
     "COVER_URL_RE",
     "CREDENTIAL_KEYS",
     "GET_PATHS",
+    "LIVE_AUTH_GET_PATHS",
     "MAX_ACTIONS_LOG",
     "MAX_COVER_THUMB_BYTES",
     "MAX_READ_ATTEMPTS",
@@ -142,12 +157,16 @@ __all__ = [
     "PRIVATE_SHARE_PRIORITY_SECONDS",
     "PUBLIC_DEGRADE_ERRORS",
     "PUBLIC_READ_PATHS",
+    "RANKING_ALLOWED_RIDS",
     "READ_RETRY_SECONDS",
     "RISK_CODES",
     "RISK_COOLDOWN_SECONDS",
     "SPI_PATH",
     "SUBTITLE_HOSTS",
     "USER_AGENT",
+    "VC_API_ORIGIN",
+    "VC_GET_PATHS",
+    "VC_POST_PATHS",
     "BiliPatrolEngine",
     "BiliPolicy",
     "CredentialUpdate",
@@ -203,8 +222,10 @@ def _resolve_timezone(tz_raw: Any) -> tuple[str, ZoneInfo]:
 
 def learning_source_label(mode: str, material_scope: str) -> str:
     """Return an accurate Chinese source label for a learned Bilibili video."""
-    if mode == "video":
+    if mode in {"video", "nas_video"}:
         return "公开原片学习"
+    if mode == "nas_audio_keyframes":
+        return "公开音画学习"
     if mode == "cn_storyboard":
         return "公开关键帧摘要"
     if mode == "text" and material_scope in {"full_subtitle", "partial_subtitle"}:
@@ -292,6 +313,10 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         self.watched_index: dict[str, Any] = {"items": {}, "seeded": False}
         self.recent_runs: list[dict[str, Any]] = []
         self.actions_log: list[dict[str, Any]] = []
+        self.followed_ups: list[dict[str, Any]] = []
+        self.dm_cursor: dict[str, Any] = {"owner_bili_uid": "", "last_seqno": 0}
+        self.inbox_cursors: dict[str, float] = {"reply_ts": 0.0, "at_ts": 0.0, "like_ts": 0.0}
+        self.draft_dates: list[dict[str, Any]] = []
         self._watched_cache: dict[str, dict[str, Any]] = {}
         self._initialized = False
         self._current_activity: str | None = None
@@ -398,6 +423,33 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
             return "bili_account_cooling_down"
         return None
 
+    def _base_read_unavailable(self) -> str | None:
+        if not self._is_module_enabled():
+            return "module_disabled"
+        if self.blocked_until > self.clock():
+            return "bili_account_cooling_down"
+        return None
+
+    def compute_unavailable_actions(self) -> dict[str, str | None]:
+        base = self._base_read_unavailable()
+        search_unavail = base or (None if self.policy.allow_search else "bili_search_disabled")
+        trending_unavail = base
+        browse_unavail = base or (
+            None if self.creds.get("sessdata") else "bili_credentials_missing"
+        )
+        draft_unavail = (
+            "module_disabled"
+            if not self._is_module_enabled()
+            else ("bili_dynamic_draft_disabled" if not self.policy.allow_dynamic_draft else base)
+        )
+        return {
+            "bili.patrol": self.patrol_unavailable(),
+            "bili.search": search_unavail,
+            "bili.trending": trending_unavail,
+            "bili.browse": browse_unavail,
+            "bili.draft_dynamic": draft_unavail,
+        }
+
     def status_snapshot(self) -> dict[str, Any]:
         """Return sanitized runtime status dict pushed to PluginBus."""
         return {
@@ -406,6 +458,10 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
             "cn_delegate": bool(self.node_connected and self.node_bili_delegate_enabled),
             "node_connected": bool(self.node_connected),
             "account_mask": mask_account_mid(self.account),
+            "coin_balance": self._get_coin_balance(),
+            "auto_followed_count": sum(
+                1 for item in self.followed_ups if item.get("status") == "active"
+            ),
             "cooldown_until": self.blocked_until,
             "last_error": self.last_error,
         }
@@ -415,7 +471,7 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
             self._current_activity = current_activity
         if not self._client_connected():
             return
-        unavailable = {"bili.patrol": self.patrol_unavailable()}
+        unavailable = self.compute_unavailable_actions()
         effective_activity = self._current_activity if current_activity is ... else current_activity
         if effective_activity is None and current_activity is ...:
             await self.client.push_status(
@@ -493,6 +549,32 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         )[:MAX_ACTIONS_LOG]
         if self.client is not None:
             await self.client.state_set("actions_log", self.actions_log)
+
+    async def _save_followed_ups(self) -> None:
+        self.followed_ups = sorted(
+            self.followed_ups,
+            key=lambda f: float(f.get("followed_at") or 0.0),
+            reverse=True,
+        )[:100]
+        if self.client is not None:
+            await self.client.state_set("followed_ups", self.followed_ups)
+
+    async def _save_dm_cursor(self) -> None:
+        if self.client is not None:
+            await self.client.state_set("dm_cursor", self.dm_cursor)
+
+    async def _save_inbox_cursors(self) -> None:
+        if self.client is not None:
+            await self.client.state_set("inbox_cursors", self.inbox_cursors)
+
+    async def _save_draft_dates(self) -> None:
+        self.draft_dates = sorted(
+            self.draft_dates,
+            key=lambda d: float(d.get("created") or 0.0),
+            reverse=True,
+        )[:30]
+        if self.client is not None:
+            await self.client.state_set("draft_dates", self.draft_dates)
 
     def _apply_env_defaults(self, raw_env: Any) -> None:
         if not isinstance(raw_env, dict):
@@ -798,6 +880,34 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
                 await self._save_watched_index()
                 await self._save_recent_runs()
                 await self._save_actions_log()
+
+            raw_follows = await self.client.state_get("followed_ups")
+            if isinstance(raw_follows, list):
+                self.followed_ups = [dict(f) for f in raw_follows if isinstance(f, dict)]
+            raw_dm_cur = await self.client.state_get("dm_cursor")
+            if isinstance(raw_dm_cur, dict):
+                uid = str(raw_dm_cur.get("owner_bili_uid") or "")
+                raw_seq = raw_dm_cur.get("last_seqno", 0)
+                seq = (
+                    int(raw_seq)
+                    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0
+                    else 0
+                )
+                self.dm_cursor = {"owner_bili_uid": uid, "last_seqno": seq}
+            raw_inbox_cur = await self.client.state_get("inbox_cursors")
+            if isinstance(raw_inbox_cur, dict):
+                for key in ("reply_ts", "at_ts", "like_ts"):
+                    val = raw_inbox_cur.get(key)
+                    if (
+                        isinstance(val, (int, float))
+                        and not isinstance(val, bool)
+                        and math.isfinite(float(val))
+                        and val >= 0
+                    ):
+                        self.inbox_cursors[key] = float(val)
+            raw_drafts = await self.client.state_get("draft_dates")
+            if isinstance(raw_drafts, list):
+                self.draft_dates = [dict(d) for d in raw_drafts if isinstance(d, dict)]
 
             self._initialized = True
 
@@ -1385,16 +1495,23 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
 
     async def nav(self) -> dict[str, str]:
         """Validate account session via `/x/web-interface/nav` and refresh WBI keys."""
-        epoch, mid, keys = await self._fetch_nav_identity()
+        epoch, mid, keys, coin_balance = await self._fetch_nav_identity()
         async with self.policy_lock:
             self._ensure_current(epoch=epoch)
             self.keys = keys
-            self.account = {"mid": mid}
+            acc: dict[str, Any] = {"mid": mid}
+            if coin_balance is not None:
+                acc["coin_balance"] = coin_balance
+            self.account = acc
             self.checked_at = self.clock()
             self.last_error = None
             await self._save_account_state()
         await self._push_runtime_status()
         return {"status": "valid", "account_mask": "…" + mid[-4:]}
+
+    async def _on_coin_spent(self, spent: int) -> None:
+        await super()._on_coin_spent(spent)
+        await self._save_account_state()
 
     def _blocked_candidates(self, bvids: list[str], now: float) -> set[str]:
         items = self.watched_index.get("items", {})
@@ -1417,8 +1534,12 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
 
     _get_blocked_candidates = _blocked_candidates
 
-    def _actions_for_day(self, day: str) -> int:
-        return sum(1 for item in self.actions_log if item.get("day") == day)
+    def _actions_for_day(self, day: str, kinds: frozenset[str] | None = None) -> int:
+        if kinds is None:
+            return sum(1 for item in self.actions_log if item.get("day") == day)
+        return sum(
+            1 for item in self.actions_log if item.get("day") == day and item.get("kind") in kinds
+        )
 
     def _has_action(self, bvid: str, kind: str) -> bool:
         return any(
@@ -1431,17 +1552,32 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
     async def _count_day_actions(self, day: str) -> int:
         return self._actions_for_day(day)
 
+    async def _count_day_actions_by_kinds(
+        self, day: str, kinds: frozenset[str] | None = None
+    ) -> int:
+        return self._actions_for_day(day, kinds)
+
     async def _begin_interaction_action(
         self, bvid: str, kind: str, daily_limit: int
     ) -> tuple[str, Any]:
+        return await self._begin_kind_interaction_action(bvid, kind, daily_limit, limit_kinds=None)
+
+    async def _begin_kind_interaction_action(
+        self,
+        target: str,
+        kind: str,
+        daily_limit: int,
+        *,
+        limit_kinds: frozenset[str] | None = None,
+    ) -> tuple[str, Any]:
         day = self.local().date().isoformat()
-        if self._has_action(bvid, kind):
+        if self._has_action(target, kind):
             return "skip", None
-        if self._actions_for_day(day) >= daily_limit:
+        if self._actions_for_day(day, limit_kinds) >= daily_limit:
             return "limit", None
         entry = {
             "day": day,
-            "bvid": bvid,
+            "bvid": target,
             "kind": kind,
             "status": "sending",
             "created": self.clock(),
@@ -1450,12 +1586,259 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         await self._save_actions_log()
         return "ok", entry
 
+    async def _count_active_auto_follows(self) -> int:
+        return sum(1 for item in self.followed_ups if item.get("status") == "active")
+
+    async def _record_auto_follow(
+        self, *, mid: str, uname: str, reason: str, source_bvid: str
+    ) -> None:
+        now = self.clock()
+        for existing in self.followed_ups:
+            if str(existing.get("mid")) == mid:
+                existing.update(
+                    {
+                        "uname": uname or existing.get("uname", ""),
+                        "reason": reason or existing.get("reason", ""),
+                        "source_bvid": source_bvid or existing.get("source_bvid", ""),
+                        "followed_at": now,
+                        "status": "active",
+                    }
+                )
+                await self._save_followed_ups()
+                await self._push_runtime_status()
+                return
+        self.followed_ups.insert(
+            0,
+            {
+                "mid": mid,
+                "uname": uname,
+                "reason": reason,
+                "source_bvid": source_bvid,
+                "followed_at": now,
+                "status": "active",
+            },
+        )
+        await self._save_followed_ups()
+        await self._push_runtime_status()
+
+    async def list_follows(self) -> dict[str, Any]:
+        """Return persisted auto-followed UP records and configured cap."""
+        active_count = sum(1 for item in self.followed_ups if item.get("status") == "active")
+        return {
+            "items": [dict(item) for item in self.followed_ups],
+            "total": active_count,
+            "max_total": self.policy.max_auto_follow_total,
+        }
+
+    async def unfollow_up(self, mid: str) -> dict[str, Any]:
+        """Unfollow a Bilibili UP via ``/x/relation/modify`` (``act=2``) and update KV."""
+        clean_mid = str(mid or "").strip()
+        if not MID_RE.fullmatch(clean_mid):
+            raise BiliClientError("invalid_mid")
+        self._ensure_current()
+        if not self.creds.get("bili_jct"):
+            raise BiliClientError("bili_csrf_missing")
+        await self._request(
+            RELATION_MODIFY_PATH,
+            post={
+                "fid": clean_mid,
+                "act": 2,
+                "re_src": 11,
+                "csrf": self.creds["bili_jct"],
+            },
+        )
+        now = self.clock()
+        matched = False
+        for item in self.followed_ups:
+            if str(item.get("mid")) == clean_mid:
+                item["status"] = "unfollowed"
+                item["unfollowed_at"] = now
+                matched = True
+                break
+        if not matched:
+            self.followed_ups.insert(
+                0,
+                {
+                    "mid": clean_mid,
+                    "uname": "",
+                    "reason": "",
+                    "source_bvid": "",
+                    "followed_at": now,
+                    "unfollowed_at": now,
+                    "status": "unfollowed",
+                },
+            )
+        await self._save_followed_ups()
+        await self._push_runtime_status()
+        return {"ok": True, "mid": clean_mid, "status": "unfollowed"}
+
+    async def draft_dynamic(
+        self,
+        *,
+        text: str,
+        source: str = "patrol",
+        topic_hint: str = "",
+        source_ref: str = "",
+        images: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Create a kernel ``pending_approval`` dynamic draft; NEVER publishes directly."""
+        self._ensure_current()
+        if not self.policy.allow_dynamic_draft:
+            raise BiliClientError("bili_dynamic_draft_disabled")
+        cleaned = clean_text(text)[:500]
+        if not cleaned:
+            raise BiliClientError("invalid_draft_text")
+        day = self.local().date().isoformat()
+        today_count = sum(1 for d in self.draft_dates if d.get("day") == day)
+        if today_count >= self.policy.daily_draft_limit:
+            raise BiliClientError("bili_daily_draft_limit_reached")
+        payload: dict[str, Any] = {
+            "text": cleaned,
+            "source": clean_text(source)[:32] or "patrol",
+            "topic_hint": clean_text(topic_hint)[:100],
+            "source_ref": clean_text(source_ref)[:80],
+        }
+        if images:
+            payload["images"] = [dict(img) for img in images[:4] if isinstance(img, dict)]
+        res = await self.client.bili_draft_create(payload)
+        self.draft_dates.insert(0, {"day": day, "created": self.clock()})
+        await self._save_draft_dates()
+        return res
+
+    async def poll_inbox(self) -> dict[str, Any]:
+        """Poll Owner-only Bilibili DM video shares and optional read-only inbox digest."""
+        self._ensure_current()
+        cfg = self.policy
+        owner_dm_videos = 0
+        inbox_counts: dict[str, int] = {"reply": 0, "at": 0, "like": 0}
+        summary_parts: list[str] = []
+
+        if not cfg.enable_owner_dm_watch and not cfg.enable_inbox_digest:
+            return {
+                "ok": True,
+                "owner_dm_videos": 0,
+                "inbox_counts": inbox_counts,
+                "summary": "未开启 Owner 私信投喂或消息摘要",
+            }
+        if not self.creds.get("sessdata"):
+            raise BiliClientError("bili_credentials_missing")
+
+        # 1. Owner-only DM video shares (STRICT talker_id & sender_uid == owner_bili_uid)
+        if cfg.enable_owner_dm_watch and cfg.owner_bili_uid:
+            uid = cfg.owner_bili_uid
+            if MID_RE.fullmatch(uid):
+                last_seq = (
+                    int(self.dm_cursor.get("last_seqno") or 0)
+                    if str(self.dm_cursor.get("owner_bili_uid") or "") == uid
+                    else 0
+                )
+                dm_data = await self._request(
+                    VC_FETCH_MSGS_PATH,
+                    {
+                        "talker_id": uid,
+                        "session_type": 1,
+                        "begin_seqno": last_seq,
+                        "size": 20,
+                    },
+                    origin="vc",
+                )
+                max_seq, items = parse_owner_dm_messages(
+                    dm_data, owner_bili_uid=uid, min_seqno=last_seq
+                )
+                emitted_seq = last_seq
+                batch = items[:3]
+                for item in batch:
+                    bvid = item.get("bvid")
+                    short_url = item.get("short_url")
+                    if not bvid and short_url and self.public_client is not None:
+                        try:
+                            bvid = await self.public_client.resolve_short(short_url)
+                        except Exception:
+                            bvid = None
+                    if not bvid:
+                        emitted_seq = max(emitted_seq, int(item["seqno"]))
+                        continue
+                    emit_fn = getattr(self.client, "bili_owner_dm_video", None)
+                    if callable(emit_fn):
+                        await emit_fn(
+                            {
+                                "bvid": bvid,
+                                "page": int(item.get("page") or 1),
+                                "title": str(item.get("title") or "")[:120],
+                                "seqno": str(item["seqno"]),
+                                "sender_uid": uid,
+                            }
+                        )
+                    owner_dm_videos += 1
+                    emitted_seq = max(emitted_seq, int(item["seqno"]))
+
+                new_cursor = emitted_seq if len(items) > 3 else max_seq
+                if new_cursor != last_seq or self.dm_cursor.get("owner_bili_uid") != uid:
+                    self.dm_cursor = {"owner_bili_uid": uid, "last_seqno": new_cursor}
+                    await self._save_dm_cursor()
+                if owner_dm_videos:
+                    summary_parts.append(f"收到 Owner 分享视频 {owner_dm_videos} 条")
+
+        # 2. Optional read-only Inbox digest (/x/msgfeed/{reply,at,like})
+        if cfg.enable_inbox_digest:
+            cursor_changed = False
+            excerpts: list[str] = []
+            for kind, path in (
+                ("reply", MSGFEED_REPLY_PATH),
+                ("at", MSGFEED_AT_PATH),
+                ("like", MSGFEED_LIKE_PATH),
+            ):
+                cur_key = f"{kind}_ts"
+                since_ts = float(self.inbox_cursors.get(cur_key, 0.0))
+                try:
+                    feed_data = await self._request(path)
+                except BiliClientError as exc:
+                    if exc.code not in ACCOUNT_UNAVAILABLE_ERRORS:
+                        raise
+                    continue
+                new_ts, parsed = parse_inbox_notifications(
+                    kind, feed_data, since_ts=since_ts, limit=10
+                )
+                inbox_counts[kind] = len(parsed)
+                if new_ts > since_ts:
+                    self.inbox_cursors[cur_key] = new_ts
+                    cursor_changed = True
+                for entry in parsed[:2]:
+                    label = {"reply": "回复", "at": "@提及", "like": "点赞"}[kind]
+                    snippet = entry.get("excerpt") or entry.get("title") or ""
+                    if snippet:
+                        excerpts.append(f"[{label}] {snippet[:60]}")
+            if cursor_changed:
+                await self._save_inbox_cursors()
+            total_inbox = sum(inbox_counts.values())
+            if total_inbox:
+                summary_parts.append(
+                    f"新消息: 回复 {inbox_counts['reply']}"
+                    f" / @ {inbox_counts['at']} / 赞 {inbox_counts['like']}"
+                )
+                if excerpts:
+                    summary_parts.append("；".join(excerpts[:4]))
+
+        raw_summary = "；".join(summary_parts) if summary_parts else "暂无新的私信投喂或消息"
+        try:
+            safe_summary = _sanitize_summary(raw_summary, self._secrets(), limit=400)
+        except BiliClientError:
+            safe_summary = f"私信视频 {owner_dm_videos} 条，消息 {sum(inbox_counts.values())} 条"
+        return {
+            "ok": True,
+            "owner_dm_videos": owner_dm_videos,
+            "inbox_counts": inbox_counts,
+            "summary": safe_summary,
+        }
+
     async def _finish_interaction_action(
         self, token: Any, bvid: str, kind: str, status: str
     ) -> None:
         token["status"] = status
         await self._save_actions_log()
         if status != "done":
+            return
+        if not re.fullmatch(BVID, bvid):
             return
         idx_item = self.watched_index.get("items", {}).get(bvid)
         if idx_item is not None:
@@ -1650,6 +2033,11 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
             refresh_status=self.refresh_status,
             last_refresh_check_at=self.last_refresh_check_at,
             last_refreshed_at=self.last_refreshed_at,
+            coin_balance=self._get_coin_balance(),
+            auto_followed_count=sum(
+                1 for item in self.followed_ups if item.get("status") == "active"
+            ),
+            owner_dm_cursor=int(self.dm_cursor.get("last_seqno") or 0),
         )
 
     async def _claim_bvid(self, bvid: str, run_id: str, now: float) -> bool:
@@ -1834,6 +2222,16 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
                     "candidates": candidates,
                     **({"memory_preferences": prefs} if prefs else {}),
                 }
+                non_av_dynamics = [
+                    d for d in getattr(self, "_last_rich_dynamics", []) if d.get("type") != "av"
+                ][:5]
+                if self.policy.enable_rich_dynamics and non_av_dynamics:
+                    raw_payload["rich_dynamics"] = non_av_dynamics
+                if self.policy.allow_coin or self.policy.allow_follow:
+                    raw_payload["interaction_hints"] = {
+                        "allow_coin": bool(self.policy.allow_coin),
+                        "allow_follow": bool(self.policy.allow_follow),
+                    }
                 payload = self._bounded(raw_payload)
                 if "memory_preferences" not in payload:
                     private_topic = None
@@ -1986,6 +2384,19 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
                         break
                     if not private_first:
                         await self._interaction(pick.bvid, aid, pick, epoch)
+                if not reason and (
+                    self.policy.enable_owner_dm_watch or self.policy.enable_inbox_digest
+                ):
+                    try:
+                        await self.poll_inbox()
+                    except BiliClientError as exc:
+                        if exc.code in RISK_CODES:
+                            raise
+                        log.info("event=bili_patrol_inbox_poll_skipped reason=%s", exc.code)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log.info("event=bili_patrol_inbox_poll_error err=%s", type(exc).__name__)
             except asyncio.CancelledError:
                 await self._recover_run(key)
                 await self._finish(key, "abandoned", completed, "bili_patrol_cancelled")

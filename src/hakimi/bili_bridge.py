@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import json
 import logging
 import math
 import re
@@ -25,14 +26,17 @@ from hakimi_plugin_sdk.bili_common import (
     MAX_COVER_THUMB_BYTES,
     MID_RE,
     PUBLIC_DEGRADE_ERRORS,
+    RANKING_ALLOWED_RIDS,
     RISK_CODES,
     RISK_COOLDOWN_SECONDS,
+    BiliPolicy,
     validate_cookie,
 )
 
 from .bot_server import is_persona_owner
 from .budget_policy import PATROL_LANE
 from .models import Message, Video
+from .output_links import filter_reply_links
 from .plugin_bus import (
     _MAX_KV_VALUE_BYTES,
     DomainFrameSpec,
@@ -55,6 +59,7 @@ from .security import (
 )
 from .social import owner_target, permits_chat_export
 from .sqlite_ddl import exec_ddl_statements
+from .work_usage import model_work
 from .world_state import private_event_audience
 
 log = logging.getLogger("hakimi")
@@ -95,9 +100,15 @@ _REVOCATION_ERRORS = frozenset(
     }
 )
 _validate_cookie_str = validate_cookie
+BILI_BROWSE_KINDS = frozenset({"toview", "favorites", "history", "live_following", "rich_dynamics"})
+BILI_SEARCH_TYPES = frozenset({"video", "bili_user"})
+_MAX_OWNER_DM_SEEN = 256
+_OWNER_DM_SEEN_TTL_SECONDS = 3600.0
 
 __all__ = [
+    "BILI_BROWSE_KINDS",
     "BILI_PRIVATE_TOPICS_SCHEMA",
+    "BILI_SEARCH_TYPES",
     "BVID",
     "BVID_RE",
     "COVER_URL_RE",
@@ -105,6 +116,7 @@ __all__ = [
     "MAX_COVER_THUMB_BYTES",
     "MID_RE",
     "RISK_COOLDOWN_SECONDS",
+    "BiliBridge",
     "RemoteBiliClient",
     "RemoteBiliWatcher",
     "_BILI_PRIVATE_HANDLE_MAX_COMMITS",
@@ -143,14 +155,66 @@ def _to_video(raw: Any, *, expected_bvid: str | None = None) -> Video:
         raise Rejected("bilibili_schema_changed") from None
 
 
+def _env_policy_dict(settings: Any) -> dict[str, Any]:
+    return BiliPolicy(
+        enabled=bool(getattr(settings, "bili_autonomous_enabled", False))
+    ).model_dump()
+
+
 def _clean_policy_dict(raw: dict[str, Any], env_policy: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "enabled": bool(raw.get("enabled", env_policy["enabled"])),
-        "allow_like": bool(raw.get("allow_like", False)),
-        "allow_favorite": bool(raw.get("allow_favorite", False)),
-        "favorite_folder_id": str(raw.get("favorite_folder_id") or ""),
-        "daily_action_limit": int(raw.get("daily_action_limit", 1)),
-    }
+    merged = dict(env_policy)
+    if isinstance(raw, dict):
+        for key in BiliPolicy.model_fields:
+            if key in raw:
+                merged[key] = raw[key]
+    try:
+        return BiliPolicy.model_validate(merged).model_dump()
+    except ValidationError:
+        return BiliPolicy.model_validate(env_policy).model_dump()
+
+
+def _normalize_follow_items(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw[:200]:
+        if not isinstance(entry, dict):
+            continue
+        mid = str(entry.get("mid") or "").strip()
+        if not MID_RE.fullmatch(mid):
+            continue
+        ts = _finite_float(entry.get("followed_at"))
+        out.append(
+            {
+                "mid": mid,
+                "uname": clean_text(str(entry.get("uname") or ""))[:80],
+                "reason": clean_text(str(entry.get("reason") or ""))[:160],
+                "source_bvid": str(entry.get("source_bvid") or "")[:32],
+                "followed_at": ts if ts is not None else 0.0,
+                "status": str(entry.get("status") or "followed")[:32],
+            }
+        )
+    return out
+
+
+def _is_active_follow(entry: dict[str, Any]) -> bool:
+    return str(entry.get("status") or "followed") != "unfollowed"
+
+
+def _coin_balance_from_account(account_state: dict[str, Any]) -> float | int | None:
+    raw_bal = account_state.get("coin_balance")
+    if raw_bal is None and isinstance(account_state.get("account"), dict):
+        acc = account_state["account"]
+        raw_bal = acc.get("coin_balance")
+        if raw_bal is None:
+            raw_bal = acc.get("money")
+    if isinstance(raw_bal, bool) or raw_bal is None:
+        return None
+    if isinstance(raw_bal, int):
+        return raw_bal
+    if isinstance(raw_bal, float) and math.isfinite(raw_bal):
+        return raw_bal
+    return None
 
 
 def _finite_float(value: Any) -> float | None:
@@ -487,9 +551,43 @@ class RemoteBiliWatcher:
             val = _finite_float(state.get("blocked_until"))
             if val is not None and val >= 0.0:
                 self.blocked_until = val
+        drafts = getattr(self.svc, "bili_drafts", None)
+        if drafts is not None and hasattr(drafts, "initialize"):
+            await drafts.initialize()
 
     async def close(self) -> None:
         return None
+
+    async def publish_credentials(self) -> dict[str, str]:
+        """Kernel-only credential loader for approved dynamic publishing (never logged/exposed)."""
+        await self._sync_cooldown_from_store()
+        self._ensure_current()
+        creds = await self._protect_stored_credentials()
+        return {k: v for k, v in creds.items() if k in CREDENTIAL_KEYS and v}
+
+    async def load_effective_policy(self) -> dict[str, Any]:
+        """Load the current validated BiliPolicy dict directly from kernel SQLite/KV."""
+        env_policy = _env_policy_dict(self.s)
+        kv_policy = await self._kv_get("policy")
+        if isinstance(kv_policy, dict):
+            cleaned = {k: v for k, v in kv_policy.items() if k not in {"times", "jitter_minutes"}}
+            return _clean_policy_dict(cleaned, env_policy)
+        async with self.store.lock:
+            has_admin = await self._table_exists("admin_config")
+            row = (
+                await self.store.one("SELECT payload FROM admin_config WHERE key='bili_account'")
+                if has_admin
+                else None
+            )
+        if row is not None:
+            try:
+                saved = self.store.vault.open("admin:bili_account", row[0])
+            except Exception:
+                saved = None
+            if isinstance(saved, dict):
+                cleaned = {k: v for k, v in saved.items() if k not in {"times", "jitter_minutes"}}
+                return _clean_policy_dict(cleaned, env_policy)
+        return env_policy
 
     def _ensure_current(self, *, epoch: int | None = None, allow_cooldown: bool = False) -> None:
         proxy = self._proxy()
@@ -581,9 +679,18 @@ class RemoteBiliWatcher:
         raise Rejected(reason)
 
     async def public_material(
-        self, video: Video | dict[str, Any], guard: Callable[[], Any] | None = None
+        self,
+        video: Video | dict[str, Any] | str,
+        guard: Callable[[], Any] | None = None,
+        *,
+        page: int = 1,
     ) -> dict[str, Any]:
-        if isinstance(video, dict):
+        if isinstance(video, str):
+            bvid = video.strip()
+            title = ""
+            description = ""
+            video_payload: dict[str, Any] = {"bvid": bvid, "title": "", "description": ""}
+        elif isinstance(video, dict):
             bvid = str(video.get("bvid") or "")
             title = str(video.get("title") or "")
             description = str(video.get("description") or "")
@@ -594,6 +701,11 @@ class RemoteBiliWatcher:
             description = video.description
             video_payload = video.model_dump(mode="json")
 
+        page_num = (
+            page
+            if (not isinstance(page, bool) and isinstance(page, int) and 1 <= page <= 999)
+            else 1
+        )
         fallback: dict[str, Any] = {
             "bvid": bvid,
             "title": clean_text(title)[:150],
@@ -605,6 +717,8 @@ class RemoteBiliWatcher:
             "hot_comments_unverified": [],
             "material_scope": "metadata_only",
         }
+        if page_num > 1:
+            fallback["page"] = page_num
         await self._check_guard(guard)
         proxy = self._online_proxy()
         if proxy is None:
@@ -613,9 +727,10 @@ class RemoteBiliWatcher:
             return fallback
 
         try:
+            rpc_params: dict[str, Any] = {"video": video_payload, "page": page_num}
             res = await proxy.call_raw_rpc(
                 "bili.public_material",
-                {"video": video_payload},
+                rpc_params,
                 timeout=30.0,
             )
         except Rejected as exc:
@@ -1069,14 +1184,17 @@ class RemoteBiliWatcher:
             secrets=secrets,
         )
 
+    async def _pending_drafts_count(self) -> int:
+        drafts = getattr(self.svc, "bili_drafts", None)
+        if drafts is None or not hasattr(drafts, "pending_count"):
+            return 0
+        try:
+            return int(await drafts.pending_count())
+        except Exception:
+            return 0
+
     async def _offline_status_snapshot(self) -> dict[str, Any]:
-        env_policy = {
-            "enabled": bool(getattr(self.s, "bili_autonomous_enabled", False)),
-            "allow_like": False,
-            "allow_favorite": False,
-            "favorite_folder_id": "",
-            "daily_action_limit": 1,
-        }
+        env_policy = _env_policy_dict(self.s)
         policy = dict(env_policy)
         policy_source = "env"
 
@@ -1246,6 +1364,10 @@ class RemoteBiliWatcher:
                 raw_rt = kv_creds_raw["creds"].get("refresh_token")
             has_refresh_token = isinstance(raw_rt, str) and bool(raw_rt.strip())
 
+        followed_items = _normalize_follow_items(await self._kv_get("followed_ups"))
+        auto_followed_count = sum(1 for item in followed_items if _is_active_follow(item))
+        pending_drafts_count = await self._pending_drafts_count()
+
         return {
             "config": policy,
             "source": policy_source,
@@ -1264,6 +1386,9 @@ class RemoteBiliWatcher:
                 "last_refreshed_at": _finite_float(account_state.get("last_refreshed_at")),
             },
             "account_mask": account_mask,
+            "coin_balance": _coin_balance_from_account(account_state),
+            "auto_followed_count": auto_followed_count,
+            "pending_drafts_count": pending_drafts_count,
             "checked_at": _finite_float(account_state.get("checked_at")),
             "cooldown_until": blocked_until,
             "last_error": account_state.get("last_error"),
@@ -1296,6 +1421,9 @@ class RemoteBiliWatcher:
                 cooldown = _finite_float(out.get("cooldown_until"))
                 if cooldown is not None and cooldown >= 0.0:
                     self.blocked_until = cooldown
+                out.setdefault("coin_balance", None)
+                out.setdefault("auto_followed_count", 0)
+                out["pending_drafts_count"] = await self._pending_drafts_count()
                 return out
         return await self._offline_status_snapshot()
 
@@ -1311,6 +1439,9 @@ class RemoteBiliWatcher:
             out = dict(res)
             if isinstance(out.get("credentials"), dict):
                 out["credentials"] = {k: bool(out["credentials"].get(k)) for k in CREDENTIAL_KEYS}
+            out.setdefault("coin_balance", None)
+            out.setdefault("auto_followed_count", 0)
+            out["pending_drafts_count"] = await self._pending_drafts_count()
             return out
         return await self.status()
 
@@ -1422,6 +1553,184 @@ class RemoteBiliWatcher:
             if reason in _RISK_CODES or reason == "bili_account_cooling_down":
                 await self._sync_cooldown_from_store(default_risk=(reason in _RISK_CODES))
         return dict(res) if isinstance(res, dict) else {}
+
+    async def _call_plugin_rpc(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        rpc_timeout: float = 30.0,
+        check_enabled: bool = True,
+    ) -> Any:
+        proxy = self._require_online_proxy(
+            check_enabled=check_enabled, unavailable_code="bilibili_module_unavailable"
+        )
+        try:
+            return await proxy.call_raw_rpc(method, params, timeout=rpc_timeout)
+        except Rejected as exc:
+            code = str(exc)
+            if code in _RISK_CODES or code == "bili_account_cooling_down":
+                await self._sync_cooldown_from_store(default_risk=(code in _RISK_CODES))
+            raise
+
+    async def search(
+        self,
+        keyword: str,
+        *,
+        search_type: str = "video",
+        page: int = 1,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        kw = clean_text(str(keyword or ""))[:100].strip()
+        if not kw:
+            raise Rejected("invalid_search_keyword")
+        if search_type not in BILI_SEARCH_TYPES:
+            raise Rejected("invalid_search_type")
+        page_num = max(1, min(10, int(page))) if not isinstance(page, bool) else 1
+        lim = max(1, min(20, int(limit))) if not isinstance(limit, bool) else 10
+        res = await self._call_plugin_rpc(
+            "bili.search",
+            {"keyword": kw, "search_type": search_type, "page": page_num, "limit": lim},
+            rpc_timeout=30.0,
+        )
+        items = (
+            res.get("items") if isinstance(res, dict) and isinstance(res.get("items"), list) else []
+        )
+        return {
+            "items": list(items[:lim]),
+            "keyword": kw,
+            "search_type": search_type,
+        }
+
+    async def trending(
+        self,
+        *,
+        rid: int | None = None,
+        limit: int = 15,
+    ) -> dict[str, Any]:
+        if rid is not None:
+            if isinstance(rid, bool) or not isinstance(rid, int) or rid not in RANKING_ALLOWED_RIDS:
+                raise Rejected("invalid_ranking_rid")
+        lim = max(1, min(20, int(limit))) if not isinstance(limit, bool) else 15
+        res = await self._call_plugin_rpc(
+            "bili.trending",
+            {"rid": rid, "limit": lim},
+            rpc_timeout=30.0,
+        )
+        items = (
+            res.get("items") if isinstance(res, dict) and isinstance(res.get("items"), list) else []
+        )
+        return {
+            "items": list(items[:lim]),
+            "rid": rid,
+        }
+
+    async def browse(
+        self,
+        kind: str,
+        *,
+        media_id: str = "",
+        limit: int = 15,
+    ) -> dict[str, Any]:
+        if not isinstance(kind, str) or kind not in BILI_BROWSE_KINDS:
+            raise Rejected("invalid_browse_kind")
+        clean_media = str(media_id or "").strip()
+        if clean_media and not MID_RE.fullmatch(clean_media):
+            raise Rejected("invalid_media_id")
+        lim = max(1, min(20, int(limit))) if not isinstance(limit, bool) else 15
+        res = await self._call_plugin_rpc(
+            "bili.browse",
+            {"kind": kind, "media_id": clean_media, "limit": lim},
+            rpc_timeout=30.0,
+        )
+        items = (
+            res.get("items") if isinstance(res, dict) and isinstance(res.get("items"), list) else []
+        )
+        return {
+            "items": list(items[:lim]),
+            "kind": kind,
+        }
+
+    async def list_follows(self) -> dict[str, Any]:
+        policy = await self.load_effective_policy()
+        default_max = int(policy.get("max_auto_follow_total", 20))
+        proxy = self._online_proxy()
+        if proxy is not None:
+            try:
+                res = await proxy.call_raw_rpc("bili.follows.list", {}, timeout=15.0)
+                if isinstance(res, dict):
+                    items = _normalize_follow_items(res.get("items"))
+                    raw_max = res.get("max_total")
+                    max_total = (
+                        int(raw_max)
+                        if isinstance(raw_max, int)
+                        and not isinstance(raw_max, bool)
+                        and raw_max > 0
+                        else default_max
+                    )
+                    active_total = sum(1 for item in items if _is_active_follow(item))
+                    raw_total = res.get("total")
+                    total = (
+                        int(raw_total)
+                        if isinstance(raw_total, int)
+                        and not isinstance(raw_total, bool)
+                        and raw_total >= 0
+                        else active_total
+                    )
+                    return {"items": items, "total": total, "max_total": max_total}
+            except Rejected as exc:
+                if str(exc) not in _RPC_TRANSPORT_ERRORS:
+                    raise
+        items = _normalize_follow_items(await self._kv_get("followed_ups"))
+        active_total = sum(1 for item in items if _is_active_follow(item))
+        return {"items": items, "total": active_total, "max_total": default_max}
+
+    async def unfollow_up(self, mid: str) -> dict[str, Any]:
+        clean_mid = str(mid or "").strip()
+        if not MID_RE.fullmatch(clean_mid):
+            raise Rejected("invalid_mid")
+        res = await self._call_plugin_rpc(
+            "bili.follows.unfollow",
+            {"mid": clean_mid},
+            rpc_timeout=30.0,
+            check_enabled=False,
+        )
+        status_val = (
+            str(res.get("status") or "unfollowed") if isinstance(res, dict) else "unfollowed"
+        )
+        return {"ok": True, "mid": clean_mid, "status": status_val}
+
+    async def poll_inbox(self) -> dict[str, Any]:
+        res = await self._call_plugin_rpc(
+            "bili.inbox.poll", {}, rpc_timeout=45.0, check_enabled=True
+        )
+        raw_counts = (
+            res.get("inbox_counts")
+            if isinstance(res, dict) and isinstance(res.get("inbox_counts"), dict)
+            else {}
+        )
+        raw_dm = res.get("owner_dm_videos", 0) if isinstance(res, dict) else 0
+        dm_count = int(raw_dm) if isinstance(raw_dm, int) and not isinstance(raw_dm, bool) else 0
+
+        def _safe_int(val: Any) -> int:
+            return (
+                int(val) if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
+            )
+
+        summary = clean_text(str(res.get("summary") or ""))[:600] if isinstance(res, dict) else ""
+        return {
+            "ok": True,
+            "owner_dm_videos": max(0, dm_count),
+            "inbox_counts": {
+                "reply": _safe_int(raw_counts.get("reply")),
+                "at": _safe_int(raw_counts.get("at")),
+                "like": _safe_int(raw_counts.get("like")),
+            },
+            "summary": summary,
+        }
+
+
+BiliBridge = RemoteBiliWatcher
 
 
 def _bili_private_handles(session: Any) -> dict[str, dict[str, Any]]:
@@ -1874,6 +2183,416 @@ async def _handle_bili_private_topic_commit(bus: Any, session: Any, frame: dict[
     )
 
 
+async def _load_bus_bili_policy(bus: Any) -> dict[str, Any]:
+    """Read current validated BiliPolicy directly from kernel store for frame-level gating."""
+    watcher = getattr(bus.service, "bili_watcher", None)
+    if watcher is not None and hasattr(watcher, "load_effective_policy"):
+        return await watcher.load_effective_policy()
+    env_policy = _env_policy_dict(bus.s)
+    async with bus.store.lock:
+        if await bus.table_exists("plugin_kv_state"):
+            row = await bus.store.one(
+                "SELECT payload FROM plugin_kv_state WHERE plugin_id=? AND state_key=?",
+                ("bilibili_surf", "policy"),
+            )
+            if row is not None:
+                try:
+                    saved = bus.store.vault.open("plugin-kv:bilibili_surf:policy", row[0])
+                except Exception:
+                    saved = None
+                if isinstance(saved, dict):
+                    cleaned = {
+                        k: v for k, v in saved.items() if k not in {"times", "jitter_minutes"}
+                    }
+                    return _clean_policy_dict(cleaned, env_policy)
+        if await bus.table_exists("admin_config"):
+            row = await bus.store.one("SELECT payload FROM admin_config WHERE key='bili_account'")
+            if row is not None:
+                try:
+                    saved = bus.store.vault.open("admin:bili_account", row[0])
+                except Exception:
+                    saved = None
+                if isinstance(saved, dict):
+                    cleaned = {
+                        k: v for k, v in saved.items() if k not in {"times", "jitter_minutes"}
+                    }
+                    return _clean_policy_dict(cleaned, env_policy)
+    return env_policy
+
+
+def _extract_frame_body(frame: dict[str, Any], primary_key: str) -> dict[str, Any]:
+    if primary_key in frame:
+        return frame
+    nested = frame.get("payload")
+    if isinstance(nested, dict):
+        return nested
+    return frame
+
+
+async def _handle_bili_draft_create(bus: Any, session: Any, frame: dict[str, Any]) -> None:
+    if session.plugin_id != "bilibili_surf" or session.proxy is None:
+        raise Rejected("plugin_scope_rejected")
+    req_id = frame.get("id")
+    if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 128:
+        raise Rejected("plugin_invalid_schema")
+    if not session.proxy.enabled:
+        await bus.send_frame(
+            session,
+            {"type": "kernel.result", "id": req_id, "ok": False, "error": "module_disabled"},
+        )
+        return
+
+    policy = await _load_bus_bili_policy(bus)
+    if not policy.get("allow_dynamic_draft", False):
+        await bus.send_frame(
+            session,
+            {
+                "type": "kernel.result",
+                "id": req_id,
+                "ok": False,
+                "error": "bili_dynamic_draft_disabled",
+            },
+        )
+        return
+
+    drafts = getattr(bus.service, "bili_drafts", None)
+    if drafts is None:
+        await bus.send_frame(
+            session,
+            {
+                "type": "kernel.result",
+                "id": req_id,
+                "ok": False,
+                "error": "bili_drafts_unavailable",
+            },
+        )
+        return
+
+    body = _extract_frame_body(frame, "text")
+    raw_text = body.get("text")
+    raw_source = str(body.get("source") or "patrol").strip().lower()
+    if raw_source in {"admin", "owner_private", "owner_chat"}:
+        raw_source = "plugin"
+    raw_images = body.get("images")
+    if raw_images is not None and not isinstance(raw_images, list):
+        await bus.send_frame(
+            session,
+            {
+                "type": "kernel.result",
+                "id": req_id,
+                "ok": False,
+                "error": "bili_draft_image_invalid",
+            },
+        )
+        return
+    daily_limit = max(1, min(5, int(policy.get("daily_draft_limit", 2))))
+
+    try:
+        draft = await drafts.create_draft(
+            text=raw_text,
+            source=raw_source,
+            topic_hint=str(body.get("topic_hint") or ""),
+            source_ref=str(body.get("source_ref") or ""),
+            images=raw_images,
+            budget_lane=PATROL_LANE,
+            daily_limit=daily_limit,
+            daily_limit_exclude_sources=("admin", "owner_chat"),
+        )
+    except Rejected as exc:
+        await bus.send_frame(
+            session,
+            {"type": "kernel.result", "id": req_id, "ok": False, "error": str(exc)},
+        )
+        return
+    except Exception:
+        await bus.send_frame(
+            session,
+            {
+                "type": "kernel.result",
+                "id": req_id,
+                "ok": False,
+                "error": "bili_draft_create_failed",
+            },
+        )
+        return
+
+    await bus.send_frame(
+        session,
+        {"type": "kernel.result", "id": req_id, "ok": True, "result": {"draft": draft}},
+    )
+
+
+async def _send_owner_bili_dm_reply(
+    service: Any,
+    *,
+    owner_uid: str,
+    text: str,
+    now: float,
+) -> None:
+    """Optional Bilibili DM reply strictly restricted to verified `owner_bili_uid`."""
+    if not MID_RE.fullmatch(owner_uid):
+        return
+    nt = getattr(service, "node_transport", None)
+    if nt is None or not nt.connected():
+        return
+    watcher = getattr(service, "bili_watcher", None)
+    if watcher is None:
+        return
+    try:
+        if hasattr(watcher, "publish_credentials"):
+            cookies = await watcher.publish_credentials()
+        else:
+            cookies = dict(getattr(watcher, "creds", {}) or {})
+    except Exception:
+        return
+    bili_jct = str(cookies.get("bili_jct") or "")
+    if not cookies.get("sessdata") or not bili_jct:
+        return
+    self_mid = ""
+    if hasattr(watcher, "_load_account_state_from_store"):
+        try:
+            acc_state = await watcher._load_account_state_from_store() or {}
+            acc = acc_state.get("account")
+            if isinstance(acc, dict):
+                self_mid = str(acc.get("mid") or "").strip()
+        except Exception:
+            self_mid = ""
+    elif isinstance(getattr(watcher, "account", None), dict):
+        self_mid = str(watcher.account.get("mid") or "").strip()
+    if not MID_RE.fullmatch(self_mid):
+        return
+    dm_secrets = list(getattr(service, "secrets", ()) or ())
+    for item in configured_secrets(service.s):
+        if item and item not in dm_secrets:
+            dm_secrets.append(item)
+    for cookie_val in cookies.values():
+        if isinstance(cookie_val, str) and cookie_val and cookie_val not in dm_secrets:
+            dm_secrets.append(cookie_val)
+    try:
+        short_reply = safe_output(clean_text(text), dm_secrets, limit=240)
+    except Rejected:
+        return
+    if not short_reply:
+        return
+    dev_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"hakimi-bili-dm-{self_mid}")).upper()
+    try:
+        await nt.call(
+            "bili.request",
+            {
+                "origin": "vc",
+                "method": "POST",
+                "path": "/web_im/v1/web_im/send_msg",
+                "post": {
+                    "msg[sender_uid]": self_mid,
+                    "msg[receiver_id]": owner_uid,
+                    "msg[receiver_type]": "1",
+                    "msg[msg_type]": "1",
+                    "msg[msg_status]": "0",
+                    "msg[dev_id]": dev_id,
+                    "msg[timestamp]": str(int(now)),
+                    "msg[content]": json.dumps({"content": short_reply}, ensure_ascii=False),
+                    "csrf": bili_jct,
+                    "csrf_token": bili_jct,
+                },
+                "cookies": cookies,
+            },
+            timeout=20.0,
+        )
+    except Exception:
+        log.info("event=bili_owner_dm_reply_failed")
+
+
+async def _process_owner_dm_video(
+    service: Any,
+    *,
+    bvid: str,
+    page: int,
+    title: str,
+    seqno: str,
+    policy: dict[str, Any],
+) -> None:
+    sem = getattr(service, "_owner_dm_video_sem", None)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        service._owner_dm_video_sem = sem
+    async with sem:
+        owner_uid = str(policy.get("owner_bili_uid") or "").strip()
+        if not policy.get("enable_owner_dm_watch", False) or not MID_RE.fullmatch(owner_uid):
+            return
+        now = time.time()
+        owner_msg = owner_target(
+            service.s,
+            getattr(service.s, "owner_delivery_platform", "onebot"),
+            now,
+            f"bili-owner-dm:{bvid}",
+        )
+        if owner_msg is None:
+            log.info("event=bili_owner_dm_video_no_owner_target")
+            return
+        subject = service.store.subject(owner_msg)
+        video_obj: Any = {"bvid": bvid, "title": title, "description": ""}
+        bili = getattr(service, "bili", None)
+        if bili is not None and hasattr(bili, "video"):
+            try:
+                video_obj = await bili.video(bvid)
+            except Exception:
+                pass
+        watcher = getattr(service, "bili_watcher", None)
+        if watcher is None or not hasattr(watcher, "public_material"):
+            return
+        pm_fn = watcher.public_material
+        try:
+            pm_params = inspect.signature(pm_fn).parameters
+            if "page" in pm_params:
+                material = await pm_fn(video_obj, page=page)
+            else:
+                material = await pm_fn(video_obj)
+        except Exception:
+            log.info("event=bili_owner_dm_material_failed")
+            return
+        if not isinstance(material, dict):
+            return
+        enriched = {
+            **material,
+            "page": page,
+            "owner_dm_share": True,
+        }
+        if title and not enriched.get("title"):
+            enriched["title"] = title
+        watch = getattr(service, "video_watch", None)
+        if watch is None or not hasattr(watch, "analyze"):
+            return
+        try:
+            with model_work("bili.owner_dm_video", f"{bvid}:p{page}:{seqno or '0'}"):
+                analysis = await watch.analyze(
+                    bvid,
+                    enriched,
+                    subject,
+                    PATROL_LANE,
+                    message=owner_msg,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.info("event=bili_owner_dm_analyze_failed")
+            return
+        clean_analysis = filter_reply_links(str(analysis.text or ""), public=False)
+        if not clean_analysis:
+            return
+        page_tag = f" P{page}" if page > 1 else ""
+        reaction_text = service.output(
+            f"收到你在 B 站发来的视频啦（{bvid}{page_tag}）~\n{clean_analysis}"
+        )
+        if hasattr(service.store, "save_report"):
+            try:
+                await service.store.save_report(subject, reaction_text, public=False)
+            except Exception:
+                pass
+        proactive = getattr(service, "proactive", None)
+        if (
+            proactive is not None
+            and getattr(proactive, "configured", False)
+            and getattr(proactive, "delivery_enabled", False)
+        ):
+            dm_key = service.store.vault.digest(
+                "bili-owner-dm", bvid, page, seqno or int(now // 300)
+            )
+            try:
+                await proactive.enqueue("patrol", reaction_text, key=dm_key, expires=now + 7200)
+            except Rejected:
+                pass
+        if (
+            policy.get("allow_owner_dm_reply") is True
+            and policy.get("enable_owner_dm_watch") is True
+            and MID_RE.fullmatch(owner_uid)
+        ):
+            await _send_owner_bili_dm_reply(
+                service,
+                owner_uid=owner_uid,
+                text=clean_analysis,
+                now=now,
+            )
+
+
+async def _handle_bili_owner_dm_video(bus: Any, session: Any, frame: dict[str, Any]) -> None:
+    if session.plugin_id != "bilibili_surf" or session.proxy is None:
+        raise Rejected("plugin_scope_rejected")
+    req_id = frame.get("id")
+    if req_id is not None and (
+        not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 128
+    ):
+        raise Rejected("plugin_invalid_schema")
+
+    async def _reply(ok: bool, *, result: Any = None, error: str | None = None) -> None:
+        if not isinstance(req_id, str) or not req_id:
+            return
+        payload_frame: dict[str, Any] = {"type": "kernel.result", "id": req_id, "ok": ok}
+        if ok:
+            payload_frame["result"] = result
+        else:
+            payload_frame["error"] = error or "bili_owner_dm_rejected"
+        await bus.send_frame(session, payload_frame)
+
+    if not session.proxy.enabled:
+        await _reply(False, error="module_disabled")
+        return
+
+    policy = await _load_bus_bili_policy(bus)
+    owner_uid = str(policy.get("owner_bili_uid") or "").strip()
+    if not policy.get("enable_owner_dm_watch", False) or not MID_RE.fullmatch(owner_uid):
+        await _reply(False, error="owner_dm_watch_disabled")
+        return
+
+    body = _extract_frame_body(frame, "bvid")
+    raw_sender = body.get("sender_uid")
+    if raw_sender is not None and str(raw_sender).strip():
+        if str(raw_sender).strip() != owner_uid:
+            await _reply(False, error="owner_dm_sender_mismatch")
+            return
+
+    bvid = str(body.get("bvid") or "").strip()
+    if not BVID_RE.fullmatch(bvid):
+        await _reply(False, error="invalid_bvid")
+        return
+
+    raw_page = body.get("page", 1)
+    if isinstance(raw_page, bool) or not isinstance(raw_page, int) or not (1 <= raw_page <= 999):
+        page = 1
+    else:
+        page = raw_page
+    title = clean_text(str(body.get("title") or ""))[:150]
+    seqno = clean_text(str(body.get("seqno") or ""))[:64]
+
+    seen: dict[str, float] = getattr(bus.service, "_bili_owner_dm_seen", None)
+    if seen is None:
+        seen = {}
+        bus.service._bili_owner_dm_seen = seen
+    now = bus.clock()
+    for old_k in [k for k, ts in seen.items() if now - ts > _OWNER_DM_SEEN_TTL_SECONDS]:
+        seen.pop(old_k, None)
+    dedupe_key = f"{bvid}:{page}:{seqno}" if seqno else f"{bvid}:{page}"
+    if dedupe_key in seen:
+        await _reply(True, result={"accepted": True, "deduped": True, "bvid": bvid, "page": page})
+        return
+    if len(seen) >= _MAX_OWNER_DM_SEEN:
+        seen.pop(next(iter(seen)))
+    seen[dedupe_key] = now
+
+    coro = _process_owner_dm_video(
+        bus.service,
+        bvid=bvid,
+        page=page,
+        title=title,
+        seqno=seqno,
+        policy=policy,
+    )
+    if hasattr(bus.service, "background"):
+        bus.service.background(coro)
+    else:
+        asyncio.create_task(coro)
+    await _reply(True, result={"accepted": True, "deduped": False, "bvid": bvid, "page": page})
+
+
 async def _load_bili_state_fallback(
     bus: Any, _session: Any, state_key: str
 ) -> StateFallbackOutcome:
@@ -1881,11 +2600,7 @@ async def _load_bili_state_fallback(
         return StateFallbackOutcome(
             True,
             {
-                "enabled": bool(getattr(bus.s, "bili_autonomous_enabled", False)),
-                "allow_like": False,
-                "allow_favorite": False,
-                "favorite_folder_id": "",
-                "daily_action_limit": 1,
+                **_env_policy_dict(bus.s),
                 "bot_timezone": str(getattr(bus.s, "bot_timezone", "Asia/Shanghai")),
                 "bilibili_enabled": bool(getattr(bus.s, "bilibili_enabled", True)),
                 "bilibili_min_interval_seconds": float(
@@ -2138,6 +2853,18 @@ def build_bili_domain_hook() -> DomainHook:
             DomainFrameSpec(
                 frame_type="bili.private_topic_commit",
                 handler=_handle_bili_private_topic_commit,
+                owner_plugin_id="bilibili_surf",
+                reply_on_backpressure=True,
+            ),
+            DomainFrameSpec(
+                frame_type="bili.draft_create",
+                handler=_handle_bili_draft_create,
+                owner_plugin_id="bilibili_surf",
+                reply_on_backpressure=True,
+            ),
+            DomainFrameSpec(
+                frame_type="bili.owner_dm_video",
+                handler=_handle_bili_owner_dm_video,
                 owner_plugin_id="bilibili_surf",
                 reply_on_backpressure=True,
             ),

@@ -579,3 +579,269 @@ def test_extract_video_page_handles_invalid_ports_without_crashing():
         )
         == 5
     )
+
+
+class _FakeNasTransport:
+    def __init__(self, *, connected: bool = True, capabilities=None, handler=None):
+        self._connected = connected
+        self.capabilities = (
+            [
+                "bili.video_fetch",
+                "bili.media_chunk",
+                "bili.media_release",
+                "bili.video_storyboard",
+            ]
+            if capabilities is None
+            else list(capabilities)
+        )
+        self.handler = handler
+        self.calls = []
+
+    def connected(self) -> bool:
+        return self._connected
+
+    async def call(self, action: str, params: dict, **kwargs) -> dict:
+        self.calls.append((action, params, kwargs.get("timeout")))
+        if self.handler is None:
+            raise Rejected("node_disconnected")
+        res = self.handler(action, params)
+        if asyncio.iscoroutine(res):
+            return await res
+        return res
+
+
+async def test_video_watch_config_nas_fields_backward_compat_and_status(rig):
+    legacy = VideoWatchConfig.model_validate(
+        {"enabled": True, "max_seconds": 600, "daily_limit": 2}
+    )
+    assert legacy.prefer_nas_media is True
+    assert legacy.allow_long_audio_keyframes is True
+    assert legacy.max_audio_seconds == 1800
+
+    assert (await rig.watch.status())["nas_media_ready"] is False
+    rig.svc.node_transport = _FakeNasTransport(
+        connected=True, capabilities=["bili.video_storyboard"]
+    )
+    assert (await rig.watch.status())["nas_media_ready"] is False
+    rig.svc.node_transport = _FakeNasTransport(connected=True)
+    assert (await rig.watch.status())["nas_media_ready"] is True
+    rig.svc.node_transport._connected = False
+    assert (await rig.watch.status())["nas_media_ready"] is False
+
+
+async def test_nas_video_mp4_chunked_sha256_verify_and_release(rig, monkeypatch):
+    import base64
+    import hashlib
+
+    raw_mp4 = b"\x00\x00\x00\x18ftypmp42" + (b"V" * 1200)
+    digest = hashlib.sha256(raw_mp4).hexdigest()
+    mid = "a" * 32
+    chunks = [raw_mp4[:700], raw_mp4[700:]]
+    released = []
+
+    def handler(action, params):
+        if action == "bili.video_fetch":
+            assert params["bvid"] == BV
+            assert params["mode"] == "auto"
+            return {
+                "media_id": mid,
+                "mode": "video_mp4",
+                "duration": 95.0,
+                "byte_size": len(raw_mp4),
+                "sha256": digest,
+                "mime_type": "video/mp4",
+                "total_chunks": len(chunks),
+                "chunk_size": 700,
+            }
+        if action == "bili.media_chunk":
+            seq = params["seq"]
+            return {
+                "media_id": mid,
+                "seq": seq,
+                "data_b64": base64.b64encode(chunks[seq]).decode("ascii"),
+                "bytes": len(chunks[seq]),
+                "eof": seq == len(chunks) - 1,
+            }
+        if action == "bili.media_release":
+            released.append(params["media_id"])
+            return {"media_id": mid, "released": True}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    rig.svc.node_transport = _FakeNasTransport(handler=handler)
+    verified_paths = []
+
+    async def fake_verify(path, max_seconds):
+        assert path.read_bytes() == raw_mp4
+        assert max_seconds == 900
+        verified_paths.append(path)
+        return 95.0
+
+    monkeypatch.setattr(rig.watch, "_verify_nas_mp4", fake_verify)
+
+    res = await rig.watch.analyze(BV, material(duration=95), "subject", "chat")
+    assert res.mode == "nas_video" and res.reason is None
+    assert not rig.downloader.calls
+    assert released == [mid]
+    assert len(rig.gateway.video_calls) == 1
+    assert rig.gateway.video_calls[0][3]["duration"] == 95.0
+    # Temp file cleaned up after watch_video completes
+    assert not verified_paths[0].exists()
+    status = await rig.watch.status()
+    assert status["attempts_today"] == 1
+    assert status["recent_attempts"][0]["status"] == "done"
+
+
+async def test_nas_audio_keyframes_long_video_screens_and_generates(rig):
+    import base64
+    import hashlib
+
+    from hakimi.audio_media import ModelAudio
+    from hakimi.media import ModelImage
+
+    raw_mp3 = b"ID3-nas-audio-payload" * 40
+    digest = hashlib.sha256(raw_mp3).hexdigest()
+    sb_bytes = b"\xff\xd8\xff\xe0storyboard-jpeg" + b"0" * 64
+    mid = "b" * 32
+    released = []
+
+    def handler(action, params):
+        if action == "bili.video_fetch":
+            assert params["mode"] == "audio_keyframes"
+            assert params["max_audio_seconds"] == 1800
+            return {
+                "media_id": mid,
+                "mode": "audio_keyframes",
+                "duration": 1200.0,
+                "byte_size": len(raw_mp3),
+                "sha256": digest,
+                "mime_type": "audio/mp3",
+                "total_chunks": 1,
+                "chunk_size": 524_288,
+                "storyboard_b64": base64.b64encode(sb_bytes).decode("ascii"),
+                "storyboard_bytes": len(sb_bytes),
+            }
+        if action == "bili.media_chunk":
+            return {
+                "media_id": mid,
+                "seq": 0,
+                "data_b64": base64.b64encode(raw_mp3).decode("ascii"),
+                "bytes": len(raw_mp3),
+                "eof": True,
+            }
+        if action == "bili.media_release":
+            released.append(params["media_id"])
+            return {"media_id": mid, "released": True}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    rig.svc.node_transport = _FakeNasTransport(handler=handler)
+    res = await rig.watch.analyze(BV, material(duration=1200), "subject", "patrol")
+    assert res.mode == "nas_audio_keyframes" and res.reason is None
+    assert not rig.downloader.calls
+    assert released == [mid]
+    assert [c[0] for c in rig.gateway.calls] == ["screen", "screen", "generate"]
+    audio_screen = rig.gateway.calls[1]
+    assert audio_screen[1] == {"nas_audio_bvid": BV}
+    assert audio_screen[3]["purpose"] == "source"
+    assert len(audio_screen[3]["audios"]) == 1
+    assert isinstance(audio_screen[3]["audios"][0], ModelAudio)
+    assert len(audio_screen[3]["images"]) == 1
+
+    gen_call = rig.gateway.calls[2]
+    assert gen_call[1]["analysis_mode"] == "nas_audio_keyframes"
+    assert gen_call[3]["summary"] is True
+    assert len(gen_call[3]["audios"]) == 1
+    assert isinstance(gen_call[3]["audios"][0], ModelAudio)
+    assert len(gen_call[3]["images"]) == 1
+    assert isinstance(gen_call[3]["images"][0], ModelImage)
+
+
+async def test_nas_sha256_mismatch_releases_slot_and_falls_back_to_local_downloader(rig):
+    import base64
+
+    mid = "c" * 32
+    released = []
+
+    def handler(action, params):
+        if action == "bili.video_fetch":
+            return {
+                "media_id": mid,
+                "mode": "video_mp4",
+                "duration": 60.0,
+                "byte_size": 10,
+                "sha256": "0" * 64,
+                "mime_type": "video/mp4",
+                "total_chunks": 1,
+                "chunk_size": 524_288,
+            }
+        if action == "bili.media_chunk":
+            return {
+                "media_id": mid,
+                "seq": 0,
+                "data_b64": base64.b64encode(b"0123456789").decode("ascii"),
+                "bytes": 10,
+                "eof": True,
+            }
+        if action == "bili.media_release":
+            released.append(params["media_id"])
+            return {"media_id": mid, "released": True}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    rig.svc.node_transport = _FakeNasTransport(handler=handler)
+    res = await rig.watch.analyze(BV, material(duration=60), "subject", "chat")
+    assert res.mode == "video"
+    assert released == [mid]
+    assert len(rig.downloader.calls) == 1
+
+
+async def test_nas_cancellation_mid_chunk_always_calls_media_release(rig):
+    mid = "d" * 32
+    entered = asyncio.Event()
+    released = []
+
+    async def handler(action, params):
+        if action == "bili.video_fetch":
+            return {
+                "media_id": mid,
+                "mode": "video_mp4",
+                "duration": 60.0,
+                "byte_size": 20,
+                "sha256": "e" * 64,
+                "mime_type": "video/mp4",
+                "total_chunks": 2,
+                "chunk_size": 10,
+            }
+        if action == "bili.media_chunk":
+            entered.set()
+            await asyncio.Future()
+        if action == "bili.media_release":
+            released.append(params["media_id"])
+            return {"media_id": mid, "released": True}
+        raise AssertionError(f"Unexpected action: {action}")
+
+    rig.svc.node_transport = _FakeNasTransport(handler=handler)
+    task = asyncio.create_task(rig.watch.analyze(BV, material(duration=60), "subject", "chat"))
+    await asyncio.wait_for(entered.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert released == [mid]
+    assert not rig.downloader.calls
+
+
+async def test_nas_risk_cools_account_without_local_fallback_and_respects_config_flags(rig):
+    rig.svc.node_transport = _FakeNasTransport(
+        handler=lambda action, _params: (_ for _ in ()).throw(Rejected("bili_account_risk"))
+    )
+    res = await rig.watch.analyze(BV, material(duration=60), "subject", "chat")
+    assert res.mode == "text" and res.reason == "risk"
+    assert rig.svc.bili_watcher.blocked_until == rig.clock[0] + 43200
+    assert not rig.downloader.calls
+
+    # Reset cooldown and test prefer_nas_media=False bypasses NAS directly to local downloader
+    rig.svc.bili_watcher.blocked_until = 0
+    rig.svc.node_transport.calls.clear()
+    await rig.watch.set_config(VideoWatchConfig(enabled=True, prefer_nas_media=False))
+    res2 = await rig.watch.analyze(BV, material(duration=60), "subject", "chat")
+    assert res2.mode == "video"
+    assert not rig.svc.node_transport.calls
+    assert len(rig.downloader.calls) == 1

@@ -13,13 +13,18 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from hakimi_plugin_sdk.bili_common import RANKING_RID_NAMES, resolve_ranking_rid
+
 from .affection import _validate_platform_user
 from .audio_media import is_direct_audio
+from .bili_drafts import DRAFT_ID_RE, MAX_DRAFT_IMAGES, MAX_DRAFT_INPUT_IMAGE_BYTES
 from .bot_server import is_persona_owner
 from .memes import MAX_UPLOAD_BYTES, validate_meme_label
 from .models import Message
-from .security import Rejected
+from .roaming_logger import redact_public_summary
+from .security import CREDENTIAL_RE, Rejected, clean_text, safe_output
 from .songs import DEFAULT_COVER_ENGINE, normalize_cover_engine, normalize_take_key
+from .work_usage import model_work
 
 PermissionMode = Literal["public", "group_owner", "owner", "owner_private"]
 CommandHandler = Callable[[Any, Message, str], Awaitable[str | None]]
@@ -29,6 +34,8 @@ HELP = """哈基米在这里。私聊可直接提问或发 B 站视频；群聊�
 /哈基米 或 /哈基米 帮助：查看本指令说明
 /new-session：清空当前会话上下文，保留记忆开关
 /search <内容> 或 /搜索 <内容>：显式联网检索公开信息（日常对话也会按需自动检索）
+/b站搜索 <关键词>（或 /bili-search）：站内搜索公开 B 站视频（加 user: 可搜 UP 主）
+/b站热门 [分区]（或 /bili-hot）：查看 B 站热门或指定分区排行榜
 /watch-video（随 B 站链接或引用视频发送）：请求原片画面/音频分析（默认优先读字幕与热评摘要）
 /哈基米 记忆 开：为当前私聊或本群启用短期与双轨记忆
 /哈基米 记忆 关 或 /哈基米 清空：关闭并删除当前会话记忆
@@ -46,6 +53,7 @@ HELP = """哈基米在这里。私聊可直接提问或发 B 站视频；群聊�
 /学歌 <歌名> [engine=dual|yingmusic_svc|seed_vc|rvc] [ref=干声] [pitch=-24..24]（或 /learn-song）：
   提交 Colab 学歌任务（可附带音频）
 /换歌版本 <歌名> [版本名]（或 /switch-song、/切歌版本）：查看候选版本与点评，或切换默认版本
+/动态草稿 [列出|文本] / /动态批准 <ID> / /动态驳回 <ID> [原因]：管理待审批 B 站动态草稿
 /哈基米 订阅 <UP主UID> / /哈基米 退订 <UP主UID>：UP 更新私聊提醒（直播开播监控可在 /admin 添加）
 /哈基米 订阅列表 / /哈基米 报告 / /哈基米 状态：查看订阅、近 7 天巡逻报告与今日额度
 链接与小号巡逻优先阅读公开字幕与热评资料；原片分析受后台开关、时长、体积和每日次数限制。"""
@@ -850,6 +858,341 @@ async def handle_switch_song_version_command(service: Any, message: Message, raw
     )
 
 
+def _first_present(item: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        val = item.get(key)
+        if val is not None and val != "":
+            return val
+    return None
+
+
+def _format_bili_count(raw: Any) -> str:
+    if isinstance(raw, bool) or raw is None:
+        return ""
+    if isinstance(raw, int | float):
+        n = int(raw)
+        if n >= 10000:
+            return f"{n / 10000:.1f}万"
+        return str(n)
+    return clean_text(str(raw))[:16]
+
+
+def _safe_bili_line(raw: Any, secrets: list[str], *, limit: int = 80) -> str:
+    cleaned = clean_text(str(raw or "")).replace("\n", " ").strip()
+    if not cleaned:
+        return ""
+    try:
+        return redact_public_summary(safe_output(cleaned, secrets, limit=limit))
+    except Rejected:
+        return ""
+
+
+_BUDGET_ERR_CODES = frozenset(
+    {
+        "budget_exhausted",
+        "budget_hard_stop",
+        "budget_circuit_open",
+        "budget_reservation_exceeded",
+        "daily_budget",
+        "monthly_budget",
+        "user_budget",
+        "lane_budget",
+    }
+)
+
+
+async def handle_bili_search_command(service: Any, message: Message, raw_args: str) -> str:
+    if service.modules.inactive_reason("bilibili_surf") or not service.s.bilibili_enabled:
+        return "B 站功能当前未开启。"
+    stripped = raw_args.strip()
+    if not stripped:
+        return "用法：/b站搜索 <关键词>（加 user: 或 --user 可搜 UP 主，例如 /b站搜索 科普）"
+    search_type = "video"
+    lower = stripped.lower()
+    if lower.startswith("user:"):
+        search_type = "bili_user"
+        stripped = stripped[5:].strip()
+    elif lower.startswith("--user "):
+        search_type = "bili_user"
+        stripped = stripped[7:].strip()
+    elif lower.startswith("up:"):
+        search_type = "bili_user"
+        stripped = stripped[3:].strip()
+    keyword = clean_text(stripped)[:80].strip()
+    if not keyword:
+        return "用法：/b站搜索 <关键词>"
+    secrets = list(getattr(service, "secrets", ()) or ())
+    if CREDENTIAL_RE.search(keyword) or any(s and len(s) >= 8 and s in keyword for s in secrets):
+        return "搜索词包含敏感内容，已拦截。"
+
+    watcher = getattr(service, "bili_watcher", None)
+    if watcher is None or not hasattr(watcher, "search"):
+        return "当前 B 站插件暂不支持站内搜索。"
+    try:
+        res = await watcher.search(keyword, search_type=search_type, limit=5)
+    except Rejected as exc:
+        code = str(exc)
+        err_map = {
+            "bili_search_disabled": "后台未开启 B 站主动搜索开关。",
+            "bili_account_cooling_down": "B 站小号目前在风控冷却中，稍后再试吧~",
+            "bili_account_risk": "B 站接口触发风控冷却，已暂停访问。",
+            "bili_cookie_expired": "B 站凭证已过期，请主人检查后台状态。",
+            "bilibili_module_unavailable": "B 站插件当前离线或不可用，稍后再试吧~",
+            "bilibili_unavailable": "B 站插件当前离线或不可用，稍后再试吧~",
+            "module_disabled": "B 站功能当前未开启。",
+        }
+        return err_map.get(code, f"B 站搜索失败（{code}）。")
+
+    items = res.get("items") if isinstance(res, dict) and isinstance(res.get("items"), list) else []
+    if not items:
+        return f"在 B 站没搜到和「{keyword}」相关的内容呢~"
+    bounded_items = items[:5]
+
+    ai = getattr(service, "ai", None)
+    if ai is not None and hasattr(ai, "screen"):
+        try:
+            with model_work("bili.search_cmd", message.event_id or "cmd"):
+                await ai.screen(
+                    {
+                        "bili_search_query": keyword,
+                        "search_type": search_type,
+                        "bili_search_results": bounded_items,
+                    },
+                    service.store.subject(message),
+                    purpose="source",
+                    budget_lane="chat",
+                    message=message,
+                )
+        except Rejected as exc:
+            code = str(exc)
+            if code in {"prompt_injection", "content_blocked"}:
+                return "搜索结果未通过安全筛查，暂不展示。"
+            if code in _BUDGET_ERR_CODES:
+                return "今日聊天额度不足，暂时无法筛查 B 站搜索结果。"
+            return "搜索结果筛查暂时不可用，请稍后再试。"
+
+    lines = [f"B 站{'UP主' if search_type == 'bili_user' else '视频'}搜索「{keyword}」："]
+    for idx, item in enumerate(bounded_items, 1):
+        if not isinstance(item, dict):
+            continue
+        if search_type == "bili_user":
+            uname = _safe_bili_line(item.get("uname") or item.get("name"), secrets, limit=40)
+            mid = clean_text(str(item.get("mid") or ""))[:24]
+            fans = _format_bili_count(item.get("fans"))
+            fans_str = f"｜粉丝 {fans}" if fans else ""
+            lines.append(f"{idx}. {uname or '未知UP'}（UID {mid}{fans_str}）")
+        else:
+            title = _safe_bili_line(item.get("title"), secrets, limit=64)
+            author = _safe_bili_line(
+                _first_present(item, "author", "up", "up_name"), secrets, limit=32
+            )
+            bvid = clean_text(str(item.get("bvid") or ""))[:20]
+            play = _format_bili_count(_first_present(item, "views", "play", "view"))
+            dur = clean_text(str(item.get("duration") or ""))[:16]
+            meta = "｜".join(
+                part for part in (author, bvid, f"播放 {play}" if play else "", dur) if part
+            )
+            lines.append(f"{idx}. 《{title or '无标题'}》" + (f"（{meta}）" if meta else ""))
+    if len(lines) == 1:
+        return f"在 B 站没搜到和「{keyword}」相关的内容呢~"
+    return safe_output("\n".join(lines), secrets, limit=service.s.send_max_chars)
+
+
+async def handle_bili_trending_command(service: Any, message: Message, raw_args: str) -> str:
+    if service.modules.inactive_reason("bilibili_surf") or not service.s.bilibili_enabled:
+        return "B 站功能当前未开启。"
+    arg = clean_text(raw_args).strip()
+    rid: int | None = None
+    label = "综合热门"
+    if arg and arg.lower() not in {"热门", "综合", "popular"}:
+        resolved = resolve_ranking_rid(arg)
+        if resolved is None:
+            names = "、".join(RANKING_RID_NAMES.values())
+            return f"不支持的分区「{arg[:24]}」。支持分区：{names}（留空看综合热门）。"
+        rid = resolved
+        label = f"{RANKING_RID_NAMES.get(rid, str(rid))}分区排行"
+
+    watcher = getattr(service, "bili_watcher", None)
+    if watcher is None or not hasattr(watcher, "trending"):
+        return "当前 B 站插件暂不支持热门榜单查询。"
+    try:
+        res = await watcher.trending(rid=rid, limit=8)
+    except Rejected as exc:
+        code = str(exc)
+        err_map = {
+            "bili_account_cooling_down": "B 站小号目前在风控冷却中，稍后再试吧~",
+            "bili_account_risk": "B 站接口触发风控冷却，已暂停访问。",
+            "bili_cookie_expired": "B 站凭证已过期，请主人检查后台状态。",
+            "bilibili_module_unavailable": "B 站插件当前离线或不可用，稍后再试吧~",
+            "bilibili_unavailable": "B 站插件当前离线或不可用，稍后再试吧~",
+            "module_disabled": "B 站功能当前未开启。",
+        }
+        return err_map.get(code, f"获取 B 站热门失败（{code}）。")
+
+    items = res.get("items") if isinstance(res, dict) and isinstance(res.get("items"), list) else []
+    if not items:
+        return f"暂时没拉到 B 站{label}榜单，稍后再试吧~"
+    bounded_items = items[:8]
+
+    ai = getattr(service, "ai", None)
+    if ai is not None and hasattr(ai, "screen"):
+        try:
+            with model_work("bili.trending_cmd", message.event_id or "cmd"):
+                await ai.screen(
+                    {
+                        "bili_trending_label": label,
+                        "rid": rid,
+                        "bili_trending_items": bounded_items,
+                    },
+                    service.store.subject(message),
+                    purpose="source",
+                    budget_lane="chat",
+                    message=message,
+                )
+        except Rejected as exc:
+            code = str(exc)
+            if code in {"prompt_injection", "content_blocked"}:
+                return "榜单内容未通过安全筛查，暂不展示。"
+            if code in _BUDGET_ERR_CODES:
+                return "今日聊天额度不足，暂时无法筛查 B 站热门榜单。"
+            return "榜单安全筛查暂时不可用，请稍后再试。"
+
+    secrets = list(getattr(service, "secrets", ()) or ())
+    lines = [f"B 站{label}："]
+    for idx, item in enumerate(bounded_items, 1):
+        if not isinstance(item, dict):
+            continue
+        title = _safe_bili_line(item.get("title"), secrets, limit=64)
+        author = _safe_bili_line(_first_present(item, "up", "author", "up_name"), secrets, limit=32)
+        bvid = clean_text(str(item.get("bvid") or ""))[:20]
+        view = _format_bili_count(_first_present(item, "views", "view", "play"))
+        meta = "｜".join(part for part in (author, bvid, f"播放 {view}" if view else "") if part)
+        lines.append(f"{idx}. 《{title or '无标题'}》" + (f"（{meta}）" if meta else ""))
+    if len(lines) == 1:
+        return f"暂时没拉到 B 站{label}榜单，稍后再试吧~"
+    return safe_output("\n".join(lines), secrets, limit=service.s.send_max_chars)
+
+
+async def handle_bili_draft_command(service: Any, message: Message, raw_args: str) -> str:
+    _enforce_permission(service, message, "owner_private")
+    drafts = getattr(service, "bili_drafts", None)
+    if drafts is None:
+        return "B 站动态草稿模块尚未就绪。"
+    arg = raw_args.strip()
+    if not arg or arg.lower() in {"列出", "列表", "list"}:
+        data = await drafts.list_drafts(status="pending_approval", limit=10)
+        items = data.get("items") or []
+        if not items:
+            return (
+                "当前没有待审批的 B 站动态草稿。\n"
+                "发送 /动态草稿 <正文> 可新建草稿（可附带最多 4 张图片）。"
+            )
+        lines = [f"待审批 B 站动态草稿（共 {data.get('pending_count', len(items))} 条）："]
+        for d in items:
+            preview = clean_text(str(d.get("text") or "")).replace("\n", " ")[:48]
+            lines.append(
+                f"- {d['id']}｜来源:{d.get('source', '')}｜图:{d.get('image_count', 0)}｜{preview}"
+            )
+        lines.append("发送 /动态批准 <草稿ID> 发布，或 /动态驳回 <草稿ID> [原因] 驳回。")
+        return "\n".join(lines)
+
+    raw_images: list[bytes] = []
+    if message.images and hasattr(service.images, "fetch_raw"):
+        for img_ref in message.images[:MAX_DRAFT_IMAGES]:
+            try:
+                raw_bytes = await service.images.fetch_raw(
+                    img_ref, max_bytes=MAX_DRAFT_INPUT_IMAGE_BYTES
+                )
+                raw_images.append(raw_bytes)
+            except Rejected as exc:
+                return f"读取附图失败（{exc}），草稿未创建。"
+
+    try:
+        draft = await drafts.create_draft(
+            text=arg,
+            source="owner_chat",
+            images=raw_images,
+            budget_lane="chat",
+        )
+    except Rejected as exc:
+        code = str(exc)
+        err_map = {
+            "bili_draft_text_empty": "动态草稿正文不能为空。",
+            "bili_draft_text_too_long": "动态草稿正文不能超过 500 字。",
+            "bili_draft_queue_full": "待审批动态草稿队列已满（最多 20 条），请先处理旧草稿。",
+            "bili_draft_too_many_images": "动态草稿最多附带 4 张图片。",
+            "bili_draft_secret_blocked": "草稿文本包含敏感凭据，已拦截保存。",
+            "prompt_injection": "草稿未通过出站安全筛查，已拦截保存。",
+            "content_blocked": "草稿未通过出站安全筛查，已拦截保存。",
+        }
+        return err_map.get(code, f"创建动态草稿失败（{code}）。")
+
+    return (
+        f"已保存 B 站动态草稿（待审批）：{draft['id']}（附图 {draft['image_count']} 张）。\n"
+        f"确认无误后请发送 /动态批准 {draft['id']} 发布，或 /动态驳回 {draft['id']} 取消。"
+    )
+
+
+async def handle_bili_draft_approve_command(service: Any, message: Message, raw_args: str) -> str:
+    _enforce_permission(service, message, "owner_private")
+    drafts = getattr(service, "bili_drafts", None)
+    if drafts is None:
+        return "B 站动态草稿模块尚未就绪。"
+    tokens = raw_args.strip().split()
+    if not tokens:
+        return "用法：/动态批准 <草稿ID>"
+    draft_id = tokens[0].strip()
+    if not DRAFT_ID_RE.fullmatch(draft_id):
+        return "草稿 ID 格式不正确，请发送 /动态草稿 列出 查看。"
+    try:
+        draft = await drafts.approve_and_publish(draft_id, approved_by="owner_private")
+    except Rejected as exc:
+        code = str(exc)
+        err_map = {
+            "bili_draft_not_found": f"未找到动态草稿 {draft_id}。",
+            "bili_draft_not_pending": f"草稿 {draft_id} 当前不是待审批状态，无法重复发布。",
+            "bili_draft_approval_forbidden": "仅主人私聊或管理后台可批准发布动态。",
+        }
+        return err_map.get(code, f"批准发布失败（{code}）。")
+
+    st = draft.get("status")
+    if st == "published":
+        return (
+            f"B 站动态已发布成功喵！草稿 {draft['id']}，动态 ID：{draft.get('dyn_id_str') or ''}。"
+        )
+    if st == "publish_uncertain":
+        return (
+            f"注意：草稿 {draft['id']} 已发送发布请求但回执超时/状态待核实"
+            f"（{draft.get('error_code') or 'uncertain'}），系统绝不自动重试，请前往 B 站空间核对。"
+        )
+    return f"草稿 {draft['id']} 发布失败（{draft.get('error_code') or 'failed'}），未重试。"
+
+
+async def handle_bili_draft_reject_command(service: Any, message: Message, raw_args: str) -> str:
+    _enforce_permission(service, message, "owner_private")
+    drafts = getattr(service, "bili_drafts", None)
+    if drafts is None:
+        return "B 站动态草稿模块尚未就绪。"
+    parts = raw_args.strip().split(None, 1)
+    if not parts:
+        return "用法：/动态驳回 <草稿ID> [驳回原因]"
+    draft_id = parts[0].strip()
+    reason = parts[1].strip() if len(parts) > 1 else ""
+    if not DRAFT_ID_RE.fullmatch(draft_id):
+        return "草稿 ID 格式不正确，请发送 /动态草稿 列出 查看。"
+    try:
+        draft = await drafts.reject_draft(draft_id, reason=reason)
+    except Rejected as exc:
+        code = str(exc)
+        err_map = {
+            "bili_draft_not_found": f"未找到动态草稿 {draft_id}。",
+            "bili_draft_not_pending": f"草稿 {draft_id} 当前不是待审批状态。",
+        }
+        return err_map.get(code, f"驳回草稿失败（{code}）。")
+    note = f"（原因：{draft['reject_reason']}）" if draft.get("reject_reason") else ""
+    return f"已驳回 B 站动态草稿 {draft['id']}{note}。"
+
+
 def build_default_command_registry() -> CommandRegistry:
     """Create the default command registry with all built-in chat commands."""
     registry = CommandRegistry()
@@ -914,6 +1257,51 @@ def build_default_command_registry() -> CommandRegistry:
         dotall=False,
         permission="owner_private",
         description="查看或切换歌曲候选版本",
+    )
+    registry.register(
+        "/b站搜索",
+        handle_bili_search_command,
+        aliases=("/B站搜索", "/bili-search"),
+        prefix_aliases=("b站搜索", "B站搜索"),
+        dotall=False,
+        permission="public",
+        description="搜索公开 B 站视频或 UP 主",
+    )
+    registry.register(
+        "/b站热门",
+        handle_bili_trending_command,
+        aliases=("/B站热门", "/bili-hot"),
+        prefix_aliases=("b站热门", "B站热门"),
+        dotall=False,
+        permission="public",
+        description="查看 B 站热门或分区榜单",
+    )
+    registry.register(
+        "/动态草稿",
+        handle_bili_draft_command,
+        aliases=("/bili-draft",),
+        prefix_aliases=("动态草稿",),
+        dotall=True,
+        permission="owner_private",
+        description="查看或创建待审批 B 站动态草稿",
+    )
+    registry.register(
+        "/动态批准",
+        handle_bili_draft_approve_command,
+        aliases=("/bili-draft-approve",),
+        prefix_aliases=("动态批准",),
+        dotall=False,
+        permission="owner_private",
+        description="批准并发布待审批 B 站动态草稿",
+    )
+    registry.register(
+        "/动态驳回",
+        handle_bili_draft_reject_command,
+        aliases=("/bili-draft-reject",),
+        prefix_aliases=("动态驳回",),
+        dotall=True,
+        permission="owner_private",
+        description="驳回待审批 B 站动态草稿",
     )
 
     registry.register_prefix("", handle_help_command, aliases=("帮助",), permission="public")

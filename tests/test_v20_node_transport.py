@@ -577,3 +577,32 @@ async def test_default_1mib_frame_cap_enforced(settings: Settings) -> None:
         assert wire.status()["rpc_errors"] == 1
     finally:
         await wire.close()
+
+
+async def test_full_bili_suite_node_actions_allowlisted_and_dispatchable(
+    settings: Settings,
+) -> None:
+    expected_new = (
+        "bili.danmaku_sample",
+        "bili.video_fetch",
+        "bili.media_chunk",
+        "bili.media_release",
+        "bili.upload_bfs",
+        "bili.dynamic_create",
+    )
+    for action in expected_new:
+        assert action in ALLOWED_NODE_ACTIONS
+
+    wire = NodeTransport(node_settings(settings))
+    peer = FakeNodePeer()
+    try:
+        await peer.connect(wire, capabilities=list(expected_new))
+        assert set(wire.status()["capabilities"]) == set(expected_new)
+        for action in expected_new:
+            task = asyncio.create_task(wire.call(action, {"probe": True}))
+            req = await asyncio.wait_for(peer.outgoing.get(), 1)
+            assert req["action"] == action
+            await peer.push(rpc_ok(req, {"echo": action}))
+            assert (await task) == {"echo": action}
+    finally:
+        await wire.close()

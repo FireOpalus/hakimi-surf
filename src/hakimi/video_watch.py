@@ -2,22 +2,28 @@
 
 import asyncio
 import base64
+import binascii
+import contextlib
 import copy
 import hashlib
 import inspect
 import logging
 import math
 import re
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+from .audio_media import ALLOWED_INLINE_AUDIO_MIMES, MAX_AUDIO_BYTES, ModelAudio
 from .bot_server import untrusted_input
 from .media import ModelImage
 from .security import Rejected, authorize
+from .video_download_worker import WorkerError, inspect_media
 from .video_downloader import VideoDownloader
 from .video_policy import VideoWatchConfig
 
@@ -27,6 +33,8 @@ _BILI_URL_RE = re.compile(r"https?://[^\s<>\"'，。！？）]+", re.IGNORECASE)
 _BILI_VIDEO_HOSTS = frozenset({"www.bilibili.com", "bilibili.com", "m.bilibili.com"})
 _BILI_FESTIVAL_PATH_RE = re.compile(r"^/festival(?:/[A-Za-z0-9_-]{1,80})?/?$")
 _REASON_CODE_RE = re.compile(r"^[a-z0-9_]{1,48}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MEDIA_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS video_watch_attempts (
@@ -82,7 +90,11 @@ LANE2_FALLBACK_CODES = frozenset(
     }
 )
 MAX_STORYBOARD_BYTES = 262_144
+MAX_NAS_VIDEO_BYTES = 40 * 1024 * 1024
+MAX_NAS_AUDIO_BYTES = 18 * 1024 * 1024
+MAX_NAS_CHUNKS = 256
 STORYBOARD_NOTE = "原片由境内节点本地提取 3x3 关键帧拼图回传（未传输大体积原片）"
+NAS_AUDIO_NOTE = "原片音频由境内节点转码（16kHz 单声道 MP3）并附带 3x3 关键帧拼图回传"
 LOCAL_FAILURE_SQL = (
     "NOT (status='failed' AND reason IN ('" + "','".join(LOCAL_DOWNLOAD_REASONS) + "'))"
 )
@@ -283,6 +295,7 @@ class VideoWatch:
             "recent_attempts": [dict(r) for r in recent],
             "reasons": REASONS,
             "remote_cleanup_pending": pending,
+            "nas_media_ready": self._nas_media_ready(),
         }
 
     def bounded(self, material, query="", *, patrol=False):
@@ -326,6 +339,27 @@ class VideoWatch:
             and nt.connected()
             and getattr(self.s, "node_bili_delegate_enabled", True)
         )
+
+    def _nas_media_ready(self) -> bool:
+        if not self._cn_delegate_ready():
+            return False
+        nt = getattr(self.svc, "node_transport", None)
+        caps = getattr(nt, "capabilities", None)
+        if caps is None and callable(getattr(nt, "status", None)):
+            try:
+                status_obj = nt.status()
+                caps = status_obj.get("capabilities") if isinstance(status_obj, dict) else None
+            except Exception:
+                caps = None
+        if not isinstance(caps, (list, tuple, set, frozenset)):
+            return False
+        return "bili.video_fetch" in caps
+
+    async def _verify_nas_mp4(self, path: Path, max_seconds: int) -> float:
+        try:
+            return float(await asyncio.to_thread(inspect_media, path, max_seconds))
+        except WorkerError:
+            raise Rejected("video_download_invalid_media") from None
 
     async def analyze(
         self,
@@ -553,6 +587,320 @@ class VideoWatch:
             None,
         )
 
+    async def _try_nas_media(
+        self,
+        bvid,
+        payload,
+        subject,
+        lane,
+        message,
+        deep,
+        config,
+        cookies,
+        key,
+        valid,
+        *,
+        page: int = 1,
+        cid: int | None = None,
+        videoshot_only: bool = False,
+    ) -> tuple[VideoAnalysis | None, str | None]:
+        if not config.prefer_nas_media or not self._nas_media_ready():
+            return None, None
+        raw_dur = payload.get("duration")
+        known_duration = (
+            float(raw_dur)
+            if isinstance(raw_dur, (int, float))
+            and not isinstance(raw_dur, bool)
+            and math.isfinite(raw_dur)
+            and raw_dur > 0
+            else None
+        )
+        if videoshot_only:
+            if not config.allow_long_audio_keyframes:
+                return None, None
+            if known_duration is not None and known_duration > config.max_audio_seconds:
+                return None, None
+            fetch_mode = "audio_keyframes"
+        else:
+            fetch_mode = "auto" if config.allow_long_audio_keyframes else "video_mp4"
+
+        nt = self.svc.node_transport
+        req_cookies = {k: v for k, v in cookies.items() if v} if isinstance(cookies, dict) else {}
+        fetch_params: dict[str, object] = {
+            "bvid": bvid,
+            "page": page,
+            "mode": fetch_mode,
+            "max_seconds": config.max_seconds,
+            "max_audio_seconds": config.max_audio_seconds,
+            "max_video_bytes": MAX_NAS_VIDEO_BYTES,
+            "max_audio_bytes": MAX_NAS_AUDIO_BYTES,
+            "cookies": req_cookies,
+        }
+        if cid is not None:
+            fetch_params["cid"] = cid
+
+        media_id: str | None = None
+        released = False
+
+        async def release_remote() -> None:
+            nonlocal released
+            if media_id and not released:
+                released = True
+
+                async def _do_release() -> None:
+                    with contextlib.suppress(Exception):
+                        await nt.call("bili.media_release", {"media_id": media_id}, timeout=10.0)
+
+                await asyncio.shield(_do_release())
+
+        tmpdir = tempfile.TemporaryDirectory(prefix="hakimi-nas-media-")
+        tmp_root = Path(tmpdir.name)
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(tmp_root.chmod, 0o700)
+
+        try:
+            # Phase 1: NAS fetch, chunk transfer, SHA-256 check, and local media verification.
+            # Fetch/transport errors fall back cleanly; risk/revocation propagate immediately.
+            try:
+                await valid()
+                meta = await nt.call("bili.video_fetch", fetch_params, timeout=180.0)
+                if isinstance(meta, dict):
+                    raw_id = meta.get("media_id")
+                    if isinstance(raw_id, str) and raw_id:
+                        media_id = raw_id
+                await valid()
+                if (
+                    not isinstance(meta, dict)
+                    or not media_id
+                    or not _MEDIA_ID_RE.fullmatch(media_id)
+                ):
+                    return None, "invalid_response"
+
+                mode = meta.get("mode")
+                if mode not in {"video_mp4", "audio_keyframes"}:
+                    return None, "invalid_mode"
+                if mode == "audio_keyframes" and not config.allow_long_audio_keyframes:
+                    return None, "audio_disabled"
+
+                raw_meta_dur = meta.get("duration")
+                if (
+                    isinstance(raw_meta_dur, bool)
+                    or not isinstance(raw_meta_dur, (int, float))
+                    or not math.isfinite(raw_meta_dur)
+                    or raw_meta_dur <= 0
+                ):
+                    return None, "invalid_duration"
+                media_duration = float(raw_meta_dur)
+                dur_cap = config.max_seconds if mode == "video_mp4" else config.max_audio_seconds
+                if media_duration > dur_cap:
+                    return None, "too_long"
+
+                byte_size = meta.get("byte_size")
+                size_cap = MAX_NAS_VIDEO_BYTES if mode == "video_mp4" else MAX_AUDIO_BYTES
+                if (
+                    isinstance(byte_size, bool)
+                    or not isinstance(byte_size, int)
+                    or not 1 <= byte_size <= size_cap
+                ):
+                    return None, "invalid_size"
+
+                expected_sha256 = meta.get("sha256")
+                if not isinstance(expected_sha256, str) or not _SHA256_RE.fullmatch(
+                    expected_sha256.lower()
+                ):
+                    return None, "invalid_sha256"
+                expected_sha256 = expected_sha256.lower()
+
+                mime_type = meta.get("mime_type")
+                if mode == "video_mp4" and mime_type != "video/mp4":
+                    return None, "invalid_mime"
+                if mode == "audio_keyframes" and mime_type not in ALLOWED_INLINE_AUDIO_MIMES:
+                    return None, "invalid_mime"
+
+                total_chunks = meta.get("total_chunks")
+                chunk_size = meta.get("chunk_size")
+                if (
+                    isinstance(total_chunks, bool)
+                    or not isinstance(total_chunks, int)
+                    or not 1 <= total_chunks <= MAX_NAS_CHUNKS
+                    or isinstance(chunk_size, bool)
+                    or not isinstance(chunk_size, int)
+                    or not 1 <= chunk_size <= 768_000
+                ):
+                    return None, "invalid_chunks"
+
+                hasher = hashlib.sha256()
+                written = 0
+                mp4_path = tmp_root / "nas_video.mp4"
+                audio_buf = bytearray()
+
+                if mode == "video_mp4":
+                    with mp4_path.open("wb") as out:
+                        for seq in range(total_chunks):
+                            await valid()
+                            chunk = await nt.call(
+                                "bili.media_chunk",
+                                {"media_id": media_id, "seq": seq},
+                                timeout=30.0,
+                            )
+                            if not isinstance(chunk, dict) or chunk.get("seq") != seq:
+                                return None, "invalid_chunk"
+                            data_b64 = chunk.get("data_b64")
+                            if not isinstance(data_b64, str) or not data_b64:
+                                return None, "invalid_chunk"
+                            raw_chunk = base64.b64decode(data_b64, validate=True)
+                            written += len(raw_chunk)
+                            if written > byte_size:
+                                return None, "chunk_overflow"
+                            hasher.update(raw_chunk)
+                            out.write(raw_chunk)
+                else:
+                    for seq in range(total_chunks):
+                        await valid()
+                        chunk = await nt.call(
+                            "bili.media_chunk",
+                            {"media_id": media_id, "seq": seq},
+                            timeout=30.0,
+                        )
+                        if not isinstance(chunk, dict) or chunk.get("seq") != seq:
+                            return None, "invalid_chunk"
+                        data_b64 = chunk.get("data_b64")
+                        if not isinstance(data_b64, str) or not data_b64:
+                            return None, "invalid_chunk"
+                        raw_chunk = base64.b64decode(data_b64, validate=True)
+                        written += len(raw_chunk)
+                        if written > byte_size:
+                            return None, "chunk_overflow"
+                        hasher.update(raw_chunk)
+                        audio_buf.extend(raw_chunk)
+
+                if written != byte_size or hasher.hexdigest() != expected_sha256:
+                    return None, "sha256_mismatch"
+
+                # Free NAS tmpfs slot immediately after transfer completes.
+                await release_remote()
+                await valid()
+
+                verified_duration = media_duration
+                model_audio: ModelAudio | None = None
+                storyboard_img: ModelImage | None = None
+                sb_bytes_len = 0
+
+                if mode == "video_mp4":
+                    verified_duration = await self._verify_nas_mp4(mp4_path, config.max_seconds)
+                else:
+                    model_audio = ModelAudio(
+                        data=base64.b64encode(bytes(audio_buf)).decode("ascii"),
+                        mime_type=mime_type,
+                        duration_sec=round(media_duration, 3),
+                        byte_size=len(audio_buf),
+                        digest=expected_sha256,
+                    )
+                    model_audio.validate()
+                    sb_b64 = meta.get("storyboard_b64")
+                    if isinstance(sb_b64, str) and sb_b64:
+                        sb_raw = base64.b64decode(sb_b64, validate=True)
+                        if 1 <= len(sb_raw) <= MAX_STORYBOARD_BYTES:
+                            sb_bytes_len = len(sb_raw)
+                            storyboard_img = ModelImage(
+                                data=base64.b64encode(sb_raw).decode("ascii"),
+                                mime_type="image/jpeg",
+                                digest=hashlib.sha256(sb_raw).hexdigest(),
+                                resolution="high",
+                            )
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                return None, "timeout"
+            except (ValueError, binascii.Error, OSError):
+                return None, "invalid_media"
+            except Rejected as exc:
+                code = str(exc)
+                if code in {"video_download_risk", "bili_account_risk"}:
+                    raise Rejected("video_download_risk") from None
+                if code in {"video_download_cookie_expired", "bili_cookie_expired"}:
+                    raise Rejected("video_download_cookie_expired") from None
+                if code in {"video_watch_invalidated", "budget_hard_stop"}:
+                    raise
+                return None, _sanitize_reason_code(code, default="nas_media_err")
+
+            # Phase 2: Gemini screening & generation (never downgrade safety/budget errors).
+            if mode == "video_mp4":
+                async with self.store.transaction():
+                    await self.store.db.execute(
+                        "UPDATE video_watch_attempts SET duration=?,bytes=? WHERE id=?",
+                        (verified_duration, byte_size, key),
+                    )
+                result = await self.svc.ai.watch_video(
+                    mp4_path,
+                    {
+                        **payload,
+                        "analysis_mode": "video_file",
+                    },
+                    subject,
+                    duration=verified_duration,
+                    budget_lane=lane,
+                    message=message,
+                    deep=deep,
+                    before_call=valid,
+                )
+                await valid(check_budget=False)
+                return (
+                    VideoAnalysis(
+                        result,
+                        payload.get("material_scope", "metadata_only"),
+                        "nas_video",
+                    ),
+                    None,
+                )
+
+            assert model_audio is not None
+            async with self.store.transaction():
+                await self.store.db.execute(
+                    "UPDATE video_watch_attempts SET duration=?,bytes=? WHERE id=?",
+                    (media_duration, byte_size + sb_bytes_len, key),
+                )
+            screen_images = [storyboard_img.gate()] if storyboard_img is not None else None
+            gen_images = [storyboard_img] if storyboard_img is not None else None
+            await self.svc.ai.screen(
+                {"nas_audio_bvid": bvid},
+                subject,
+                purpose="source",
+                budget_lane=lane,
+                images=screen_images,
+                audios=[model_audio],
+                before_call=valid,
+            )
+            gen_payload = {
+                **payload,
+                "analysis_mode": "nas_audio_keyframes",
+            }
+            if storyboard_img is not None:
+                gen_payload["storyboard_note"] = NAS_AUDIO_NOTE
+            result = await self.svc.ai.generate(
+                gen_payload,
+                subject,
+                summary=True,
+                deep=deep,
+                budget_lane=lane,
+                message=message,
+                images=gen_images,
+                audios=[model_audio],
+                before_call=valid,
+            )
+            await valid(check_budget=False)
+            return (
+                VideoAnalysis(
+                    result,
+                    payload.get("material_scope", "metadata_only"),
+                    "nas_audio_keyframes",
+                ),
+                None,
+            )
+        finally:
+            await release_remote()
+            tmpdir.cleanup()
+
     async def _video(
         self,
         bvid,
@@ -604,6 +952,32 @@ class VideoWatch:
                         if hasattr(watcher, "download_credentials")
                         else dict(watcher.creds)
                     )
+                    if config.prefer_nas_media and self._nas_media_ready():
+                        nas_analysis, nas_err = await self._try_nas_media(
+                            bvid,
+                            payload,
+                            subject,
+                            lane,
+                            message,
+                            deep,
+                            config,
+                            cookies,
+                            key,
+                            valid,
+                            page=page,
+                            cid=cid,
+                            videoshot_only=videoshot_only,
+                        )
+                        if nas_analysis is not None:
+                            state, reason = "done", None
+                            return nas_analysis, None
+                        if nas_err is not None:
+                            log.info(
+                                "event=video_watch_nas_media_fallback bvid=%s reason=%s",
+                                bvid,
+                                nas_err,
+                            )
+
                     if videoshot_only:
                         analysis, sb_err = await self._try_cn_storyboard(
                             bvid,

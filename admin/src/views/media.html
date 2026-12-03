@@ -245,9 +245,10 @@
 
 <section id="bili-account" class="tab" role="tabpanel" aria-labelledby="nav-bili-account" hidden>
   <div class="card"><div class="row between"><h2>B 站小号巡逻配置</h2><button id="bili-refresh" type="button" class="secondary">刷新状态</button></div>
-    <p class="muted">仅使用独立小号。优先读取推荐、关注动态、简介、字幕和热评；可单独启用受限原片分析。不伪造播放心跳，不发评论、弹幕、私信或自动关注。遇到凭证过期或验证码风控立即暂停 12 小时。</p>
+    <p class="muted">仅使用独立小号。默认只读推荐、关注图文动态、弹幕采样、楼中楼与主动搜索；投币、自主关注、Owner B 站私信投喂与动态草稿审批均默认关闭，须按需单独启用。严禁公开发评论、发弹幕或向陌生人发私信；遇凭证过期或风控验证码立即暂停 12 小时。</p>
     <p id="bili-state"></p>
     <p id="bili-watch-history"></p>
+    <div id="bili-summary-pills" class="pill-row" aria-live="polite"></div>
     <div class="bili-qr-panel">
       <div class="row">
         <button type="button" id="bili-qr-start" class="primary">扫码登录 B 站（推荐，自动续期）</button>
@@ -272,26 +273,136 @@
       <div class="row"><button type="submit" class="primary">加密保存凭证</button><button type="button" id="bili-test" class="secondary">测试凭证有效性（nav）</button><button type="button" id="bili-clear" class="danger push-end">清除保存的凭证</button></div>
     </form>
   </div>
-  <div class="card"><h2>低频自主巡逻与互动</h2>
-    <p class="muted">开启后，世界引擎按计划安排小号逛首页和关注动态。 <button type="button" class="secondary" data-open-tab="bili">打开 B 站模块调度</button></p>
+  <div class="card"><h2>低频自主巡逻与全套策略</h2>
+    <p class="muted">开启后，世界引擎按计划安排小号逛首页、关注动态与榜单探索；所有二级/三级写操作默认关闭。 <button type="button" class="secondary" data-open-tab="bili">打开 B 站模块调度</button></p>
     <form id="bili-policy">
       <label><input id="bili-enabled" type="checkbox"> 启用小号自主巡逻</label>
-      <div class="row"><label><input id="bili-like" type="checkbox"> 允许低频点赞</label><label><input id="bili-favorite" type="checkbox"> 允许低频收藏</label><label>指定本账号收藏夹 ID <input id="bili-folder" pattern="[1-9][0-9]{0,19}|" maxlength="20" inputmode="numeric"></label><label>每日点赞与收藏合计上限 <select id="bili-limit"><option value="1">1 次</option><option value="2">2 次</option></select></label></div>
-      <p class="muted">所有互动默认关闭。收藏前验证收藏夹归属；超时结果不确定时不自动重试。每轮巡逻都会检查预算和账号冷却状态。</p>
+      <fieldset class="panel-group">
+        <legend>感知与探索（Tier 1 只读）</legend>
+        <div class="bili-check-row">
+          <label><input id="bili-danmaku" type="checkbox" checked> 启用弹幕采样感知</label>
+          <label><input id="bili-sub-replies" type="checkbox" checked> 启用评论楼中楼读取</label>
+          <label><input id="bili-search" type="checkbox" checked> 允许主动搜索与榜单探索</label>
+          <label><input id="bili-rich-dynamics" type="checkbox" checked> 启用图文 / 转发动态感知</label>
+        </div>
+      </fieldset>
+      <fieldset class="panel-group">
+        <legend>养号互动：点赞、收藏、投币与关注（Tier 2 · 默认关闭）</legend>
+        <div class="bili-check-row">
+          <label><input id="bili-like" type="checkbox"> 允许低频点赞</label>
+          <label><input id="bili-favorite" type="checkbox"> 允许低频收藏</label>
+          <label><input id="bili-allow-coin" type="checkbox"> 允许低频投币</label>
+          <label><input id="bili-allow-follow" type="checkbox"> 允许自主关注优质 UP 主</label>
+          <span id="bili-coin-balance" class="badge">当前硬币余额：未知</span>
+        </div>
+        <div class="bili-policy-grid">
+          <label for="bili-folder">指定本账号收藏夹 ID <input id="bili-folder" pattern="[1-9][0-9]{0,19}|" maxlength="20" inputmode="numeric"></label>
+          <label for="bili-limit">每日点赞与收藏合计上限 <select id="bili-limit"><option value="1">1 次</option><option value="2">2 次</option></select></label>
+          <label for="bili-daily-coin-limit">每日投币上限 <select id="bili-daily-coin-limit"><option value="1" selected>1 次</option><option value="2">2 次</option></select></label>
+          <label for="bili-coin-multiply">单视频投币数 <select id="bili-coin-multiply"><option value="1" selected>1 枚</option><option value="2">2 枚</option></select></label>
+          <label for="bili-min-coin-reserve">保底硬币余额（0～500） <input id="bili-min-coin-reserve" type="number" min="0" max="500" step="1" value="10" required></label>
+          <label for="bili-daily-follow-limit">每日自主关注上限 <select id="bili-daily-follow-limit"><option value="1" selected>1 位</option></select></label>
+          <label for="bili-max-auto-follow">自主关注总上限（1～50） <input id="bili-max-auto-follow" type="number" min="1" max="50" step="1" value="20" required></label>
+        </div>
+      </fieldset>
+      <fieldset class="panel-group">
+        <legend>Owner B 站私信投喂与消息中心（Tier 2 · 默认关闭）</legend>
+        <div class="bili-policy-grid">
+          <label for="bili-owner-uid">Owner B 站 UID（严格绑定唯一私信对象） <input id="bili-owner-uid" pattern="[1-9][0-9]{0,19}|" maxlength="20" inputmode="numeric" placeholder="纯数字 UID（留空禁用私信联动）"></label>
+        </div>
+        <div class="bili-check-row">
+          <label><input id="bili-owner-dm-watch" type="checkbox"> 启用 Owner B 站私信分享投喂看片</label>
+          <label><input id="bili-owner-dm-reply" type="checkbox"> 允许在 B 站私信回复 Owner</label>
+          <label><input id="bili-inbox-digest" type="checkbox"> 启用消息中心只读摘要（回复 / @ / 点赞）</label>
+        </div>
+        <p id="bili-owner-dm-hint" class="muted"></p>
+        <div class="bili-inline-bar">
+          <button type="button" id="bili-check-inbox" class="secondary">立即检查消息 / 投喂</button>
+          <span id="bili-inbox-result" class="muted" role="status" aria-live="polite"></span>
+        </div>
+      </fieldset>
+      <fieldset class="panel-group">
+        <legend>动态草稿审批（Tier 3 · 默认关闭）</legend>
+        <div class="bili-check-row">
+          <label><input id="bili-allow-draft" type="checkbox"> 允许生成 B 站动态草稿（须人工批准后才发布）</label>
+        </div>
+        <div class="bili-policy-grid">
+          <label for="bili-daily-draft-limit">每日动态草稿上限（1～5） <select id="bili-daily-draft-limit"><option value="1">1 条</option><option value="2" selected>2 条</option><option value="3">3 条</option><option value="4">4 条</option><option value="5">5 条</option></select></label>
+        </div>
+      </fieldset>
+      <p class="muted">所有互动默认关闭。收藏前验证收藏夹归属，投币严格遵守保底余额，关注仅允许关注/取关接口；超时结果不确定时不自动重试。每轮巡逻都会检查预算和账号冷却状态。</p>
       <div class="row"><button type="submit" class="primary">保存并立即生效</button><button type="button" id="bili-run" class="secondary">立即执行一轮巡逻</button><button type="button" id="bili-reset" class="secondary">恢复 .env 设置</button></div>
     </form>
   </div>
-  <div class="card"><h2>双轨看片：字幕优先 / 原片兜底</h2>
-    <p class="muted">完整字幕优先走文本快读。没有可用字幕，或明确要求“看画面细节 / 听声音”时，才按下列开关和额度尝试原片分析；群聊 @ 看片、私聊链接与自主巡逻共享每日上限，本开关独立于小号自主巡逻。</p>
+  <div class="card">
+    <div class="row between">
+      <h2>双轨看片：字幕优先 / 原片与 NAS 兜底</h2>
+      <div id="video-watch-nas-badge" class="pill-row"></div>
+    </div>
+    <p class="muted">完整字幕优先走文本快读。没有可用字幕，或明确要求“看画面细节 / 听声音”时，优先经境内 DX4600 NAS 家宽拉流短视频原片；超长视频自动降级为纯音轨 + 关键帧分析。群聊 @ 看片、私聊链接与自主巡逻共享每日上限，本开关独立于小号自主巡逻。</p>
     <p id="video-watch-state" role="status"></p>
     <form id="video-watch-policy">
-      <label><input id="video-watch-enabled" type="checkbox"> 启用受限原片分析（默认关闭）</label>
-      <div class="row"><label for="video-watch-seconds">最长视频时长（秒） <input id="video-watch-seconds" type="number" min="30" max="900" step="1" required></label><label for="video-watch-limit">每日原片次数 <select id="video-watch-limit" required><option value="unlimited">不限次数</option><option value="0">0 次（暂停）</option></select></label></div>
-      <p class="muted">兼容横屏与竖屏（短边 ≤ 540px、长边 ≤ 1280px）MP4，单文件 ≤ 80 MiB；本地格式／体积前置校验失败不扣减每日次数，无论成功失败均清理本地缓存并请求删除 Gemini 文件。视频输入 token 计入现有账本。关闭、超时长、无额度或遇风控时降级为已有文本，不绕过验证码；每日上限设为 0 可暂停尝试。</p>
+      <div class="bili-check-row">
+        <label><input id="video-watch-enabled" type="checkbox"> 启用受限原片分析（默认关闭）</label>
+        <label><input id="video-watch-prefer-nas" type="checkbox" checked> 优先走 NAS 家宽拉流原片</label>
+        <label><input id="video-watch-long-audio" type="checkbox" checked> 超长视频自动走纯音轨 + 关键帧</label>
+      </div>
+      <div class="bili-policy-grid">
+        <label for="video-watch-seconds">原片最长时长（30～900 秒） <input id="video-watch-seconds" type="number" min="30" max="900" step="1" value="180" required></label>
+        <label for="video-watch-audio-seconds">纯音轨最长时长（60～3600 秒） <input id="video-watch-audio-seconds" type="number" min="60" max="3600" step="1" value="1800" required></label>
+        <label for="video-watch-limit">每日原片次数 <select id="video-watch-limit" required><option value="unlimited">不限次数</option><option value="0">0 次（暂停）</option></select></label>
+      </div>
+      <p class="muted">NAS 家宽通道直拉 ≤ 40 MiB MP4（CDN 请求严格不带 Cookie），超长或超体积自动转为 16 kHz 单声道 32 kbps MP3 纯音轨 + 3×3 关键帧，离线时平滑回退本机下载或文本；无论成功失败均清理临时缓存并删除 Gemini 文件。视频与音轨输入 token 计入现有账本。</p>
       <div class="row"><button type="submit" class="primary">保存看片设置</button><button type="button" id="video-watch-reset" class="secondary">恢复 .env 看片设置</button></div>
     </form>
     <h3>最近原片尝试</h3>
     <div id="video-watch-attempts" class="table"></div>
+  </div>
+  <div class="card">
+    <div class="row between">
+      <h2>自主关注 UP 主列表</h2>
+      <div class="row">
+        <span id="bili-follows-summary" class="badge">已关注：0</span>
+        <button id="bili-follows-refresh" type="button" class="secondary">刷新关注列表</button>
+      </div>
+    </div>
+    <p class="muted">展示由小号自主关注的 UP 主记录与来源视频，可随时一键取消关注（仅调用关注/取关接口，不拉黑、不删粉）。</p>
+    <div id="bili-follows-table" class="table"></div>
+  </div>
+  <div class="card">
+    <div class="row between">
+      <h2>动态草稿审批队列</h2>
+      <div class="row">
+        <span id="bili-drafts-summary" class="badge">待审批：0</span>
+        <label for="bili-draft-filter" class="visually-hidden">按状态筛选草稿</label>
+        <select id="bili-draft-filter" aria-label="按状态筛选草稿">
+          <option value="all" selected>全部状态</option>
+          <option value="pending_approval">仅看待审批</option>
+          <option value="published">已发布</option>
+          <option value="rejected">已驳回</option>
+          <option value="failed">失败</option>
+          <option value="publish_uncertain">状态待核实</option>
+        </select>
+        <button id="bili-drafts-refresh" type="button" class="secondary">刷新草稿队列</button>
+      </div>
+    </div>
+    <p class="muted">小号巡逻或人工创建的 B 站动态草稿均加密存储于内核队列，必须由管理员明确「批准并发布」后才经境内家宽节点提交至 B 站。</p>
+    <div class="sub-card bili-draft-composer">
+      <h3>新建动态草稿</h3>
+      <form id="bili-draft-compose">
+        <label for="bili-draft-text">动态正文（必填，≤ 500 字）<textarea id="bili-draft-text" maxlength="500" rows="3" required placeholder="输入想发布的 B 站动态内容，保存后进入待审批队列…"></textarea></label>
+        <div class="bili-draft-compose-row">
+          <label for="bili-draft-topic">话题 / 来源提示（可选）<input id="bili-draft-topic" maxlength="64" placeholder="例如：今日巡逻 / 日常碎碎念"></label>
+          <label for="bili-draft-images">附带图片（可选，最多 4 张 jpg / png / webp）<input id="bili-draft-images" type="file" accept="image/jpeg,image/png,image/webp" multiple></label>
+        </div>
+        <div id="bili-draft-picked" class="bili-draft-picked"></div>
+        <div class="row">
+          <button id="bili-draft-create" type="submit" class="primary">创建草稿（待审批）</button>
+          <button id="bili-draft-clear" type="button" class="secondary">清空表单</button>
+        </div>
+      </form>
+    </div>
+    <div id="bili-drafts-list" class="bili-draft-list"></div>
   </div>
   <div class="card"><h2>最近巡逻结果</h2><div id="bili-runs" class="table"></div></div>
 </section>

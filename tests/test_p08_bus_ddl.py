@@ -154,6 +154,8 @@ def test_plugin_bus_has_zero_bilibili_hardcoding_or_sql() -> None:
     assert {spec.frame_type for spec in hook.frame_handlers} == {
         "bili.memory_preferences",
         "bili.private_topic_commit",
+        "bili.draft_create",
+        "bili.owner_dm_video",
     }
     assert hook.state_fallback is not None
 

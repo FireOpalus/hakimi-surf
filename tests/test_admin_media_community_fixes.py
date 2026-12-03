@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from admin.build import _IdCollector, audit_html, build_html
+from admin.build import main as build_main
+from admin.csp import content_security_policy
 from tests.js_runtime import find_js_engine, load_admin_dom_harness, run_js_harness
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -96,8 +99,8 @@ def test_identity_link_owner_guard_cross_person_and_card_drafts():
 
     const apiCalls = [];
     let failIdentity = false;
-    App.core.api = async (path, method='GET', data) => {{
-      apiCalls.push({{ path, method, data }});
+    App.core.api = async (path, method='GET', data, opts) => {{
+      apiCalls.push({{ path, method, data, opts }});
       if (path === 'identity/persons' && failIdentity) throw Error('identity_unavailable');
       return {{ persons: latestPersons }};
     }};
@@ -278,8 +281,8 @@ def test_plugin_bus_confirmations_and_draft_preservation():
         }}
       ]
     }};
-    App.core.api = async (path, method='GET', data) => {{
-      apiCalls.push({{ path, method, data }});
+    App.core.api = async (path, method='GET', data, opts) => {{
+      apiCalls.push({{ path, method, data, opts }});
       return pbPayload;
     }};
 
@@ -426,8 +429,8 @@ def test_affection_split_dirty_protection_zero_confirm_and_moderation():
         }}
       ]
     }});
-    App.core.api = async (path, method='GET', data) => {{
-      apiCalls.push({{ path, method, data }});
+    App.core.api = async (path, method='GET', data, opts) => {{
+      apiCalls.push({{ path, method, data, opts }});
       if (path === 'affection' || path === 'affection/users'
           || path.startsWith('affection/users/')) {{
         if (path.endsWith('/history')) return {{ items: [] }};
@@ -760,8 +763,8 @@ def test_songs_refresh_bypass_xhr_upload_progress_cancel_and_mime_sanitize():
     }};
 
     const apiCalls = [];
-    App.core.api = async (path, method='GET', data) => {{
-      apiCalls.push({{ path, method, data }});
+    App.core.api = async (path, method='GET', data, opts) => {{
+      apiCalls.push({{ path, method, data, opts }});
       if (path === 'songs') {{
         return {{
           items: [], max_songs: 150, max_library_bytes: 200 * 1048576,
@@ -1063,3 +1066,501 @@ def test_songs_blob_lru_playback_exclusivity_tab_leave_search_and_pagination():
     proc = run_js_harness(harness, cwd=REPO_ROOT)
     assert proc.returncode == 0, f"Songs playback JS test failed:\n{proc.stderr}\n{proc.stdout}"
     assert "SONGS_PLAYBACK_PAGINATION_OK" in proc.stdout
+
+
+def test_bili_full_suite_dom_csp_and_build_invariants():
+    """Verify Full Bilibili Suite DOM controls, CSP, zero query-token URLs, and arch sync."""
+    assert build_main(["--check", "--verify-file"]) == 0
+    html = (ADMIN_DIR / "admin_page.html").read_text(encoding="utf-8")
+    assert audit_html(html) == []
+    csp = content_security_policy(html)
+    assert "script-src 'sha256-" in csp
+    assert "style-src 'sha256-" in csp
+    assert "img-src blob:" in csp
+    assert "form-action 'none'" in csp
+
+    collector = _IdCollector()
+    collector.feed(html)
+    id_set = set(collector.ids)
+    assert len(collector.ids) == len(id_set), "Duplicate DOM IDs found"
+
+    required_bili_ids = (
+        "bili-summary-pills",
+        "bili-danmaku",
+        "bili-sub-replies",
+        "bili-search",
+        "bili-rich-dynamics",
+        "bili-coin-balance",
+        "bili-allow-coin",
+        "bili-daily-coin-limit",
+        "bili-coin-multiply",
+        "bili-min-coin-reserve",
+        "bili-allow-follow",
+        "bili-daily-follow-limit",
+        "bili-max-auto-follow",
+        "bili-owner-uid",
+        "bili-owner-dm-watch",
+        "bili-owner-dm-reply",
+        "bili-inbox-digest",
+        "bili-owner-dm-hint",
+        "bili-check-inbox",
+        "bili-inbox-result",
+        "bili-allow-draft",
+        "bili-daily-draft-limit",
+        "video-watch-nas-badge",
+        "video-watch-prefer-nas",
+        "video-watch-long-audio",
+        "video-watch-audio-seconds",
+        "bili-follows-summary",
+        "bili-follows-refresh",
+        "bili-follows-table",
+        "bili-drafts-summary",
+        "bili-draft-filter",
+        "bili-drafts-refresh",
+        "bili-draft-compose",
+        "bili-draft-text",
+        "bili-draft-topic",
+        "bili-draft-images",
+        "bili-draft-picked",
+        "bili-draft-create",
+        "bili-draft-clear",
+        "bili-drafts-list",
+    )
+    for elem_id in required_bili_ids:
+        assert elem_id in id_set, f"Missing Bilibili Full-Suite DOM id: {elem_id}"
+
+    media_html = (ADMIN_DIR / "src" / "views" / "media.html").read_text(encoding="utf-8")
+    bili_js = _read_js("07a-bili-memes.js")
+    assert not re.search(r"\son[a-z]+\s*=", media_html, re.I)
+    assert not re.search(r"\son[a-z]+\s*=", bili_js, re.I)
+    assert not re.search(r"\sstyle\s*=", media_html, re.I)
+    assert "?token=" not in bili_js
+    assert not re.search(r"drafts/[^'\"]*\?", bili_js)
+    assert "URL.createObjectURL(" in bili_js
+    assert "URL.revokeObjectURL(" in bili_js
+
+    arch = (REPO_ROOT / "architecture.html").read_text(encoding="utf-8")
+    for token in (
+        "DX4600",
+        "hakimi-node-agent",
+        "bili.danmaku_sample",
+        "bili.video_fetch",
+        "bili.upload_bfs",
+        "bili.dynamic_create",
+        "owner_bili_uid",
+        "song_finder",
+        "bili.search",
+        "bili.trending",
+        "bili.draft_dynamic",
+    ):
+        assert token in arch, f"Missing architecture.html token: {token}"
+
+    nginx_conf = (ADMIN_DIR / "nginx.conf").read_text(encoding="utf-8")
+    api_fallback_idx = nginx_conf.index("location /admin/api/ {")
+    m_root = re.search(r"location = /admin/api/bili-account/drafts\s*\{([^}]*)\}", nginx_conf, re.S)
+    assert m_root is not None, "Missing exact location for /admin/api/bili-account/drafts"
+    root_block = m_root.group(1)
+    assert "client_max_body_size 30m;" in root_block
+    assert "proxy_request_buffering off;" in root_block
+    assert "proxy_read_timeout 185s;" in root_block
+    assert "proxy_send_timeout 185s;" in root_block
+    assert "proxy_pass http://engine/admin/api/bili-account/drafts;" in root_block
+    assert m_root.start() < api_fallback_idx
+
+    m_sub = re.search(
+        r"location \^~ /admin/api/bili-account/drafts/\s*\{([^}]*)\}", nginx_conf, re.S
+    )
+    assert m_sub is not None, "Missing prefix location for /admin/api/bili-account/drafts/"
+    sub_block = m_sub.group(1)
+    assert "proxy_read_timeout 185s;" in sub_block
+    assert "proxy_send_timeout 185s;" in sub_block
+    assert "proxy_pass http://engine/admin/api/bili-account/drafts/;" in sub_block
+    assert m_sub.start() < api_fallback_idx
+
+
+def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
+    """Verify Full Bilibili Suite JS controls, UX hints, follows unfollow, and draft blob URLs."""
+    find_js_engine("No JS engine available")
+    all_ids = _all_ids()
+    core_js = _read_js("01-core.js")
+    bili_js = _read_js("07a-bili-memes.js")
+
+    harness = f"""
+    {load_admin_dom_harness(all_ids)}
+    let blobSeq = 0;
+    const revokedUrls = [];
+    globalThis.URL = {{
+      createObjectURL: () => 'blob:bili-draft-' + (++blobSeq),
+      revokeObjectURL: (u) => revokedUrls.push(u)
+    }};
+    if (typeof btoa === 'undefined') {{
+      globalThis.btoa = (s) => Buffer.from(s, 'binary').toString('base64');
+    }}
+
+    {core_js}
+    const {{ $, logoutHooks }} = App.core;
+    App.core.token = 'bili-suite-token';
+    const pending = [];
+    const origBusy = App.core.busy;
+    App.core.busy = (btn, fn) => {{
+      const p = origBusy(btn, fn);
+      pending.push(p);
+      return p;
+    }};
+    const notices = [];
+    App.core.notice = (msg, err=false) => notices.push({{ msg, err }});
+    const confirms = [];
+    let nextConfirm = true;
+    App.core.confirmDialog = async (msg, opts) => {{
+      confirms.push({{ msg, opts }});
+      return nextConfirm;
+    }};
+    const prompts = [];
+    let nextPrompt = '内容需修改';
+    App.core.promptDialog = async (title, opts) => {{
+      prompts.push({{ title, opts }});
+      return nextPrompt;
+    }};
+
+    const apiCalls = [];
+    const rawCalls = [];
+    let nasReady = true;
+    let followsItems = [
+      {{
+        mid: '42001', uname: '测试UP', reason: '画质精良',
+        source_bvid: 'BV1xx411c7mD', followed_at: 1733000000, status: 'followed'
+      }}
+    ];
+    let draftsItems = [
+      {{
+        id: 'd1', status: 'pending_approval', source: 'patrol', text: '今天逛B站看到超酷视频',
+        topic_hint: '巡逻见闻', source_ref: 'BV1xx411c7mD', image_count: 2,
+        created_at: 1733000100, updated_at: 1733000100, published_at: null,
+        dyn_id_str: '', error_code: ''
+      }},
+      {{
+        id: 'd2', status: 'published', source: 'admin', text: '已发布动态',
+        topic_hint: '', source_ref: '', image_count: 0,
+        created_at: 1733000050, updated_at: 1733000060, published_at: 1733000070,
+        dyn_id_str: '99887766', error_code: ''
+      }},
+      {{
+        id: 'd3', status: 'publish_uncertain', source: 'patrol', text: '超时待核实',
+        topic_hint: '', source_ref: '', image_count: 0,
+        created_at: 1733000010, updated_at: 1733000010, published_at: null,
+        dyn_id_str: '', error_code: 'timeout'
+      }}
+    ];
+
+    App.core.api = async (path, method='GET', data, opts) => {{
+      apiCalls.push({{ path, method, data, opts }});
+      if (path === 'bili-account' && method === 'GET') {{
+        return {{
+          config: {{
+            enabled: true, allow_like: false, allow_favorite: false,
+            favorite_folder_id: '', daily_action_limit: 2,
+            enable_danmaku: true, enable_sub_replies: true,
+            allow_search: true, enable_rich_dynamics: true,
+            allow_coin: false, daily_coin_limit: 1, coin_multiply: 1,
+            min_coin_balance_reserve: 15,
+            allow_follow: false, daily_follow_limit: 1, max_auto_follow_total: 25,
+            owner_bili_uid: '', enable_owner_dm_watch: false,
+            allow_owner_dm_reply: false, enable_inbox_digest: false,
+            allow_dynamic_draft: false, daily_draft_limit: 3
+          }},
+          coin_balance: 42.5,
+          auto_followed_count: 1,
+          pending_drafts_count: 1,
+          watch_history_counts: {{
+            done: 3, processing: 0, retryable: 0, exhausted: 0, uncertain: 0
+          }},
+          credentials: {{ sessdata: true, bili_jct: true }},
+          recent_runs: [], source: 'sqlite', credential_source: 'sqlite',
+          timezone: 'Asia/Shanghai', actions_today: 0
+        }};
+      }}
+      if (path === 'bili-account/video-watch' && method === 'GET') {{
+        return {{
+          config: {{
+            enabled: true, max_seconds: 240, daily_limit: 5,
+            prefer_nas_media: true, allow_long_audio_keyframes: true, max_audio_seconds: 1800
+          }},
+          nas_media_ready: nasReady,
+          source: 'sqlite', attempts_today: 1, remaining_today: 4, recent_attempts: []
+        }};
+      }}
+      if (path === 'bili-account/follows' && method === 'GET') {{
+        return {{ items: followsItems, total: followsItems.length, max_total: 25 }};
+      }}
+      if (path.startsWith('bili-account/follows/') && method === 'DELETE') {{
+        followsItems = [];
+        return {{ ok: true, mid: '42001', status: 'unfollowed' }};
+      }}
+      if (path === 'bili-account/drafts' && method === 'GET') {{
+        const pc = draftsItems.filter(x => x.status === 'pending_approval').length;
+        return {{ items: draftsItems, pending_count: pc }};
+      }}
+      if (path === 'bili-account/drafts' && method === 'POST') {{
+        return {{ draft: {{ id: 'd_new', status: 'pending_approval', ...data }} }};
+      }}
+      if (path.startsWith('bili-account/drafts/') && path.endsWith('/approve')) {{
+        return {{ draft: {{ id: 'd1', status: 'published', dyn_id_str: '112233' }} }};
+      }}
+      if (path.startsWith('bili-account/drafts/') && path.endsWith('/reject')) {{
+        return {{ draft: {{ id: 'd1', status: 'rejected' }} }};
+      }}
+      if (path === 'bili-account/check-inbox' && method === 'POST') {{
+        return {{
+          ok: true, owner_dm_videos: 2,
+          inbox_counts: {{ reply: 3, at: 1, like: 5 }},
+          summary: '发现 2 条 Owner 分享视频'
+        }};
+      }}
+      return {{ ok: true }};
+    }};
+
+    App.core.apiRaw = async (path, method='GET') => {{
+      rawCalls.push({{ path, method }});
+      return {{ blob: async () => ({{ size: 128, type: 'image/jpeg' }}) }};
+    }};
+
+    {bili_js}
+
+    (async () => {{
+      // 1. Initial load populates summary pills, policy fields, NAS badge, follows & drafts
+      await App.views.biliAccount({{ forceConfig: true }});
+      await flush(20);
+      assert($('bili-coin-balance').textContent.includes('42.5 枚'), 'coin balance missing');
+      assert(
+        $('bili-summary-pills').textContent.includes('自主关注：1 / 25')
+          && $('bili-summary-pills').textContent.includes('待审批草稿：1'),
+        'summary pills mismatch'
+      );
+      assert($('bili-danmaku').checked === true, 'enable_danmaku must load true');
+      assert($('bili-allow-coin').checked === false, 'allow_coin must default false');
+      assert($('bili-owner-dm-reply').disabled === true, 'dm reply disabled without UID+watch');
+      assert(
+        $('video-watch-nas-badge').textContent.includes('NAS 媒体通道就绪'),
+        'NAS ready badge missing'
+      );
+      assert($('video-watch-prefer-nas').checked === true, 'prefer_nas_media load mismatch');
+      assert($('video-watch-long-audio').checked === true, 'long_audio load mismatch');
+      assert($('video-watch-audio-seconds').value === '1800', 'max_audio_seconds load mismatch');
+
+      // 2. Draft image previews use authenticated apiRaw (zero query params) -> blob: URLs
+      assert(rawCalls.length === 2, 'expected 2 draft image apiRaw calls, got ' + rawCalls.length);
+      assert(
+        rawCalls[0].path === '/admin/api/bili-account/drafts/d1/image/0'
+          && !rawCalls[0].path.includes('?'),
+        'draft image must use query-free authenticated path: ' + rawCalls[0].path
+      );
+      const imgs = walk($('bili-drafts-list')).filter(n => n.tagName === 'IMG');
+      assert(
+        imgs.length === 2 && imgs[0].src.startsWith('blob:bili-draft-'),
+        'draft image must bind blob: URL'
+      );
+
+      // Re-rendering drafts cleanly revokes previous blob: URLs
+      revokedUrls.length = 0;
+      await App.views.biliDrafts();
+      await flush(20);
+      assert(
+        revokedUrls.includes('blob:bili-draft-1') && revokedUrls.includes('blob:bili-draft-2'),
+        're-render must revoke old draft blob URLs: ' + JSON.stringify(revokedUrls)
+      );
+
+      // Status badges rendered for pending, published, and publish_uncertain
+      const draftsTxt = $('bili-drafts-list').textContent;
+      assert(
+        draftsTxt.includes('待审批')
+          && draftsTxt.includes('已发布')
+          && draftsTxt.includes('状态待核实'),
+        'draft status labels missing'
+      );
+
+      // 3. Owner DM UX guard: enabling UID + watch unlocks reply; saving sends all 22 keys
+      $('bili-owner-uid').value = '888888';
+      $('bili-owner-uid').dispatch('input');
+      assert($('bili-owner-dm-reply').disabled === true, 'reply still disabled until watch on');
+      $('bili-owner-dm-watch').checked = true;
+      $('bili-owner-dm-watch').dispatch('change');
+      assert($('bili-owner-dm-reply').disabled === false, 'reply unlocked with UID + watch');
+      $('bili-owner-dm-reply').checked = true;
+      $('bili-allow-coin').checked = true;
+      $('bili-allow-draft').checked = true;
+
+      apiCalls.length = 0;
+      $('bili-policy').dispatch('submit');
+      await Promise.all(pending.splice(0));
+      const putPolicy = apiCalls.find(c => c.path === 'bili-account' && c.method === 'PUT');
+      assert(Boolean(putPolicy), 'PUT bili-account not called');
+      for (const key of [
+        'enabled', 'allow_like', 'allow_favorite', 'favorite_folder_id', 'daily_action_limit',
+        'enable_danmaku', 'enable_sub_replies', 'allow_search', 'enable_rich_dynamics',
+        'allow_coin', 'daily_coin_limit', 'coin_multiply', 'min_coin_balance_reserve',
+        'allow_follow', 'daily_follow_limit', 'max_auto_follow_total',
+        'owner_bili_uid', 'enable_owner_dm_watch', 'allow_owner_dm_reply',
+        'enable_inbox_digest', 'allow_dynamic_draft', 'daily_draft_limit'
+      ]) {{
+        assert(key in putPolicy.data, 'missing policy key in PUT: ' + key);
+      }}
+      assert(putPolicy.data.owner_bili_uid === '888888', 'owner_bili_uid mismatch');
+      assert(putPolicy.data.allow_owner_dm_reply === true, 'allow_owner_dm_reply mismatch');
+
+      // 4. Video watch PUT sends NAS & long-audio fields + rejects invalid max_audio_seconds
+      apiCalls.length = 0; notices.length = 0;
+      $('video-watch-audio-seconds').value = '30';
+      $('video-watch-policy').dispatch('submit');
+      await Promise.all(pending.splice(0));
+      assert(apiCalls.length === 0, 'invalid max_audio_seconds < 60 must not PUT');
+      assert(notices.some(n => n.err && n.msg.includes('60～3600')), 'audio range notice missing');
+
+      $('video-watch-prefer-nas').checked = false;
+      $('video-watch-audio-seconds').value = '2400';
+      $('video-watch-policy').dispatch('submit');
+      await Promise.all(pending.splice(0));
+      const putVw = apiCalls.find(c => c.path === 'bili-account/video-watch' && c.method === 'PUT');
+      assert(
+        putVw && putVw.data.prefer_nas_media === false && putVw.data.max_audio_seconds === 2400,
+        'video-watch PUT payload mismatch'
+      );
+
+      // 5. Check inbox button POSTs bili-account/check-inbox
+      apiCalls.length = 0;
+      $('bili-check-inbox').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(
+        apiCalls.some(c => c.path === 'bili-account/check-inbox' && c.method === 'POST'),
+        'check-inbox POST missing'
+      );
+      assert(
+        $('bili-inbox-result').textContent.includes('投喂视频 2 条')
+          && $('bili-inbox-result').textContent.includes('发现 2 条 Owner 分享视频'),
+        'check-inbox readout mismatch'
+      );
+
+      // 6. Auto-followed UP list unfollow requires confirm and calls DELETE /follows/42001
+      const unfollowBtn = walk($('bili-follows-table')).find(
+        n => n.tagName === 'BUTTON' && n.textContent === '取消关注'
+      );
+      assert(Boolean(unfollowBtn), 'unfollow button missing');
+      confirms.length = 0; apiCalls.length = 0; nextConfirm = false;
+      unfollowBtn.dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(confirms.length === 1 && confirms[0].opts.danger === true, 'unfollow danger confirm');
+      assert(apiCalls.length === 0, 'cancelled unfollow must not DELETE');
+
+      nextConfirm = true;
+      unfollowBtn.dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(
+        apiCalls.some(c => c.path === 'bili-account/follows/42001' && c.method === 'DELETE'),
+        'confirmed unfollow DELETE missing'
+      );
+
+      // 7. Draft actions: edit+save (PUT), approve (confirm + PUT + POST), reject (prompt + POST)
+      const findDraftBtn = (label) => walk($('bili-drafts-list')).find(
+        n => n.tagName === 'BUTTON' && n.textContent === label
+      );
+      const editor = walk($('bili-drafts-list')).find(n => n.tagName === 'TEXTAREA');
+      assert(Boolean(editor), 'pending draft editor missing');
+      editor.value = '修改后的动态正文';
+      apiCalls.length = 0;
+      findDraftBtn('保存修改').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(
+        apiCalls.some(
+          c => c.path === 'bili-account/drafts/d1' && c.method === 'PUT'
+            && c.data.text === '修改后的动态正文'
+        ),
+        'draft save PUT missing'
+      );
+
+      // Approve requires confirm; cancel aborts
+      confirms.length = 0; apiCalls.length = 0; nextConfirm = false;
+      findDraftBtn('批准并发布').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(confirms.length === 1 && confirms[0].opts.danger === true, 'approve danger confirm');
+      assert(apiCalls.length === 0, 'cancelled approve must not POST');
+
+      // Confirm approve calls POST /approve with extended 180s timeout
+      nextConfirm = true;
+      findDraftBtn('批准并发布').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(
+        apiCalls.some(
+          c => c.path === 'bili-account/drafts/d1/approve' && c.method === 'POST'
+            && c.opts?.timeout === 180000
+        ),
+        'confirmed approve POST with 180s timeout missing'
+      );
+
+      // Reject sends reason from promptDialog
+      prompts.length = 0; apiCalls.length = 0; nextPrompt = '先不发这条';
+      findDraftBtn('驳回').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(prompts.length === 1, 'reject must open promptDialog');
+      assert(
+        apiCalls.some(
+          c => c.path === 'bili-account/drafts/d1/reject' && c.method === 'POST'
+            && c.data.reason === '先不发这条'
+        ),
+        'reject POST with reason missing'
+      );
+
+      // Delete sends DELETE /drafts/d1
+      confirms.length = 0; apiCalls.length = 0; nextConfirm = true;
+      findDraftBtn('删除').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(
+        apiCalls.some(c => c.path === 'bili-account/drafts/d1' && c.method === 'DELETE'),
+        'delete draft DELETE missing'
+      );
+
+      // 8. Composer encodes picked images to base64 JSON (capped at 4) and POSTs /drafts
+      notices.length = 0;
+      const mkFile = (n) => ({{
+        name: 'pic' + n + '.jpg',
+        type: 'image/jpeg',
+        size: 1024,
+        arrayBuffer: async () => new Uint8Array([72, 105, 48 + n]).buffer
+      }});
+      $('bili-draft-images').files = [mkFile(1), mkFile(2), mkFile(3), mkFile(4), mkFile(5)];
+      $('bili-draft-images').dispatch('change');
+      assert(
+        notices.some(n => n.err && n.msg.includes('跳过 1 张')),
+        '5th image must be rejected with notice'
+      );
+      $('bili-draft-text').value = '手动新建一条动态';
+      $('bili-draft-topic').value = '日常';
+      apiCalls.length = 0;
+      $('bili-draft-compose').dispatch('submit');
+      await Promise.all(pending.splice(0));
+      const postDraft = apiCalls.find(c => c.path === 'bili-account/drafts' && c.method === 'POST');
+      assert(Boolean(postDraft), 'POST bili-account/drafts missing');
+      assert(postDraft.opts?.timeout === 60000, 'POST bili-account/drafts must use 60s timeout');
+      assert(
+        postDraft.data.text === '手动新建一条动态'
+          && postDraft.data.topic_hint === '日常'
+          && Array.isArray(postDraft.data.images)
+          && postDraft.data.images.length === 4
+          && postDraft.data.images[0].mime_type === 'image/jpeg'
+          && postDraft.data.images[0].data_b64 === btoa('Hi1'),
+        'draft composer POST payload mismatch: ' + JSON.stringify(postDraft.data)
+      );
+
+      // 9. Logout revokes draft blob URLs and clears new containers
+      revokedUrls.length = 0;
+      for (const fn of logoutHooks) fn();
+      assert(revokedUrls.length > 0, 'logout must revoke draft blob URLs');
+      assert($('bili-drafts-list').children.length === 0, 'logout must clear drafts list');
+      assert($('bili-follows-table').children.length === 0, 'logout must clear follows table');
+      assert($('bili-summary-pills').children.length === 0, 'logout must clear summary pills');
+      assert($('video-watch-nas-badge').children.length === 0, 'logout must clear NAS badge');
+
+      emitOk('BILI_FULL_SUITE_ADMIN_OK');
+    }})().catch(err => {{ console.error(err); process.exit(1); }});
+    """
+    proc = run_js_harness(harness, cwd=REPO_ROOT)
+    assert proc.returncode == 0, f"Bili Full-Suite JS test failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "BILI_FULL_SUITE_ADMIN_OK" in proc.stdout
