@@ -1,5 +1,6 @@
 """Authenticated policy, limits, routing-model, search, filter, group, admission, and bot routes."""
 
+import re
 import time
 from decimal import Decimal
 from typing import Any, Literal
@@ -21,6 +22,7 @@ from .gateway import FilterConfig
 from .models import Message, PlatformId
 from .policy_registry import SIMPLE_LIMIT_SPECS, PolicySpec, export_policy_schemas
 from .rest_policy import RestHoursConfig
+from .runtime_state import CONFIG_HISTORY_KEY_RE
 from .security import Rejected
 from .social import chat_module
 from .social_chat_config import (
@@ -698,3 +700,53 @@ async def save_bot_thresholds(request: Request):
         except ValidationError as exc:
             raise invalid_input_http_error(exc) from None
         return _bot_thresholds_status(svc)
+
+
+_HISTORY_ID_RE = re.compile(r"^[1-9][0-9]{0,12}$")
+
+
+def _validate_history_key(key: str) -> str:
+    if not isinstance(key, str) or not CONFIG_HISTORY_KEY_RE.fullmatch(key) or ".." in key:
+        raise HTTPException(400, "invalid_config_key")
+    return key
+
+
+@router.get("/config-history/{key}")
+async def config_history(request: Request, key: str):
+    clean_key = _validate_history_key(key)
+    items = await service(request).store.runtime.list_config_history(clean_key, limit=50)
+    return {"key": clean_key, "items": items}
+
+
+@router.post("/config-history/{key}/rollback/{history_id}")
+async def rollback_config_history(request: Request, key: str, history_id: str):
+    clean_key = _validate_history_key(key)
+    if not _HISTORY_ID_RE.fullmatch(history_id):
+        raise HTTPException(400, "invalid_history_id")
+    hid = int(history_id)
+    svc = service(request)
+    async with domain_lock(request, "config_history"):
+        try:
+            result = await svc.store.runtime.rollback_config_history(
+                clean_key,
+                hid,
+                route="/admin/api/config-history/{key}/rollback/{history_id}",
+                method="ROLLBACK",
+            )
+        except Rejected as exc:
+            code = str(exc)
+            if code == "config_history_not_found":
+                raise HTTPException(404, code) from None
+            if code in {"invalid_config_key", "invalid_history_id"}:
+                raise HTTPException(400, code) from None
+            raise
+        if clean_key == "voice_gateway_override":
+            vg = getattr(svc, "voice_gateway_admin", None)
+            if vg is not None:
+                vg.initialized = False
+                vg._override = None
+                await vg.initialize()
+                if vg.configured():
+                    await vg.sync_to_gateway()
+                svc.refresh_secrets()
+        return result

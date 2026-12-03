@@ -113,7 +113,6 @@ function selectTab(key){
 const panelLoads=new WeakMap();
 // 已成功加载过的面板再次进入时保留旧数据直接显示（仅在刷新期间锁定交互），不再整页变暗。
 const loadedPanels=new Set();
-onLogout(()=>loadedPanels.clear());
 let activeLoads=0;
 function trackLoad(promise){
   activeLoads++;$('load-bar').classList.add('active');
@@ -124,28 +123,95 @@ function trackLoad(promise){
 }
 let lastVisit=0;
 let navPromptPending=false;
+const POLL_BASE_MS=15000;
+const POLL_MAX_MS=300000;
 let pollInFlight=false;
-onLogout(()=>{pollInFlight=false;});
+let pollFailures=0;
+let pollSkipTicks=0;
+let lastPollError='';
+function resetPollState(){
+  pollFailures=0;
+  pollSkipTicks=0;
+  lastPollError='';
+}
+function runPollTick({immediate=false}={}){
+  if(document.hidden||!App.core.token||pollInFlight||App.core.reauthPending)return;
+  const t=App.core.tab;
+  const panel=$(t);
+  if(panel&&panelLoads.has(panel))return;
+  const read=t==='overview'?()=>App.views.dashboard(undefined,{lightweight:true}):t==='filter'?()=>App.views.decisionAudit():t==='logs'?()=>App.views.logs():null;
+  if(!read)return;
+  if(!immediate&&pollSkipTicks>0){
+    pollSkipTicks--;
+    return;
+  }
+  pollInFlight=true;
+  (async()=>{
+    try{
+      await read();
+      resetPollState();
+    }catch(err){
+      if(err?.name==='AbortError'||!App.core.token)return;
+      pollFailures++;
+      const backoffMs=Math.min(POLL_MAX_MS,POLL_BASE_MS*Math.pow(2,pollFailures));
+      pollSkipTicks=Math.max(0,Math.round(backoffMs/POLL_BASE_MS)-1);
+      const msg=err?.message||String(err);
+      if(msg!==lastPollError){
+        lastPollError=msg;
+        notice(msg,true);
+      }
+    }finally{
+      pollInFlight=false;
+    }
+  })();
+}
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&App.core.token)runPollTick({immediate:true});
+});
+onLogout(()=>{
+  loadedPanels.clear();
+  pollInFlight=false;
+  resetPollState();
+});
+function scrollToHeading(panel,heading){
+  App.actions.revealSectionFor?.(heading);
+  if(heading.closest('[hidden]'))return;
+  for(let parent=heading.parentElement;parent&&parent!==panel;parent=parent.parentElement){
+    if(parent.tagName==='DETAILS')parent.open=true;
+  }
+  heading.focus({preventScroll:true});
+  heading.scrollIntoView({block:'start'});
+}
 async function navigate(key,{focusContent=false,heading=null,fromHash=false,replaceHash=false}={}){
   if(!App.core.token||!sections.has(key))return;
-  if(key!==App.core.tab&&isTabDirty(App.core.tab)){
+  const sameTab=key===App.core.tab;
+  const panel=$(key);
+  if(sameTab&&loadedPanels.has(key)&&heading){
+    App.actions.closeNavigation();
+    scrollToHeading(panel,heading);
+    return;
+  }
+  if(isTabDirty(App.core.tab)){
     if(navPromptPending)return;
     navPromptPending=true;
     const prevTab=App.core.tab;
     let ok=false;
-    try{ok=await confirmDiscardTabChanges(prevTab,'切换页面');}
+    try{ok=await confirmDiscardTabChanges(prevTab,sameTab?'重新载入当前页面':'切换页面');}
     finally{navPromptPending=false;}
     if(!ok){
-      if(fromHash)App.actions.syncHash(App.core.tab,true);
+      if(fromHash&&!sameTab)App.actions.syncHash(App.core.tab,false);
       return;
     }
     runDiscardHandlers(prevTab);
   }
-  const panel=$(key),visit=++lastVisit;
+  const visit=++lastVisit;
   const drawerOpen=$('sidebar').classList.contains('open');
   App.actions.closeNavigation();
   const changed=key!==App.core.tab;
-  if(changed)abortTabRequests();
+  if(changed){
+    abortTabRequests();
+    resetPollState();
+  }
   App.actions.selectTab(key);
   if(!fromHash&&(changed||replaceHash||location.hash!=='#'+key)){
     App.actions.syncHash(key,replaceHash||!changed);
@@ -169,12 +235,7 @@ async function navigate(key,{focusContent=false,heading=null,fromHash=false,repl
   try{await entry.promise;}
   catch(e){if(visit===lastVisit&&App.core.token&&e?.name!=='AbortError')notice(e.message,true);return;}
   if(!heading||visit!==lastVisit||!App.core.token)return;
-  App.actions.revealSectionFor?.(heading);
-  if(heading.closest('[hidden]'))return;
-  for(let parent=heading.parentElement;parent&&parent!==panel;parent=parent.parentElement){
-    if(parent.tagName==='DETAILS')parent.open=true;
-  }
-  heading.focus({preventScroll:true});heading.scrollIntoView({block:'start'});
+  scrollToHeading(panel,heading);
 }
 
 function handleHashRoute(){
@@ -194,12 +255,15 @@ bindFormSubmit('login-form',async()=>{
   const hasHashTarget=Boolean(hashKey&&hashKey!=='overview'&&(sections.has(hashKey)||isPluginDeepLink));
   let first=null;
   try{
+    App.core.authenticating=true;
     first=await App.actions.fetchOverviewPayload();
     await App.views.dashboard(first,{lightweight:hasHashTarget});
   }catch(err){
     if(err.name==='AbortError')return;
     App.core.token='';text('login-error',err.message);$('login-error').hidden=false;
     $('token').setAttribute('aria-invalid','true');$('token').focus();return;
+  }finally{
+    App.core.authenticating=false;
   }
   if(!App.core.token)return;
   $('login').hidden=true;$('app').hidden=false;hideNotice();
@@ -230,18 +294,8 @@ bindFormSubmit('login-form',async()=>{
   }
   if(App.core.timer){clearInterval(App.core.timer);App.core.timer=null;}
   pollInFlight=false;
-  App.core.timer=setInterval(()=>{
-    if(document.hidden||!App.core.token||pollInFlight)return;
-    const t=App.core.tab;
-    const read=t==='overview'?()=>App.views.dashboard(undefined,{lightweight:true}):t==='filter'?()=>App.views.decisionAudit():t==='logs'?()=>App.views.logs():null;
-    if(!read)return;
-    pollInFlight=true;
-    (async()=>{
-      try{await read();}
-      catch(err){if(err?.name!=='AbortError')notice(err.message,true);}
-      finally{pollInFlight=false;}
-    })();
-  },15000);
+  resetPollState();
+  App.core.timer=setInterval(()=>runPollTick(),POLL_BASE_MS);
 });
 $('logout').addEventListener('click',()=>App.core.logout());
 
@@ -324,7 +378,7 @@ function filterFinder(){
     option.append(el('strong',item.label),el('small',item.context));
     return option;
   }));
-  resultList.scrollTop=0;$('finder-empty').hidden=matches.length>0;markResult(0);
+  resultList.scrollTop=0;$('finder-empty').hidden=matches.length>0;query.setAttribute('aria-expanded',String(matches.length>0));markResult(0);
 }
 function openFinder(){
   if(!App.core.token||$('app').hidden||$('session-dialog').open||$('modal-dialog').open)return;
@@ -344,7 +398,7 @@ finder.addEventListener('keydown',e=>{
 });
 finder.addEventListener('close',()=>{
   if(finder.open)return;
-  query.value='';matches=[];resultList.replaceChildren();query.removeAttribute('aria-activedescendant');
+  query.value='';matches=[];resultList.replaceChildren();query.removeAttribute('aria-activedescendant');query.setAttribute('aria-expanded','false');
 });
 query.addEventListener('input',filterFinder);
 query.addEventListener('keydown',e=>{
@@ -388,8 +442,24 @@ $('refresh-module').addEventListener('click',async()=>{
   runDiscardHandlers(curTab);
   await navigate(curTab);
 });
-document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>busy(b,async()=>{notice('正在执行，请稍候…');const v=await api('actions/'+b.dataset.action,'POST');notice(v.note||v.status||'快照已刷新');await App.actions.refreshTab();})));
-$('refresh').addEventListener('click',e=>busy(e.currentTarget,()=>App.views.dashboard()));
+function handleDataActionClick(b){
+  return busy(b,async()=>{
+    const confirmMsg=b.dataset?.confirm||b.getAttribute?.('data-confirm')||'';
+    if(confirmMsg){
+      const danger=(b.dataset?.confirmDanger||b.getAttribute?.('data-confirm-danger')||'')==='1';
+      if(!(await App.core.confirmDialog(confirmMsg,{danger})))return;
+    }
+    const targetTab=App.core.tab;
+    notice('正在执行，请稍候…');
+    const v=await api('actions/'+b.dataset.action,'POST',undefined,{timeout:0});
+    notice(v.note||v.status||'快照已刷新');
+    if(App.core.token&&App.core.tab===targetTab){
+      await App.actions.refreshTab(targetTab);
+    }
+  });
+}
+document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>handleDataActionClick(b)));
+$('refresh').addEventListener('click',e=>busy(e.currentTarget,async()=>{await App.views.dashboard();resetPollState();}));
 
 onLogout(()=>{
   closeNavigation();

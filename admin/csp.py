@@ -18,6 +18,7 @@ def content_security_policy(html: str) -> str:
         "connect-src 'self'",
         "img-src blob:",
         "media-src blob:",
+        "object-src 'none'",
         "base-uri 'none'",
         "frame-ancestors 'none'",
         "form-action 'none'",

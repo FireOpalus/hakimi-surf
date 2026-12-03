@@ -88,6 +88,17 @@ async def colab_submit_job(request: Request):
     req = await body(request, ColabJobRequest)
     async with domain_lock(request, "colab_compute"):
         try:
+            await compute.initialize()
+            if not compute.configured():
+                raise Rejected("colab_unconfigured")
+            if not compute.config.enabled:
+                raise Rejected("colab_disabled")
+            if hasattr(compute, "_validate_job_inputs"):
+                compute._validate_job_inputs(req.job_type, req.payload, req.gpu, req.fallback_gpus)
+        except Rejected as exc:
+            _raise_http(exc)
+        request.app.state.admin_auth.costly(bucket="colab_jobs", limit=5, window=60.0)
+        try:
             return await compute.submit_job(
                 req.job_type,
                 req.payload,
@@ -111,9 +122,9 @@ async def colab_cancel_job(request: Request, job_id: str):
 
 @router.post("/terminate-sessions")
 async def colab_terminate_sessions(request: Request):
-    request.app.state.admin_auth.costly()
     compute = _compute(request)
     async with domain_lock(request, "colab_compute"):
+        request.app.state.admin_auth.costly()
         try:
             return await compute.emergency_terminate_sessions()
         except Rejected as exc:

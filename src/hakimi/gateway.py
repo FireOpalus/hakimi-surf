@@ -46,7 +46,7 @@ class FilterConfig(BaseModel):
     def group_keys(cls, values):
         if len(values) > 1000 or any(
             not re.fullmatch(
-                r"(?:onebot:[1-9][0-9]{0,19}|qq:[A-Za-z0-9_-]{1,128}|telegram:-?[0-9]{1,20})",
+                r"(?:onebot:[1-9][0-9]{0,19}|qq:[A-Za-z0-9_-]{1,128}|telegram:-?[0-9]{1,24})",
                 key,
             )
             for key in values
@@ -150,8 +150,7 @@ class FilterManager:
         await self.initialize()
         async with self.lock:
             if value is None:
-                async with self.store.transaction():
-                    await self.store.db.execute("DELETE FROM admin_config WHERE key='filters'")
+                await self.store.runtime.delete_config("filters")
                 self.config, self.overridden = self.env_config, False
             else:
                 config = FilterConfig.model_validate(value)
@@ -482,6 +481,39 @@ class FilterManager:
             }
         return None
 
+    async def _legacy_calls_batch(self, job_ids: list[str]) -> dict[str, dict[str, Any]]:
+        if not job_ids:
+            return {}
+        placeholders = ",".join("?" for _ in job_ids)
+        rows = await self.store.all(
+            "SELECT w.root_id,t.created,p.provider,a.model_lane,u.input_tokens "
+            "FROM ledger_work w "
+            "JOIN ledger_times t ON t.id=w.id JOIN ledger_provider p ON p.id=w.id "
+            "JOIN ledger_attribution a ON a.id=w.id LEFT JOIN ledger_usage u ON u.id=w.id "
+            f"WHERE w.root_kind='qq.reply' AND w.root_id IN ({placeholders}) "
+            "AND w.kind=w.root_kind AND w.work_id=w.root_id "
+            "ORDER BY t.created DESC,t.rowid DESC",
+            tuple(job_ids),
+        )
+        seen: set[str] = set()
+        result: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            root_id = str(row["root_id"])
+            if root_id in seen:
+                continue
+            seen.add(root_id)
+            if (
+                row["input_tokens"] is None
+                and row["provider"] in PROVIDERS
+                and row["model_lane"] in LANES
+            ):
+                result[root_id] = {
+                    "started_at": row["created"],
+                    "provider": row["provider"],
+                    "model_lane": row["model_lane"],
+                }
+        return result
+
     async def recent_audit(self, limit=30):
         await self.initialize()
         limit = max(1, min(30, int(limit)))
@@ -490,40 +522,86 @@ class FilterManager:
                 "SELECT id,payload FROM decision_audit ORDER BY at DESC,rowid DESC LIMIT ?",
                 (limit,),
             )
-            items = []
-            for row in rows:
-                item = self.store.vault.open("decision-audit:" + row["id"], row["payload"])
-                job_id = item.pop("job_id", None)
-                if (
-                    job_id
-                    and not item.get("provider_diagnostics")
-                    and "gemini_unavailable" in (item.get("reason"), item.get("execution_detail"))
-                ):
-                    if legacy := await self._legacy_call(job_id):
-                        item["legacy_ledger_call"] = legacy
-                if job_id and item.get("execution_status") in {"processing", "queued", "sending"}:
-                    outbox = await self.store.one("SELECT status FROM outbox WHERE id=?", (job_id,))
-                    if outbox:
-                        status = outbox["status"]
-                        if status == "pending":
-                            item["execution_status"] = "queued"
-                        elif status in {
-                            "sending",
-                            "sent",
-                            "cancelled",
-                            "blocked",
-                            "uncertain",
-                            "expired",
-                        }:
-                            item["execution_status"] = status
-                    else:
-                        job = await self.store.one("SELECT status FROM jobs WHERE id=?", (job_id,))
-                        if job and job["status"] in {"rejected", "cancelled", "failed"}:
-                            item["execution_status"] = job["status"]
-                        elif job and job["status"] == "done":
-                            item["execution_status"] = "no_reply"
-                items.append(item)
-            return items
+
+        decoded: list[tuple[dict[str, Any], str | None]] = []
+        legacy_job_ids: list[str] = []
+        seen_legacy: set[str] = set()
+        status_job_ids: list[str] = []
+        seen_status: set[str] = set()
+        for row in rows:
+            item = self.store.vault.open("decision-audit:" + row["id"], row["payload"])
+            job_id = item.pop("job_id", None)
+            decoded.append((item, job_id))
+            if (
+                job_id
+                and not item.get("provider_diagnostics")
+                and "gemini_unavailable" in (item.get("reason"), item.get("execution_detail"))
+                and job_id not in seen_legacy
+            ):
+                seen_legacy.add(job_id)
+                legacy_job_ids.append(job_id)
+            if (
+                job_id
+                and item.get("execution_status") in {"processing", "queued", "sending"}
+                and job_id not in seen_status
+            ):
+                seen_status.add(job_id)
+                status_job_ids.append(job_id)
+
+        outbox_map: dict[str, str] = {}
+        job_map: dict[str, str] = {}
+        legacy_map: dict[str, dict[str, Any]] = {}
+        if status_job_ids or legacy_job_ids:
+            async with self.store.lock:
+                if status_job_ids:
+                    ph = ",".join("?" for _ in status_job_ids)
+                    outbox_rows = await self.store.all(
+                        f"SELECT id,status FROM outbox WHERE id IN ({ph})",
+                        tuple(status_job_ids),
+                    )
+                    outbox_map = {str(r["id"]): str(r["status"]) for r in outbox_rows}
+                    missing_ids = [jid for jid in status_job_ids if jid not in outbox_map]
+                    if missing_ids:
+                        ph_jobs = ",".join("?" for _ in missing_ids)
+                        job_rows = await self.store.all(
+                            f"SELECT id,status FROM jobs WHERE id IN ({ph_jobs})",
+                            tuple(missing_ids),
+                        )
+                        job_map = {str(r["id"]): str(r["status"]) for r in job_rows}
+                if legacy_job_ids:
+                    legacy_map = await self._legacy_calls_batch(legacy_job_ids)
+
+        items: list[dict[str, Any]] = []
+        for item, job_id in decoded:
+            if (
+                job_id
+                and not item.get("provider_diagnostics")
+                and "gemini_unavailable" in (item.get("reason"), item.get("execution_detail"))
+            ):
+                if legacy := legacy_map.get(job_id):
+                    item["legacy_ledger_call"] = legacy
+            if job_id and item.get("execution_status") in {"processing", "queued", "sending"}:
+                if job_id in outbox_map:
+                    status = outbox_map[job_id]
+                    if status == "pending":
+                        item["execution_status"] = "queued"
+                    elif status in {
+                        "sending",
+                        "sent",
+                        "cancelled",
+                        "blocked",
+                        "uncertain",
+                        "expired",
+                    }:
+                        item["execution_status"] = status
+                elif job_id in job_map:
+                    job_status = job_map[job_id]
+                    if job_status in {"rejected", "cancelled", "failed"}:
+                        item["execution_status"] = job_status
+                    elif job_status == "done":
+                        item["execution_status"] = "no_reply"
+            items.append(item)
+        return items
 
     def _group_scope(self, message):
         return self.store.vault.digest("gateway-group", *message.session_parts(self.s.namespace))

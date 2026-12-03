@@ -31,7 +31,12 @@
       <p id="song-prompt-count" class="badge">当前已加载到 Prompt 的有效曲目：0</p>
       <p id="song-state" role="status"></p>
     </div>
+    <div class="row between">
+      <label for="song-search" class="aff-search-label">筛选歌单 <input id="song-search" class="aff-search-input" type="search" maxlength="128" placeholder="搜索歌名 / 原唱 / 标签 / 引擎…"></label>
+      <span id="song-list-count" class="muted"></span>
+    </div>
     <div id="song-list" class="song-grid"></div>
+    <div id="song-list-pager" class="row between" hidden></div>
   </div>
   <div class="card" data-section-group="song_inbox">
     <div class="row between">
@@ -73,6 +78,10 @@
         <input id="song-inbox-file" type="file" accept=".mp3,.wav,.ogg,.opus,.m4a,.flac">
         <button id="song-inbox-upload" type="button" class="secondary">上传到收件箱</button>
       </div>
+      <div id="song-inbox-progress" class="cloud-progress-row" hidden>
+        <div class="row between"><span id="song-inbox-progress-text" class="muted">准备上传…</span><button id="song-inbox-cancel" type="button" class="secondary">取消上传</button></div>
+        <progress id="song-inbox-progress-bar" max="100" value="0"></progress>
+      </div>
     </div>
     <h3>待学原曲收件箱（<code>inbox/</code>）</h3>
     <div id="song-inbox-table" class="table"></div>
@@ -89,6 +98,7 @@
           </div>
           <div class="row">
             <button id="song-storage-save" type="submit" class="primary" disabled>保存目录配置</button>
+            <button id="song-storage-probe" type="button" class="secondary" disabled>重新探测</button>
             <button id="song-storage-reset" type="button" class="secondary" disabled>恢复默认配置</button>
           </div>
         </form>
@@ -150,6 +160,10 @@
             </label>
             <button id="song-ref-voice-upload" type="button" class="secondary">上传参考干声</button>
           </div>
+        </div>
+        <div id="song-ref-voice-progress" class="cloud-progress-row" hidden>
+          <div class="row between"><span id="song-ref-voice-progress-text" class="muted">准备上传…</span><button id="song-ref-voice-cancel" type="button" class="secondary">取消上传</button></div>
+          <progress id="song-ref-voice-progress-bar" max="100" value="0"></progress>
         </div>
         <p id="song-ref-voice-hint" class="muted">正在检测 Drive <code>models/</code> 中的参考干声…</p>
         <details id="song-learn-svc-adv" class="provider-fold">
@@ -219,6 +233,10 @@
         <label for="song-tags">风格标签（可选）<input id="song-tags" maxlength="80" placeholder="例如：温柔 晚安"></label>
         <label for="song-start">起始秒数（0～600）<input id="song-start" type="number" min="0" max="600" step="0.5" value="0"></label>
         <label for="song-duration">截取时长秒（5～58）<input id="song-duration" type="number" min="5" max="58" step="1" value="50"></label>
+      </div>
+      <div id="song-upload-progress" class="cloud-progress-row" hidden>
+        <div class="row between"><span id="song-upload-progress-text" class="muted">准备上传…</span><button id="song-upload-cancel" type="button" class="secondary">取消上传</button></div>
+        <progress id="song-upload-progress-bar" max="100" value="0"></progress>
       </div>
       <div class="row"><button type="submit" class="primary">上传并切片转码</button><button id="song-clear-file" type="button" class="secondary">清空文件</button></div>
     </form>

@@ -571,21 +571,23 @@ async def test_moderation_status_throttles_prune(settings, store, message, monke
             offender.model_copy(update={"event_id": f"e-{i}"}), "prompt_injection"
         )
 
-    # Advance past strike/proposal expiry so prune() would actually have work to write.
+    # Advance past strike/proposal expiry: default status() stays strictly read-only (no write).
     wall[0] += 200_000.0
-    await mod.status()  # First call runs prune and records mono=1000.0
+    sqls = _spy_store_sql(store, monkeypatch)
+    st = await mod.status()
+    assert not any("BEGIN IMMEDIATE" in s for s in sqls)
+    assert st["proposals"] and st["proposals"][0]["status"] == "expired"
 
-    # Add another strike & expire it, then call status() within 300s -> throttled.
+    # Even after >= 300s, default GET status() stays strictly read-only.
     await mod.record_strike(offender.model_copy(update={"event_id": "e-new"}), "prompt_injection")
     wall[0] += 90_000.0
-    mono[0] += 60.0
-    sqls = _spy_store_sql(store, monkeypatch)
+    mono[0] += 360.0
+    sqls.clear()
     await mod.status()
     assert not any("BEGIN IMMEDIATE" in s for s in sqls)
 
-    # After >= 300s (or force_prune=True), prune() runs again.
-    mono[0] += 300.0
-    await mod.status()
+    # Explicit force_prune=True (or background janitor prune()) performs the DB write.
+    await mod.status(force_prune=True)
     assert any("BEGIN IMMEDIATE" in s for s in sqls)
 
 

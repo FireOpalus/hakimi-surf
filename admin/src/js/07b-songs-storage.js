@@ -2,56 +2,20 @@
 const {$,text,el,pill,pillRow,selectOption,dateTime,table,button,dirtyRegistry,clearDirty,cfgSourceLabels}=App.core;
 const api=(...a)=>App.core.api(...a),apiRaw=(...a)=>App.core.apiRaw(...a),notice=(...a)=>App.core.notice(...a),promptDialog=(...a)=>App.core.promptDialog(...a);
 
-const defaultRvcParams={
-  model_name:'hakimi',
-  volume_envelope:0.25,
-  skip_dereverb:false,
-  index_rate:0.15,
-  protect:0.42,
-  backing_gain_db:-14,
-  skip_backing:true
-};
+const defaultRvcParams={model_name:'hakimi',volume_envelope:0.25,skip_dereverb:false,index_rate:0.15,protect:0.42,backing_gain_db:-14,skip_backing:true};
+const SONG_BLOB_CACHE_MAX=12,SONG_PAGE_SIZE=50;
+const defaultSongLimits={maxUploadBytes:100*1024*1024,maxDurationSeconds:58,maxSongs:300,maxLibraryBytes:500*1024*1024,availableEngines:['dual','yingmusic_svc','seed_vc','rvc']};
 const songsState={
-  generation:0,
-  storageGen:0,
-  selectedFile:null,
-  pendingLearn:null,
-  pendingRefVoice:null,
-  lastStorage:null,
-  defaultEngine:'dual',
-  rvcParamsTouched:false,
-  currentRvcDefaults:{...defaultRvcParams},
-  blobCache:new Map()
+  generation:0,storageGen:0,selectedFile:null,pendingLearn:null,pendingRefVoice:null,
+  lastStorage:null,lastItems:[],pageLimit:SONG_PAGE_SIZE,activeAudio:null,activeUploads:new Set(),
+  defaultEngine:'dual',...defaultSongLimits,rvcParamsTouched:false,
+  currentRvcDefaults:{...defaultRvcParams},blobCache:new Map()
 };
 
-const songEngineLabels={
-  dual:'双引擎猫猫亲挑（YingMusic-SVC + Seed-VC）',
-  yingmusic_svc:'YingMusic-SVC',
-  seed_vc:'Seed-VC',
-  rvc:'经典 RVC',
-  local:'本地上传'
-};
-const songEngineShortLabels={
-  dual:'双引擎亲挑',
-  yingmusic_svc:'YingMusic-SVC',
-  seed_vc:'Seed-VC',
-  rvc:'RVC',
-  local:'本地上传'
-};
-const songEnginePillVariant={
-  yingmusic_svc:'vertex',
-  seed_vc:'ok',
-  rvc:'free',
-  dual:'paid',
-  local:'muted'
-};
-const songAuditionStatusLabels={
-  picked:'猫猫原声亲听自选',
-  fallback_single:'单候选自动入库',
-  fallback_error:'亲听降级保底入库',
-  manual:'手动指定版本',
-  none:''
-};
+const songEngineLabels={dual:'双引擎猫猫亲挑（YingMusic-SVC + Seed-VC）',yingmusic_svc:'YingMusic-SVC',seed_vc:'Seed-VC',rvc:'经典 RVC',local:'本地上传'};
+const songEngineShortLabels={dual:'双引擎亲挑',yingmusic_svc:'YingMusic-SVC',seed_vc:'Seed-VC',rvc:'RVC',local:'本地上传'};
+const songEnginePillVariant={yingmusic_svc:'vertex',seed_vc:'ok',rvc:'free',dual:'paid',local:'muted'};
+const songAuditionStatusLabels={picked:'猫猫原声亲听自选',fallback_single:'单候选自动入库',fallback_error:'亲听降级保底入库',manual:'手动指定版本',none:''};
 const songPitchHints={
   dual:'双引擎模式：YingMusic-SVC 固定 0 半音防与伴奏走调；Seed-VC 按上方 Pitch 移调（默认 0），双版均存档保留并由猫猫原声亲听自选。',
   yingmusic_svc:'YingMusic-SVC 严格锁定 0 半音防与伴奏走调（此模式下忽略非 0 Pitch 移调）。',
@@ -98,6 +62,7 @@ const songErrorLabels={
   colab_unconfigured:'Colab 云端算力 Worker 尚未配置，请先在「Colab 云端算力」检查配置',
   colab_disabled:'Colab 云端算力调度当前已关闭，请先开启后再试',
   colab_worker_unavailable:'Colab Worker 当前离线或不可达，请稍后重试',
+  colab_worker_timeout:'Colab GPU Worker 响应超时，请稍后重试',
   colab_gpu_not_allowed:'翻唱作业（SVC/RVC）暂不支持该 GPU 型号（已排除不兼容卡型）',
   colab_daily_job_limit:'今日 Colab 作业次数已达上限',
   colab_daily_cu_budget:'今日 Colab CU 预算已耗尽',
@@ -106,50 +71,86 @@ const songErrorLabels={
   colab_inbox_upload_too_large:'上传原曲超过 100 MiB 上限',
   colab_drive_invalid_file:'原曲文件名无效或不在 Hakimi_Songs/ 目录内',
   colab_drive_not_configured:'Google Drive Hakimi_Songs/ 目录尚未初始化或未配置',
-  song_upload_too_large:'上传音频超过 100 MiB 上限',
-  song_audio_required:'请先选择有效的音频文件'
+  song_upload_too_large:'上传音频超过体积上限',
+  song_upload_timeout:'音频上传超时，请检查网络后重试',
+  song_ref_voice_upload_timeout:'参考干声上传超时，请稍后重试',
+  invalid_song_clip:'音频裁剪起始秒数或时长参数无效',
+  invalid_content_length:'上传请求体长度（Content-Length）无效',
+  song_drive_file_too_large:'Drive 云盘原曲文件超过体积上限',
+  song_drive_file_outside_scope:'目标文件不在 Hakimi_Songs/ 允许目录范围内',
+  song_audio_unavailable:'曲目音频暂时不可用（本地与 Drive 均未能读取）',
+  song_not_found:'未找到对应的翻唱曲目',
+  song_audio_required:'请先选择有效的音频文件',
+  'HTTP 413':'上传文件超过服务器请求体上限（413）'
 };
 const songStorageSourceLabels={
-  sqlite:'后台 SQLite 覆盖（重启保留）',
-  admin:'后台 SQLite 覆盖（重启保留）',
-  legacy_sqlite:'旧 Colab SQLite 配置兼容迁移',
-  env:'环境变量默认配置',
+  sqlite:'后台 SQLite 覆盖（重启保留）',admin:'后台 SQLite 覆盖（重启保留）',
+  legacy_sqlite:'旧 Colab SQLite 配置兼容迁移',env:'环境变量默认配置',
   legacy_env:'环境变量兼容配置（COLAB_DRIVE_SONGS_FOLDER_ID）',
-  default:'默认配置（My Drive 自动查找 Hakimi_Songs）',
-  auto:'默认配置（My Drive 自动查找 Hakimi_Songs）',
-  none:'未配置'
+  default:'默认配置（My Drive 自动查找 Hakimi_Songs）',auto:'默认配置（My Drive 自动查找 Hakimi_Songs）',none:'未配置'
 };
 function mapSongError(err){
   const msg=String(err?.message||'操作失败');
   const code=msg.split('（')[0].trim();
-  return songErrorLabels[code]||msg;
+  if(songErrorLabels[code])return songErrorLabels[code];
+  if(code.startsWith('HTTP 413'))return songErrorLabels['HTTP 413'];
+  return msg;
+}
+function checkFormDirty(formId){
+  if(App.core.isFormDirty)return Boolean(App.core.isFormDirty&&App.core.isFormDirty(formId));
+  const form=typeof formId==='string'?$(formId):formId;
+  return Boolean(form&&dirtyRegistry.get(form)?.dirty);
+}
+function normalizeSongMime(file){
+  const t=String(file?.type||'').split(';')[0].trim().toLowerCase();
+  return /^audio\/(?:mpeg|mp3|wav|x-wav|wave|ogg|opus|mp4|x-m4a|flac)$/.test(t)?t:'application/octet-stream';
+}
+function sanitizeUploadFilename(name){
+  let s=String(name||'audio.mp3').replace(/[\x00-\x1f/\\]+/g,'_').trim();
+  while(s.includes('..'))s=s.replace(/\.\./g,'_');
+  return s||'audio.mp3';
 }
 function formatByteSize(bytes){
   const n=Number(bytes||0);
   if(!Number.isFinite(n)||n<=0)return '0 B';
-  if(n>=1048576)return (n/1048576).toFixed(2)+' MiB';
-  if(n>=1024)return Math.ceil(n/1024)+' KiB';
-  return n+' B';
+  return n>=1048576?(n/1048576).toFixed(2)+' MiB':n>=1024?Math.ceil(n/1024)+' KiB':n+' B';
 }
 function formatInboxTime(v){
   if(!v)return '—';
   if(typeof v==='number')return dateTime(v);
   const parsed=Date.parse(String(v));
-  if(Number.isFinite(parsed))return new Date(parsed).toLocaleString('zh-CN',{timeZone:App.core.displayZone,hour12:false});
-  return String(v);
+  return Number.isFinite(parsed)?new Date(parsed).toLocaleString('zh-CN',{timeZone:App.core.displayZone,hour12:false}):String(v);
 }
 function sanitizeSongTitleStem(filename){
   const stem=String(filename||'').replace(/\.[^.]+$/,'');
-  const cleaned=stem.replace(/[^\p{L}\p{M}\p{N}\s_\-'’‘&!?！？,，.。、~～+:：·・—–()（）\[\]【】「」『』@#%*=♡♥★☆♪♫]/gu,' ').replace(/\s+/g,' ').trim();
-  return cleaned.slice(0,60).trim();
+  return stem.replace(/[^\p{L}\p{M}\p{N}\s_\-'’‘&!?！？,，.。、~～+:：·・—–()（）\[\]【】「」『』@#%*=♡♥★☆♪♫]/gu,' ').replace(/\s+/g,' ').trim().slice(0,60).trim();
+}
+function getCachedSongBlob(key){
+  if(!songsState.blobCache.has(key))return '';
+  const url=songsState.blobCache.get(key);
+  songsState.blobCache.delete(key);songsState.blobCache.set(key,url);
+  return url;
+}
+function putCachedSongBlob(key,url){
+  if(songsState.blobCache.has(key)){
+    const prev=songsState.blobCache.get(key);
+    if(prev&&prev!==url)URL.revokeObjectURL(prev);
+    songsState.blobCache.delete(key);
+  }
+  songsState.blobCache.set(key,url);
+  while(songsState.blobCache.size>SONG_BLOB_CACHE_MAX){
+    const oldestKey=songsState.blobCache.keys().next().value;
+    const oldestUrl=songsState.blobCache.get(oldestKey);
+    songsState.blobCache.delete(oldestKey);
+    if(oldestUrl)URL.revokeObjectURL(oldestUrl);
+  }
+  return url;
 }
 function revokeSongBlobs(songId,onlyActive=false){
-  const prefix=String(songId||'')+':';
+  const prefix=String(songId||'')+':',activePrefix=prefix+'active';
   for(const [key,url] of [...songsState.blobCache.entries()]){
-    const match=onlyActive?(key===songId||key===prefix+'active'):(key===songId||key.startsWith(prefix));
-    if(match){
-      URL.revokeObjectURL(url);
-      songsState.blobCache.delete(key);
+    if(onlyActive?(key===songId||key===activePrefix||key.startsWith(activePrefix+':')):(key===songId||key.startsWith(prefix))){
+      URL.revokeObjectURL(url);songsState.blobCache.delete(key);
     }
   }
 }
@@ -279,16 +280,10 @@ function renderSongLearnGpuPolicy(policy){
   sel.value=prev&&allowed.includes(prev)?prev:'';
 }
 function clearSongLearnForm(){
-  $('song-learn-title').value='';
-  $('song-learn-artist').value='';
-  $('song-learn-tags').value='';
+  for(const id of ['song-learn-title','song-learn-artist','song-learn-tags','song-learn-inbox','song-learn-gpu','song-learn-ref-voice','song-learn-svc-steps'])if($(id))$(id).value='';
   $('song-learn-pitch').value='0';
-  $('song-learn-inbox').value='';
-  $('song-learn-gpu').value='';
   $('song-learn-auto-search').checked=true;
   if($('song-learn-engine'))$('song-learn-engine').value=songsState.defaultEngine||'dual';
-  if($('song-learn-ref-voice'))$('song-learn-ref-voice').value='';
-  if($('song-learn-svc-steps'))$('song-learn-svc-steps').value='';
   if($('song-learn-model'))$('song-learn-model').value=songsState.currentRvcDefaults.model_name||'hakimi';
   songsState.rvcParamsTouched=false;
   applySongRvcDefaults(songsState.currentRvcDefaults,true);
@@ -344,26 +339,82 @@ function prefillSongLearn(item){
 }
 function songRequest(path,method='GET',body,extraHeaders={}){
   return apiRaw('/admin/api/songs'+path,method,body,{
+    contentType:body?normalizeSongMime(body):undefined,
     extraHeaders,
-    mapError:detail=>songErrorLabels[detail]||detail
-  });
-}
-async function uploadSongDriveAudio(url,file){
-  const contentType=(file.type&&/^audio\/(?:mpeg|mp3|wav|x-wav|wave|ogg|opus|mp4|x-m4a|flac)$/i.test(file.type))?file.type:'application/octet-stream';
-  const r=await apiRaw(url,'POST',file,{
-    signal:App.core.sessionRequests.signal,
-    contentType,
-    extraHeaders:{'X-Drive-Filename':encodeURIComponent(file.name)},
     mapError:detail=>mapSongError({message:detail})
   });
-  let data=null;
-  try{data=await r.json();}catch{}
-  if(App.core.sessionRequests.signal.aborted)throw new DOMException('请求已取消','AbortError');
-  if(!data)throw Error('服务器未返回有效 JSON');
-  return data;
 }
-function uploadInboxAudio(file){return uploadSongDriveAudio('/admin/api/songs/inbox',file);}
-function uploadRefVoiceAudio(file){return uploadSongDriveAudio('/admin/api/songs/ref-voices',file);}
+function uploadSongAudio(url,file,opts={}){
+  const contentType=normalizeSongMime(file);
+  const extraHeaders=opts.extraHeaders||{};
+  if(typeof XMLHttpRequest!=='function'){
+    return (async()=>{
+      const r=await apiRaw(url,'POST',file,{
+        signal:App.core.sessionRequests.signal,
+        contentType,
+        extraHeaders,
+        mapError:detail=>mapSongError({message:detail})
+      });
+      let data=null;
+      try{data=await r.json();}catch{}
+      if(App.core.sessionRequests.signal.aborted)throw new DOMException('请求已取消','AbortError');
+      if(!data)throw Error('服务器未返回有效 JSON');
+      return data;
+    })();
+  }
+  return new Promise((resolve,reject)=>{
+    const xhr=new XMLHttpRequest(),startedAt=Date.now(),sig=App.core.sessionRequests?.signal;
+    const abortXhr=()=>{try{xhr.abort();}catch{}};
+    const cleanup=()=>{songsState.activeUploads.delete(xhr);sig?.removeEventListener?.('abort',abortXhr);};
+    songsState.activeUploads.add(xhr);
+    sig?.addEventListener?.('abort',abortXhr,{once:true});
+    if(typeof opts.registerAbort==='function')opts.registerAbort(abortXhr);
+    xhr.open('POST',url,true);
+    xhr.withCredentials=false;
+    xhr.setRequestHeader('Authorization','Bearer '+App.core.token);
+    xhr.setRequestHeader('Content-Type',contentType);
+    for(const [k,v] of Object.entries(extraHeaders))xhr.setRequestHeader(k,String(v));
+    if(xhr.upload){
+      xhr.upload.onprogress=e=>{
+        if(typeof opts.reportProgress!=='function')return;
+        const loaded=Number(e?.loaded||0);
+        const total=Number(e?.total||file?.size||0);
+        const pct=total>0?Math.min(100,Math.round((loaded/total)*100)):0;
+        const elapsed=Math.max(0.05,(Date.now()-startedAt)/1000);
+        opts.reportProgress({loaded,total,pct,speedBps:loaded/elapsed});
+      };
+    }
+    xhr.onload=()=>{
+      cleanup();
+      let data=null;
+      try{data=JSON.parse(xhr.responseText||'');}catch{}
+      if(xhr.status<200||xhr.status>=300){
+        if(xhr.status===403)App.core.logout();
+        const detail=data?.detail||(xhr.status===401?'管理口令已失效，请重新验证会话':('HTTP '+xhr.status));
+        reject(Error(mapSongError({message:detail})));
+        return;
+      }
+      if(!data){reject(Error('服务器未返回有效 JSON'));return;}
+      resolve(data);
+    };
+    xhr.onerror=()=>{cleanup();reject(Error('网络错误，上传失败'));};
+    xhr.onabort=()=>{cleanup();reject(new DOMException('上传已取消','AbortError'));};
+    xhr.ontimeout=()=>{cleanup();reject(Error(mapSongError({message:'song_upload_timeout'})));};
+    xhr.send(file);
+  });
+}
+function uploadSongDriveAudio(url,file,opts={}){
+  const safeName=sanitizeUploadFilename(file?.name);
+  return uploadSongAudio(url,file,{
+    ...opts,
+    extraHeaders:{'X-Drive-Filename':encodeURIComponent(safeName),...(opts.extraHeaders||{})}
+  });
+}
+function uploadInboxAudio(file,opts={}){return uploadSongDriveAudio('/admin/api/songs/inbox',file,opts);}
+function uploadRefVoiceAudio(file,opts={}){return uploadSongDriveAudio('/admin/api/songs/ref-voices',file,opts);}
+function uploadManualSongAudio(file,headers,opts={}){
+  return uploadSongAudio('/admin/api/songs/upload',file,{...opts,extraHeaders:headers});
+}
 function renderSongStorageDetails(storage,opts={}){
   const st=storage&&typeof storage==='object'?storage:{};
   const configured=Boolean(st.configured);
@@ -386,7 +437,7 @@ function renderSongStorageDetails(storage,opts={}){
       rows.push([label,folders[k]||'未就绪']);
     }
   }else{
-    rows.push(['Drive Hakimi_Songs/ 目录状态',configured?(err?'目录读取异常：'+mapSongError({message:err}):'凭据已就绪，点击「刷新收件箱」探测目录 ID'):'尚未配置 Google Drive OAuth 凭据']);
+    rows.push(['Drive Hakimi_Songs/ 目录状态',configured?(err?'目录读取异常：'+mapSongError({message:err}):'凭据已就绪，点击「重新探测」或「刷新收件箱」探测目录 ID'):'尚未配置 Google Drive OAuth 凭据']);
   }
   $('song-drive-details').replaceChildren(...rows.map(([k,v])=>{
     const row=el('div');row.append(el('dt',k),el('dd',v));return row;
@@ -397,6 +448,7 @@ function renderSongStorageDetails(storage,opts={}){
     clearDirty('song-storage-form');
   }
   $('song-storage-save').disabled=false;
+  if($('song-storage-probe'))$('song-storage-probe').disabled=false;
   $('song-storage-reset').disabled=false;
 }
 function renderSongInboxSelect(items,errMsg=''){
@@ -467,7 +519,7 @@ function renderSongInboxTable(items,errMsg=''){
             pitch:0,
             engine:eng,
             auto_search:false
-          });
+          },{timeout:300000});
         }catch(err){
           if(err?.name==='AbortError')throw err;
           throw Error(mapSongError(err));
@@ -482,27 +534,31 @@ function renderSongInboxTable(items,errMsg=''){
       formatInboxTime(item.modified_time),
       ops
     ];
-  }));
+  }),'Drive inbox 暂无待学原曲，可在上方检索候选原曲或上传本地音频。');
 }
-async function loadSongStorage(strict=false,expectedGen=null){
+async function loadSongStorage(strict=false,expectedGen=null,force=false){
   const storageGen=++songsState.storageGen;
   try{
-    const st=await api('songs/storage');
+    const st=force?await api('songs/storage/refresh','POST'):await api('songs/storage');
     if(!App.core.token||storageGen!==songsState.storageGen||(expectedGen!==null&&expectedGen!==songsState.generation))return null;
-    const preserveInput=expectedGen!==null&&Boolean(dirtyRegistry.get($('song-storage-form'))?.dirty);
+    const preserveInput=(expectedGen!==null||force)&&checkFormDirty('song-storage-form');
     renderSongStorageDetails(st,{preserveInput});
     return st;
   }catch(err){
     if(err?.name==='AbortError')throw err;
     if(storageGen!==songsState.storageGen||(expectedGen!==null&&expectedGen!==songsState.generation))return null;
-    if(strict)throw Error(mapSongError(err));
+    if(strict){
+      const mapped=mapSongError(err);
+      text('song-storage-source','Drive 目录探测失败：'+mapped);
+      throw Error(mapped);
+    }
     return null;
   }
 }
-async function loadSongInbox(strict=false,expectedGen=null){
+async function loadSongInbox(strict=false,expectedGen=null,force=false){
   let items=[],errMsg='';
   try{
-    const res=await api('songs/inbox');
+    const res=force?await api('songs/inbox/refresh','POST'):await api('songs/inbox');
     if(!App.core.token||(expectedGen!==null&&expectedGen!==songsState.generation))return 0;
     items=Array.isArray(res)?res:(Array.isArray(res?.items)?res.items:[]);
     if(res&&res.folders&&typeof res.folders==='object'&&songsState.lastStorage&&!songsState.lastStorage.folders){
@@ -523,10 +579,10 @@ async function loadSongInbox(strict=false,expectedGen=null){
   renderSongInboxSelect(items,errMsg);
   return items.length;
 }
-async function loadSongVoices(strict=false,expectedGen=null){
+async function loadSongVoices(strict=false,expectedGen=null,force=false){
   let data=null,errMsg='';
   try{
-    data=await api('songs/voices');
+    data=force?await api('songs/voices/refresh','POST'):await api('songs/voices');
     if(!App.core.token||(expectedGen!==null&&expectedGen!==songsState.generation))return null;
   }catch(err){
     if(err?.name==='AbortError')throw err;
@@ -541,15 +597,10 @@ async function loadSongVoices(strict=false,expectedGen=null){
   renderSongVoices(data,errMsg);
   return data;
 }
-const songFinderProviderLabels={
-  bilibili_public:'B 站公开源',
-  youtube:'YouTube'
-};
+const songFinderProviderLabels={bilibili_public:'B 站公开源',youtube:'YouTube'};
 function formatSongDurationSec(sec){
   const n=Math.max(0,Math.round(Number(sec||0)));
-  const m=Math.floor(n/60);
-  const s=n%60;
-  return m+':'+String(s).padStart(2,'0');
+  return Math.floor(n/60)+':'+String(n%60).padStart(2,'0');
 }
 function renderSongFinderStatus(sf){
   const box=$('song-finder-pills');
@@ -611,7 +662,7 @@ function renderSongFinderResults(data,queryTitle,queryArtist){
         artist:cleanArtist,
         candidate_id:String(item.candidate_id||''),
         strategy:'auto'
-      });
+      },{timeout:300000});
       if(res?.song_finder)renderSongFinderStatus(res.song_finder);
       const savedName=String(res?.name||'');
       const savedId=String(res?.file_id||res?.id||'');
@@ -665,7 +716,8 @@ Object.defineProperties(App.views,{
 });
 
 Object.assign(App.views,{
-  songsState,defaultRvcParams,songEngineLabels,songEngineShortLabels,songEnginePillVariant,
+  songsState,defaultRvcParams,defaultSongLimits,SONG_BLOB_CACHE_MAX,SONG_PAGE_SIZE,
+  songEngineLabels,songEngineShortLabels,songEnginePillVariant,
   songAuditionStatusLabels,songPitchHints,songErrorLabels,songStorageSourceLabels,
   defaultLearnGpuPolicy,songFinderProviderLabels,
   applySongRvcDefaults,syncSongLearnEngineFields,renderSongVoices,renderSongLearnGpuPolicy,
@@ -674,9 +726,10 @@ Object.assign(App.views,{
 });
 
 Object.assign(App.actions,{
-  mapSongError,formatByteSize,formatInboxTime,sanitizeSongTitleStem,revokeSongBlobs,
+  mapSongError,normalizeSongMime,sanitizeUploadFilename,formatByteSize,formatInboxTime,
+  sanitizeSongTitleStem,getCachedSongBlob,putCachedSongBlob,revokeSongBlobs,
   formatTakeAcousticSummary,formatSongDurationSec,prefillSongLearn,songRequest,
-  uploadSongDriveAudio,uploadInboxAudio,uploadRefVoiceAudio,
+  uploadSongAudio,uploadSongDriveAudio,uploadInboxAudio,uploadRefVoiceAudio,uploadManualSongAudio,
   loadSongStorage,loadSongInbox,loadSongVoices
 });
 })(App);

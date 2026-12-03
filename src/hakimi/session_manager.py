@@ -11,10 +11,12 @@ from pathlib import Path
 
 import aiosqlite
 
+from . import dual_memory
 from .audio_media import format_audio_memory_tag
 from .bot_server import history_lines, is_persona_owner
 from .config import Settings
 from .context_budget import estimate_tokens
+from .dual_memory import MAX_ENTRIES as DUAL_MAX_ENTRIES
 from .dual_memory import SCHEMA as DUAL_SCHEMA
 from .dual_memory import DualMemory
 from .models import Message
@@ -741,36 +743,209 @@ class SessionManager:
                 "enabled": enabled,
             }
 
-    async def admin_list_summary(self, message: Message) -> dict:
-        """Return lightweight session list metadata in a single DB open without decrypting logs."""
-        async with self.database(message) as (db, key):
-            async with db.execute("SELECT enabled FROM session_meta") as cur:
-                enabled = bool((await cur.fetchone())[0])
-            await self._fold_history(db, key, message)
-            async with db.execute("SELECT summary,epoch,version FROM rolling_state") as cur:
-                summary_blob, epoch, version = await cur.fetchone()
-            async with db.execute("SELECT ready FROM memory_control") as cur:
-                dual_ready = bool((await cur.fetchone())[0])
-            if enabled:
-                async with db.execute("SELECT COUNT(*) FROM recent_messages") as cur:
-                    recent_count = (await cur.fetchone())[0]
-                summary_chars = (
-                    len(self.vault.open(key, summary_blob))
-                    if summary_blob and not dual_ready
-                    else 0
-                )
-                dual_stats = await self.dual.stats_in_db(db, key, epoch, version)
-            else:
-                recent_count = 0
-                summary_chars = 0
-                dual_stats = {"dual_entries_count": 0, "dual_chars": 0}
-        return {
-            "enabled": enabled,
-            "dual_ready": dual_ready,
-            "summary_chars": summary_chars,
-            "recent_count": recent_count,
-            **dual_stats,
+    def _admin_list_summary_sync(
+        self,
+        message: Message,
+        key: str,
+        path: Path,
+        now: float,
+        cached_stats: tuple[int, int, int, int] | None,
+    ) -> tuple[dict, tuple[int, int, int, int] | None, bool]:
+        """Strictly read-only sync SQLite + Vault summary (for asyncio.to_thread)."""
+        default_summary = {
+            "enabled": bool(self.s.session_default_enabled),
+            "dual_ready": False,
+            "summary_chars": 0,
+            "recent_count": 0,
+            "dual_entries_count": 0,
+            "dual_chars": 0,
         }
+        self._check_not_symlink(path)
+        if self._db_fingerprint(path) is None:
+            self._evict_initialized(path, key)
+            return default_summary, None, False
+        uri = self._readonly_uri(path)
+        try:
+            conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+        except sqlite3.OperationalError:
+            if self._db_fingerprint(path) is None:
+                self._evict_initialized(path, key)
+                return default_summary, None, False
+            raise
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            try:
+                try:
+                    row = conn.execute("SELECT identity, enabled FROM session_meta").fetchone()
+                except sqlite3.OperationalError:
+                    return default_summary, None, False
+                if not row:
+                    return default_summary, None, False
+                if self.vault.open(key, row[0]) != message.session_parts(self.s.namespace):
+                    raise Rejected("session_identity_mismatch")
+                enabled = bool(row[1])
+                try:
+                    rstate = conn.execute(
+                        "SELECT summary, expires, epoch, version FROM rolling_state"
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    rstate = None
+                if rstate:
+                    summary_blob, summary_expires, epoch, version = (
+                        rstate[0],
+                        float(rstate[1] or 0.0),
+                        int(rstate[2] or 0),
+                        int(rstate[3] or 0),
+                    )
+                else:
+                    summary_blob, summary_expires, epoch, version = None, 0.0, 0, 0
+                has_dual = True
+                try:
+                    mc_row = conn.execute("SELECT ready FROM memory_control").fetchone()
+                    dual_ready = bool(mc_row[0]) if mc_row else False
+                except sqlite3.OperationalError:
+                    dual_ready = False
+                    has_dual = False
+
+                new_cache_entry: tuple[int, int, int, int] | None = None
+                cache_hit = False
+                if enabled:
+                    try:
+                        rc_row = conn.execute(
+                            "SELECT COUNT(*) FROM recent_messages WHERE expires>?",
+                            (now,),
+                        ).fetchone()
+                        recent_count = int(rc_row[0]) if rc_row else 0
+                    except sqlite3.OperationalError:
+                        recent_count = 0
+                    summary_chars = (
+                        len(self.vault.open(key, summary_blob))
+                        if summary_blob and summary_expires > now and not dual_ready
+                        else 0
+                    )
+                    if has_dual:
+                        prof_count = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM (SELECT 1 FROM member_profiles "
+                                "WHERE deleted=0 AND (expires=0 OR expires>?) LIMIT ?)",
+                                (now, DUAL_MAX_ENTRIES),
+                            ).fetchone()[0]
+                        )
+                        chron_count = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM (SELECT 1 FROM chronicle_events "
+                                "WHERE deleted=0 LIMIT ?)",
+                                (DUAL_MAX_ENTRIES,),
+                            ).fetchone()[0]
+                        )
+                        active_count = prof_count + chron_count
+                        if active_count == 0:
+                            active_chars = 0
+                        elif cached_stats is not None and cached_stats[:3] == (
+                            epoch,
+                            version,
+                            active_count,
+                        ):
+                            active_chars = cached_stats[3]
+                            cache_hit = True
+                        else:
+                            active_chars = 0
+                            if prof_count:
+                                for uid, slot, blob in conn.execute(
+                                    "SELECT member_id,slot,payload FROM member_profiles "
+                                    "WHERE deleted=0 AND (expires=0 OR expires>?) LIMIT ?",
+                                    (now, DUAL_MAX_ENTRIES),
+                                ).fetchall():
+                                    data = self.vault.open(key + f":p:{uid}:{slot}", blob)
+                                    active_chars += len(str(data.get("text", "")))
+                            if chron_count:
+                                for ident, blob in conn.execute(
+                                    "SELECT id,payload FROM chronicle_events "
+                                    "WHERE deleted=0 LIMIT ?",
+                                    (DUAL_MAX_ENTRIES,),
+                                ).fetchall():
+                                    data = self.vault.open(key + ":e:" + ident, blob)
+                                    active_chars += len(str(data.get("text", "")))
+                            new_cache_entry = (epoch, version, active_count, active_chars)
+
+                        jobs = dict(
+                            conn.execute(
+                                "SELECT CASE WHEN status='attempted' "
+                                "AND (attempted_at IS NULL OR attempted_at='' OR attempted_at<?) "
+                                "THEN 'unconfirmed' ELSE status END,COUNT(*) "
+                                "FROM memory_slice_jobs GROUP BY 1",
+                                (dual_memory._PROCESS_STARTED_AT,),
+                            ).fetchall()
+                        )
+                        retry_info = None
+                        try:
+                            retry_row = conn.execute(
+                                "SELECT j.batch_id,j.flex_failures,j.retry_at,COUNT(*) "
+                                "FROM memory_slice_jobs j "
+                                "JOIN cold_history_slices c ON c.id=j.id "
+                                "WHERE c.epoch=? AND j.status='pending' AND j.flex_failures>0 "
+                                "GROUP BY j.batch_id,j.flex_failures,j.retry_at "
+                                "ORDER BY j.retry_at,MIN(c.created),j.batch_id LIMIT 1",
+                                (epoch,),
+                            ).fetchone()
+                            if retry_row:
+                                retry_info = {
+                                    "retry_number": retry_row[1],
+                                    "next_retry_at": retry_row[2],
+                                    "slices": retry_row[3],
+                                }
+                        except sqlite3.OperationalError as exc:
+                            if "no such column" not in str(exc).lower():
+                                raise
+                        dual_stats = {
+                            "dual_entries_count": active_count,
+                            "dual_chars": active_chars,
+                            "flex_retry": retry_info,
+                            "archive_failed_slices": jobs.get("failed", 0),
+                            "archive_unconfirmed_slices": jobs.get("unconfirmed", 0),
+                        }
+                    else:
+                        dual_stats = {"dual_entries_count": 0, "dual_chars": 0}
+                else:
+                    recent_count = 0
+                    summary_chars = 0
+                    dual_stats = {"dual_entries_count": 0, "dual_chars": 0}
+                return (
+                    {
+                        "enabled": enabled,
+                        "dual_ready": dual_ready,
+                        "summary_chars": summary_chars,
+                        "recent_count": recent_count,
+                        **dual_stats,
+                    },
+                    new_cache_entry,
+                    cache_hit,
+                )
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+        finally:
+            conn.close()
+
+    async def admin_list_summary(self, message: Message) -> dict:
+        """Return lightweight read-only session metadata off the event loop (no writes/folds)."""
+        key, path = self.key(message), self.path(message)
+        now = time.time()
+        async with self.locks[int(key[:8], 16) % len(self.locks)]:
+            cached_stats = self.dual._stats_cache.get(key)
+            summary, new_cache_entry, cache_hit = await asyncio.to_thread(
+                self._admin_list_summary_sync, message, key, path, now, cached_stats
+            )
+            if new_cache_entry is not None:
+                self.dual._stats_cache[key] = new_cache_entry
+                self.dual._stats_cache.move_to_end(key)
+                while len(self.dual._stats_cache) > DUAL_MAX_ENTRIES:
+                    self.dual._stats_cache.popitem(last=False)
+            elif cache_hit and key in self.dual._stats_cache:
+                self.dual._stats_cache.move_to_end(key)
+        return summary
 
     async def remember(self, message: Message, user: str, assistant: str, *, expected_epoch=None):
         async with self.database(message) as (db, key):

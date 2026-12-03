@@ -7,6 +7,7 @@ let accountBalanceState=null;
 let cachedProvidersOverview=null;
 let cachedGcpOverview=null;
 let cachedColabOverview=null;
+let cachedSystemModules=null;
 let colabUnavailableReason='';
 let lastOverviewDash=null;
 let lastLedgerDash=null;
@@ -14,6 +15,18 @@ let cloudTrendDays=14;
 let colabFetchGen=0;
 let colabAutoRefreshTimer=null;
 let colabLoading=false;
+let overviewLightweightTicks=0;
+let overviewCloudFoldInitialized=false;
+let gcpBqFormHydrated=false;
+let gcpMonFormHydrated=false;
+let balanceFormHydrated=false;
+let budgetFormHydrated=false;
+
+function formIsDirty(formId){
+  if(typeof App.core.isFormDirty==='function')return Boolean(App.core.isFormDirty(formId));
+  const f=typeof formId==='string'?$(formId):formId;
+  return Boolean(f&&App.core.dirtyRegistry?.get(f)?.dirty);
+}
 
 function clearColabAutoRefresh(){
   if(colabAutoRefreshTimer){clearTimeout(colabAutoRefreshTimer);colabAutoRefreshTimer=null;}
@@ -54,6 +67,7 @@ function applyColabOverviewUpdate(colab,unavailReason=''){
   colabUnavailableReason=unavailReason;
   renderUnifiedCloudColab(colab,unavailReason);
   if(lastOverviewDash){
+    renderOverviewHealth(lastOverviewDash,cachedSystemModules,colab);
     renderOverviewRoutingGcp(lastOverviewDash,cachedProvidersOverview,cachedGcpOverview,colab);
   }
   if(colab&&App.core.tab==='colab-compute'&&typeof App.views.renderColabOverview==='function'){
@@ -202,7 +216,7 @@ function normalizeColabAnalytics(colab){
       if(j.status==='succeeded')succ++;
       else if(j.status==='failed')fail++;
       else if(j.status==='cancelled')canc++;
-      else if(j.status==='running')run++;
+      else if(j.status==='running'||j.status==='dispatching')run++;
       else if(j.status==='queued')q++;
       if(j.cu_used!=null&&Number.isFinite(Number(j.cu_used)))cuSum+=Number(j.cu_used);
     }
@@ -625,20 +639,147 @@ for(const [id,dVal] of [['cloud-trend-14d',14],['cloud-trend-30d',30],['colab-tr
   $(id).addEventListener('click',()=>setCloudTrendDays(dVal));
 }
 
-function renderRestHours(r){
+function renderRestHours(r,{forceForm=false}={}){
   if(!r||!r.config)return;
   const c=r.config;
   const mode=({sleep:'定时睡眠中',day_rest:'白天小憩中',awake:'清醒中'})[r.rest_kind]||'清醒中';
   text('rest-overview-badge',mode+(c.enabled?' · '+c.rest_hours:' · 定时睡眠已关闭'));
-  $('rest-enabled').checked=Boolean(c.enabled);
-  $('rest-day-enabled').checked=c.day_rest_enabled!==false;
-  $('rest-owner-private').checked=Boolean(c.allow_owner_private);
-  const parts=String(c.rest_hours||'23:00-08:00').split('-');
-  $('rest-start').value=(parts[0]||'23:00').slice(0,5);
-  $('rest-end').value=(parts[1]||'08:00').slice(0,5);
   text('rest-hours-status',mode+(r.day_rest_until?' · 预计 '+lifeFmt(r.day_rest_until,r.timezone)+' 醒来':'')+' · 当前时间 '+r.local_time+'（'+zoneLabel(r.timezone)+'）· Owner 私聊'+(c.allow_owner_private?'照常响应':'同步休息')+' · 来源 '+(r.source==='admin'?'后台 SQLite（重启保留）':'.env 初始值'));
-  App.views.previewWakeWindow?.();
-  clearDirty('life-config-form');
+  if(forceForm||!formIsDirty('life-config-form')){
+    $('rest-enabled').checked=Boolean(c.enabled);
+    $('rest-day-enabled').checked=c.day_rest_enabled!==false;
+    $('rest-owner-private').checked=Boolean(c.allow_owner_private);
+    const parts=String(c.rest_hours||'23:00-08:00').split('-');
+    $('rest-start').value=(parts[0]||'23:00').slice(0,5);
+    $('rest-end').value=(parts[1]||'08:00').slice(0,5);
+    App.views.previewWakeWindow?.();
+    clearDirty('life-config-form');
+  }
+}
+
+function renderOverviewHealth(d,sysMods,colab){
+  const strip=$('overview-health-strip');
+  if(!strip)return;
+  const modMap=new Map();
+  if(Array.isArray(sysMods)){
+    for(const m of sysMods)if(m&&m.id)modMap.set(m.id,m);
+  }
+
+  // 1. 工作队列积压 / 失败（复用 usage.jobs）
+  const rawJobs=Array.isArray(d?.usage?.jobs)?d.usage.jobs:[];
+  let qBacklog=0,qFailed=0,qDone=0;
+  for(const row of rawJobs){
+    const st=String(row?.status||'').toLowerCase();
+    const n=Math.max(0,Number(row?.n)||0);
+    if(st==='pending'||st==='queued'||st==='running'||st==='claimed'||st==='retrying')qBacklog+=n;
+    else if(st==='failed'||st==='error')qFailed+=n;
+    else if(st==='done'||st==='completed'||st==='succeeded')qDone+=n;
+  }
+  const jobCard=kpiCard(
+    '工作队列',
+    (qBacklog||qFailed)?('积压 '+qBacklog+' / 失败 '+qFailed):'空闲（0 积压）',
+    qDone>0?('已完成 '+qDone+' 项 · 失败 '+qFailed+' 项'):'暂无积压或失败任务',
+    qFailed>0?'err':qBacklog>=10?'warn':'ok'
+  );
+
+  // 2. 远程插件在线数（从 system-modules 的 plugin_bus 读取）
+  const pbStatus=modMap.get('plugin_bus')?.status||null;
+  const pbDetail=String(pbStatus?.detail||'');
+  const pbMatch=pbDetail.match(/在线\s*(\d+)\s*\/\s*已登记\s*(\d+)/);
+  let pbVal='—',pbNote='等待读取插件总线状态',pbVar='';
+  if(pbStatus){
+    if(pbStatus.state==='error'){
+      pbVal='读取失败';pbNote=pbDetail||'插件总线状态异常';pbVar='err';
+    }else if(pbMatch){
+      const on=Number(pbMatch[1]),reg=Number(pbMatch[2]);
+      pbVal=on+' / '+reg+' 在线';
+      pbNote=pbDetail;
+      pbVar=reg>0&&on<reg?'warn':(reg>0?'ok':'');
+    }else{
+      pbVal=pbDetail||'就绪';
+      pbNote='远程插件总线';
+      pbVar=pbStatus.state==='ready'?'ok':'warn';
+    }
+  }
+  const pluginCard=kpiCard('远程插件',pbVal,pbNote,pbVar);
+
+  // 3. OneBot / 平台连接状态
+  const obCode=d?.onebot||App.views.lastOnebotStatus?.onebot||null;
+  const obDetail=d?.onebot_detail||App.views.lastOnebotStatus?.detail||null;
+  const pdStatus=modMap.get('proactive_delivery')?.status||null;
+  let platVal='—',platNote='等待平台连接状态',platVar='';
+  if(obCode){
+    const map={online:'OneBot 在线',reconnecting:'OneBot 重连中',http_mode:'HTTP 接入'};
+    platVal=map[obCode]||'OneBot 未连接';
+    platNote=obDetail?.last_heartbeat_at?('最近心跳 '+dateTime(obDetail.last_heartbeat_at)):(pdStatus?.detail||'QQ / OneBot 主通道');
+    platVar=obCode==='online'||obCode==='http_mode'?'ok':'warn';
+  }else if(pdStatus){
+    const platName=String(pdStatus.platform||'onebot').toUpperCase();
+    if(pdStatus.state==='error'){
+      platVal='状态异常';platNote=pdStatus.detail||'投递模块读取失败';platVar='err';
+    }else if(!pdStatus.configured){
+      platVal='未配置';platNote=pdStatus.detail||'未配置主社交投递平台';platVar='';
+    }else{
+      platVal=pdStatus.connected?(platName+' 在线'):(platName+' 等待连接');
+      platNote=pdStatus.detail||'主社交通道状态';
+      platVar=pdStatus.connected?'ok':'warn';
+    }
+  }
+  const platformCard=kpiCard('OneBot / 平台',platVal,platNote,platVar);
+
+  // 4. event_ledger 待办 / 到点数
+  const elStatus=modMap.get('event_ledger')?.status||null;
+  const elDetail=String(elStatus?.detail||'');
+  const elPendingMatch=elDetail.match(/待办\s*(\d+)\s*条/);
+  const elDueMatch=elDetail.match(/已到点\s*(\d+)\s*条/);
+  let elVal='—',elNote='等待读取跨日账本',elVar='';
+  if(elStatus){
+    if(elStatus.state==='error'){
+      elVal='读取失败';elNote=elDetail||'跨日待办账本异常';elVar='err';
+    }else if(elPendingMatch){
+      const pend=Number(elPendingMatch[1]),due=elDueMatch?Number(elDueMatch[1]):0;
+      elVal=pend+' 待办 / '+due+' 到点';
+      elNote=elDetail;
+      elVar=due>0?'warn':'ok';
+    }else{
+      elVal=elDetail||'待办 0 条';
+      elNote='跨日待办事件账本';
+      elVar='ok';
+    }
+  }
+  const ledgerCard=kpiCard('待办账本',elVal,elNote,elVar);
+
+  // 5. Colab 排队数 / 上限 20
+  const colabMod=modMap.get('colab_compute')?.status||null;
+  let cVal='—',cNote='上限 20 · 等待同步 Colab',cVar='';
+  if(colab){
+    if(!colab.configured){
+      cVal='未配置';cNote='未配置 COLAB_WORKER_URL';cVar='';
+    }else{
+      const cJobs=Array.isArray(colab.jobs)?colab.jobs:[];
+      const norm=normalizeColabAnalytics(colab);
+      const qCount=norm?.summary?.queued_jobs!=null?Number(norm.summary.queued_jobs):cJobs.filter(j=>j?.status==='queued').length;
+      const runCount=norm?.summary?.running_jobs!=null?Number(norm.summary.running_jobs):cJobs.filter(j=>j?.status==='running'||j?.status==='dispatching').length;
+      cVal=qCount+' / 20 排队';
+      cNote=(runCount>0?('活跃/下发中 '+runCount+' 项 · '):'当前无运行作业 · ')+(colab.worker?.reachable?'Worker 在线':'Worker 离线');
+      cVar=qCount>=16?'err':(qCount>0||runCount>0?'accent':(colab.worker?.reachable?'ok':'warn'));
+    }
+  }else if(colabMod){
+    if(colabMod.state==='unconfigured'){
+      cVal='未配置';cNote=colabMod.detail||'未配置 Colab Worker';cVar='';
+    }else if(colabMod.state==='error'){
+      cVal='读取失败';cNote=colabMod.detail||'Colab 状态异常';cVar='err';
+    }else{
+      const qCount=Number(colabMod.queued_jobs??0);
+      const aCount=Number(colabMod.active_jobs??0);
+      cVal=qCount+' / 20 排队';
+      cNote=colabMod.detail||('活跃 '+aCount+' 项 · 队列上限 20');
+      cVar=qCount>=16?'err':(qCount>0||aCount>0?'accent':'ok');
+    }
+  }
+  const colabCard=kpiCard('Colab 队列',cVal,cNote,cVar);
+
+  strip.replaceChildren(jobCard,pluginCard,platformCard,ledgerCard,colabCard);
 }
 
 function monStatusPill(status){
@@ -738,12 +879,35 @@ function renderOverviewRoutingGcp(d,prov,gcp,colab){
     }
   }
   const detailsFold=$('overview-cloud-details');
-  if(detailsFold&&(strip.hidden||u.exhausted||d.budget_status?.hard_stop))detailsFold.open=true;
+  if(detailsFold){
+    const isHardStop=Boolean(u.exhausted||d.budget_status?.hard_stop||d.budget_circuit_open);
+    if(isHardStop||(!overviewCloudFoldInitialized&&strip.hidden))detailsFold.open=true;
+    overviewCloudFoldInitialized=true;
+  }
 }
 
-const laneNames={chat:'主对话',patrol:'B 站巡逻',memory:'记忆',memory_flex:'记忆 Flex',admin:'管理测试',proactive:'世界引擎与主动生成',search:'联网检索'};
-const categoryNames={chat:'主对话',world_plan:'世界引擎规划',minecraft:'Minecraft 游玩',qq_proactive:'主动社交（群/私信）',owner_digest:'Owner 晚间日报',screen_watch:'屏幕伴看',voice_companion:'语音伴随',proactive_other:'其他主动生成',patrol:'B 站巡逻',patrol_diary:'巡逻日记',memory:'记忆提炼',memory_flex:'记忆 Flex',admin:'管理测试',search:'联网检索'};
+const laneNames={chat:'主对话',patrol:'B 站巡逻',memory:'记忆',memory_flex:'记忆 Flex',embedding:'向量嵌入',admin:'管理测试',proactive:'世界引擎与主动生成',search:'联网检索'};
+const categoryNames={chat:'主对话',world_plan:'世界引擎规划',minecraft:'Minecraft 游玩',qq_proactive:'主动社交（群/私信）',owner_digest:'Owner 晚间日报',screen_watch:'屏幕伴看',voice_companion:'语音伴随',proactive_other:'其他主动生成',patrol:'B 站巡逻',patrol_diary:'巡逻日记',memory:'记忆提炼',memory_flex:'记忆 Flex',embedding:'向量嵌入',admin:'管理测试',search:'联网检索'};
 const percent=new Intl.NumberFormat('zh-CN',{style:'percent',maximumFractionDigits:1});
+function resolveBudgetStopReasons(d,budget,balance){
+  const reasons=[];
+  const daily=Number(budget?.daily??0);
+  const dailyLimit=budget?.daily_limit!=null?Number(budget.daily_limit):(Number(d?.daily_limit_usd||0)*1e6);
+  const monthly=Number(budget?.monthly??0);
+  const monthlyLimit=budget?.monthly_limit!=null?Number(budget.monthly_limit):null;
+  if(d?.budget_circuit_open||budget?.circuit)reasons.push('手动熔断');
+  if(dailyLimit===0)reasons.push('日上限为 $0');
+  else if(dailyLimit>0&&daily>=dailyLimit)reasons.push('达到日上限');
+  if(monthlyLimit===0)reasons.push('月上限为 $0');
+  else if(monthlyLimit!=null&&monthlyLimit>0&&monthly>=monthlyLimit)reasons.push('达到月上限');
+  const bqExh=Boolean(balance?.bq?.exhausted||budget?.gcp_billing?.exhausted);
+  if(balance?.exhausted){
+    reasons.push((balance.mode==='gcp'||bqExh)?'GCP 赠金耗尽':'账户余额耗尽');
+  }else if(bqExh&&balance?.mode!=='merged'){
+    reasons.push('GCP 赠金耗尽');
+  }
+  return reasons;
+}
 function renderLanes(lanes,total){
   const rows=[...lanes].sort((a,b)=>b.amount-a.amount||b.calls-a.calls);
   $('lanes-empty').hidden=rows.length>0;
@@ -779,23 +943,35 @@ async function fetchOverviewPayload(){
 
 async function dashboard(initial,{lightweight=false}={}){
   const signal=App.core.tabRequests.signal;
-  let d,prov=cachedProvidersOverview,gcp=cachedGcpOverview;
+  let d,prov=cachedProvidersOverview,gcp=cachedGcpOverview,sysMods=cachedSystemModules;
   if(lightweight){
+    overviewLightweightTicks++;
+    if(overviewLightweightTicks%4===0){
+      refreshColabAsync({force:false,allowAutoRetry:false});
+      api('system-modules').then(mods=>{
+        if(!App.core.token||signal.aborted||!Array.isArray(mods))return;
+        cachedSystemModules=mods;
+        if(lastOverviewDash)renderOverviewHealth(lastOverviewDash,cachedSystemModules,cachedColabOverview);
+      }).catch(()=>{});
+    }
     d=initial??await fetchOverviewPayload();
     if(!App.core.token||signal.aborted)return;
   }else{
+    overviewLightweightTicks=0;
     // Colab 算力状态独立并发拉取，绝不阻塞主总览首屏渲染。
     refreshColabAsync({force:false,allowAutoRetry:true});
-    const [dashRes,provRes,gcpRes]=await Promise.allSettled([
+    const [dashRes,provRes,gcpRes,sysRes]=await Promise.allSettled([
       initial??fetchOverviewPayload(),
       api('global/providers'),
-      api('gcp-billing')
+      api('gcp-billing'),
+      api('system-modules')
     ]);
     if(dashRes.status!=='fulfilled')throw dashRes.reason;
     if(!App.core.token||signal.aborted)return;
     d=dashRes.value;
     if(provRes.status==='fulfilled'){prov=provRes.value;cachedProvidersOverview=prov;}
     if(gcpRes.status==='fulfilled'){gcp=gcpRes.value;cachedGcpOverview=gcp;}
+    if(sysRes.status==='fulfilled'&&Array.isArray(sysRes.value)){sysMods=sysRes.value;cachedSystemModules=sysMods;}
   }
   lastOverviewDash=d;
   App.core.displayZone=d.usage.timezone||d.usage.budget_timezone||'Asia/Shanghai';
@@ -824,8 +1000,11 @@ async function dashboard(initial,{lightweight=false}={}){
   const spent=(budget.daily??laneTotal)/1e6;
   const limit=budget.daily_limit!=null?budget.daily_limit/1e6:Number(d.daily_limit_usd);
   const ratio=limit>0?spent/limit:0;
+  const monthSpent=budget.monthly!=null?Number(budget.monthly)/1e6:null;
+  const monthLimit=budget.monthly_limit!=null?Number(budget.monthly_limit)/1e6:null;
   const balance=resolveUnifiedBalance(budget.account_balance,gcp,budget.gcp_billing);
-  const stopped=d.budget_circuit_open||budget.hard_stop||balance.exhausted;
+  const stopReasons=resolveBudgetStopReasons(d,budget,balance);
+  const stopped=Boolean(d.budget_circuit_open||budget.hard_stop||balance.exhausted||stopReasons.length);
   text('budget-spend',usd(spent));
   text('budget-limit','日上限 '+usd(limit,limit>0&&limit<0.01?4:2));
   $('budget-meter').hidden=!(limit>0);
@@ -833,12 +1012,17 @@ async function dashboard(initial,{lightweight=false}={}){
   $('budget').dataset.level=stopped?'stop':ratio>=0.85?'warning':'normal';
   text('budget-percent',percent.format(ratio));
   const budgetNotes=[];
-  if(stopped)budgetNotes.push(limit===0?'日预算为零，已暂停扣费':'预算已熔断');
+  if(stopped)budgetNotes.push(stopReasons.length?('预算已熔断（'+stopReasons.join('、')+'）'):'预算已熔断');
   if(balance.mode!=='none')budgetNotes.push('统一可用余额 '+usd(balance.unifiedRem));
   text('budget-label',budgetNotes.join(' · '));
   $('budget-label').hidden=budgetNotes.length===0;
   text('budget-left',usd(Math.max(0,limit-spent)));
+  const monthText=(monthSpent!=null&&monthLimit!=null)
+    ?(usd(monthSpent,monthSpent>=1?2:4)+' / '+usd(monthLimit,monthLimit>0&&monthLimit<0.01?4:2)+(monthLimit>0?'（'+percent.format(monthSpent/monthLimit)+'）':''))
+    :(monthSpent!=null?usd(monthSpent):'—');
+  text('budget-month',monthText);
   text('rate-label',d.minute_requests+' / '+d.minute_limit);
+  renderOverviewHealth(d,sysMods,cachedColabOverview);
   renderLanes(breakdown,breakdownTotal);
   renderOverviewRoutingGcp(d,prov,gcp,cachedColabOverview);
 }
@@ -878,11 +1062,8 @@ function buildBqSqlPreview(tbl){
   const safe=(tbl||'project.dataset.gcp_billing_export_v1_XXXXXX').replace(/`/g,'');
   return 'SELECT\n  COALESCE(NULLIF(c.full_name, \'\'), c.name, c.id) AS credit_name,\n  ROUND(ABS(SUM(c.amount)), 4) AS used_usd\nFROM\n  `'+safe+'`,\n  UNNEST(credits) AS c\nGROUP BY\n  credit_name\nORDER BY\n  used_usd DESC;\n\nSELECT\n  ROUND(COALESCE(SUM(cost), 0), 4) AS gross_cost_usd,\n  ROUND(COALESCE(SUM(cost) + SUM((SELECT COALESCE(SUM(c.amount), 0) FROM UNNEST(credits) AS c)), 0), 4) AS net_cost_usd,\n  UNIX_SECONDS(MAX(usage_end_time)) AS latest_usage_end_ts,\n  ANY_VALUE(currency) AS currency\nFROM\n  `'+safe+'`;';
 }
-function renderGcpBilling(d){
-  if(!d||!d.config)return;
-  gcpBillingState=d;
-  cachedGcpOverview=d;
-  const c=d.config,creds=d.credentials||{},bq=d.bigquery||{},mon=d.monitoring||{};
+function fillGcpBqForm(c){
+  if(!c)return;
   $('gcp-bq-enabled').checked=Boolean(c.bigquery_enabled);
   $('gcp-hard-stop').checked=Boolean(c.enforce_credit_hard_stop);
   $('gcp-billing-project').value=c.billing_project||'';
@@ -891,11 +1072,22 @@ function renderGcpBilling(d){
   $('gcp-initial-credits').value=c.initial_credits_usd??0;
   $('gcp-bq-interval').value=c.bigquery_sync_interval_seconds??1800;
   renderGrantRows(c.credit_grants||[]);
-
+  clearDirty('gcp-bq-form');
+  gcpBqFormHydrated=true;
+}
+function fillGcpMonForm(c){
+  if(!c)return;
   $('gcp-mon-enabled').checked=Boolean(c.monitoring_enabled);
   $('gcp-mon-project').value=c.monitoring_project||'';
   $('gcp-mon-interval').value=c.monitoring_sync_interval_seconds??300;
-
+  clearDirty('gcp-mon-form');
+  gcpMonFormHydrated=true;
+}
+function renderGcpBillingStatus(d){
+  if(!d||!d.config)return;
+  gcpBillingState=d;
+  cachedGcpOverview=d;
+  const c=d.config,creds=d.credentials||{},bq=d.bigquery||{},mon=d.monitoring||{};
   const bqExhausted=Boolean(bq.exhausted||(c.enforce_credit_hard_stop&&bq.realtime_remaining_usd!=null&&Number(bq.realtime_remaining_usd)<=0));
   const rescuedByManual=Boolean(bqExhausted&&accountBalanceState?.mode==='merged'&&!accountBalanceState?.exhausted);
   const exhausted=Boolean(bqExhausted&&!rescuedByManual);
@@ -941,17 +1133,19 @@ function renderGcpBilling(d){
   const monModels=official.by_model||mon.by_model||[];
   table('gcp-mon-models-table',['模型 (model_user_id)','Input','Output','Thought','Cached','Total'],monModels.map(m=>[m.model||m.model_user_id||'unknown',m.input_tokens??0,m.output_tokens??0,m.thought_tokens??0,m.cached_tokens??0,m.total_tokens??0]));
   for(const id of ['gcp-sync-bq','gcp-sync-monitoring','gcp-save-config','gcp-reset-config','gcp-save-mon','gcp-save-sa','gcp-clear-sa'])$(id).disabled=false;
-  clearDirty('gcp-bq-form');
-  clearDirty('gcp-mon-form');
   renderUnifiedCloudGcp(d,accountBalanceState,lastLedgerDash?.usage);
 }
-function collectGcpConfigPayload(){
+function renderGcpBilling(d,{forceBqForm=false,forceMonForm=false}={}){
+  if(!d||!d.config)return;
+  renderGcpBillingStatus(d);
+  if(forceBqForm||!gcpBqFormHydrated||!formIsDirty('gcp-bq-form'))fillGcpBqForm(d.config);
+  if(forceMonForm||!gcpMonFormHydrated||!formIsDirty('gcp-mon-form'))fillGcpMonForm(d.config);
+}
+function collectGcpBqPayload(){
   const initial=Number($('gcp-initial-credits').value);
   const bqInt=Number($('gcp-bq-interval').value);
-  const monInt=Number($('gcp-mon-interval').value);
   if(!Number.isFinite(initial)||initial<0)throw Error('初始赠金总额须为非负数字');
   if(!Number.isInteger(bqInt)||bqInt<60)throw Error('BigQuery 同步间隔须为 ≥60 秒的整数');
-  if(!Number.isInteger(monInt)||monInt<60)throw Error('Monitoring 对账间隔须为 ≥60 秒的整数');
   return{
     bigquery_enabled:$('gcp-bq-enabled').checked,
     billing_project:$('gcp-billing-project').value.trim(),
@@ -960,13 +1154,19 @@ function collectGcpConfigPayload(){
     initial_credits_usd:initial.toFixed(2),
     credit_grants:collectGrantRows(),
     bigquery_sync_interval_seconds:bqInt,
-    enforce_credit_hard_stop:$('gcp-hard-stop').checked,
+    enforce_credit_hard_stop:$('gcp-hard-stop').checked
+  };
+}
+function collectGcpMonPayload(){
+  const monInt=Number($('gcp-mon-interval').value);
+  if(!Number.isInteger(monInt)||monInt<60)throw Error('Monitoring 对账间隔须为 ≥60 秒的整数');
+  return{
     monitoring_enabled:$('gcp-mon-enabled').checked,
     monitoring_project:$('gcp-mon-project').value.trim(),
     monitoring_sync_interval_seconds:monInt
   };
 }
-function renderUnifiedBalance(bal,gcp,gSummary){
+function renderUnifiedBalance(bal,gcp,gSummary,{forceBalanceForm=false}={}){
   const u=resolveUnifiedBalance(bal,gcp,gSummary);
   if(bal)accountBalanceState=bal;
   const modePills={
@@ -993,9 +1193,10 @@ function renderUnifiedBalance(bal,gcp,gSummary){
     none:'当前未配置手动余额且未同步 GCP BigQuery 账单；可通过下方表单设置余额或配置 BigQuery 导出表。'
   };
   text('unified-balance-note',noteMap[u.mode]||noteMap.none);
+  const canFillBal=forceBalanceForm||!balanceFormHydrated||!formIsDirty('balance-form');
   if(u.manualCfg){
     text('balance-status',u.mode==='merged'?('手动补充余额：'+usd(u.setUsd,2)+'（于 '+dateTime(u.updatedAt)+' 设定）· 合并后当前统一可用余额：'+usd(u.unifiedRem,4)+'（不重复扣除本地增量）'):('预估当前剩余余额：'+usd(u.manualRem,4)+'（上次于 '+dateTime(u.updatedAt)+' 校准为 '+usd(u.setUsd,2)+' · 校准后已消耗 '+money(u.spentMicro)+'）'));
-    if(document.activeElement!==$('balance-input')){
+    if(canFillBal&&document.activeElement!==$('balance-input')){
       const inputNum=u.mode==='merged'?(u.setUsd??u.manualRem):(u.manualRem??u.unifiedRem);
       if(inputNum!=null)$('balance-input').value=Number(inputNum).toFixed(2);
     }
@@ -1003,16 +1204,19 @@ function renderUnifiedBalance(bal,gcp,gSummary){
     text('balance-status',u.gcpSynced?'尚未设定手动校准 / 补充余额（当前由 GCP 赠金实时余额驱动）':'尚未设定当前账户余额');
   }
   for(const id of ['save-balance','clear-balance'])$(id).disabled=false;
-  clearDirty('balance-form');
+  if(canFillBal){
+    clearDirty('balance-form');
+    balanceFormHydrated=true;
+  }
 }
 
 $('gcp-add-grant').addEventListener('click',()=>{appendGrantRow({name_match:'',initial_usd:''});markDirty('gcp-bq-form');});
-async function refreshUnifiedAfterGcp(g){
+async function refreshUnifiedAfterGcp(g,{forceBqForm=false,forceMonForm=false,forceBalanceForm=false}={}){
   gcpBillingState=g;
   const bal=await api('account-balance').catch(()=>accountBalanceState);
   if(bal)accountBalanceState=bal;
-  renderGcpBilling(g);
-  renderUnifiedBalance(accountBalanceState,g,null);
+  renderGcpBilling(g,{forceBqForm,forceMonForm});
+  renderUnifiedBalance(accountBalanceState,g,null,{forceBalanceForm});
 }
 $('cloud-sync-bq').addEventListener('click',e=>busy(e.target,async()=>{
   const g=await api('gcp-billing/sync-bigquery','POST');
@@ -1021,7 +1225,7 @@ $('cloud-sync-bq').addEventListener('click',e=>busy(e.target,async()=>{
 }));
 $('cloud-sync-mon').addEventListener('click',e=>busy(e.target,async()=>{
   const g=await api('gcp-billing/sync-monitoring','POST');
-  renderGcpBilling(g);
+  await refreshUnifiedAfterGcp(g);
   notice('Cloud Monitoring 对账完成');
 }));
 $('cloud-refresh').addEventListener('click',e=>busy(e.target,async()=>{
@@ -1035,8 +1239,8 @@ $('cloud-refresh').addEventListener('click',e=>busy(e.target,async()=>{
   if(balRes.status==='fulfilled')accountBalanceState=balRes.value;
   if(gcpRes.status==='fulfilled'){
     gcpBillingState=gcpRes.value;
-    renderGcpBilling(gcpRes.value);
-    renderUnifiedBalance(accountBalanceState,gcpRes.value,null);
+    renderGcpBilling(gcpRes.value,{forceBqForm:true,forceMonForm:true});
+    renderUnifiedBalance(accountBalanceState,gcpRes.value,null,{forceBalanceForm:true});
   }else{
     renderUnifiedCloudGcp(gcpBillingState,accountBalanceState,lastLedgerDash?.usage);
   }
@@ -1045,17 +1249,17 @@ $('cloud-refresh').addEventListener('click',e=>busy(e.target,async()=>{
 $('refresh-gcp-billing').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('ledger','刷新账单状态')))return;
   const g=await api('gcp-billing');
-  await refreshUnifiedAfterGcp(g);
+  await refreshUnifiedAfterGcp(g,{forceBqForm:true,forceMonForm:true,forceBalanceForm:true});
   notice('已刷新统一余额与 GCP 账单状态');
 }));
 $('gcp-sync-bq').addEventListener('click',e=>busy(e.target,async()=>{const g=await api('gcp-billing/sync-bigquery','POST');await refreshUnifiedAfterGcp(g);notice('BigQuery 账单同步完成');}));
-$('gcp-sync-monitoring').addEventListener('click',e=>busy(e.target,async()=>{const g=await api('gcp-billing/sync-monitoring','POST');renderGcpBilling(g);notice('Cloud Monitoring 对账完成');}));
-bindFormSubmit('gcp-bq-form','gcp-save-config',async()=>{const g=await api('gcp-billing','PUT',collectGcpConfigPayload());await refreshUnifiedAfterGcp(g);notice('BigQuery 与对账配置已保存');});
-bindFormSubmit('gcp-mon-form','gcp-save-mon',async()=>{const g=await api('gcp-billing','PUT',collectGcpConfigPayload());renderGcpBilling(g);notice('Cloud Monitoring 配置已保存');});
+$('gcp-sync-monitoring').addEventListener('click',e=>busy(e.target,async()=>{const g=await api('gcp-billing/sync-monitoring','POST');await refreshUnifiedAfterGcp(g);notice('Cloud Monitoring 对账完成');}));
+bindFormSubmit('gcp-bq-form','gcp-save-config',async()=>{const g=await api('gcp-billing','PUT',collectGcpBqPayload());await refreshUnifiedAfterGcp(g,{forceBqForm:true});notice('BigQuery 配置已保存');});
+bindFormSubmit('gcp-mon-form','gcp-save-mon',async()=>{const g=await api('gcp-billing','PUT',collectGcpMonPayload());await refreshUnifiedAfterGcp(g,{forceMonForm:true});notice('Cloud Monitoring 配置已保存');});
 $('gcp-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('移除后台覆盖值，恢复 .env 默认 GCP Billing 与对账配置？',{danger:true,confirmLabel:'恢复默认'})))return;
   const g=await api('gcp-billing','DELETE');
-  await refreshUnifiedAfterGcp(g);
+  await refreshUnifiedAfterGcp(g,{forceBqForm:true,forceMonForm:true});
   notice('已恢复 .env 默认 GCP 账单配置');
 }));
 $('gcp-sa-file').addEventListener('change',e=>busy($('gcp-save-sa'),()=>loadJsonFileInto(e.target,$('gcp-sa-json'))));
@@ -1074,7 +1278,48 @@ $('gcp-clear-sa').addEventListener('click',e=>busy(e.target,async()=>{
   renderGcpBilling(g);notice('已清除独立 Service Account 覆盖');
 }));
 
-async function ledger({forceColabRefresh=false,refreshColab=true}={}){
+function elapsedPeriodFractions(tz,nowDate=new Date()){
+  try{
+    const parts=new Intl.DateTimeFormat('en-GB',{
+      timeZone:tz||'Asia/Shanghai',
+      year:'numeric',month:'2-digit',day:'2-digit',
+      hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false
+    }).formatToParts(nowDate);
+    const get=t=>Number(parts.find(p=>p.type===t)?.value||0);
+    const hour=get('hour')===24?0:get('hour');
+    const dayFrac=Math.max(0,Math.min(1,(hour*3600+get('minute')*60+get('second'))/86400));
+    const y=get('year')||nowDate.getUTCFullYear();
+    const m=get('month')||(nowDate.getUTCMonth()+1);
+    const d=Math.max(1,get('day')||nowDate.getUTCDate());
+    const daysInMonth=new Date(Date.UTC(y,m,0)).getUTCDate()||30;
+    const monthFrac=Math.max(0,Math.min(1,((d-1)+dayFrac)/daysInMonth));
+    return {dayFrac,monthFrac};
+  }catch{
+    const dayFrac=(nowDate.getHours()*3600+nowDate.getMinutes()*60+nowDate.getSeconds())/86400;
+    const daysInMonth=new Date(nowDate.getFullYear(),nowDate.getMonth()+1,0).getDate()||30;
+    const monthFrac=((nowDate.getDate()-1)+dayFrac)/daysInMonth;
+    return {dayFrac,monthFrac};
+  }
+}
+function formatBudgetPeriodPace(usedMicro,limitMicro,kind,fracs){
+  const used=Math.max(0,Number(usedMicro)||0);
+  const limit=Number(limitMicro);
+  const hasLimit=Number.isFinite(limit)&&limit>0;
+  const pctStr=hasLimit?percent.format(used/limit):(limit===0?(used>0?'上限 $0（已超）':'上限 $0'):'—');
+  if(kind==='day'){
+    if(used===0)return pctStr+' · 日末预计 $0.0000';
+    if(fracs.dayFrac>=300/86400)return pctStr+' · 日末预计 '+money(used/fracs.dayFrac,4);
+    return pctStr+' · 速率样本积累中';
+  }
+  if(kind==='month'){
+    if(used===0)return pctStr+' · 月末预计 $0.0000';
+    if(fracs.monthFrac>=0.02)return pctStr+' · 月末预计 '+money(used/fracs.monthFrac,4);
+    return pctStr+' · 速率样本积累中';
+  }
+  return pctStr;
+}
+
+async function ledger({forceColabRefresh=false,refreshColab=true,forceForms=false,forceBudgetForm=false,forceBalanceForm=false}={}){
   // Colab 算力与余额独立并发拉取，主账本返回后立刻完成整页渲染。
   if(refreshColab)refreshColabAsync({force:forceColabRefresh,allowAutoRetry:!forceColabRefresh});
   const [dashRes,polRes,gcpRes]=await Promise.allSettled([api('global/dashboard'),api('budget'),api('gcp-billing')]);
@@ -1094,7 +1339,8 @@ async function ledger({forceColabRefresh=false,refreshColab=true}={}){
   }
   if(gcpVal)gcpBillingState=gcpVal;
   if(balVal)accountBalanceState=balVal;
-  const usage=d.usage,periods=[['today','今日 '+zoneLabel(usage.timezone||usage.budget_timezone||'Asia/Shanghai')],['month','本月 '+zoneLabel(usage.timezone||usage.budget_timezone||'Asia/Shanghai')],['lifetime','累计可追溯']];
+  const tz=usageZoneFromDash(d);
+  const usage=d.usage,periods=[['today','今日 '+zoneLabel(tz)],['month','本月 '+zoneLabel(tz)],['lifetime','累计可追溯']];
   const modelLabels={hydrogen:'Hydrogen',neon:'Neon',carbon:'Carbon',memory_flex:'Hydrogen Flex',neon_flex:'Neon Flex',carbon_flex:'Carbon Flex',decision:'Decisions',unknown:'历史未归属（Gemini）'};
   const thinkingStatLabels={low:'low · 轻量',medium:'medium · 均衡',high:'high · 深入',xhigh:'xhigh · 最高',minimal:'minimal · 极简',none:'none · 无思考（门卫）',unknown:'历史未记录档位'};
   const fmtProv=p=>App.views.providerBadge?App.views.providerBadge(p):pill(p||'—','muted');
@@ -1114,22 +1360,42 @@ async function ledger({forceColabRefresh=false,refreshColab=true}={}){
   if(cacheHealth.prefix_busts_today&&$('ledger-fold-work-cache'))$('ledger-fold-work-cache').open=true;
   const h=usage.history||{};
   text('ledger-coverage','观测记录起点 '+(h.since_utc||'尚无记录')+(h.lifetime_call_count_complete===false?' · 旧累计调用明细不完整':'')+(h.legacy_unattributed_microdollars?' · 旧累计中 '+money(h.legacy_unattributed_microdollars)+' 无可追溯用量明细':''));
-  for(const [k,id] of [['daily_usd','budget-daily'],['monthly_usd','budget-monthly'],['user_daily_usd','budget-user'],['patrol_daily_usd','budget-patrol'],['memory_daily_usd','budget-memory'],['proactive_daily_usd','budget-proactive'],['admin_daily_usd','budget-admin']])$(id).value=policy.config[k];
-  clearDirty('budget-policy');
-  text('budget-source','配置来自 '+policy.source+' · '+(d.budget_status?.hard_stop?'当前暂停付费工作':'当前允许按额度调用')+((d.budget_status?.daily_calendar_carry||d.budget_status?.monthly_calendar_carry)?' · 历史时区迁移保守占用（日/月）：'+money(d.budget_status.daily_calendar_carry||0)+' / '+money(d.budget_status.monthly_calendar_carry||0)+'，不代表新增真实花销':''));
+  if(forceForms||forceBudgetForm||!budgetFormHydrated||!formIsDirty('budget-policy')){
+    for(const [k,id] of [['daily_usd','budget-daily'],['monthly_usd','budget-monthly'],['user_daily_usd','budget-user'],['patrol_daily_usd','budget-patrol'],['memory_daily_usd','budget-memory'],['proactive_daily_usd','budget-proactive'],['admin_daily_usd','budget-admin']])$(id).value=policy.config[k];
+    clearDirty('budget-policy');
+    budgetFormHydrated=true;
+  }
   const b=d.budget_status||{},sb=b.sub_budgets||{};
-  renderUnifiedBalance(balVal,gcpVal,b.gcp_billing);
-  table('budget-periods',['范围','账单扣账额','上限'],[['今日 '+(b.day_local||b.day||b.day_utc||''),money(b.daily),money(b.daily_limit)],['本月 '+(b.month_local||b.month||b.month_utc||''),money(b.monthly),money(b.monthly_limit)],['单用户今日最高',money(b.user_top_daily||0),money(b.user_daily_limit??0)],['B 站巡逻今日',money(sb.patrol?.used||0),money(sb.patrol?.limit??0)],['记忆提炼今日',money(sb.memory?.used||0),money(sb.memory?.limit??0)],['世界引擎与主动生成今日',money(sb.proactive?.used||0),money(sb.proactive?.limit??0)],['管理沙盒今日',money(sb.admin?.used||0),money(sb.admin?.limit??0)]]);
-  if(gcpVal)renderGcpBilling(gcpVal);
+  const balResolved=resolveUnifiedBalance(balVal,gcpVal,b.gcp_billing);
+  const stopReasons=resolveBudgetStopReasons(d,b,balResolved);
+  const stopDesc=(b.hard_stop||d.budget_circuit_open||balResolved.exhausted)
+    ?('当前暂停付费工作'+(stopReasons.length?'（'+stopReasons.join('、')+'）':''))
+    :'当前允许按额度调用';
+  text('budget-source','配置来自 '+policy.source+' · '+stopDesc+((b.daily_calendar_carry||b.monthly_calendar_carry)?' · 历史时区迁移保守占用（日/月）：'+money(b.daily_calendar_carry||0)+' / '+money(b.monthly_calendar_carry||0)+'，不代表新增真实花销':''));
+  renderUnifiedBalance(balVal,gcpVal,b.gcp_billing,{forceBalanceForm:forceForms||forceBalanceForm});
+  const fracs=elapsedPeriodFractions(tz);
+  table('budget-periods',['范围','账单扣账额','上限','占比 / 预计'],[
+    ['今日 '+(b.day_local||b.day||b.day_utc||''),money(b.daily),money(b.daily_limit),formatBudgetPeriodPace(b.daily,b.daily_limit,'day',fracs)],
+    ['本月 '+(b.month_local||b.month||b.month_utc||''),money(b.monthly),money(b.monthly_limit),formatBudgetPeriodPace(b.monthly,b.monthly_limit,'month',fracs)],
+    ['单用户今日最高',money(b.user_top_daily||0),money(b.user_daily_limit??0),formatBudgetPeriodPace(b.user_top_daily||0,b.user_daily_limit??0,'day',fracs)],
+    ['B 站巡逻今日',money(sb.patrol?.used||0),money(sb.patrol?.limit??0),formatBudgetPeriodPace(sb.patrol?.used||0,sb.patrol?.limit??0,'day',fracs)],
+    ['记忆提炼今日',money(sb.memory?.used||0),money(sb.memory?.limit??0),formatBudgetPeriodPace(sb.memory?.used||0,sb.memory?.limit??0,'day',fracs)],
+    ['世界引擎与主动生成今日',money(sb.proactive?.used||0),money(sb.proactive?.limit??0),formatBudgetPeriodPace(sb.proactive?.used||0,sb.proactive?.limit??0,'day',fracs)],
+    ['管理沙盒今日',money(sb.admin?.used||0),money(sb.admin?.limit??0),formatBudgetPeriodPace(sb.admin?.used||0,sb.admin?.limit??0,'day',fracs)]
+  ]);
+  if(gcpVal)renderGcpBilling(gcpVal,{forceBqForm:forceForms,forceMonForm:forceForms});
   else renderUnifiedCloudGcp(null,balVal,usage);
   renderUnifiedCloudColab(cachedColabOverview,colabUnavailableReason);
 }
-bindFormSubmit('budget-policy',async()=>{await api('budget','PUT',{daily_usd:$('budget-daily').value,monthly_usd:$('budget-monthly').value,user_daily_usd:$('budget-user').value,patrol_daily_usd:$('budget-patrol').value,memory_daily_usd:$('budget-memory').value,proactive_daily_usd:$('budget-proactive').value,admin_daily_usd:$('budget-admin').value});notice('全局与分项预算已保存并立即生效');await ledger({refreshColab:false});});
+function usageZoneFromDash(d){
+  return d?.usage?.timezone||d?.usage?.budget_timezone||d?.budget_status?.timezone||'Asia/Shanghai';
+}
+bindFormSubmit('budget-policy',async()=>{await api('budget','PUT',{daily_usd:$('budget-daily').value,monthly_usd:$('budget-monthly').value,user_daily_usd:$('budget-user').value,patrol_daily_usd:$('budget-patrol').value,memory_daily_usd:$('budget-memory').value,proactive_daily_usd:$('budget-proactive').value,admin_daily_usd:$('budget-admin').value});notice('全局与分项预算已保存并立即生效');await ledger({refreshColab:false,forceBudgetForm:true});});
 $('reset-budget').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('移除后台覆盖值，恢复 .env 中的全局与分项预算？',{danger:true,confirmLabel:'恢复 .env 预算'})))return;
   await api('budget','DELETE');
   notice('已恢复 .env 全局与分项预算');
-  await ledger({refreshColab:false});
+  await ledger({refreshColab:false,forceBudgetForm:true});
 }));
 bindFormSubmit('balance-form','save-balance',async()=>{
   const val=Number($('balance-input').value);
@@ -1140,18 +1406,18 @@ bindFormSubmit('balance-form','save-balance',async()=>{
   if(inputVal!=null)$('balance-input').value=Number(inputVal).toFixed(2);
   clearDirty('balance-form');
   notice(res.mode==='merged'?('手动补充余额已设为 '+usd(res.set_usd??val,2)+' · 当前统一可用余额 '+usd(res.remaining_usd,4)):('账户余额已校准为 '+usd(res.remaining_usd,4)));
-  await ledger({refreshColab:false});
+  await ledger({refreshColab:false,forceBalanceForm:true});
 });
 $('clear-balance').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('清除当前手动账户余额记录？',{danger:true,confirmLabel:'清除记录'})))return;
   const res=await api('account-balance','DELETE');
   accountBalanceState=res;$('balance-input').value='';clearDirty('balance-form');
   notice('已清除手动账户余额记录'+(res.gcp_synced?'，当前由 GCP 赠金实时余额独立驱动':''));
-  await ledger({refreshColab:false});
+  await ledger({refreshColab:false,forceBalanceForm:true});
 }));
 $('refresh-ledger').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('ledger','刷新账本')))return;
-  await ledger({forceColabRefresh:true});
+  await ledger({forceColabRefresh:true,forceForms:true});
 }));
 
 trackDirty('balance-form','手动余额校准');
@@ -1164,17 +1430,24 @@ onLogout(()=>{
   clearColabAutoRefresh();
   colabFetchGen++;
   colabLoading=false;
+  overviewLightweightTicks=0;
+  overviewCloudFoldInitialized=false;
+  gcpBqFormHydrated=false;
+  gcpMonFormHydrated=false;
+  balanceFormHydrated=false;
+  budgetFormHydrated=false;
   gcpBillingState=null;
   accountBalanceState=null;
   cachedProvidersOverview=null;
   cachedGcpOverview=null;
   cachedColabOverview=null;
+  cachedSystemModules=null;
   colabUnavailableReason='';
   lastOverviewDash=null;
   lastLedgerDash=null;
   cloudTrendDays=14;
   syncTrendButtons();
-  for(const id of ['stat-calls','stat-injection','stat-noise','stat-uptime','budget-spend','budget-left','pipeline-state','image-cache'])text(id,'—');
+  for(const id of ['stat-calls','stat-injection','stat-noise','stat-uptime','budget-spend','budget-left','budget-month','pipeline-state','image-cache'])text(id,'—');
   for(const id of ['overview-day','budget-limit','budget-label','budget-percent','rate-label','overview-gcp-note','overview-colab-sync-note','cloud-colab-sync-note','unified-balance-note','balance-status','gcp-bq-status','gcp-bq-lag-info','gcp-sa-status','gcp-mon-status','budget-source','ledger-coverage','cache-alert','cloud-gcp-sync-meta','cloud-cu-chart-note','cloud-accel-note','colab-cu-chart-note','colab-accel-note'])text(id,'');
   $('overview-colab-sync-note').hidden=true;
   $('cloud-colab-sync-note').hidden=true;
@@ -1188,13 +1461,14 @@ onLogout(()=>{
   $('overview-routing-gcp').hidden=true;
   $('overview-gcp-strip').hidden=true;
   text('gcp-bq-sql','配置 billing_table 后可预览查询 SQL。');
-  for(const id of ['lane-stats','overview-routing-pills','overview-gcp-strip','unified-balance-pills','unified-balance-strip','gcp-bq-pills','gcp-kpi-strip','gcp-mon-pills','gcp-grants-list','token-ledger','work-ledger','provider-ledger','cost-ledger','budget-periods','model-ledger','thinking-ledger','effective-cache','gcp-credits-table','gcp-mon-compare-table','gcp-mon-models-table','cloud-gcp-pills','cloud-gcp-kpis','cloud-colab-pills','cloud-colab-kpis','cloud-warm-sessions','cloud-cu-chart','cloud-gpu-breakdown','cloud-accel-stats','colab-warm-sessions','colab-cu-chart','colab-gpu-breakdown','colab-accel-stats'])$(id).replaceChildren();
+  for(const id of ['overview-health-strip','lane-stats','overview-routing-pills','overview-gcp-strip','unified-balance-pills','unified-balance-strip','gcp-bq-pills','gcp-kpi-strip','gcp-mon-pills','gcp-grants-list','token-ledger','work-ledger','provider-ledger','cost-ledger','budget-periods','model-ledger','thinking-ledger','effective-cache','gcp-credits-table','gcp-mon-compare-table','gcp-mon-models-table','cloud-gcp-pills','cloud-gcp-kpis','cloud-colab-pills','cloud-colab-kpis','cloud-warm-sessions','cloud-cu-chart','cloud-gpu-breakdown','cloud-accel-stats','colab-warm-sessions','colab-cu-chart','colab-gpu-breakdown','colab-accel-stats'])$(id).replaceChildren();
   for(const id of ['save-balance','clear-balance','gcp-sync-bq','gcp-sync-monitoring','gcp-save-config','gcp-reset-config','gcp-save-mon','gcp-save-sa','gcp-clear-sa','cloud-sync-bq','cloud-sync-mon'])$(id).disabled=true;
 });
 
 Object.defineProperties(App.views,{
   cachedProvidersOverview:{get:()=>cachedProvidersOverview,set:v=>{cachedProvidersOverview=v;},enumerable:true},
   cachedColabOverview:{get:()=>cachedColabOverview,set:v=>{cachedColabOverview=v;},enumerable:true},
+  cachedSystemModules:{get:()=>cachedSystemModules,set:v=>{cachedSystemModules=v;},enumerable:true},
   colabUnavailableReason:{get:()=>colabUnavailableReason,set:v=>{colabUnavailableReason=v;},enumerable:true},
   colabFetchGen:{get:()=>colabFetchGen,set:v=>{colabFetchGen=v;},enumerable:true},
   cloudTrendDays:{get:()=>cloudTrendDays,set:v=>{cloudTrendDays=v;},enumerable:true},
@@ -1206,8 +1480,10 @@ Object.assign(App.views,{
   isColabWorkerRefreshing,colabSyncNoteText,setColabSyncNote,formatTtlCompact,syncTrendButtons,
   renderWarmSessionsList,renderCuTrendChart,renderGpuBreakdownList,renderAccelStatsList,
   renderColabAnalyticsOnPage,renderUnifiedCloudGcp,renderUnifiedCloudColab,renderRestHours,
+  renderOverviewHealth,resolveBudgetStopReasons,categoryNames,laneNames,formatBudgetPeriodPace,
   monStatusPill,resolveUnifiedBalance,renderOverviewRoutingGcp,stampDashboard,dashboard,
-  renderGcpBilling,renderUnifiedBalance,ledger
+  renderGcpBillingStatus,fillGcpBqForm,fillGcpMonForm,renderGcpBilling,
+  collectGcpBqPayload,collectGcpMonPayload,renderUnifiedBalance,ledger
 });
 
 Object.assign(App.actions,{

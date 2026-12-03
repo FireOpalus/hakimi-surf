@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import Counter
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
@@ -20,6 +24,40 @@ from .modules.platforms.weather.weather_admin import (
 )
 
 router = APIRouter(prefix="/admin/api/life")
+_MODULE_SENSOR_TIMEOUT_SECONDS = 3.0
+
+
+class _ModuleStatusAppState:
+    __slots__ = ("service", "onebot")
+
+    def __init__(self, *, service_obj: Any, onebot: Any) -> None:
+        self.service = service_obj
+        self.onebot = onebot
+
+
+class _ModuleStatusApp:
+    __slots__ = ("state",)
+
+    def __init__(self, state: _ModuleStatusAppState) -> None:
+        self.state = state
+
+
+class _SanitizedModuleStatusRequest:
+    """Narrowed request view for module.admin_status() without Authorization/Cookie headers."""
+
+    __slots__ = ("app", "headers", "cookies", "query_params", "method")
+
+    def __init__(self, request: Request) -> None:
+        raw_state = getattr(getattr(request, "app", None), "state", None)
+        app_state = _ModuleStatusAppState(
+            service_obj=getattr(raw_state, "service", None),
+            onebot=getattr(raw_state, "onebot", None),
+        )
+        self.app = _ModuleStatusApp(app_state)
+        self.headers: Mapping[str, str] = MappingProxyType({})
+        self.cookies: Mapping[str, str] = MappingProxyType({})
+        self.query_params: Mapping[str, str] = MappingProxyType({})
+        self.method = str(getattr(request, "method", "GET") or "GET")
 
 
 class ModuleSwitch(BaseModel):
@@ -59,6 +97,13 @@ async def module_detail(request: Request, module_id: str):
     actions = svc.modules.catalog.view(modes, module_id=module_id)
     options = module.scheduling(engine.config)
     fields = module.schedule_options.model_json_schema()["properties"]
+    slots = list(svc.modules.schedules_for(module))
+    now = engine.clock() if engine is not None and slots else 0.0
+    next_times = (
+        await asyncio.gather(*(engine.next_slot_at(module, slot, now) for slot in slots))
+        if slots
+        else []
+    )
     return {
         "id": module_id,
         "title": module.display_name or module_id,
@@ -70,7 +115,7 @@ async def module_detail(request: Request, module_id: str):
         "chat_platforms": list(module.chat_platforms),
         "proactive_paused": module.proactive_paused,
         "actions": actions,
-        "status": module.admin_status(request),
+        "status": module.admin_status(_SanitizedModuleStatusRequest(request)),
         "scheduling": {
             "fields": fields,
             "values": options.model_dump(),
@@ -91,9 +136,9 @@ async def module_detail(request: Request, module_id: str):
                     "label": slot.label or slot.name,
                     "at": slot.effective_time(options),
                     **({"cadence": "hourly"} if isinstance(slot, HourlyAction) else {}),
-                    "next_at": await engine.next_slot_at(module, slot, engine.clock()),
+                    "next_at": next_at,
                 }
-                for slot in svc.modules.schedules_for(module)
+                for slot, next_at in zip(slots, next_times, strict=True)
             ],
         },
     }
@@ -143,7 +188,9 @@ async def module_sensor(request: Request, module_id: str):
     if module.inactive_reason:
         raise HTTPException(409, module.inactive_reason)
     try:
-        summary = await module.get_sensor_summary()
+        summary = await asyncio.wait_for(
+            module.get_sensor_summary(), timeout=_MODULE_SENSOR_TIMEOUT_SECONDS
+        )
     except Exception:
         raise HTTPException(503, "module_sensor_unavailable") from None
     return {"summary": summary}

@@ -179,12 +179,16 @@ async def logs(request: Request):
 
 @router.post("/api/actions/{action}")
 async def action(request: Request, action: str):
+    if action not in {"patrol", "diary", "notebook"}:
+        raise HTTPException(404, "unknown_admin_action")
     svc = service(request)
-    request.app.state.admin_auth.costly()
+    if action == "patrol" and svc.modules.inactive_reason("bilibili_surf"):
+        raise HTTPException(409, "module_disabled")
     lock = request.app.state.admin_action_lock
     if lock.locked():
         raise HTTPException(409, "admin_action_busy")
     async with lock:
+        request.app.state.admin_auth.costly()
         if action == "patrol":
             if svc.modules.inactive_reason("bilibili_surf"):
                 raise HTTPException(409, "module_disabled")
@@ -204,9 +208,7 @@ async def action(request: Request, action: str):
                 "pending": "本地日记已整理，Drive 同步待重试。",
             }
             return {"status": state, "note": notes[state]}
-        if action == "notebook":
-            return await svc.notebook.refresh()
-        raise HTTPException(404)
+        return await svc.notebook.refresh()
 
 
 def owner_delivery_for(request: Request, module_id: str):
@@ -236,17 +238,17 @@ async def proactive_action(request: Request, action: str):
 
 @router.post("/api/life/modules/{module_id}/owner-delivery/{action}")
 async def module_delivery_action(request: Request, module_id: str, action: str):
+    if action not in {"test", "digest"}:
+        raise HTTPException(404, "unknown_delivery_action")
     dm = owner_delivery_for(request, module_id)
-    request.app.state.admin_auth.costly()
     lock = request.app.state.admin_action_lock
     if lock.locked():
         raise HTTPException(409, "admin_action_busy")
     async with lock:
+        request.app.state.admin_auth.costly()
         if action == "test":
             return await dm.test_dm()
-        if action == "digest":
-            return await dm.manual_digest()
-        raise HTTPException(404)
+        return await dm.manual_digest()
 
 
 @router.get("/api/notebook")
@@ -310,29 +312,41 @@ async def delete_subscription(request: Request, kind: str, key: str):
         if kind == "up":
             row = next((r for r in await store.subscriptions() if r["id"] == key), None)
             if not row:
-                raise HTTPException(404)
+                raise HTTPException(404, "subscription_not_found")
             await store.remove_subscription(row["subject"], row["mid"])
         elif kind == "live":
             await store.remove_live_watch(key)
         else:
-            raise HTTPException(404)
+            raise HTTPException(404, "unknown_subscription_kind")
     return {"status": "deleted"}
 
 
 @router.get("/api/system-modules")
 async def system_modules(request: Request):
     modules = list(service(request).modules.systems.values())
-    statuses = await asyncio.gather(*(module.status() for module in modules)) if modules else []
-    return [
-        {
-            "id": module.module_id,
-            "title": module.display_name,
-            "description": module.description,
-            "panel": module.admin_panel,
-            "status": status,
-        }
-        for module, status in zip(modules, statuses, strict=True)
-    ]
+    raw_statuses = (
+        await asyncio.gather(*(module.status() for module in modules), return_exceptions=True)
+        if modules
+        else []
+    )
+    items = []
+    for module, status in zip(modules, raw_statuses, strict=True):
+        if isinstance(status, BaseException):
+            if not isinstance(status, Exception):
+                raise status
+            safe_status = {"state": "error", "detail": "状态读取失败"}
+        else:
+            safe_status = status
+        items.append(
+            {
+                "id": module.module_id,
+                "title": module.display_name,
+                "description": module.description,
+                "panel": module.admin_panel,
+                "status": safe_status,
+            }
+        )
+    return items
 
 
 @router.get("/api/drive-sync")

@@ -39,6 +39,7 @@ INTENT_ID_RE = re.compile(r"^[a-f0-9]{16,64}$")
 LEDGER_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 LIFE_INTENT_LIMIT = 40
 LIFE_EVENT_LIMIT = 30
+SENSOR_TIMEOUT_SECONDS = 3.0
 
 
 LifeConfigMirror = LifeEngineConfig
@@ -319,7 +320,8 @@ async def _collect_modules_status(svc: Any, *, include_sensors: bool) -> list[di
         if not include_sensors or mod.inactive_reason:
             return ""
         try:
-            return await mod.get_sensor_summary()
+            res = await asyncio.wait_for(mod.get_sensor_summary(), timeout=SENSOR_TIMEOUT_SECONDS)
+            return res if isinstance(res, str) else str(res or "")
         except Exception:
             return ""
 
@@ -388,7 +390,9 @@ async def _read_events(store: Any) -> list[dict[str, Any]]:
     ]
 
 
-async def _build_life_status(svc: Any, *, include_sensors: bool = True) -> dict[str, Any]:
+async def _build_life_status(
+    svc: Any, *, include_sensors: bool = True, advance_experience: bool = False
+) -> dict[str, Any]:
     engine = getattr(svc, "life_engine", None)
     engine_meta: dict[str, Any] = {}
     if engine is not None and hasattr(engine, "status"):
@@ -406,7 +410,8 @@ async def _build_life_status(svc: Any, *, include_sensors: bool = True) -> dict[
 
     ws = getattr(svc, "world_state", None)
     if ws is not None:
-        await ws.experience.advance(ws.clock())
+        if advance_experience:
+            await ws.experience.advance(ws.clock())
         snap = ws.current
         last_proactive_at = snap.last_proactive_at
     else:
@@ -511,9 +516,16 @@ async def _build_life_status(svc: Any, *, include_sensors: bool = True) -> dict[
         observations = await world_observations.overview(svc.store, now, svc.s.bot_timezone)
         if observations is not None:
             upcoming = observations["next_action"]
-            for module in svc.modules.active():
-                for slot in svc.modules.schedules_for(module):
-                    due = await engine.next_slot_at(module, slot, now)
+            slot_pairs = [
+                (module, slot)
+                for module in svc.modules.active()
+                for slot in svc.modules.schedules_for(module)
+            ]
+            if slot_pairs:
+                dues = await asyncio.gather(
+                    *(engine.next_slot_at(module, slot, now) for module, slot in slot_pairs)
+                )
+                for (_module, slot), due in zip(slot_pairs, dues, strict=True):
                     if due is not None and (upcoming is None or due < upcoming["execute_after"]):
                         upcoming = {
                             "action": slot.name,
@@ -563,10 +575,26 @@ async def _build_life_status(svc: Any, *, include_sensors: bool = True) -> dict[
     else:
         owner_memory_status = {"ready": False}
 
+    social_schedule: dict[str, Any] | None = None
+    registry = getattr(svc, "modules", None)
+    social_mod = registry.get("social_presence") if registry is not None else None
+    if social_mod is not None and hasattr(social_mod, "scheduling"):
+        effective_cfg = getattr(engine, "config", None)
+        if effective_cfg is None:
+            try:
+                effective_cfg = LifeConfigMirror.model_validate(config)
+            except Exception:
+                effective_cfg = LifeConfigMirror()
+        try:
+            social_schedule = social_mod.scheduling(effective_cfg).model_dump()
+        except Exception:
+            social_schedule = None
+
     return {
         "config": config,
         "source": source,
         "timezone": svc.s.bot_timezone,
+        "social_schedule": social_schedule,
         "engine": engine_meta,
         "observation": observations,
         "digest_history": await proactive_mgr.digest_history()
@@ -720,11 +748,11 @@ async def life_update_world(request: Request):
 async def life_trigger_plan(request: Request):
     svc = service(request)
     engine = require_component(getattr(svc, "life_engine", None), "life_engine_unavailable")
-    request.app.state.admin_auth.costly()
     lock = request.app.state.admin_action_lock
     if lock.locked():
         raise HTTPException(409, "admin_action_busy")
     async with lock:
+        request.app.state.admin_auth.costly()
         res = await _maybe_await(engine.trigger_plan_once())
         return res if isinstance(res, dict) else {"status": "ok", "result": res}
 
@@ -733,11 +761,11 @@ async def life_trigger_plan(request: Request):
 async def life_trigger_gatekeeper(request: Request):
     svc = service(request)
     engine = require_component(getattr(svc, "life_engine", None), "life_engine_unavailable")
-    request.app.state.admin_auth.costly()
     lock = request.app.state.admin_action_lock
     if lock.locked():
         raise HTTPException(409, "admin_action_busy")
     async with lock:
+        request.app.state.admin_auth.costly()
         res = await _maybe_await(engine.tick_gatekeeper_once())
         return res if isinstance(res, dict) else {"status": "ok", "result": res}
 
@@ -818,7 +846,6 @@ async def life_mc_goal(request: Request):
         mc_mod if mc_mod is not None and hasattr(mc_mod, "dispatch_goal") else None,
         "minecraft_module_unavailable",
     )
-    request.app.state.admin_auth.costly()
     lock = request.app.state.admin_action_lock
     if lock.locked():
         raise HTTPException(409, "admin_action_busy")
@@ -838,6 +865,7 @@ async def life_mc_goal(request: Request):
             spec, validated = svc.life_engine.resolve(ticket, admin=True)
         except ValueError as exc:
             raise HTTPException(400, reject_reason(exc)) from None
+        request.app.state.admin_auth.costly()
         result = await spec.run(ActionCall(ticket, validated, svc.life_engine.clock()))
         goal_result = result.details.get("result")
         if not isinstance(goal_result, dict):

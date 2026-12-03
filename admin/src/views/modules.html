@@ -153,7 +153,7 @@
   </div>
   <div class="card"><h2>手动巡逻</h2>
       <div class="quick-actions">
-        <button type="button" class="quick-action" data-action="patrol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18 M15 9l-2 4-4 2 2-4z"/></svg><span><strong>执行 B 站巡逻</strong><small>拉取订阅更新</small></span><span class="action-arrow" aria-hidden="true">→</span></button>
+        <button type="button" class="quick-action" data-action="patrol" data-confirm="确认立即执行 B 站手动巡逻？本次操作将拉取订阅更新并消耗巡逻预算。"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18 M15 9l-2 4-4 2 2-4z"/></svg><span><strong>执行 B 站巡逻</strong><small>拉取订阅更新</small></span><span class="action-arrow" aria-hidden="true">→</span></button>
       </div>
     <p class="overview-footnote">手动巡逻使用现有 API 额度。</p>
   </div>
@@ -243,7 +243,7 @@
     <div class="row between">
       <h2>Colab 云端算力与 Worker 状态</h2>
       <div class="row">
-        <button id="refresh-colab" type="button" class="secondary">刷新状态</button>
+        <button id="refresh-colab" type="button" class="secondary">强制探测 Worker</button>
       </div>
     </div>
     <p class="muted">主脑通过 loopback HTTP + Bearer 鉴权调度独立进程外 Colab 通用 GPU Worker（禁止主脑直接读取 Colab 凭据）；GPU 选型与允许卡白名单由各业务模块按作业自主声明，不设每日次数/CU 上限，保留单作业超时、孤儿清退与队列上限 20 防失控护栏。</p>
@@ -333,9 +333,21 @@
   <div class="card">
     <div class="row between">
       <h2>Colab 作业队列与历史</h2>
-      <button id="colab-refresh-jobs" type="button" class="secondary">刷新队列</button>
+      <div class="row">
+        <select id="colab-job-status-filter" class="table-select" aria-label="按作业状态筛选">
+          <option value="all">全部状态</option>
+          <option value="active">活跃（排队/下发/运行）</option>
+          <option value="queued">排队中</option>
+          <option value="dispatching">下发中</option>
+          <option value="running">运行中</option>
+          <option value="succeeded">已完成</option>
+          <option value="failed">失败</option>
+          <option value="cancelled">已取消</option>
+        </select>
+        <button id="colab-refresh-jobs" type="button" class="secondary">刷新队列</button>
+      </div>
     </div>
-    <p class="muted">展示排队中、执行中及历史完成的 Colab GPU 作业；等待或执行中的作业可在此取消。</p>
+    <p class="muted">展示排队中、下发中、执行中及历史完成的 Colab GPU 作业；等待、下发中或执行中的作业可在此取消。</p>
     <div id="colab-jobs-table" class="table"></div>
   </div>
 </section>

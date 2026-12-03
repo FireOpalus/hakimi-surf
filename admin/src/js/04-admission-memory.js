@@ -1,6 +1,22 @@
 ((App)=>{
 const {$,text,el,pill,dateTime,table,button,trackDirty,markDirty,clearDirty,registerDiscardHandler,onLogout,bindFormSubmit,formatPlatformBadge,parseBotThreshold}=App.core;
-const api=(...a)=>App.core.api(...a),busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDialog=(...a)=>App.core.confirmDialog(...a),promptDialog=(...a)=>App.core.promptDialog(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
+const isFormDirty=formId=>Boolean(App.core.isFormDirty&&App.core.isFormDirty(formId));
+const admMemErrorLabels={
+  session_changed:'会话已被新消息或后台任务更新，请刷新后重试',
+  group_not_allowlisted:'该群不在白名单中，请先添加白名单后再设置活跃度',
+  invalid_platform:'不支持的社交平台标识'
+};
+const api=async(...a)=>{
+  try{return await App.core.api(...a);}
+  catch(err){
+    if(err&&err.name!=='AbortError'){
+      const mapped=admMemErrorLabels[String(err.message||'').trim()];
+      if(mapped)throw Error(mapped);
+    }
+    throw err;
+  }
+};
+const busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDialog=(...a)=>App.core.confirmDialog(...a),promptDialog=(...a)=>App.core.promptDialog(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
 
 let lastGroupsItems=[];
 let lastFilterData=null;
@@ -280,7 +296,7 @@ async function telegramSocialConfig(){
 function addTgGroupFromInput(){
   if(!tgSocialDraft)tgSocialDraft=normalizeTgDraft(null);
   const gid=$('tg-group-input').value.trim();
-  if(!TG_ID_RE.test(gid))throw Error('Telegram 群号须为纯数字或负数 ID（最多 24 位，例如 -1001234567890）');
+  if(!TG_ID_RE.test(gid))throw Error('Telegram 群号须为 1–24 位数字或负数 ID（例如 -1001234567890）');
   if(tgSocialDraft.allowed_groups.includes(gid))throw Error('该 Telegram 群号已在列表中');
   if(tgSocialDraft.allowed_groups.length>=100)throw Error('授权群号最多配置 100 项');
   tgSocialDraft.allowed_groups=[...tgSocialDraft.allowed_groups,gid];
@@ -291,7 +307,7 @@ function addTgGroupFromInput(){
 function addTgUserFromInput(){
   if(!tgSocialDraft)tgSocialDraft=normalizeTgDraft(null);
   const uid=$('tg-user-input').value.trim();
-  if(!TG_USER_ID_RE.test(uid))throw Error('Telegram 用户 ID 须为正整数（1–24 位数字，不可为负数）');
+  if(!TG_USER_ID_RE.test(uid))throw Error('Telegram 用户 ID 须为 1–24 位正整数（不含前导零与负号）');
   if(tgSocialDraft.allowed_users.includes(uid))throw Error('该 Telegram 用户 ID 已在列表中');
   if(tgSocialDraft.allowed_users.length>=100)throw Error('白名单私聊用户最多配置 100 项');
   tgSocialDraft.allowed_users=[...tgSocialDraft.allowed_users,uid];
@@ -368,14 +384,16 @@ async function syncActiveAdmissionOrBots(){
 
 let admissionState=null;
 const admissionLists=[['allowed_groups','admission-groups','QQ群号'],['allowed_users','admission-users','好友 QQ']];
-async function admission(){
+async function admission(opts={}){
   const [d,botRows]=await Promise.all([api('admission'),api('bots').catch(err=>{if(err?.name==='AbortError')throw err;return[];})]);
   if(!App.core.token)return;
   admissionState=d;const c=d.config;
   const botGroupsById=new Map((Array.isArray(botRows)?botRows:[]).map(b=>[String(b.user_id),Array.isArray(b.groups)?b.groups:[]]));
   $('admission-private-mode').value=c.private_mode;
-  $('admission-bot-threshold').value=c.bot_reply_threshold??0.85;
-  clearDirty('admission-bot-threshold-form');
+  if(opts.forceThreshold||!isFormDirty('admission-bot-threshold-form')){
+    $('admission-bot-threshold').value=c.bot_reply_threshold??0.85;
+    clearDirty('admission-bot-threshold-form');
+  }
   text('admission-source',d.source==='admin'?'当前名单来自 SQLite 后台配置':'当前名单来自本次启动时的 .env');
   text('admission-owner','Owner（固定保留）：'+(d.owner_qq_id||'尚未配置')+' · 机器人自身：'+d.onebot_self_id);
   text('admission-group-scope','群白名单仅决定群准入：该群所有非黑名单成员均可按群互动策略交流，不受私聊用户白名单限制。私聊仍单独按下方「私聊准入」的模式与好友名单判断。');
@@ -400,10 +418,10 @@ async function admission(){
 }
 $('refresh-admission').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('admission','刷新名单')))return;
-  await admission();
+  await admission({forceThreshold:true});
 }));
-bindFormSubmit('admission-bot-threshold-form',async()=>{const v=parseBotThreshold($('admission-bot-threshold').value);await api('bots/thresholds','PUT',{bot_reply_threshold:v});await admission();notice('默认 Bot 回复阈值已保存为 '+v.toFixed(2));});
-$('admission-bot-hardblock').addEventListener('click',e=>busy(e.target,async()=>{await api('bots/thresholds','PUT',{bot_reply_threshold:1});await admission();notice('默认 Bot 回复阈值已设为 1.00（0 Token 完全屏蔽）');}));
+bindFormSubmit('admission-bot-threshold-form',async()=>{const v=parseBotThreshold($('admission-bot-threshold').value);await api('bots/thresholds','PUT',{bot_reply_threshold:v});await admission({forceThreshold:true});notice('默认 Bot 回复阈值已保存为 '+v.toFixed(2));});
+$('admission-bot-hardblock').addEventListener('click',e=>busy(e.target,async()=>{await api('bots/thresholds','PUT',{bot_reply_threshold:1});await admission({forceThreshold:true});notice('默认 Bot 回复阈值已设为 1.00（0 Token 完全屏蔽）');}));
 for(const [form,input,key] of [['admission-groups-form','admission-group-id','allowed_groups'],['admission-users-form','admission-user-id','allowed_users'],['admission-bots-form','admission-bot-id','ignored_bot_ids']]){
   bindFormSubmit(form,async()=>{
     const id=$(input).value.trim();
@@ -417,22 +435,65 @@ for(const [form,input,key] of [['admission-groups-form','admission-group-id','al
     notice('名单已保存，立即生效');
   });
 }
-$('admission-private-mode').addEventListener('change',e=>busy(e.target,async()=>{const mode=e.target.value;const current=(await api('admission')).config;await api('admission','PUT',{...current,private_mode:mode});await admission();notice('私聊准入模式已更新');}));
+$('admission-private-mode').addEventListener('change',e=>{
+  const sel=e.target;
+  const mode=sel.value;
+  const prevMode=admissionState?.config?.private_mode||(mode==='owner_and_allowlist'?'owner_only':'owner_and_allowlist');
+  busy(sel,async()=>{
+    if(mode==='owner_and_allowlist'&&prevMode!=='owner_and_allowlist'){
+      const ok=await confirmDialog(
+        '切换为「Owner + 指定白名单好友私聊」将放宽私聊准入，白名单内的好友均可私聊机器人（仅使用公开人设与独立会话）。确定放宽私聊准入？',
+        {title:'放宽私聊准入？',danger:true,confirmLabel:'确认放宽'}
+      );
+      if(!ok){sel.value=prevMode;return;}
+    }
+    try{
+      const current=(await api('admission')).config;
+      await api('admission','PUT',{...current,private_mode:mode});
+      await admission();
+      notice('私聊准入模式已更新');
+    }catch(err){
+      sel.value=prevMode;
+      throw err;
+    }
+  });
+});
 $('reset-admission').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('恢复本次启动时 .env 中的群、好友、外部 Bot 名单和回复阈值？',{danger:true,confirmLabel:'恢复默认'})))return;
-  await api('admission','DELETE');await admission();notice('已恢复 .env 初始名单，立即生效');
+  await api('admission','DELETE');await admission({forceThreshold:true});notice('已恢复 .env 初始名单，立即生效');
 }));
 
 const compressionFields={group:['messages','chars','keep','min_chars','max_messages'],private:['messages','chars','keep']};
-async function compression(){
+const compressionFieldSpecs={
+  messages:['条数触发线',2,500],
+  chars:['字符触发线',1,64000],
+  keep:['压缩后保留条数',1,499],
+  min_chars:['按条数触发所需最少字符',0,64000],
+  max_messages:['短消息最多暂缓条数',2,500]
+};
+function failCompressionField(inputId,msg){
+  const node=$(inputId);
+  if(inputId.startsWith('group-')||inputId.startsWith('private-')){
+    const fold=$('memory-fold-legacy');
+    if(fold)fold.open=true;
+  }
+  if(node){
+    App.core.openEnclosingDetails?.(node);
+    node.focus?.();
+  }
+  throw Error(msg);
+}
+async function compression(opts={}){
   const d=await api('compression');if(!App.core.token)return;
   const c=d.config;
-  $('compression-enabled').checked=c.enabled;
-  $('compression-high-tokens').value=c.history_high_tokens??d.history_high_tokens_estimate;
-  for(const [kind,fields] of Object.entries(compressionFields))for(const name of fields)$(kind+'-'+name).value=c[kind][name];
+  if(opts.force||!isFormDirty('compression-form')){
+    $('compression-enabled').checked=c.enabled;
+    $('compression-high-tokens').value=c.history_high_tokens??d.history_high_tokens_estimate;
+    for(const [kind,fields] of Object.entries(compressionFields))for(const name of fields)$(kind+'-'+name).value=c[kind][name];
+    clearDirty('compression-form');
+  }
   text('compression-source',d.source==='admin'?'当前使用 SQLite 热配置（优先于 .env）':'当前使用启动时的 .env / 默认配置');
   text('compression-summary',d.history_strategy==='prefix_half'?'当前：追加历史，估算超过 '+(c.history_high_tokens??d.history_high_tokens_estimate)+' Token 或 '+d.history_max_bytes+' 字节时整批折半。半价双轨归档使用 medium；手动提炼只做快照，不裁切活跃历史。下列条数设置仅用于兼容模式。':'群聊：'+c.group.messages+' 条或 ≥'+c.group.chars+' 字；不足 '+c.group.min_chars+' 字且少于 '+c.group.max_messages+' 条时暂缓条数触发，保留 '+c.group.keep+' 条。私聊：'+c.private.messages+' 条或 ≥'+c.private.chars+' 字，保留 '+c.private.keep+' 条。');
-  clearDirty('compression-form');
 }
 function formatSessionMemorySummary(s){if(!s.enabled)return s.recent_count+' 条 · 记忆已关闭';if(s.dual_ready||(s.dual_entries_count??0)>0)return '热窗口 '+s.recent_count+' 条 · 双轨 '+(s.dual_entries_count??0)+' 条（'+(s.dual_chars??0)+' 字）';return '热窗口 '+s.recent_count+' 条 · 旧摘要 '+s.summary_chars+' 字';}
 function flexRetryText(retry){
@@ -459,6 +520,11 @@ async function openSession(s){
   await dualMemory();
   if(!$('session-dialog').open)$('session-dialog').showModal();
 }
+function formatCompressOutcome(v){
+  if(v?.reason==='flex_capacity_busy')return 'Flex 容量繁忙，下次重试 '+dateTime(v.next_retry_at);
+  if(v?.reason==='flex_capacity_exhausted')return 'Flex 归档最终失败，已用完重试';
+  return '压缩结果：'+(v?.status||'ok');
+}
 let memoryView=null;
 async function dualMemory(){
   const cur=App.core.session;
@@ -467,24 +533,55 @@ async function dualMemory(){
   const jobNames={pending:'待提炼',attempted:'提炼中',unconfirmed:'归档结果未确认，已暂停自动重试',done:'已归档',failed:'最终失败'};
   const jobEntries=Object.entries(d.jobs||{});
   const jobText=jobEntries.length?jobEntries.map(([k,v])=>(jobNames[k]||k)+':'+v).join(' / '):'无积压切片';
-  text('memory-state',(d.ready?'双轨已就绪':'兼容旧摘要，等待首次提炼')+' · 版本 '+d.version+' · 归档 '+jobText+(d.flex_retry?' · '+flexRetryText(d.flex_retry):''));
+  const stateText=(d.ready?'双轨已就绪':'兼容旧摘要，等待首次提炼')+' · 版本 '+d.version+' · 归档 '+jobText+(d.flex_retry?' · '+flexRetryText(d.flex_retry):'');
+  const failedCount=Number(d.jobs?.failed||0);
+  if(failedCount>0){
+    const retryBtn=button('重试失败切片（'+failedCount+'）',async()=>{
+      if(!(await confirmDialog(
+        '将重新排队 '+failedCount+' 个最终失败的归档切片并立即触发一次压缩提炼（消耗记忆预算）。确定重试？',
+        {title:'重试失败归档切片？',confirmLabel:'确认重试'}
+      )))return;
+      const v=await api('sessions/'+cur.id+'/compress','POST',{retry_failed:true},{timeout:0});
+      const requeued=Number(v?.requeued_failed??0);
+      notice('已重新排队 '+requeued+' 个失败切片 · '+formatCompressOutcome(v));
+      await openSession(cur);
+      await sessions();
+    },'secondary');
+    retryBtn.dataset.retryFailedSlices='1';
+    $('memory-state').replaceChildren(el('span',stateText+' '),retryBtn);
+  }else{
+    text('memory-state',stateText);
+  }
   table('memory-entries',['条目 / 类型','正文','状态','操作'],d.entries.map(v=>{
     const actions=el('div',undefined,'row');
     if(!v.deleted)actions.append(button('编辑',async()=>{
-      const value=await promptDialog('编辑记忆正文',{
-        message:'条目：'+v.id+' / '+v.kind,
-        hint:'保存后将经过 source 安全筛查并自动设为人工保护锁定。',
-        defaultValue:v.text,
-        multiline:true,
-        placeholder:'输入记忆正文…',
-        confirmLabel:'保存修改'
-      });
+      const modalTa=$('modal-textarea');
+      let value=null;
+      try{
+        if(modalTa){modalTa.maxLength=500;modalTa.setAttribute('maxlength','500');}
+        value=await promptDialog('编辑记忆正文',{
+          message:'条目：'+v.id+' / '+v.kind,
+          hint:'保存后将经过 source 安全筛查并自动设为人工保护锁定（最多 500 字）。',
+          defaultValue:v.text,
+          multiline:true,
+          maxLength:500,
+          placeholder:'输入记忆正文（最多 500 字）…',
+          confirmLabel:'保存修改'
+        });
+      }finally{
+        if(modalTa){modalTa.removeAttribute('maxlength');if('maxLength' in modalTa)modalTa.maxLength=-1;}
+      }
       if(value===null)return;
+      if(value.length>500)throw Error('记忆正文不能超过 500 字（当前 '+value.length+' 字）');
       let expires=v.expires;
       if(v.slot==='state'){
+        const nowSec=Date.now()/1000;
+        const remDays=v.expires&&Number(v.expires)>nowSec
+          ?Math.min(14,Math.max(1,Math.round((Number(v.expires)-nowSec)/86400)))
+          :3;
         const rawDays=await promptDialog('短期状态有效天数',{
           message:'请设置此短期状态条目的有效天数（1–14 的整数）。',
-          defaultValue:'3',
+          defaultValue:String(remDays),
           placeholder:'1–14',
           confirmLabel:'确定'
         });
@@ -514,17 +611,59 @@ async function dualMemory(){
 async function memoryChange(v,action,value='',expires=0){await api('sessions/'+App.core.session.id+'/memory','PUT',{id:v.id,version:memoryView.version,action,text:value,expires});await dualMemory();notice('记忆修改已生效');}
 $('memory-search').addEventListener('click',e=>busy(e.target,dualMemory));
 $('memory-mirror-save').addEventListener('click',e=>busy(e.target,async()=>{await api('sessions/'+App.core.session.id+'/memory/mirror','PUT',{enabled:$('memory-mirror-enabled').checked,version:memoryView.version});await dualMemory();notice('镜像开关已保存');}));
-for(const direction of ['push','pull'])$('memory-'+direction).addEventListener('click',e=>busy(e.target,async()=>{const d=await api('sessions/'+App.core.session.id+'/memory/'+direction,'POST');await dualMemory();notice('群档案同步：'+d.status);}));
+for(const direction of ['push','pull'])$('memory-'+direction).addEventListener('click',e=>busy(e.target,async()=>{
+  if(direction==='pull'&&!(await confirmDialog(
+    '将从云端拉取人工修订的群档案并合并回本地，可能覆盖当前本地群档案中的未锁定条目。确定继续？',
+    {title:'拉取人工修订群档案？',danger:true,confirmLabel:'确认拉取'}
+  )))return;
+  const d=await api('sessions/'+App.core.session.id+'/memory/'+direction,'POST',undefined,{timeout:60000});
+  await dualMemory();
+  notice('群档案同步：'+d.status);
+}));
 $('refresh-sessions').addEventListener('click',e=>busy(e.target,sessions));
-bindFormSubmit('compression-form',async()=>{const ht=Number($('compression-high-tokens').value);if(!Number.isInteger(ht)||ht<1000||ht>40000)throw Error('热历史折半阈值须为 1000～40000 的整数');const c={enabled:$('compression-enabled').checked,history_high_tokens:ht};for(const [kind,fields] of Object.entries(compressionFields)){c[kind]={};for(const name of fields)c[kind][name]=Number($(kind+'-'+name).value);}await api('compression','PUT',c);await compression();notice('压缩参数已保存并立即生效');});
+bindFormSubmit('compression-form',async()=>{
+  const ht=Number($('compression-high-tokens').value);
+  if(!Number.isInteger(ht)||ht<1000||ht>40000)failCompressionField('compression-high-tokens','热历史折半阈值须为 1000～40000 的整数');
+  const c={enabled:$('compression-enabled').checked,history_high_tokens:ht};
+  for(const [kind,fields] of Object.entries(compressionFields)){
+    const scopeLabel=kind==='group'?'群聊':'私聊';
+    c[kind]={};
+    for(const name of fields){
+      const [label,min,max]=compressionFieldSpecs[name];
+      const v=Number($(kind+'-'+name).value);
+      if(!Number.isInteger(v)||v<min||v>max)failCompressionField(kind+'-'+name,scopeLabel+'「'+label+'」须为 '+min+'～'+max+' 的整数');
+      c[kind][name]=v;
+    }
+  }
+  if(c.group.keep>=c.group.messages)failCompressionField('group-keep','群聊「压缩后保留条数」必须小于「条数触发线」');
+  if(c.group.max_messages<c.group.messages)failCompressionField('group-max_messages','群聊「短消息最多暂缓条数」不能小于「条数触发线」');
+  if(c.group.min_chars>c.group.chars)failCompressionField('group-min_chars','群聊「按条数触发所需最少字符」不能大于「字符触发线」');
+  if(c.private.keep>=c.private.messages)failCompressionField('private-keep','私聊「压缩后保留条数」必须小于「条数触发线」');
+  await api('compression','PUT',c);
+  await compression({force:true});
+  notice('压缩参数已保存并立即生效');
+});
 $('reset-compression').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('移除后台覆盖值，恢复本次启动读取的 .env 压缩配置？',{danger:true,confirmLabel:'恢复默认'})))return;
-  await api('compression','DELETE');await compression();notice('已恢复启动时的环境配置');
+  await api('compression','DELETE');await compression({force:true});notice('已恢复启动时的环境配置');
 }));
 $('save-summary').addEventListener('click',e=>busy(e.target,async()=>{const cur=App.core.session;await api('sessions/'+cur.id+'/summary','PUT',{text:$('summary-text').value,version:cur.version});notice('摘要已保存，旧压缩结果已失效');await openSession(cur);await sessions();}));
-$('compress-session').addEventListener('click',e=>busy(e.target,async()=>{const cur=App.core.session;const v=await api('sessions/'+cur.id+'/compress','POST');notice(v.reason==='flex_capacity_busy'?'Flex 容量繁忙，下次重试 '+dateTime(v.next_retry_at):v.reason==='flex_capacity_exhausted'?'Flex 归档最终失败，已用完重试':'压缩结果：'+v.status);await openSession(cur);await sessions();}));
+$('compress-session').addEventListener('click',e=>busy(e.target,async()=>{
+  if(!(await confirmDialog(
+    '将立即调用模型对此会话执行一次强制压缩 / 双轨提炼（消耗记忆预算）。确定继续？',
+    {title:'立即压缩会话？',confirmLabel:'确认压缩'}
+  )))return;
+  const cur=App.core.session;
+  const v=await api('sessions/'+cur.id+'/compress','POST',undefined,{timeout:0});
+  notice(formatCompressOutcome(v));
+  await openSession(cur);
+  await sessions();
+}));
 $('reset-session').addEventListener('click',e=>busy(e.target,async()=>{
-  if(!(await confirmDialog('删除此会话的滚动摘要和全部热消息？此操作不可撤销。',{danger:true,confirmLabel:'彻底重置'})))return;
+  if(!(await confirmDialog(
+    '确定彻底重置此会话？此操作不可撤销：将清空滚动摘要和全部热消息，并一并清除双轨成员画像、编年史、冷史归档切片、关闭云端镜像开关，私聊还会关闭记忆开关。',
+    {title:'彻底重置会话？',danger:true,confirmLabel:'彻底重置'}
+  )))return;
   const cur=App.core.session;
   await api('sessions/'+cur.id+'/reset','POST');notice('会话已彻底重置');await openSession(cur);await sessions();
 }));
@@ -581,20 +720,41 @@ async function diaries(){
   ]));
 }
 const notebookSourceLabels={drive:'Google Drive 单文件',local:'本地快照文件'};
+let notebookPinnedPreview='';
+let notebookPinnedRevealed=false;
 function showNotebookAvailability(enabled){
   document.querySelectorAll('[data-action="notebook"]').forEach(b=>b.disabled=!enabled||b.hasAttribute('aria-busy'));
   text('notebook-action-note',enabled?'读取 Owner 的只读快照':'只读快照未启用');
 }
 async function notebook(){
   const n=await api('notebook'),am=n.antigravity_memory||{};
+  if(!App.core.token)return;
   showNotebookAvailability(n.enabled);
+  notebookPinnedPreview='';
+  notebookPinnedRevealed=false;
   if(!n.enabled&&am.enabled){
-    text('notebook-state','双端记忆桥 Antigravity_Memory 已接管（只读挂载） · 常驻备忘 '+(am.pinned_chars??0)+' 字 · 索引切片 '+(am.indexed_chunks??0)+' 条 · 桌面活跃 '+(am.latest_iso||dateTime(am.latest_timestamp))+'（旧版单文件快照未启用）');
-    $('notebook-text').value=am.pinned_text||'（Antigravity_Memory 已连接，当前未解析到常驻备忘段落）';
+    notebookPinnedPreview=am.pinned_text||'';
+    const stateText='双端记忆桥 Antigravity_Memory 已接管（只读挂载） · 常驻备忘 '+(am.pinned_chars??0)+' 字 · 索引切片 '+(am.indexed_chunks??0)+' 条 · 桌面活跃 '+(am.latest_iso||dateTime(am.latest_timestamp))+'（旧版单文件快照未启用，常驻备忘默认折叠遮罩）';
+    const toggleBtn=el('button','','secondary');
+    toggleBtn.type='button';
+    toggleBtn.dataset.notebookReveal='1';
+    const syncPinned=()=>{
+      $('notebook-text').hidden=!notebookPinnedRevealed;
+      $('notebook-text').value=notebookPinnedRevealed?(notebookPinnedPreview||'（Antigravity_Memory 已连接，当前未解析到常驻备忘段落）'):'';
+      toggleBtn.textContent=notebookPinnedRevealed?'折叠并遮罩常驻备忘':'展开只读常驻备忘';
+      toggleBtn.setAttribute('aria-expanded',String(notebookPinnedRevealed));
+    };
+    toggleBtn.addEventListener('click',()=>{
+      notebookPinnedRevealed=!notebookPinnedRevealed;
+      syncPinned();
+    });
+    syncPinned();
+    $('notebook-state').replaceChildren(el('span',stateText+' '),toggleBtn);
     $('notebook-text').readOnly=true;$('save-notebook').disabled=true;return;
   }
   text('notebook-state',(n.enabled?'已启用':'未启用')+' · '+(notebookSourceLabels[n.source]||n.source)+' · '+(n.loaded_at?dateTime(n.loaded_at):'尚未加载')+(n.last_error?' · '+n.last_error:''));
-  $('notebook-text').value=n.text||'';
+  $('notebook-text').hidden=false;
+  $('notebook-text').value=n.enabled?(n.text||''):'';
   $('notebook-text').placeholder=n.enabled?'':'旧版单文件《小本本》快照未启用';
   $('notebook-text').readOnly=!n.enabled||n.source!=='local';
   $('save-notebook').disabled=!n.enabled||n.source!=='local';
@@ -626,6 +786,8 @@ trackDirty('patrol-limits-form','订阅配额与轮询间隔');
 
 onLogout(()=>{
   admissionState=null;memoryView=null;tgSocialState=null;tgSocialDraft=null;lastGroupsItems=[];lastFilterData=null;
+  notebookPinnedPreview='';notebookPinnedRevealed=false;
+  $('notebook-text').hidden=false;
   for(const id of ['sub-uid','tg-group-input','tg-user-input'])$(id).value='';
   for(const id of ['groups','admission-groups','admission-users','admission-bots','sessions','memory-entries','subs','drive-consumers','diaries','log-list','tg-status-pills','tg-capabilities-row','tg-groups-list','tg-users-list'])$(id).replaceChildren();
   for(const id of ['admission-source','admission-owner','admission-group-scope','admission-environment','compression-source','compression-summary','patrol-limits-source','drive-connection','journal-drive-status','notebook-state','notebook-action-note','memory-state','memory-mirror-state','tg-status-meta','tg-private-mode-hint'])text(id,'');

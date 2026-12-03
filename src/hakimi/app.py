@@ -36,6 +36,7 @@ from .modules.onebot_transport import HTTPTransport, WebSocketTransport, websock
 from .node_transport import NodeTransport
 from .plugin_admin import router as plugin_router
 from .provider_admin import router as provider_router
+from .runtime_state import bind_admin_audit_context, reset_admin_audit_context
 from .security import (
     Rejected,
     check_fresh,
@@ -381,8 +382,15 @@ def create_app(
     async def protect_admin(request: Request, call_next):
         if request.url.path != "/admin" and not request.url.path.startswith("/admin/"):
             return await call_next(request)
+
+        def _audit_ctx() -> tuple[str, str]:
+            route = request.scope.get("route")
+            route_path = getattr(route, "path", None) or ""
+            return str(route_path), str(request.method or "")
+
+        ctx_token = bind_admin_audit_context(_audit_ctx)
         try:
-            request.app.state.admin_auth.check(request)
+            await request.app.state.admin_auth.check_async(request)
             response = await call_next(request)
         except HTTPException as exc:
             response = JSONResponse(
@@ -390,9 +398,22 @@ def create_app(
             )
         except Rejected as exc:
             response = JSONResponse({"detail": str(exc)}, status_code=409)
-        except Exception:
-            await request.app.state.service.store.runtime.event("admin_action_failed")
-            response = JSONResponse({"detail": "admin_action_failed"}, status_code=503)
+        except Exception as exc:
+            route = request.scope.get("route")
+            route_path = getattr(route, "path", None) or "/admin/*"
+            logging.getLogger("hakimi").warning(
+                "event=admin_unhandled_exception method=%s route=%s exc=%s",
+                request.method,
+                route_path,
+                type(exc).__name__,
+            )
+            try:
+                await request.app.state.service.store.runtime.event("admin_action_failed")
+            except Exception:
+                pass
+            response = JSONResponse({"detail": "admin_action_failed"}, status_code=500)
+        finally:
+            reset_admin_audit_context(ctx_token)
         response.headers.update(
             {
                 "Cache-Control": "no-store",

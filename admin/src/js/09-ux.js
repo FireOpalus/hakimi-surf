@@ -138,6 +138,7 @@ function renderSaveBar(){
     const b=el('button',entries.length===1?'保存修改':'保存「'+entry.label+'」','primary');
     b.type='button';
     b.addEventListener('click',()=>{
+      revealSectionFor(entry.form);
       openEnclosingDetails(entry.form);
       if(submit&&!submit.disabled&&typeof entry.form.requestSubmit==='function'){
         entry.form.requestSubmit(submit);

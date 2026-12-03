@@ -632,8 +632,7 @@ class Moderation:
         )
 
     async def status(self, *, force_prune: bool = False):
-        now_mono = time.monotonic()
-        if force_prune or (now_mono - self._last_prune_mono) >= self._prune_interval:
+        if force_prune:
             await self.prune()
         else:
             await self.initialize()
@@ -648,9 +647,9 @@ class Moderation:
                 (self.scope,),
             )
             proposals = await self.store.all(
-                "SELECT * FROM pending_mute_proposals WHERE scope=? "
+                "SELECT * FROM pending_mute_proposals WHERE scope=? AND created>=? "
                 "ORDER BY created DESC LIMIT 100",
-                (self.scope,),
+                (self.scope, now_wall - 8 * 86400),
             )
             has_identity_tables = bool(
                 await self.store.one(

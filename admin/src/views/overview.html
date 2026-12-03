@@ -5,6 +5,7 @@
     <div class="stat"><dt>噪音忽略<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg></dt><dd id="stat-noise">—</dd></div>
     <div class="stat"><dt>运行时长<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></dt><dd id="stat-uptime">—</dd></div>
   </dl>
+  <div id="overview-health-strip" class="kpi-strip" aria-label="运行健康概览"></div>
   <div class="overview-grid">
     <article class="card budget-card">
       <h2>今日预算</h2>
@@ -13,6 +14,7 @@
       <p id="budget-label" hidden></p>
       <div class="budget-foot">
         <div><span>日预算余量</span><strong id="budget-left">—</strong></div>
+        <div><span>本月用量 / 月上限</span><strong id="budget-month">—</strong></div>
         <div><span>本分钟入队</span><strong id="rate-label">—</strong></div>
       </div>
     </article>

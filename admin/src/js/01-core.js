@@ -120,10 +120,13 @@ function notice(value,error=false){
   stashNotice();
   clearTimeout(noticeTimer);
   noticeTimer=null;
+  const box=$('notice');
+  box.setAttribute('role',error?'alert':'status');
+  box.setAttribute('aria-live',error?'assertive':'polite');
   text('notice-text',value);
-  $('notice').hidden=false;
-  $('notice').className=error?'error':'';
-  if(!error)noticeTimer=setTimeout(()=>{$('notice').hidden=true;noticeTimer=null;},6000);
+  box.hidden=false;
+  box.className=error?'error':'';
+  if(!error)noticeTimer=setTimeout(()=>{box.hidden=true;noticeTimer=null;},6000);
 }
 $('notice-close').addEventListener('click',hideNotice);
 
@@ -140,11 +143,14 @@ const modalCancelBtn=$('modal-cancel');
 let modalResolver=null;
 let modalMode='confirm';
 let modalMultiline=false;
+let modalLocked=false;
 
 function closeModalWith(result){
   const resolve=modalResolver;
   modalResolver=null;
+  modalLocked=false;
   if(modalEl.open)modalEl.close();
+  modalInput.type='text';
   modalInput.value='';
   modalTextarea.value='';
   if(resolve)resolve(result);
@@ -166,13 +172,14 @@ modalEl.addEventListener('cancel',e=>{
   closeModalWith(modalMode==='prompt'?null:false);
 });
 modalEl.addEventListener('click',e=>{
-  if(e.target===modalEl)closeModalWith(modalMode==='prompt'?null:false);
+  if(e.target===modalEl&&!modalLocked)closeModalWith(modalMode==='prompt'?null:false);
 });
 
 function openModalDialog(mode,opts={}){
   if(modalResolver)closeModalWith(modalMode==='prompt'?null:false);
   modalMode=mode;
   modalMultiline=Boolean(opts.multiline);
+  modalLocked=Boolean(opts.locked);
   text('modal-title',opts.title||(mode==='prompt'?'请输入':'确认操作'));
   text('modal-message',opts.message||'');
   $('modal-message').hidden=!opts.message;
@@ -183,6 +190,7 @@ function openModalDialog(mode,opts={}){
   modalConfirmBtn.className=opts.danger?'danger':'primary';
 
   const isPrompt=mode==='prompt';
+  modalInput.type=opts.inputType||'text';
   modalInput.hidden=!isPrompt||modalMultiline;
   modalTextarea.hidden=!isPrompt||!modalMultiline;
   modalInput.disabled=modalInput.hidden;
@@ -223,6 +231,8 @@ function promptDialog(title,opts={}){
     hint:opts.hint||'',
     defaultValue:opts.defaultValue??'',
     multiline:Boolean(opts.multiline),
+    inputType:opts.inputType||'text',
+    locked:Boolean(opts.locked),
     placeholder:opts.placeholder||'',
     confirmLabel:opts.confirmLabel||'确定',
     cancelLabel:opts.cancelLabel||'取消'
@@ -277,6 +287,32 @@ function ensureFormDirtyBadge(form){
   }
   return badge;
 }
+function controlType(ctrl){
+  return String(ctrl?.type||ctrl?.getAttribute?.('type')||'').toLowerCase();
+}
+function snapshotForm(form){
+  if(!form||typeof form.querySelectorAll!=='function')return null;
+  const controls=form.querySelectorAll('input,select,textarea');
+  const parts=[];
+  for(let i=0;i<controls.length;i++){
+    const c=controls[i];
+    const t=controlType(c);
+    if(c.tagName==='INPUT'&&(t==='search'||t==='button'||t==='submit'||t==='reset'||t==='image'))continue;
+    let v;
+    if(t==='checkbox'||t==='radio'){
+      v=Boolean(c.checked);
+    }else if(c.tagName==='SELECT'&&c.multiple){
+      const sel=c.selectedOptions?.length?[...c.selectedOptions]:[...(c.options||[])].filter(o=>o.selected);
+      v=sel.map(o=>String(o.value??'')).join('\u001f');
+    }else if(t==='file'){
+      v=[...(c.files||[])].map(f=>`${f?.name||''}:${f?.size||0}:${f?.lastModified||0}`).join('\u001f');
+    }else{
+      v=String(c.value??'');
+    }
+    parts.push([i,c.id||'',c.name||'',t,v]);
+  }
+  return parts.length?JSON.stringify(parts):null;
+}
 function trackDirty(formOrId,label){
   const form=typeof formOrId==='string'?$(formOrId):formOrId;
   if(!form||dirtyRegistry.has(form))return;
@@ -286,15 +322,19 @@ function trackDirty(formOrId,label){
     label:label||'表单',
     tabId:section?section.id:'',
     badge:ensureFormDirtyBadge(form),
-    dirty:false
+    dirty:false,
+    manualDirty:false,
+    baseline:snapshotForm(form)
   };
   dirtyRegistry.set(form,entry);
   const handleEdit=e=>{
     if(!token)return;
-    if(e.target&&e.target.type==='search')return;
-    entry.dirty=true;
-    entry.badge.hidden=false;
-    openEnclosingDetails(entry.form);
+    if(e.target&&controlType(e.target)==='search')return;
+    const snap=snapshotForm(entry.form);
+    const isDirty=entry.manualDirty||(snap===null||entry.baseline===null?true:snap!==entry.baseline);
+    entry.dirty=isDirty;
+    entry.badge.hidden=!isDirty;
+    if(isDirty)openEnclosingDetails(entry.form);
     updatePageDirtyBadge();
   };
   form.addEventListener('input',handleEdit);
@@ -304,6 +344,8 @@ function markDirty(formOrId){
   const form=typeof formOrId==='string'?$(formOrId):formOrId;
   const entry=dirtyRegistry.get(form);
   if(!entry)return;
+  const snap=snapshotForm(entry.form);
+  entry.manualDirty=snap===null||entry.baseline===null||snap===entry.baseline;
   entry.dirty=true;
   entry.badge.hidden=false;
   openEnclosingDetails(entry.form);
@@ -313,14 +355,18 @@ function clearDirty(formOrId){
   const form=typeof formOrId==='string'?$(formOrId):formOrId;
   const entry=dirtyRegistry.get(form);
   if(!entry)return;
+  entry.manualDirty=false;
   entry.dirty=false;
+  entry.baseline=snapshotForm(entry.form);
   entry.badge.hidden=true;
   updatePageDirtyBadge();
 }
 function clearTabDirty(tabId){
   for(const entry of dirtyRegistry.values()){
     if(entry.tabId===tabId){
+      entry.manualDirty=false;
       entry.dirty=false;
+      entry.baseline=snapshotForm(entry.form);
       entry.badge.hidden=true;
     }
   }
@@ -328,10 +374,30 @@ function clearTabDirty(tabId){
 }
 function clearAllDirty(){
   for(const entry of dirtyRegistry.values()){
+    entry.manualDirty=false;
     entry.dirty=false;
+    entry.baseline=snapshotForm(entry.form);
     entry.badge.hidden=true;
   }
   updatePageDirtyBadge();
+}
+function isFormDirty(formOrId){
+  const form=typeof formOrId==='string'?$(formOrId):formOrId;
+  return Boolean(form&&dirtyRegistry.get(form)?.dirty);
+}
+function hasAnyDirtyForm(){
+  for(const entry of dirtyRegistry.values()){
+    if(entry.dirty)return true;
+  }
+  return false;
+}
+if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){
+  window.addEventListener('beforeunload',e=>{
+    if(token&&hasAnyDirtyForm()){
+      e.preventDefault();
+      e.returnValue='';
+    }
+  });
 }
 function dirtyFormsForTab(tabId){
   const labels=[];
@@ -357,63 +423,256 @@ async function confirmDiscardTabChanges(tabId=tab,actionLabel='离开当前页�
 const logoutHooks=[];
 function onLogout(fn){logoutHooks.push(fn);}
 
-async function api(path,method='GET',data){
-  const signal=App.core.activeRequestSignal(method);
-  const r=await fetch('/admin/api/'+path,{
-    method,signal,
-    headers:{Authorization:'Bearer '+token,...(data===undefined?{}:{'Content-Type':'application/json'})},
-    body:data===undefined?undefined:JSON.stringify(data),
-    cache:'no-store',credentials:'omit',redirect:'error'
-  });
-  let value;
-  try{value=await r.json();}catch(e){if(signal.aborted)throw e;throw Error('服务器未返回有效 JSON');}
-  if(signal.aborted)throw new DOMException('请求已取消','AbortError');
-  if(!r.ok){
-    if(r.status===401||r.status===403)App.core.logout();
-    const hints={
-      invalid_admin_input:'输入参数无效，请检查填写内容。',
-      module_disabled:'模块已关闭，可在模块详情中开启。',
-      weather_location_missing:'请先保存观测地点。',
-      weather_unavailable:'天气服务暂时不可用，请稍后再查。',
-      weather_stale:'天气数据已过期，请稍后再查。',
-      weather_location_changed:'地点已更改，请重新查询。',
-      weather_city_lookup_unavailable:'城市查询暂时不可用，可重试或输入经纬度。',
-      weather_ip_lookup_unavailable:'暂时无法识别服务器地点，可重试或搜索城市。',
-      module_sensor_unavailable:'暂时无法读取传感器，可稍后重试。',
-      module_not_registered:'模块当前未注册，请刷新目录。',
-      authentication_required:'管理口令无效，请重新输入。',
-      login_rate_limited:'登录尝试过于频繁，请稍后再试。',
-      admin_disabled:'管理入口已关闭。',
-      protected_identity:'受保护的身份或唯一 Owner 账号不允许此操作。',
-      delete_friend_onebot_only:'仅 QQ（OneBot）账号支持同时移除好友。',
-      invalid_target:'目标账号格式无效，请输入纯数字 QQ 号或 平台:用户ID。',
-      person_not_found:'未找到对应的统一身份档案。',
-      account_not_found:'未找到对应的平台账号。',
-      identity_unavailable:'统一身份服务暂未就绪。',
-      drive_etag_required:'Google Drive 未返回文件 ETag 校验头，本次远端变更已安全中止，请稍后重试。',
-      db_backup_too_large:'主数据库加密备份体积超过云端上传上限（32 MiB），已保留本地备份，请检查数据清理与压缩策略。',
-      sessions_backup_too_large:'会话数据库压缩备份体积超过云端上传上限（32 MiB），已保留本地备份并跳过云端上传。'
-    };
-    const invField=value?.invalid_field||value?.field||r.headers.get('X-Invalid-Field')||'';
-    const baseMsg=hints[value?.detail]||value?.detail||('HTTP '+r.status);
-    throw Error(invField&&!baseMsg.includes(invField)?(baseMsg+'（字段：'+invField+'）'):baseMsg);
+const DEFAULT_API_TIMEOUT_MS=30000;
+let authenticating=false;
+let reauthPromise=null;
+function isSessionActive(){
+  if(!token||authenticating)return false;
+  const appEl=$('app'),loginEl=$('login');
+  if(appEl?.hidden&&loginEl&&!loginEl.hidden)return false;
+  return true;
+}
+function bindRequestSignal(baseSignal,timeoutMs){
+  const rawMs=timeoutMs===0||timeoutMs===false?0:(timeoutMs===undefined||timeoutMs===null?DEFAULT_API_TIMEOUT_MS:Number(timeoutMs));
+  const ms=Number.isFinite(rawMs)?rawMs:DEFAULT_API_TIMEOUT_MS;
+  if(ms<=0){
+    return {signal:baseSignal,timedOut:()=>false,cleanup(){}};
   }
-  return value;
+  const controller=new AbortController();
+  let didTimeout=false;
+  const handleBaseAbort=()=>{
+    try{controller.abort(baseSignal?.reason);}catch{controller.abort();}
+  };
+  if(baseSignal?.aborted){
+    handleBaseAbort();
+    return {signal:controller.signal,timedOut:()=>false,cleanup(){}};
+  }
+  if(typeof baseSignal?.addEventListener==='function'){
+    baseSignal.addEventListener('abort',handleBaseAbort,{once:true});
+  }
+  const timerId=setTimeout(()=>{
+    didTimeout=true;
+    try{controller.abort(new DOMException('请求超时，请稍后重试','TimeoutError'));}
+    catch{controller.abort();}
+  },ms);
+  return {
+    signal:controller.signal,
+    timedOut:()=>didTimeout,
+    cleanup(){
+      clearTimeout(timerId);
+      if(typeof baseSignal?.removeEventListener==='function'){
+        baseSignal.removeEventListener('abort',handleBaseAbort);
+      }
+    }
+  };
+}
+function statusFallbackMessage(status){
+  if(status===413)return '请求体超过上限';
+  if(status===502||status===503||status===504)return '引擎正在重启或不可用，请稍后重试';
+  return 'HTTP '+status;
+}
+async function verifyCandidateToken(candidate){
+  const verifyReq=bindRequestSignal(sessionRequests.signal,15000);
+  try{
+    const headers={Authorization:'Bearer '+candidate};
+    let r=await fetch('/admin/api/global/overview',{
+      method:'GET',signal:verifyReq.signal,headers,
+      cache:'no-store',credentials:'omit',redirect:'error'
+    });
+    if(r.status===404||r.status===405){
+      r=await fetch('/admin/api/global/dashboard',{
+        method:'GET',signal:verifyReq.signal,headers,
+        cache:'no-store',credentials:'omit',redirect:'error'
+      });
+    }
+    if(r.ok)return {ok:true};
+    let detail='';
+    try{detail=(await r.json())?.detail||'';}catch{}
+    return {ok:false,status:r.status,detail};
+  }catch(e){
+    if(verifyReq.timedOut())return {ok:false,status:0,detail:'timeout'};
+    if(sessionRequests.signal.aborted||e?.name==='AbortError')return {ok:false,aborted:true};
+    return {ok:false,status:0,detail:e?.message||'network_error'};
+  }finally{
+    verifyReq.cleanup();
+  }
+}
+function reauthenticate(failedToken){
+  if(token&&failedToken&&token!==failedToken)return Promise.resolve(true);
+  if(reauthPromise)return reauthPromise;
+  let current=null;
+  current=(async()=>{
+    try{
+      let hint='';
+      while(true){
+        const entered=await App.core.promptDialog('会话已锁定',{
+          message:'管理口令已失效，请重新输入口令以继续。当前页面未保存的表单内容已保留。',
+          hint,
+          placeholder:'ADMIN_TOKEN',
+          inputType:'password',
+          confirmLabel:'解锁继续',
+          cancelLabel:'退出登录',
+          locked:true
+        });
+        if(entered===null){
+          if(token)App.core.logout();
+          return false;
+        }
+        const candidate=String(entered);
+        if(!candidate.trim()){
+          hint='请输入管理口令。';
+          continue;
+        }
+        const check=await verifyCandidateToken(candidate);
+        if(check.ok){
+          token=candidate;
+          return true;
+        }
+        if(check.aborted)return false;
+        if(check.status===403&&check.detail==='admin_disabled'){
+          if(token)App.core.logout();
+          return false;
+        }
+        if(check.status===401){
+          hint='管理口令无效，请重新输入。';
+          continue;
+        }
+        if(check.status===429||check.detail==='login_rate_limited'){
+          hint='登录尝试过于频繁，请稍后再试。';
+          continue;
+        }
+        if(check.status===502||check.status===503||check.status===504){
+          hint='引擎正在重启或不可用，请稍后重试。';
+          continue;
+        }
+        hint=check.detail==='timeout'?'验证超时，请稍后重试。':'验证失败，请重试或点击退出登录。';
+      }
+    }finally{
+      if(reauthPromise===current)reauthPromise=null;
+    }
+  })();
+  reauthPromise=current;
+  return current;
+}
+
+const hints={
+  invalid_admin_input:'输入参数无效，请检查填写内容。',
+  module_disabled:'模块已关闭，可在模块详情中开启。',
+  weather_location_missing:'请先保存观测地点。',
+  weather_unavailable:'天气服务暂时不可用，请稍后再查。',
+  weather_stale:'天气数据已过期，请稍后再查。',
+  weather_location_changed:'地点已更改，请重新查询。',
+  weather_city_lookup_unavailable:'城市查询暂时不可用，可重试或输入经纬度。',
+  weather_ip_lookup_unavailable:'暂时无法识别服务器地点，可重试或搜索城市。',
+  module_sensor_unavailable:'暂时无法读取传感器，可稍后重试。',
+  module_not_registered:'模块当前未注册，请刷新目录。',
+  authentication_required:'管理口令无效，请重新输入。',
+  login_rate_limited:'登录尝试过于频繁，请稍后再试。',
+  admin_disabled:'管理入口已关闭。',
+  protected_identity:'受保护的身份或唯一 Owner 账号不允许此操作。',
+  delete_friend_onebot_only:'仅 QQ（OneBot）账号支持同时移除好友。',
+  invalid_target:'目标账号格式无效，请输入纯数字 QQ 号或 平台:用户ID。',
+  person_not_found:'未找到对应的统一身份档案。',
+  account_not_found:'未找到对应的平台账号。',
+  identity_unavailable:'统一身份服务暂未就绪。',
+  drive_etag_required:'Google Drive 未返回文件 ETag 校验头，本次远端变更已安全中止，请稍后重试。',
+  db_backup_too_large:'主数据库加密备份体积超过云端上传上限（32 MiB），已保留本地备份，请检查数据清理与压缩策略。',
+  sessions_backup_too_large:'会话数据库压缩备份体积超过云端上传上限（32 MiB），已保留本地备份并跳过云端上传。'
+};
+
+async function api(path,method='GET',data,opts={}){
+  const baseSignal=opts.signal||App.core.activeRequestSignal(method);
+  const req=bindRequestSignal(baseSignal,opts.timeout);
+  const sentToken=token;
+  let r;
+  try{
+    r=await fetch('/admin/api/'+path,{
+      method,signal:req.signal,
+      headers:{Authorization:'Bearer '+sentToken,...(data===undefined?{}:{'Content-Type':'application/json'}),...(opts.extraHeaders||{})},
+      body:data===undefined?undefined:JSON.stringify(data),
+      cache:'no-store',credentials:'omit',redirect:'error'
+    });
+    if(req.timedOut())throw Error('请求超时，请稍后重试');
+    if(baseSignal?.aborted||req.signal?.aborted)throw new DOMException('请求已取消','AbortError');
+    if(!r.ok){
+      let value=null;
+      try{value=await r.json();}catch{}
+      if(req.timedOut())throw Error('请求超时，请稍后重试');
+      if(baseSignal?.aborted||req.signal?.aborted)throw new DOMException('请求已取消','AbortError');
+      const detail=value&&typeof value==='object'?value.detail:'';
+      if(r.status===401){
+        if(!opts._retried&&isSessionActive()){
+          req.cleanup();
+          const ok=await reauthenticate(sentToken);
+          if(ok){
+            if(baseSignal?.aborted)throw new DOMException('请求已取消','AbortError');
+            return api(path,method,data,{...opts,_retried:true});
+          }
+          if(!token)throw new DOMException('会话已退出','AbortError');
+        }
+      }else if(r.status===403&&(detail==='admin_disabled'||isSessionActive())){
+        if(isSessionActive())App.core.logout();
+      }
+      const invField=(value&&typeof value==='object'&&(value.invalid_field||value.field))||r.headers?.get?.('X-Invalid-Field')||'';
+      const baseMsg=(detail&&(hints[detail]||detail))||statusFallbackMessage(r.status);
+      throw Error(invField&&!baseMsg.includes(invField)?(baseMsg+'（字段：'+invField+'）'):baseMsg);
+    }
+    let value;
+    try{value=await r.json();}
+    catch(e){
+      if(req.timedOut())throw Error('请求超时，请稍后重试');
+      if(baseSignal?.aborted||req.signal?.aborted)throw e;
+      throw Error('服务器未返回有效 JSON');
+    }
+    if(req.timedOut())throw Error('请求超时，请稍后重试');
+    if(baseSignal?.aborted||req.signal?.aborted)throw new DOMException('请求已取消','AbortError');
+    return value;
+  }catch(e){
+    if(req.timedOut())throw Error('请求超时，请稍后重试');
+    throw e;
+  }finally{
+    req.cleanup();
+  }
 }
 
 async function apiRaw(path,method='GET',body,opts={}){
-  const signal=opts.signal||App.core.activeRequestSignal(method);
+  const baseSignal=opts.signal||App.core.activeRequestSignal(method);
+  const req=bindRequestSignal(baseSignal,opts.timeout===undefined?0:opts.timeout);
+  const sentToken=token;
   const url=path.startsWith('/admin/api/')?path:('/admin/api/'+path);
   const contentType=opts.contentType||(body?(body.type||'application/octet-stream'):'');
-  const headers={Authorization:'Bearer '+token,...(contentType?{'Content-Type':contentType}:{}),...(opts.extraHeaders||{})};
-  const r=await fetch(url,{method,signal,headers,body,cache:'no-store',credentials:'omit',redirect:'error'});
-  if(signal.aborted)throw new DOMException('请求已取消','AbortError');
-  if(!r.ok){
-    let detail='HTTP '+r.status;try{detail=(await r.json()).detail||detail;}catch{}
-    if(!signal.aborted&&(r.status===401||r.status===403))App.core.logout();
-    throw Error(opts.mapError?opts.mapError(detail):detail);
+  const headers={Authorization:'Bearer '+sentToken,...(contentType?{'Content-Type':contentType}:{}),...(opts.extraHeaders||{})};
+  try{
+    const r=await fetch(url,{method,signal:req.signal,headers,body,cache:'no-store',credentials:'omit',redirect:'error'});
+    if(req.timedOut())throw Error('请求超时，请稍后重试');
+    if(baseSignal?.aborted||req.signal?.aborted)throw new DOMException('请求已取消','AbortError');
+    if(!r.ok){
+      let detail='';
+      try{detail=(await r.json())?.detail||'';}catch{}
+      if(req.timedOut())throw Error('请求超时，请稍后重试');
+      if(baseSignal?.aborted||req.signal?.aborted)throw new DOMException('请求已取消','AbortError');
+      const replayable=!(typeof ReadableStream!=='undefined'&&body instanceof ReadableStream);
+      if(r.status===401&&replayable&&!opts._retried&&isSessionActive()){
+        req.cleanup();
+        const ok=await reauthenticate(sentToken);
+        if(ok){
+          if(baseSignal?.aborted)throw new DOMException('请求已取消','AbortError');
+          return apiRaw(path,method,body,{...opts,_retried:true});
+        }
+        if(!token)throw new DOMException('会话已退出','AbortError');
+      }else if(r.status===403&&(detail==='admin_disabled'||isSessionActive())){
+        if(isSessionActive())App.core.logout();
+      }
+      const errKey=detail||statusFallbackMessage(r.status);
+      throw Error(opts.mapError?opts.mapError(errKey):errKey);
+    }
+    return r;
+  }catch(e){
+    if(req.timedOut())throw Error('请求超时，请稍后重试');
+    throw e;
+  }finally{
+    req.cleanup();
   }
-  return r;
 }
 
 async function busy(btn,fn){
@@ -484,20 +743,22 @@ async function loadJsonFileInto(fileInput,textarea){
 }
 
 function logout(){
+  authenticating=false;
   sessionRequests.abort();
   sessionRequests=new AbortController();
   abortTabRequests();
   if(timer){clearInterval(timer);timer=null;}
+  session=null;
+  token='';
   if(modalResolver)closeModalWith(modalMode==='prompt'?null:false);
   if($('module-finder').open)$('module-finder').close();
   if($('session-dialog').open)$('session-dialog').close();
-  session=null;
-  token='';
   $('token').value='';
   document.body.classList.remove('authenticated');
   $('menu-toggle').hidden=true;
   $('open-finder').hidden=true;
   $('finder-query').value='';
+  $('finder-query').setAttribute('aria-expanded','false');
   $('finder-results').replaceChildren();
   $('login-error').hidden=true;
   $('token').removeAttribute('aria-invalid');
@@ -537,7 +798,9 @@ Object.defineProperties(App.core,{
   timer:{get:()=>timer,set:v=>{timer=v;},enumerable:true},
   displayZone:{get:()=>displayZone,set:v=>{displayZone=v;},enumerable:true},
   sessionRequests:{get:()=>sessionRequests,set:v=>{sessionRequests=v;},enumerable:true},
-  tabRequests:{get:()=>tabRequests,set:v=>{tabRequests=v;},enumerable:true}
+  tabRequests:{get:()=>tabRequests,set:v=>{tabRequests=v;},enumerable:true},
+  authenticating:{get:()=>authenticating,set:v=>{authenticating=Boolean(v);},enumerable:true},
+  reauthPending:{get:()=>Boolean(reauthPromise),enumerable:true}
 });
 
 Object.assign(App.core,{
@@ -547,7 +810,7 @@ Object.assign(App.core,{
   hideNotice,clearNoticeStack,notice,confirmDialog,promptDialog,
   dirtyRegistry,dirtyListeners,onDirtyChange,registerDiscardHandler,runDiscardHandlers,
   openEnclosingDetails,updatePageDirtyBadge,trackDirty,markDirty,clearDirty,
-  clearTabDirty,clearAllDirty,dirtyFormsForTab,isTabDirty,confirmDiscardTabChanges,
+  clearTabDirty,clearAllDirty,dirtyFormsForTab,isTabDirty,isFormDirty,hasAnyDirtyForm,confirmDiscardTabChanges,
   logoutHooks,onLogout,api,apiRaw,busy,bindFormSubmit,button,table,kpiCard,
   loadJsonFileInto,logout
 });

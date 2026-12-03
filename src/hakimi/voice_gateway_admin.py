@@ -318,14 +318,18 @@ class VoiceGatewayAdminManager:
             ("openai_stt_api_key", "clear_openai_stt_api_key"),
         )
         async with self._op_lock:
-            merged = payload.model_dump()
+            prev = dict(self._override) if isinstance(self._override, dict) else {}
+            incoming = payload.model_dump(exclude_unset=True)
+            merged = {**prev, **incoming}
             submitted_secrets: list[str] = []
-            prev = self._override if isinstance(self._override, dict) else {}
             for key_field, clear_field in key_pairs:
-                raw_val = str(merged.get(key_field) or "").strip()
+                raw_val = (
+                    str(incoming.get(key_field) or "").strip() if key_field in incoming else ""
+                )
                 if raw_val:
                     submitted_secrets.append(raw_val)
-                if merged.get(clear_field) is True:
+                incoming_clear = incoming.get(clear_field)
+                if incoming_clear is True:
                     merged[key_field] = ""
                     merged[clear_field] = True
                 elif raw_val:
@@ -334,6 +338,9 @@ class VoiceGatewayAdminManager:
                 elif str(prev.get(key_field) or "").strip() and not bool(prev.get(clear_field)):
                     merged[key_field] = str(prev[key_field]).strip()
                     merged[clear_field] = False
+                elif bool(prev.get(clear_field)) and incoming_clear is not False:
+                    merged[key_field] = ""
+                    merged[clear_field] = True
                 else:
                     merged[key_field] = ""
                     merged[clear_field] = False
@@ -359,8 +366,12 @@ class VoiceGatewayAdminManager:
             except ValueError:
                 raise HTTPException(502, "voice_gateway_error") from None
 
-            sealed = self.store.vault.seal(_VAULT_CTX, merged)
-            await self.store.set_admin_config_blob(_CONFIG_KEY, sealed)
+            runtime = getattr(self.store, "runtime", None)
+            if runtime is not None and hasattr(runtime, "save_config"):
+                await runtime.save_config(_CONFIG_KEY, merged)
+            else:
+                sealed = self.store.vault.seal(_VAULT_CTX, merged)
+                await self.store.set_admin_config_blob(_CONFIG_KEY, sealed)
             self._override = merged
             self._sync_runtime_secrets()
             self.invalidate_status_cache()
@@ -375,7 +386,11 @@ class VoiceGatewayAdminManager:
     async def reset(self) -> dict[str, Any]:
         await self.initialize()
         async with self._op_lock:
-            await self.store.delete_admin_config(_CONFIG_KEY)
+            runtime = getattr(self.store, "runtime", None)
+            if runtime is not None and hasattr(runtime, "delete_config"):
+                await runtime.delete_config(_CONFIG_KEY)
+            else:
+                await self.store.delete_admin_config(_CONFIG_KEY)
             self._override = None
             self._sync_runtime_secrets()
             self.invalidate_status_cache()
