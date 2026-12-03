@@ -897,3 +897,125 @@ def test_stop_session_deduplicates_concurrent_and_handles_not_found(
     assert "skipping duplicate" in out
     assert "already terminated" in out
     assert "Traceback" not in out
+
+
+def test_post_cover_writeback_budget_gate_and_gzip_size_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-cover cache writeback skips when remaining budget is tight, excludes huge HF cache
+    by default, and refuses multi-GB pure-Python gzip fallback when zstd is absent."""
+    sep_dir = tmp_path / "sep"
+    hf_dir = tmp_path / "hf"
+    sep_dir.mkdir()
+    hf_dir.mkdir()
+    (sep_dir / "bs_roformer.ckpt").write_bytes(b"SEP")
+    (hf_dir / "huge.bin").write_bytes(b"HF")
+    monkeypatch.setattr(colab_remote, "DEFAULT_SEP_MODELS_DIR", sep_dir)
+    monkeypatch.setattr(colab_remote, "DEFAULT_SVC_HF_CACHE", hf_dir)
+    monkeypatch.setattr(colab_remote, "DEFAULT_WORK_DIR", tmp_path / "work")
+    monkeypatch.setenv("HAKIMI_CACHE_FOLDER_ID", "cf1")
+    monkeypatch.setenv("HAKIMI_CACHE_WRITEBACK", "1")
+    monkeypatch.setenv("HAKIMI_CACHE_WEIGHTS_WRITEBACK_AFTER_COVER", "1")
+
+    ok_meta = {
+        "engine_requested": "dual",
+        "candidates": [
+            {"engine": "yingmusic_svc", "status": "succeeded"},
+            {"engine": "seed_vc", "status": "succeeded"},
+        ],
+    }
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        colab_remote,
+        "_writeback_drive_cache",
+        lambda cache_type, **kw: calls.append({"type": cache_type, **kw}) or True,
+    )
+
+    # 1) Tight remaining budget skips writeback even when both engines succeeded.
+    colab_remote._maybe_writeback_cover_weight_cache(
+        "ya29.tok",
+        ok_meta,
+        "dual",
+        remaining_budget_sec=420.0,
+    )
+    assert calls == []
+
+    # 2) Ample budget writes sep_models only (include_svc_hf_cache=False by default).
+    colab_remote._maybe_writeback_cover_weight_cache(
+        "ya29.tok",
+        ok_meta,
+        "dual",
+        remaining_budget_sec=900.0,
+    )
+    assert len(calls) == 1
+    assert calls[0]["type"] == "svc_weights"
+    assert calls[0]["include_svc_hf_cache"] is False
+
+    # 3) _compress_tar_to_zst rejects huge pure-Python gzip fallback when zstd is absent.
+    raw_tar = tmp_path / "big.tar"
+    raw_tar.write_bytes(b"0" * 1024)
+    monkeypatch.setattr(colab_remote.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(colab_remote, "_GZIP_FALLBACK_MAX_BYTES", 512)
+    with pytest.raises(RuntimeError, match="zstd binary required"):
+        colab_remote._compress_tar_to_zst(raw_tar, tmp_path / "big.tar.zst")
+
+
+def test_sep_cache_hit_skips_svc_writeback_and_provision_uses_fast_fallback_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SVC cover treats sep_models hit as complete; provision_gpu uses shorter idle timeout
+    for non-final fallback GPUs."""
+    plan = colab_rvc._CoverTransferPlan(
+        is_rvc=False,
+        remote_pth="",
+        remote_idx="",
+        remote_ref="/content/out/hakimi_ref.wav",
+        remote_source="/content/work/source_song.mp3",
+        use_direct_model=False,
+        use_direct_ref=True,
+        use_direct_source=True,
+        use_direct_outputs=True,
+    )
+    cache = colab_rvc._SetupCacheOutcome(
+        weight_cache_hit=True,
+        weight_cache_has_sep=True,
+        weight_cache_has_svc=False,
+    )
+    cover_env: dict[str, str] = {}
+    colab_rvc._attach_drive_and_cache_cover_env(
+        cover_env,
+        plan=plan,
+        drive_access_token="ya29.tok",
+        drive_source_file_id="src1",
+        drive_pth_file_id="",
+        drive_index_file_id="",
+        drive_ref_audio_file_id="ref1",
+        drive_songs_folder_id="songs1",
+        cover_prefix="cover",
+        song_title="song",
+        cache_folder_id="cache1",
+        cache_writeback=True,
+        warm_reused=False,
+        cache=cache,
+    )
+    assert "HAKIMI_CACHE_WEIGHTS_WRITEBACK_AFTER_COVER" not in cover_env
+
+    # provision_gpu uses fast fallback idle timeout for L4/A100 and full timeout for T4.
+    seen_timeouts: list[tuple[str, float]] = []
+
+    def fake_run_colab(args, *, idle_timeout=0.0, **_kw):
+        gpu_arg = args[args.index("--gpu") + 1]
+        seen_timeouts.append((gpu_arg, idle_timeout))
+        if gpu_arg != "T4":
+            raise TimeoutError(f"Command stalled for {idle_timeout}s")
+        return 0, "Session READY"
+
+    monkeypatch.setattr(colab_rvc, "_run_colab", fake_run_colab)
+    monkeypatch.setattr(colab_rvc, "_wait_kernel_ready", lambda *_a, **_kw: None)
+    assigned = colab_rvc.provision_gpu("sess-fb", gpu="L4,A100,T4")
+    assert assigned == "T4"
+    assert seen_timeouts == [
+        ("L4", colab_rvc.PROVISION_FALLBACK_IDLE_TIMEOUT_SEC),
+        ("A100", colab_rvc.PROVISION_FALLBACK_IDLE_TIMEOUT_SEC),
+        ("T4", colab_rvc.PROVISION_FINAL_IDLE_TIMEOUT_SEC),
+    ]

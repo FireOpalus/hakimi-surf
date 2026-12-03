@@ -68,6 +68,8 @@ STATUS_ERR_PREFIX = "__HAKIMI_COLAB_STATUS__=ERROR:"
 DRIVE_OUTPUTS_PREFIX = "__HAKIMI_DRIVE_OUTPUTS__="
 DRIVE_DIRECT_ERROR_PREFIX = "__HAKIMI_DRIVE_DIRECT_ERROR__="
 CACHE_STATUS_PREFIX = "__HAKIMI_CACHE_STATUS__="
+PROVISION_FALLBACK_IDLE_TIMEOUT_SEC = 50.0
+PROVISION_FINAL_IDLE_TIMEOUT_SEC = 120.0
 
 _OAUTH_TOKEN_RE = re.compile(r"(?:ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]+)")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
@@ -1305,15 +1307,23 @@ def provision_gpu(
     else:
         candidates = [gpu] if (strict_gpu or gpu.upper() == "T4") else [gpu, "T4"]
     last_err: Exception | None = None
-    for accel in candidates:
+    for idx, accel in enumerate(candidates):
         _check_cancelled(cancel_event)
+        is_last = idx == len(candidates) - 1
+        prov_idle_timeout = (
+            PROVISION_FINAL_IDLE_TIMEOUT_SEC if is_last else PROVISION_FALLBACK_IDLE_TIMEOUT_SEC
+        )
         cmd = ["new", "-s", session, "--gpu", accel]
         if high_mem and accel.upper() != "L4":
             cmd.append("--high-mem")
         created = False
         try:
             log(f"Provisioning Colab session '{session}' with GPU={accel}...")
-            _run_colab(cmd, idle_timeout=120.0, **_cancel_kwargs(_run_colab, cancel_event))
+            _run_colab(
+                cmd,
+                idle_timeout=prov_idle_timeout,
+                **_cancel_kwargs(_run_colab, cancel_event),
+            )
             created = True
             _wait_kernel_ready(session, retries=3, cancel_event=cancel_event)
             return accel
@@ -1872,13 +1882,11 @@ def _attach_drive_and_cache_cover_env(
         if song_title:
             cover_env["HAKIMI_SONG_TITLE"] = song_title[:80]
 
-    cache_complete = (
-        bool(cache.weight_cache_hit and cache.weight_cache_has_sep)
-        if plan.is_rvc
-        else bool(
-            cache.weight_cache_hit and cache.weight_cache_has_sep and cache.weight_cache_has_svc
-        )
-    )
+    # BS-RoFormer separation weights (`sep_models`, ~3 GB) are worth caching on Drive,
+    # whereas `svc_hf_cache` (~8-10 GB across YingMusic-SVC + Seed-VC) pulls directly
+    # from HuggingFace on Colab in ~45s and is far slower / ENOSPC-prone to pack & upload
+    # via Drive. Treat the weight cache as complete once `sep_models` already hit.
+    cache_complete = bool(cache.weight_cache_hit and cache.weight_cache_has_sep)
     if (
         cache_writeback
         and drive_access_token
