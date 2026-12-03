@@ -66,6 +66,15 @@ RVC_DEFAULT_PARAMS: dict[str, Any] = {
     "skip_backing": True,
     "f0_method": "rmvpe",
 }
+SVC_BLACKWELL_TORCH_INDEX_URL = "https://download.pytorch.org/whl/cu128"
+SVC_BLACKWELL_TORCH_PACKAGES: tuple[str, ...] = (
+    "torch==2.8.0",
+    "torchaudio==2.8.0",
+)
+DUAL_UPLOAD_RESERVE_SEC = 180.0
+DUAL_SECOND_ENGINE_MIN_BUDGET_SEC = 120.0
+DUAL_SECOND_ENGINE_TIME_FACTOR = 0.85
+
 SVC_PIP_PACKAGES: tuple[str, ...] = (
     "torch==2.5.1",
     "torchaudio==2.5.1",
@@ -810,6 +819,55 @@ def _detect_cuda_version(nvidia_smi_output: str = "") -> str:
     except Exception:
         pass
     return "unknown"
+
+
+def _detect_gpu_compute_cap() -> tuple[int, int] | None:
+    """Query primary CUDA GPU compute capability `(major, minor)` via `nvidia-smi`."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            first_line = proc.stdout.strip().splitlines()[0].strip()
+            match = re.match(r"^(\d+)\.(\d+)$", first_line)
+            if match:
+                return int(match.group(1)), int(match.group(2))
+    except Exception:
+        pass
+    return None
+
+
+def _is_blackwell_gpu(compute_cap: tuple[int, int] | None) -> bool:
+    return compute_cap is not None and compute_cap[0] >= 10
+
+
+def _collect_cuda12_lib_dirs(*venvs: Path) -> list[str]:
+    """Collect CUDA 12 / cuDNN shared-library dirs across venvs for ctranslate2/faster-whisper."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for venv in venvs:
+        lib_root = venv / "lib"
+        if not lib_root.is_dir():
+            continue
+        for nvidia_dir in sorted(lib_root.glob("python*/site-packages/nvidia/*/lib")):
+            if not nvidia_dir.is_dir():
+                continue
+            has_cuda12_lib = any(
+                any(nvidia_dir.glob(pattern))
+                for pattern in ("libcublas*.so.12*", "libcudnn*.so.9*", "libcudart*.so.12*")
+            )
+            if not has_cuda12_lib:
+                continue
+            resolved = str(nvidia_dir.resolve())
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(resolved)
+    return found
 
 
 def compute_runtime_fingerprint(
@@ -1703,8 +1761,33 @@ def _setup_svc_runtime(
         log(f"Creating isolated {svc_venv} (Python 3.12) for 44.1 kHz SVC...")
         _run([uv_bin, "venv", "--python", "3.12", str(svc_venv)])
     svc_py = str(svc_venv / "bin" / "python")
-    log("Installing tested Seed-VC / YingMusic-SVC dependencies into svc-venv...")
-    _run([uv_bin, "pip", "install", "--python", svc_py, *SVC_PIP_PACKAGES])
+    compute_cap = _detect_gpu_compute_cap()
+    if _is_blackwell_gpu(compute_cap):
+        assert compute_cap is not None
+        log(
+            f"Detected Blackwell GPU (sm_{compute_cap[0]}{compute_cap[1]}); "
+            "installing CUDA 12.8 PyTorch 2.8.0 into svc-venv..."
+        )
+        _run(
+            [
+                uv_bin,
+                "pip",
+                "install",
+                "--python",
+                svc_py,
+                "--index-url",
+                SVC_BLACKWELL_TORCH_INDEX_URL,
+                *SVC_BLACKWELL_TORCH_PACKAGES,
+            ]
+        )
+        non_torch_pkgs = [
+            pkg for pkg in SVC_PIP_PACKAGES if not pkg.startswith(("torch==", "torchaudio=="))
+        ]
+        log("Installing Seed-VC / YingMusic-SVC non-torch dependencies into svc-venv...")
+        _run([uv_bin, "pip", "install", "--python", svc_py, *non_torch_pkgs])
+    else:
+        log("Installing tested Seed-VC / YingMusic-SVC dependencies into svc-venv...")
+        _run([uv_bin, "pip", "install", "--python", svc_py, *SVC_PIP_PACKAGES])
     _run(
         [
             svc_py,
@@ -1712,6 +1795,7 @@ def _setup_svc_runtime(
             (
                 "import torch, torchaudio, transformers, dac; "
                 "assert torch.cuda.is_available(); "
+                "assert float((torch.zeros(4, device='cuda') + 1).sum().item()) == 4.0; "
                 "print('svc_import_ok', torch.__version__, transformers.__version__)"
             ),
         ]
@@ -2565,7 +2649,29 @@ print(
 )
 print("__WHISPER_SEGS__=" + json.dumps(out, ensure_ascii=False))
 """
-    proc = _run([sep_py, "-c", script, str(dry_vocals_wav)], check=False, capture=True)
+    candidate_venvs: list[Path] = []
+    try:
+        py_path = Path(sep_py)
+        if py_path.is_absolute() or len(py_path.parts) > 1:
+            candidate_venvs.append(py_path.resolve().parent.parent)
+    except Exception:
+        pass
+    for default_venv in (DEFAULT_SVC_VENV, DEFAULT_RVC_VENV, DEFAULT_SEP_VENV):
+        if default_venv not in candidate_venvs:
+            candidate_venvs.append(default_venv)
+    cuda12_dirs = _collect_cuda12_lib_dirs(*candidate_venvs)
+    extra_env: dict[str, str] | None = None
+    if cuda12_dirs:
+        prev_ld = os.environ.get("LD_LIBRARY_PATH", "").strip()
+        joined = ":".join(cuda12_dirs + ([prev_ld] if prev_ld else []))
+        extra_env = {"LD_LIBRARY_PATH": joined}
+
+    proc = _run(
+        [sep_py, "-c", script, str(dry_vocals_wav)],
+        env=extra_env,
+        check=False,
+        capture=True,
+    )
     if proc.stderr:
         for line in proc.stderr.strip().splitlines():
             log(f"whisper stderr: {line}")
@@ -2707,6 +2813,7 @@ def _run_seed_vc_inference(
             "USE_TF": "0",
             "USE_TORCH": "1",
             "USE_JAX": "0",
+            "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1",
             "HF_HUB_CACHE": str(hf_cache_dir),
         },
     )
@@ -2788,6 +2895,7 @@ def _run_yingmusic_svc_inference(
             "USE_TF": "0",
             "USE_TORCH": "1",
             "USE_JAX": "0",
+            "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD": "1",
             "HF_HUB_CACHE": str(hf_cache_dir),
         },
     )
@@ -2959,8 +3067,16 @@ def action_cover(
     svc_hf_cache: Path = DEFAULT_SVC_HF_CACHE,
     out_dir: Path = DEFAULT_OUT_DIR,
     chunks_dir: Path = DEFAULT_CHUNKS_DIR,
+    time_budget_sec: float | None = None,
 ) -> dict[str, Any]:
     """Run shared BS-RoFormer separation, SVC/RVC engine(s), weak-lift mix, and aligned chorus."""
+    cover_started_monotonic = time.monotonic()
+    effective_time_budget: float | None = None
+    if time_budget_sec is not None:
+        if isinstance(time_budget_sec, bool) or not math.isfinite(float(time_budget_sec)):
+            raise ValueError("time_budget_sec must be a finite float")
+        if float(time_budget_sec) > 0:
+            effective_time_budget = float(time_budget_sec)
     _require_bool_arg("skip_backing", skip_backing)
     _require_bool_arg("skip_dereverb", skip_dereverb)
     effective_backing_gain_db = round(_clamp_backing_gain_db(backing_gain_db), 1)
@@ -3042,11 +3158,17 @@ def action_cover(
 
     segments: list[dict[str, Any]] = []
     if str(start_sec).strip().lower() == "auto":
-        segments = _transcribe_for_chorus(sep_py, lead_vocals_wav)
-        if segments:
-            (out_dir / "lyrics_timestamps.json").write_text(
-                json.dumps(segments, ensure_ascii=False, indent=2),
-                encoding="utf-8",
+        if normalize_zh_text(chorus_anchor):
+            segments = _transcribe_for_chorus(sep_py, lead_vocals_wav)
+            if segments:
+                (out_dir / "lyrics_timestamps.json").write_text(
+                    json.dumps(segments, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+        else:
+            log(
+                "Skipping faster-whisper transcription (no chorus_anchor provided); "
+                "using DSP vocal RMS chorus detection."
             )
         chosen_start, start_reason = find_chorus_start_sec(
             segments,
@@ -3066,6 +3188,45 @@ def action_cover(
     lead_orig_db = _detect_mean_volume_db(lead_vocals_wav)
 
     for eng in target_engines:
+        succeeded_so_far = [c for c in candidates if c["status"] == "succeeded"]
+        if succeeded_so_far and effective_time_budget is not None:
+            elapsed_cover = max(0.0, time.monotonic() - cover_started_monotonic)
+            remaining_sec = effective_time_budget - elapsed_cover
+            prev_elapsed = max(float(c.get("elapsed_sec") or 0.0) for c in succeeded_so_far)
+            est_needed_sec = max(
+                DUAL_SECOND_ENGINE_MIN_BUDGET_SEC,
+                prev_elapsed * DUAL_SECOND_ENGINE_TIME_FACTOR,
+            )
+            min_required_sec = DUAL_UPLOAD_RESERVE_SEC + est_needed_sec
+            if remaining_sec < min_required_sec:
+                msg = (
+                    f"Skipped {eng}: remaining budget {remaining_sec:.0f}s < "
+                    f"required {min_required_sec:.0f}s "
+                    f"(est={est_needed_sec:.0f}s + upload_reserve={DUAL_UPLOAD_RESERVE_SEC:.0f}s); "
+                    "delivering completed primary candidate."
+                )
+                log(f"[{eng}] {msg}")
+                candidates.append(
+                    {
+                        "key": eng,
+                        "engine": eng,
+                        "status": "failed",
+                        "error_code": "time_budget_exceeded",
+                        "error": msg[:200],
+                        "digest": "",
+                        "byte_size": 0,
+                        "full_byte_size": 0,
+                        "duration_ms": 0,
+                        "drive_chorus_id": "",
+                        "drive_full_id": "",
+                        "chorus_filename": "",
+                        "full_filename": "",
+                        "loudness_gain_db": 0.0,
+                        "elapsed_sec": 0.0,
+                        "acoustic_metrics": {},
+                    }
+                )
+                continue
         started_t = time.monotonic()
         try:
             if eng == "rvc":
@@ -4019,6 +4180,12 @@ def _maybe_writeback_cover_weight_cache(
         and _env_bool("HAKIMI_CACHE_WEIGHTS_WRITEBACK_AFTER_COVER", False)
     ):
         return
+    if any(
+        isinstance(c, dict) and c.get("error_code") == "time_budget_exceeded"
+        for c in (meta.get("candidates") or ())
+    ):
+        log("Skipping post-cover weight cache writeback due to tight job time budget.")
+        return
     eff_req_engine = str(meta.get("engine_requested") or raw_engine or "dual").strip().lower()
     if eff_req_engine == "rvc":
         if not _has_applio_pretrained_weights(DEFAULT_APPLIO_DIR, mode="cover"):
@@ -4072,6 +4239,8 @@ def _handle_env_cover(drive_token: str) -> None:
     svc_steps_raw = os.environ.get("HAKIMI_SVC_STEPS", "").strip()
     svc_steps = int(svc_steps_raw) if svc_steps_raw else None
     svc_cfg = _env_float("HAKIMI_SVC_CFG", DEFAULT_SVC_CFG)
+    raw_budget = os.environ.get("HAKIMI_COVER_TIME_BUDGET_SEC", "").strip()
+    time_budget_sec = _env_float("HAKIMI_COVER_TIME_BUDGET_SEC", 0.0) if raw_budget else None
 
     direct_inputs = _download_cover_direct_inputs(
         drive_token,
@@ -4106,6 +4275,7 @@ def _handle_env_cover(drive_token: str) -> None:
         fallback_start_sec=_env_float("HAKIMI_FALLBACK_START_SEC", 60.0),
         chunk_mb=chunk_mb,
         skip_chunk_split=use_direct_outputs,
+        time_budget_sec=time_budget_sec if (time_budget_sec and time_budget_sec > 0) else None,
     )
     if use_direct_outputs:
         _upload_cover_outputs_to_drive(

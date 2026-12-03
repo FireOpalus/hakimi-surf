@@ -1195,13 +1195,14 @@ def test_colab_and_songs_ui_physical_decoupling():
     }}
     renderSongLearnGpuPolicy(null);
     const defOpts = $('song-learn-gpu').options;
-    assert(defOpts.length === 5, 'default GPU policy should render 5 options');
+    assert(defOpts.length === 6, 'default GPU policy should render 6 options');
     assert(
-      defOpts[0].value === '' && defOpts[0].textContent === '默认 L4（自动回退 T4）',
+      defOpts[0].value === ''
+        && defOpts[0].textContent === '默认 L4（自动回退 A100 / G4 / H100 / T4）',
       'default opt'
     );
     assert(
-      defOpts.slice(1).map(o => o.value).join(',') === 'L4,T4,A100,H100',
+      defOpts.slice(1).map(o => o.value).join(',') === 'L4,A100,G4,H100,T4',
       'default allowed GPUs mismatch'
     );
     $('song-learn-gpu').value = 'A100';

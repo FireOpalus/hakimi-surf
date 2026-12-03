@@ -486,6 +486,8 @@ class WorkerState:
         *,
         allow_warm_keepalive: bool,
         cu_balance_hint: float | None,
+        timeout_seconds: int | None = None,
+        started_monotonic: float | None = None,
     ) -> WorkerJobContext:
         def _claim_warm() -> WarmSessionClaim:
             claimed, to_stop = self.warm_pool.claim_matching(
@@ -563,6 +565,8 @@ class WorkerState:
             clock=self._clock,
             overrides=dict(self._job_overrides),
             cancel_event=record.cancel_event,
+            timeout_seconds=timeout_seconds,
+            started_monotonic=started_monotonic,
             _is_cancelled_fn=lambda: record.cancelled or record.cancel_event.is_set(),
             _can_keep_warm_fn=lambda gpu: self._can_keep_warm(
                 job_type=record.job_type,
@@ -752,6 +756,8 @@ class WorkerState:
                 dispatch_context,
                 allow_warm_keepalive=allow_warm_keepalive,
                 cu_balance_hint=cu_before,
+                timeout_seconds=timeout_seconds,
+                started_monotonic=time.monotonic(),
             )
             if record.cancelled or record.cancel_event.is_set():
                 raise asyncio.CancelledError

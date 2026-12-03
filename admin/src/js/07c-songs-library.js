@@ -719,7 +719,7 @@ onLogout(()=>{
   $('song-learn-inbox').replaceChildren(selectOption('','不指定文件（使用下方自动检索）'));
   $('song-learn-ref-voice').replaceChildren(selectOption('','自动选用默认参考干声（hakimi_ref）'));
   $('song-learn-model').replaceChildren(selectOption('hakimi','hakimi（默认）'));
-  $('song-learn-gpu').replaceChildren(selectOption('','默认 L4（自动回退 T4）'));
+  $('song-learn-gpu').replaceChildren(selectOption('','默认 L4（自动回退 A100 / G4 / H100 / T4）'));
   $('song-learn-gpu').value='';
   $('song-ref-voice-file').value='';
   $('song-learn-result').hidden=true;

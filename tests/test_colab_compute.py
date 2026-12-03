@@ -1572,9 +1572,9 @@ async def test_colab_admin_routes_and_non_blocking_module_status(settings, tmp_p
                     "job_type": "rvc_cover",
                     "owner_module": "song_studio",
                     "default_gpu": "L4",
-                    "fallback_gpus": ["T4"],
-                    "allowed_gpus": ["L4", "T4", "A100", "H100"],
-                    "timeout_seconds": 2400,
+                    "fallback_gpus": ["A100", "G4", "H100", "T4"],
+                    "allowed_gpus": ["L4", "A100", "G4", "H100", "T4"],
+                    "timeout_seconds": 3000,
                 }
                 assert policies["rvc_train"] == {
                     "job_type": "rvc_train",
@@ -1640,29 +1640,30 @@ async def test_colab_admin_routes_and_non_blocking_module_status(settings, tmp_p
                 )
                 assert bad_name.status_code == 400
 
-                # Disallowed GPU or fallback GPU returns 400 colab_gpu_not_allowed
+                # G4 is allowed for rvc_cover (Blackwell sm_120 supported via cu128 SVC runtime)
+                ok_cover_g4 = await client.post(
+                    "/admin/api/colab/jobs",
+                    json={
+                        "job_type": "rvc_cover",
+                        "payload": {"title": "支持G4", "inbox_filename": "demo.m4a"},
+                        "gpu": "G4",
+                    },
+                )
+                assert ok_cover_g4.status_code == 200
+                assert ok_cover_g4.json()["preferred_gpu"] == "G4"
+                assert ok_cover_g4.json()["fallback_gpus"] == ["L4", "A100", "H100", "T4"]
+                await client.post(f"/admin/api/colab/jobs/{ok_cover_g4.json()['id']}/cancel")
+
+                # Invalid GPU returns 400
                 bad_cover_gpu = await client.post(
                     "/admin/api/colab/jobs",
                     json={
                         "job_type": "rvc_cover",
-                        "payload": {"title": "禁G4", "inbox_filename": "demo.m4a"},
-                        "gpu": "G4",
+                        "payload": {"title": "无效卡", "inbox_filename": "demo.m4a"},
+                        "gpu": "RTX4090",
                     },
                 )
                 assert bad_cover_gpu.status_code == 400
-                assert bad_cover_gpu.json()["detail"] == "colab_gpu_not_allowed"
-
-                bad_cover_fb = await client.post(
-                    "/admin/api/colab/jobs",
-                    json={
-                        "job_type": "rvc_cover",
-                        "payload": {"title": "禁回退G4", "inbox_filename": "demo.m4a"},
-                        "gpu": "L4",
-                        "fallback_gpus": ["G4"],
-                    },
-                )
-                assert bad_cover_fb.status_code == 400
-                assert bad_cover_fb.json()["detail"] == "colab_gpu_not_allowed"
 
                 # Source-less auto_search rvc_cover job rejected at Colab API boundary
                 bad_cover_nosrc = await client.post(
@@ -1697,7 +1698,7 @@ async def test_colab_admin_routes_and_non_blocking_module_status(settings, tmp_p
                 )
                 assert sub.status_code == 200
                 assert sub.json()["preferred_gpu"] == "L4"
-                assert sub.json()["fallback_gpus"] == ["T4"]
+                assert sub.json()["fallback_gpus"] == ["A100", "G4", "H100", "T4"]
                 jid = sub.json()["id"]
                 can = await client.post(f"/admin/api/colab/jobs/{jid}/cancel")
                 assert can.status_code == 200 and can.json()["status"] == "cancelled"
@@ -1712,7 +1713,7 @@ async def test_colab_admin_routes_and_non_blocking_module_status(settings, tmp_p
                 )
                 assert sub_override.status_code == 200
                 assert sub_override.json()["preferred_gpu"] == "A100"
-                assert sub_override.json()["fallback_gpus"] == ["L4", "T4"]
+                assert sub_override.json()["fallback_gpus"] == ["L4", "G4", "H100", "T4"]
                 await client.post(f"/admin/api/colab/jobs/{sub_override.json()['id']}/cancel")
 
                 sub_strict = await client.post(

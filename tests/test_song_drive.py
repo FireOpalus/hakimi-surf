@@ -883,9 +883,9 @@ async def test_song_playback_and_admin_drive_routes_work_without_colab_compute(
                 assert songs_data["drive_error"] is None
                 assert songs_data["learn_gpu_policy"] == {
                     "default_gpu": "L4",
-                    "fallback_gpus": ["T4"],
-                    "allowed_gpus": ["L4", "T4", "A100", "H100"],
-                    "timeout_seconds": 2400,
+                    "fallback_gpus": ["A100", "G4", "H100", "T4"],
+                    "allowed_gpus": ["L4", "A100", "G4", "H100", "T4"],
+                    "timeout_seconds": 3000,
                 }
                 assert songs_data["default_engine"] == "dual"
                 assert songs_data["available_engines"] == [
@@ -901,7 +901,7 @@ async def test_song_playback_and_admin_drive_routes_work_without_colab_compute(
                 req_before = len(srv.requests)
                 bad_gpu_resp = await client.post(
                     "/admin/api/songs/learn",
-                    json={"title": "晴天", "inbox_filename": "晴天.m4a", "gpu": "G4"},
+                    json={"title": "晴天", "inbox_filename": "晴天.m4a", "gpu": "RTX4090"},
                 )
                 assert bad_gpu_resp.status_code == 400
                 assert bad_gpu_resp.json()["detail"] == "colab_gpu_not_allowed"
@@ -1311,7 +1311,7 @@ async def test_song_studio_dynamic_registration_and_pre_dispatch_contract(
                 "雨爱",
                 audio_bytes=b"RAW_AUDIO_NO_DRIVE_UPLOAD",
                 audio_filename="rain.mp3",
-                gpu="G4",
+                gpu="RTX4090",
             )
         assert len(srv.requests) == req_count_before_gpu_reject
 
