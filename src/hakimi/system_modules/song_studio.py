@@ -186,7 +186,7 @@ class Module(SystemModule):
             "翻唱原声亲听选片",
             default="medium",
             levels=("low", "medium", "high"),
-            output_tokens=1536,
+            output_tokens=4096,
         ),
     )
 
