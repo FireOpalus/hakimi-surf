@@ -203,7 +203,13 @@ class BiliPublicClient(BiliPublicProtocolMixin):
         return LIVE_API_PATHS if live else PUBLIC_API_PATHS
 
     def _public_short_headers(self) -> dict[str, str]:
-        return {"User-Agent": _DEFAULT_HEADERS["User-Agent"]}
+        return {
+            "User-Agent": _DEFAULT_HEADERS["User-Agent"],
+            "Accept-Language": _DEFAULT_HEADERS["Accept-Language"],
+            "Sec-Ch-Ua": _DEFAULT_HEADERS["Sec-Ch-Ua"],
+            "Sec-Ch-Ua-Mobile": _DEFAULT_HEADERS["Sec-Ch-Ua-Mobile"],
+            "Sec-Ch-Ua-Platform": _DEFAULT_HEADERS["Sec-Ch-Ua-Platform"],
+        }
 
     def _is_module_enabled(self) -> bool:
         return (

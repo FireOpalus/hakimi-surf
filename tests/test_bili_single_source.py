@@ -72,6 +72,23 @@ def test_bili_wbi_is_strictly_stdlib_only_and_reexported_by_bili_common() -> Non
     assert bili_common.filter_wbi_value is bili_wbi.filter_wbi_value
 
 
+def test_bili_danmaku_is_strictly_stdlib_only() -> None:
+    dm_path = ROOT / "src" / "hakimi_plugin_sdk" / "bili_danmaku.py"
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    tree = ast.parse(dm_path.read_text(encoding="utf-8"), filename=str(dm_path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                assert top != "hakimi"
+                assert top in stdlib_names, f"Non-stdlib import in bili_danmaku.py: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, "bili_danmaku.py should not use relative imports"
+            top = (node.module or "").split(".", 1)[0]
+            assert top != "hakimi"
+            assert top in stdlib_names, f"Non-stdlib import in bili_danmaku.py: {node.module}"
+
+
 def test_bili_common_has_only_stdlib_and_pydantic_and_is_packaged_in_plugins_dockerfile() -> None:
     common_path = ROOT / "src" / "hakimi_plugin_sdk" / "bili_common.py"
     stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
@@ -128,6 +145,11 @@ def test_patrol_and_builtin_watcher_share_identical_models_helpers_and_constants
         "MAX_COVER_THUMB_BYTES",
         "GET_PATHS",
         "POST_PATHS",
+        "LIVE_AUTH_GET_PATHS",
+        "VC_API_ORIGIN",
+        "VC_GET_PATHS",
+        "VC_POST_PATHS",
+        "RANKING_ALLOWED_RIDS",
         "PUBLIC_READ_PATHS",
         "SUBTITLE_HOSTS",
         "USER_AGENT",
@@ -347,6 +369,9 @@ def test_public_and_account_classes_share_bili_http_protocol_mixins() -> None:
         "candidates",
         "material",
         "public_material",
+        "search",
+        "trending",
+        "browse",
         "_bounded",
         "_ensure_patrol_preflight",
         "_interaction",

@@ -204,6 +204,30 @@ class _KernelApiMixin:
         )
         return _as_result_dict(res)
 
+    async def bili_draft_create(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> dict[str, Any]:
+        """Request kernel creation of a ``pending_approval`` Bilibili dynamic draft."""
+        frame = {k: v for k, v in dict(payload).items() if k not in {"type", "id"}}
+        frame["type"] = "bili.draft_create"
+        res = await self._kernel_request(frame, timeout=timeout)
+        return _as_result_dict(res)
+
+    async def bili_owner_dm_video(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> dict[str, Any]:
+        """Forward a verified Owner Bilibili DM video share to the kernel for watching."""
+        frame = {k: v for k, v in dict(payload).items() if k not in {"type", "id"}}
+        frame["type"] = "bili.owner_dm_video"
+        res = await self._kernel_request(frame, timeout=timeout)
+        return _as_result_dict(res)
+
     async def notify_owner(self, text: str, *, code: str = "notify") -> None:
         """Send an owner notification alert through the kernel (``owner_notify`` scope)."""
         await self._send_live_frame({"type": "owner.notify", "text": text, "code": code})

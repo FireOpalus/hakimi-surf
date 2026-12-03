@@ -31,36 +31,58 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from hakimi_plugin_sdk.bili_common import (
+    ACCEPT_LANGUAGE,
     API_ORIGIN,
+    API_ORIGINS,
     BVID,
     BVID_RE,
     COOKIE_NAMES,
     COVER_URL_RE,
     CREDENTIAL_KEYS,
+    DANMAKU_SEG_PATH,
     GET_PATHS,
     LIVE_API_ORIGIN,
+    LIVE_AUTH_GET_PATHS,
     MAX_COVER_THUMB_BYTES,
     MID_RE,
+    ORIGIN_REFERERS,
     POST_PATHS,
     PUBLIC_DEGRADE_ERRORS,
     PUBLIC_READ_PATHS,
     PUBLIC_USER_AGENT,
+    RANKING_RID_NAMES,
     RISK_CODES,
+    SEC_CH_UA,
+    SEC_CH_UA_MOBILE,
+    SEC_CH_UA_PLATFORM,
     SPI_PATH,
+    URL_RE,
     USER_AGENT,
+    VC_API_ORIGIN,
+    VC_GET_PATHS,
+    VC_POST_PATHS,
     BiliPolicy,
     CredentialUpdate,
     Pick,
     Selection,
     clean_bili_text,
     extract_url_bvid,
+    extract_video_ref,
     has_voucher,
+    resolve_ranking_rid,
     subtitle_text,
     validate_cookie,
+    validate_short_link,
     validate_subtitle_url,
     video_duration,
     wbi_keys,
     wbi_sign,
+)
+from hakimi_plugin_sdk.bili_danmaku import (
+    MAX_SEG_BYTES,
+    normalize_danmaku_highlights,
+    parse_dm_seg_mobile_reply,
+    summarize_danmaku,
 )
 
 # ---------------------------------------------------------------------------
@@ -73,6 +95,10 @@ PUBLIC_API_PATHS: frozenset[str] = frozenset(
 LIVE_API_PATHS: frozenset[str] = frozenset({"/room/v1/Room/get_info"})
 PUBLIC_DEFAULT_HEADERS: dict[str, str] = {
     "User-Agent": PUBLIC_USER_AGENT,
+    "Accept-Language": ACCEPT_LANGUAGE,
+    "Sec-Ch-Ua": SEC_CH_UA,
+    "Sec-Ch-Ua-Mobile": SEC_CH_UA_MOBILE,
+    "Sec-Ch-Ua-Platform": SEC_CH_UA_PLATFORM,
     "Referer": "https://www.bilibili.com/",
 }
 CIRCUIT_BREAK_SECONDS = 900.0
@@ -109,15 +135,38 @@ RCMD_FEED_PARAMS: dict[str, Any] = {
 }
 DYNAMIC_FEED_PATH = "/x/polymer/web-dynamic/v1/feed/all"
 DYNAMIC_FEED_PARAMS: dict[str, str] = {"type": "video", "platform": "web"}
+DYNAMIC_FEED_ALL_PARAMS: dict[str, str] = {"type": "all", "platform": "web"}
 VIEW_PATH = "/x/web-interface/view"
 PLAYER_WBI_PATH = "/x/player/wbi/v2"
 REPLY_PATH = "/x/v2/reply"
+REPLY_SUB_PATH = "/x/v2/reply/reply"
 RELATION_PATH = "/x/web-interface/archive/relation"
 LIKE_PATH = "/x/web-interface/archive/like"
 FAV_FOLDERS_PATH = "/x/v3/fav/folder/created/list-all"
 FAV_DEAL_PATH = "/x/v3/fav/resource/deal"
+FAV_RESOURCE_LIST_PATH = "/x/v3/fav/resource/list"
 SPACE_FEED_PATH = "/x/polymer/web-dynamic/v1/feed/space"
 LIVE_ROOM_INFO_PATH = "/room/v1/Room/get_info"
+SEARCH_TYPE_PATH = "/x/web-interface/wbi/search/type"
+POPULAR_PATH = "/x/web-interface/popular"
+RANKING_PATH = "/x/web-interface/ranking/v2"
+TOVIEW_PATH = "/x/v2/history/toview"
+HISTORY_CURSOR_PATH = "/x/web-interface/history/cursor"
+COIN_TODAY_EXP_PATH = "/x/web-interface/coin/today/exp"
+COIN_ADD_PATH = "/x/web-interface/coin/add"
+USER_RELATION_PATH = "/x/relation"
+RELATION_MODIFY_PATH = "/x/relation/modify"
+MSGFEED_REPLY_PATH = "/x/msgfeed/reply"
+MSGFEED_AT_PATH = "/x/msgfeed/at"
+MSGFEED_LIKE_PATH = "/x/msgfeed/like"
+LIVE_FOLLOWING_PATH = "/xlive/web-ucenter/user/following"
+VC_FETCH_MSGS_PATH = "/svr_sync/v1/svr_sync/fetch_session_msgs"
+VC_SEND_MSG_PATH = "/web_im/v1/web_im/send_msg"
+
+_HTML_EM_RE = re.compile(r"</?em\b[^>]*>", re.IGNORECASE)
+_BROWSE_KINDS: frozenset[str] = frozenset(
+    {"toview", "favorites", "history", "live_following", "rich_dynamics"}
+)
 
 ACCOUNT_UNAVAILABLE_ERRORS: frozenset[str] = frozenset(
     {"bili_account_unavailable", "bili_account_upstream_error"}
@@ -415,15 +464,44 @@ def format_cookie_header(creds: dict[str, str], *, subtitle: bool = False) -> st
     )
 
 
-def build_bili_headers(
-    creds: dict[str, str], *, subtitle: bool = False, user_agent: str = USER_AGENT
+def build_public_headers(
+    *, live: bool = False, user_agent: str = PUBLIC_USER_AGENT
 ) -> dict[str, str]:
-    """Build standard Bilibili API or subtitle-CDN headers."""
+    """Build Chrome 136 browser-like headers for anonymous public Bilibili GET requests."""
+    referer = ORIGIN_REFERERS["live"][0] if live else ORIGIN_REFERERS["api"][0]
     return {
-        "Referer": "https://www.bilibili.com/",
         "User-Agent": user_agent,
-        "Cookie": format_cookie_header(creds, subtitle=subtitle),
+        "Accept-Language": ACCEPT_LANGUAGE,
+        "Sec-Ch-Ua": SEC_CH_UA,
+        "Sec-Ch-Ua-Mobile": SEC_CH_UA_MOBILE,
+        "Sec-Ch-Ua-Platform": SEC_CH_UA_PLATFORM,
+        "Referer": referer,
     }
+
+
+def build_bili_headers(
+    creds: dict[str, str],
+    *,
+    subtitle: bool = False,
+    origin: str = "api",
+    user_agent: str = USER_AGENT,
+) -> dict[str, str]:
+    """Build Chrome 136 origin-aware Bilibili API or cookie-free subtitle-CDN headers."""
+    referer, origin_hdr = ORIGIN_REFERERS.get(origin, ORIGIN_REFERERS["api"])
+    headers: dict[str, str] = {
+        "User-Agent": user_agent,
+        "Accept-Language": ACCEPT_LANGUAGE,
+        "Sec-Ch-Ua": SEC_CH_UA,
+        "Sec-Ch-Ua-Mobile": SEC_CH_UA_MOBILE,
+        "Sec-Ch-Ua-Platform": SEC_CH_UA_PLATFORM,
+        "Referer": "https://www.bilibili.com/" if subtitle else referer,
+    }
+    if not subtitle:
+        headers["Origin"] = origin_hdr
+        cookie = format_cookie_header(creds, subtitle=False)
+        if cookie:
+            headers["Cookie"] = cookie
+    return headers
 
 
 def select_request_cookies(
@@ -505,17 +583,38 @@ def validate_bili_request_target(
     post: dict[str, Any] | None = None,
     subtitle: bool = False,
     public: bool = False,
+    origin: str = "api",
     error_cls: Callable[[str], Exception] = ValueError,
 ) -> None:
-    """Enforce read-only public allowlist, subtitle CDN allowlist, and API path allowlists."""
-    if public and (post is not None or (not subtitle and path not in PUBLIC_READ_PATHS)):
+    """Enforce read-only public allowlist, subtitle CDN allowlist, and multi-origin allowlists."""
+    if origin not in API_ORIGINS:
+        raise error_cls("bili_endpoint_forbidden")
+    if public and (
+        post is not None or origin != "api" or (not subtitle and path not in PUBLIC_READ_PATHS)
+    ):
         raise error_cls("bili_public_read_only")
     if subtitle:
-        if post is not None:
+        if post is not None or origin != "api":
             raise error_cls("bili_subtitle_host_forbidden")
         validate_subtitle_url(path, error_cls=error_cls)
-    elif path not in (POST_PATHS if post is not None else GET_PATHS):
-        raise error_cls("bili_endpoint_forbidden")
+        return
+    if origin == "api":
+        if path not in (POST_PATHS if post is not None else GET_PATHS):
+            raise error_cls("bili_endpoint_forbidden")
+        if post is not None and path == RELATION_MODIFY_PATH:
+            if str(post.get("act", "")) not in {"1", "2"}:
+                raise error_cls("bili_endpoint_forbidden")
+        elif post is not None and path == COIN_ADD_PATH:
+            if str(post.get("multiply", "")) not in {"1", "2"} or str(
+                post.get("select_like", "0")
+            ) not in {"0", "1"}:
+                raise error_cls("bili_endpoint_forbidden")
+    elif origin == "live":
+        if post is not None or path not in LIVE_AUTH_GET_PATHS:
+            raise error_cls("bili_endpoint_forbidden")
+    elif origin == "vc":
+        if path not in (VC_POST_PATHS if post is not None else VC_GET_PATHS):
+            raise error_cls("bili_endpoint_forbidden")
 
 
 def classify_http_status_risk(
@@ -616,16 +715,34 @@ def parse_spi_buvid4_response(obj: dict[str, Any]) -> tuple[str | None, str, str
     return None, "unavailable", ""
 
 
+def parse_coin_balance(data: dict[str, Any]) -> float | None:
+    """Extract finite non-negative ``data.money`` coin balance from ``/x/web-interface/nav``."""
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("money")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val < 0:
+        return None
+    return int(val) if val.is_integer() else round(val, 2)
+
+
 def parse_nav_account(
     data: dict[str, Any], *, error_cls: Callable[[str], Exception] = ValueError
-) -> tuple[str | None, str, tuple[str, str] | None]:
-    """Validate ``/x/web-interface/nav`` response; returns ``(risk_reason, mid, wbi_keys)``."""
+) -> tuple[str | None, str, tuple[str, str] | None, float | None]:
+    """Validate ``/x/web-interface/nav`` -> ``(risk_reason, mid, wbi_keys, coin_balance)``."""
     if data.get("isLogin") is not True:
-        return "bili_cookie_expired", "", None
+        return "bili_cookie_expired", "", None, None
     mid = str(data.get("mid", ""))
     if not MID_RE.fullmatch(mid):
         raise error_cls("bili_account_schema_changed")
-    return None, mid, wbi_keys(data, error_cls=error_cls)
+    return None, mid, wbi_keys(data, error_cls=error_cls), parse_coin_balance(data)
+
+
+def strip_html_em(text: Any) -> str:
+    """Strip Bilibili search ``<em>`` highlight tags and normalize text."""
+    return clean_bili_text(_HTML_EM_RE.sub("", str(text or "")))
 
 
 def parse_rcmd_feed_candidates(feed: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -637,35 +754,590 @@ def parse_rcmd_feed_candidates(feed: dict[str, Any]) -> dict[str, dict[str, Any]
         bv = row.get("bvid", "")
         if not isinstance(bv, str) or not BVID_RE.fullmatch(bv):
             continue
-        found[bv] = {
+        owner = row.get("owner") if isinstance(row.get("owner"), dict) else {}
+        cand: dict[str, Any] = {
             "bvid": bv,
             "title": clean_bili_text(str(row.get("title", "")))[:120],
-            "up": clean_bili_text(str((row.get("owner") or {}).get("name", "")))[:50],
+            "up": clean_bili_text(str(owner.get("name", "")))[:50],
             "category": clean_bili_text(str(row.get("tname", "")))[:30],
             "tags": [],
         }
+        raw_mid = str(owner.get("mid", ""))
+        if MID_RE.fullmatch(raw_mid):
+            cand["up_mid"] = raw_mid
+        found[bv] = cand
     return found
 
 
 def parse_dynamic_feed_candidates(dynamic: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Parse subscribed dynamic video feed items into deduplicated candidate dicts."""
     found: dict[str, dict[str, Any]] = {}
-    for row in (dynamic.get("items") or [])[:5]:
+    for row in (dynamic.get("items") or [])[:12]:
         if not isinstance(row, dict) or row.get("type") != "DYNAMIC_TYPE_AV":
             continue
         modules = row.get("modules") or {}
+        author = modules.get("module_author") or {}
         archive = ((modules.get("module_dynamic") or {}).get("major") or {}).get("archive") or {}
         bv = archive.get("bvid", "")
         if not isinstance(bv, str) or not BVID_RE.fullmatch(bv):
             continue
-        found[bv] = {
+        cand: dict[str, Any] = {
             "bvid": bv,
             "title": clean_bili_text(str(archive.get("title", "")))[:120],
-            "up": clean_bili_text(str((modules.get("module_author") or {}).get("name", "")))[:50],
+            "up": clean_bili_text(str(author.get("name", "")))[:50],
             "category": "关注动态",
             "tags": [],
         }
+        raw_mid = str(author.get("mid", ""))
+        if MID_RE.fullmatch(raw_mid):
+            cand["up_mid"] = raw_mid
+        found[bv] = cand
+        if len(found) >= 5:
+            break
     return found
+
+
+def _extract_dynamic_item_compact(
+    row: dict[str, Any], *, allow_forward: bool
+) -> dict[str, Any] | None:
+    dtype = str(row.get("type") or "")
+    modules = row.get("modules") if isinstance(row.get("modules"), dict) else {}
+    author = modules.get("module_author") if isinstance(modules.get("module_author"), dict) else {}
+    dyn = modules.get("module_dynamic") if isinstance(modules.get("module_dynamic"), dict) else {}
+    desc_obj = dyn.get("desc") if isinstance(dyn.get("desc"), dict) else {}
+    major = dyn.get("major") if isinstance(dyn.get("major"), dict) else {}
+    opus = major.get("opus") if isinstance(major.get("opus"), dict) else {}
+    opus_summary = opus.get("summary") if isinstance(opus.get("summary"), dict) else {}
+
+    up_name = clean_bili_text(author.get("name", ""))[:50]
+    raw_mid = str(author.get("mid", ""))
+    up_mid = raw_mid if MID_RE.fullmatch(raw_mid) else ""
+    raw_ts = author.get("pub_ts", 0)
+    pub_ts = (
+        int(raw_ts)
+        if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts > 0
+        else 0
+    )
+    text = clean_bili_text(desc_obj.get("text") or opus_summary.get("text") or "")[:300]
+    id_str = clean_bili_text(row.get("id_str", ""))[:32]
+
+    if dtype == "DYNAMIC_TYPE_AV":
+        archive = major.get("archive") if isinstance(major.get("archive"), dict) else {}
+        bvid = str(archive.get("bvid") or "")
+        if not BVID_RE.fullmatch(bvid):
+            return None
+        item: dict[str, Any] = {
+            "id_str": id_str,
+            "type": "av",
+            "up": up_name,
+            "up_mid": up_mid,
+            "pub_ts": pub_ts,
+            "bvid": bvid,
+            "title": clean_bili_text(archive.get("title", ""))[:120],
+            "text": text or clean_bili_text(archive.get("desc", ""))[:200],
+        }
+        cover = normalize_cover_url(archive.get("cover"))
+        if cover:
+            item["cover_url"] = cover
+        dur_text = clean_bili_text(archive.get("duration_text", ""))[:20]
+        if dur_text:
+            item["duration_text"] = dur_text
+        return item
+
+    if dtype == "DYNAMIC_TYPE_DRAW":
+        draw_urls: list[str] = []
+        draw_obj = major.get("draw") if isinstance(major.get("draw"), dict) else {}
+        raw_pics = draw_obj.get("items") or opus.get("pics") or []
+        if isinstance(raw_pics, list):
+            for pic in raw_pics[:4]:
+                if not isinstance(pic, dict):
+                    continue
+                url = normalize_cover_url(pic.get("src") or pic.get("url"))
+                if url and url not in draw_urls:
+                    draw_urls.append(url)
+        item = {
+            "id_str": id_str,
+            "type": "draw",
+            "up": up_name,
+            "up_mid": up_mid,
+            "pub_ts": pub_ts,
+            "text": text,
+            "draw_urls": draw_urls,
+        }
+        opus_title = clean_bili_text(opus.get("title", ""))[:120]
+        if opus_title:
+            item["title"] = opus_title
+        return item if (text or draw_urls or opus_title) else None
+
+    if dtype == "DYNAMIC_TYPE_WORD":
+        if not text:
+            return None
+        return {
+            "id_str": id_str,
+            "type": "word",
+            "up": up_name,
+            "up_mid": up_mid,
+            "pub_ts": pub_ts,
+            "text": text,
+        }
+
+    if dtype == "DYNAMIC_TYPE_FORWARD" and allow_forward:
+        item = {
+            "id_str": id_str,
+            "type": "forward",
+            "up": up_name,
+            "up_mid": up_mid,
+            "pub_ts": pub_ts,
+            "text": text,
+        }
+        orig_raw = row.get("orig")
+        if isinstance(orig_raw, dict):
+            orig = _extract_dynamic_item_compact(orig_raw, allow_forward=False)
+            if orig is not None:
+                item["orig"] = orig
+        return item if (text or "orig" in item) else None
+
+    return None
+
+
+def parse_rich_dynamics(data: dict[str, Any], *, limit: int = 12) -> list[dict[str, Any]]:
+    """Parse ``/x/polymer/web-dynamic/v1/feed/all`` rich dynamics (AV/DRAW/WORD/FORWARD)."""
+    cap = max(1, min(int(limit), 12))
+    out: list[dict[str, Any]] = []
+    for row in (data.get("items") or [])[:20]:
+        if not isinstance(row, dict):
+            continue
+        parsed = _extract_dynamic_item_compact(row, allow_forward=True)
+        if parsed is not None:
+            out.append(parsed)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def parse_search_results(
+    data: dict[str, Any], *, search_type: str = "video", limit: int = 10
+) -> list[dict[str, Any]]:
+    """Parse WBI ``/x/web-interface/wbi/search/type`` results (``video`` or ``bili_user``)."""
+    cap = max(1, min(int(limit), 10))
+    raw_list = data.get("result")
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    if search_type == "bili_user":
+        for row in raw_list:
+            if not isinstance(row, dict):
+                continue
+            mid = str(row.get("mid", ""))
+            if not MID_RE.fullmatch(mid):
+                continue
+            uname = strip_html_em(row.get("uname", ""))[:50]
+            if not uname:
+                continue
+            verify = row.get("official_verify")
+            verify_desc = (
+                clean_bili_text(verify.get("desc", ""))[:80] if isinstance(verify, dict) else ""
+            )
+            out.append(
+                {
+                    "mid": mid,
+                    "uname": uname,
+                    "usign": strip_html_em(row.get("usign", ""))[:150],
+                    "fans": optional_non_negative_int(row.get("fans")) or 0,
+                    "videos": optional_non_negative_int(row.get("videos")) or 0,
+                    "level": optional_non_negative_int(row.get("level")) or 0,
+                    "verify_desc": verify_desc,
+                }
+            )
+            if len(out) >= cap:
+                break
+        return out
+
+    for row in raw_list:
+        if not isinstance(row, dict):
+            continue
+        bvid = str(row.get("bvid") or "")
+        if not BVID_RE.fullmatch(bvid):
+            continue
+        item: dict[str, Any] = {
+            "bvid": bvid,
+            "title": strip_html_em(row.get("title", ""))[:120],
+            "author": clean_bili_text(row.get("author", ""))[:50],
+            "mid": str(row.get("mid", "")) if MID_RE.fullmatch(str(row.get("mid", ""))) else "",
+            "description": strip_html_em(row.get("description", ""))[:200],
+            "duration": clean_bili_text(row.get("duration", ""))[:20],
+            "views": optional_non_negative_int(row.get("play")),
+            "danmaku": optional_non_negative_int(row.get("video_review", row.get("danmaku"))),
+            "pubdate": optional_non_negative_int(row.get("pubdate")) or 0,
+            "category": clean_bili_text(row.get("typename", ""))[:30],
+        }
+        cover = normalize_cover_url(row.get("pic"))
+        if cover:
+            item["cover_url"] = cover
+        out.append(item)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def parse_trending_feed(data: dict[str, Any], *, limit: int = 15) -> list[dict[str, Any]]:
+    """Parse ``/x/web-interface/popular`` or ``/x/web-interface/ranking/v2`` video list."""
+    cap = max(1, min(int(limit), 20))
+    raw_list = data.get("list")
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in raw_list:
+        if not isinstance(row, dict):
+            continue
+        bvid = str(row.get("bvid") or "")
+        if not BVID_RE.fullmatch(bvid):
+            continue
+        owner = row.get("owner") if isinstance(row.get("owner"), dict) else {}
+        stat = row.get("stat") if isinstance(row.get("stat"), dict) else {}
+        rcmd = row.get("rcmd_reason") if isinstance(row.get("rcmd_reason"), dict) else {}
+        raw_mid = str(owner.get("mid", ""))
+        item: dict[str, Any] = {
+            "bvid": bvid,
+            "title": clean_bili_text(row.get("title", ""))[:120],
+            "up": clean_bili_text(owner.get("name", ""))[:50],
+            "up_mid": raw_mid if MID_RE.fullmatch(raw_mid) else "",
+            "category": clean_bili_text(row.get("tname", ""))[:30],
+            "duration": optional_non_negative_int(row.get("duration")),
+            "views": optional_non_negative_int(stat.get("view")),
+            "likes": optional_non_negative_int(stat.get("like")),
+            "desc": clean_bili_text(row.get("desc", ""))[:160],
+        }
+        reason_txt = clean_bili_text(rcmd.get("content", ""))[:80]
+        if reason_txt:
+            item["rcmd_reason"] = reason_txt
+        cover = normalize_cover_url(row.get("pic"))
+        if cover:
+            item["cover_url"] = cover
+        out.append(item)
+        if len(out) >= cap:
+            break
+    return out
+
+
+def parse_toview_list(data: dict[str, Any], *, limit: int = 20) -> list[dict[str, Any]]:
+    """Parse ``/x/v2/history/toview`` Watch Later items."""
+    cap = max(1, min(int(limit), 20))
+    raw_list = data.get("list")
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in raw_list:
+        if not isinstance(row, dict):
+            continue
+        bvid = str(row.get("bvid") or "")
+        if not BVID_RE.fullmatch(bvid):
+            continue
+        owner = row.get("owner") if isinstance(row.get("owner"), dict) else {}
+        raw_mid = str(owner.get("mid", ""))
+        out.append(
+            {
+                "bvid": bvid,
+                "title": clean_bili_text(row.get("title", ""))[:120],
+                "up": clean_bili_text(owner.get("name", ""))[:50],
+                "up_mid": raw_mid if MID_RE.fullmatch(raw_mid) else "",
+                "duration": optional_non_negative_int(row.get("duration")),
+                "progress": optional_non_negative_int(row.get("progress")) or 0,
+                "add_at": optional_non_negative_int(row.get("add_at")) or 0,
+            }
+        )
+        if len(out) >= cap:
+            break
+    return out
+
+
+def parse_fav_folders(data: dict[str, Any], *, limit: int = 20) -> list[dict[str, Any]]:
+    """Parse ``/x/v3/fav/folder/created/list-all`` folder list."""
+    cap = max(1, min(int(limit), 20))
+    raw_list = data.get("list")
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in raw_list:
+        if not isinstance(row, dict):
+            continue
+        fid = str(row.get("id", ""))
+        if not MID_RE.fullmatch(fid):
+            continue
+        out.append(
+            {
+                "id": fid,
+                "title": clean_bili_text(row.get("title", ""))[:80],
+                "media_count": optional_non_negative_int(row.get("media_count")) or 0,
+            }
+        )
+        if len(out) >= cap:
+            break
+    return out
+
+
+def parse_fav_items(data: dict[str, Any], *, limit: int = 15) -> list[dict[str, Any]]:
+    """Parse ``/x/v3/fav/resource/list`` favorite folder media items."""
+    cap = max(1, min(int(limit), 15))
+    raw_list = data.get("medias")
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in raw_list:
+        if not isinstance(row, dict):
+            continue
+        bvid = str(row.get("bvid") or row.get("bv_id") or "")
+        if not BVID_RE.fullmatch(bvid):
+            continue
+        upper = row.get("upper") if isinstance(row.get("upper"), dict) else {}
+        raw_mid = str(upper.get("mid", ""))
+        out.append(
+            {
+                "bvid": bvid,
+                "title": clean_bili_text(row.get("title", ""))[:120],
+                "up": clean_bili_text(upper.get("name", ""))[:50],
+                "up_mid": raw_mid if MID_RE.fullmatch(raw_mid) else "",
+                "duration": optional_non_negative_int(row.get("duration")),
+                "fav_time": optional_non_negative_int(row.get("fav_time")) or 0,
+                "intro": clean_bili_text(row.get("intro", ""))[:160],
+            }
+        )
+        if len(out) >= cap:
+            break
+    return out
+
+
+def parse_watch_history(data: dict[str, Any], *, limit: int = 15) -> list[dict[str, Any]]:
+    """Parse ``/x/web-interface/history/cursor`` watched history items."""
+    cap = max(1, min(int(limit), 15))
+    raw_list = data.get("list")
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in raw_list:
+        if not isinstance(row, dict):
+            continue
+        hist = row.get("history") if isinstance(row.get("history"), dict) else {}
+        bvid = str(hist.get("bvid") or row.get("bvid") or "")
+        if not BVID_RE.fullmatch(bvid):
+            continue
+        raw_mid = str(row.get("author_mid", ""))
+        out.append(
+            {
+                "bvid": bvid,
+                "title": clean_bili_text(row.get("title", ""))[:120],
+                "up": clean_bili_text(row.get("author_name", ""))[:50],
+                "up_mid": raw_mid if MID_RE.fullmatch(raw_mid) else "",
+                "view_at": optional_non_negative_int(row.get("view_at")) or 0,
+                "progress": optional_non_negative_int(row.get("progress")) or 0,
+                "duration": optional_non_negative_int(row.get("duration")),
+                "category": clean_bili_text(row.get("tag_name", ""))[:30],
+            }
+        )
+        if len(out) >= cap:
+            break
+    return out
+
+
+def parse_live_following(data: dict[str, Any], *, limit: int = 15) -> list[dict[str, Any]]:
+    """Parse ``/xlive/web-ucenter/user/following`` followed live rooms."""
+    cap = max(1, min(int(limit), 15))
+    raw_list = data.get("list")
+    if not isinstance(raw_list, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for row in raw_list:
+        if not isinstance(row, dict):
+            continue
+        room_id = str(row.get("roomid") or row.get("room_id") or "")
+        if not MID_RE.fullmatch(room_id):
+            continue
+        raw_uid = str(row.get("uid", ""))
+        raw_status = row.get("live_status", 0)
+        live_status = (
+            raw_status
+            if isinstance(raw_status, int)
+            and not isinstance(raw_status, bool)
+            and raw_status in {0, 1, 2}
+            else 0
+        )
+        out.append(
+            {
+                "room_id": room_id,
+                "uid": raw_uid if MID_RE.fullmatch(raw_uid) else "",
+                "uname": clean_bili_text(row.get("uname", ""))[:50],
+                "title": clean_bili_text(row.get("title", ""))[:120],
+                "area": clean_bili_text(row.get("area_name_v2") or row.get("area_name") or "")[:40],
+                "live_status": live_status,
+            }
+        )
+        if len(out) >= cap:
+            break
+    return out
+
+
+def parse_owner_dm_messages(
+    data: dict[str, Any], *, owner_bili_uid: str, min_seqno: int = 0
+) -> tuple[int, list[dict[str, Any]]]:
+    """Parse ``fetch_session_msgs`` strictly filtering ``sender_uid == owner_bili_uid``.
+
+    Returns ``(max_seqno, extracted_video_items)`` ordered oldest-first by ``seqno``.
+    """
+    uid = str(owner_bili_uid or "").strip()
+    if not MID_RE.fullmatch(uid):
+        return min_seqno, []
+    messages = data.get("messages")
+    if not isinstance(messages, list):
+        return min_seqno, []
+
+    max_seqno = max(0, int(min_seqno))
+    extracted: list[dict[str, Any]] = []
+
+    for msg in messages[:50]:
+        if not isinstance(msg, dict):
+            continue
+        raw_seq = msg.get("msg_seqno")
+        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq <= 0:
+            continue
+        if raw_seq > max_seqno:
+            max_seqno = raw_seq
+        if raw_seq <= min_seqno:
+            continue
+        if str(msg.get("sender_uid", "")).strip() != uid:
+            continue
+
+        msg_type = msg.get("msg_type")
+        if isinstance(msg_type, bool) or not isinstance(msg_type, int):
+            continue
+        raw_content = msg.get("content")
+        content_obj: dict[str, Any] = {}
+        if isinstance(raw_content, dict):
+            content_obj = raw_content
+        elif isinstance(raw_content, str) and raw_content.strip():
+            try:
+                loaded = json.loads(raw_content)
+                if isinstance(loaded, dict):
+                    content_obj = loaded
+                else:
+                    content_obj = {"content": raw_content}
+            except ValueError:
+                content_obj = {"content": raw_content}
+
+        bvid: str | None = None
+        page = 1
+        short_url: str | None = None
+        title = clean_bili_text(content_obj.get("title", ""))[:120]
+        text = clean_bili_text(content_obj.get("content", ""))[:200]
+
+        direct_bvid = str(content_obj.get("bvid") or "").strip()
+        if BVID_RE.fullmatch(direct_bvid):
+            bvid = direct_bvid
+
+        if bvid is None:
+            for field in ("url", "jump_url", "content", "title"):
+                raw_val = content_obj.get(field)
+                if not isinstance(raw_val, str) or not raw_val:
+                    continue
+                ref = extract_video_ref(raw_val)
+                if ref is not None:
+                    bvid, page = ref
+                    break
+                if short_url is None:
+                    for candidate_url in URL_RE.findall(raw_val):
+                        if validate_short_link(candidate_url) is not None:
+                            short_url = candidate_url
+                            break
+
+        if bvid is None and short_url is None:
+            continue
+        extracted.append(
+            {
+                "seqno": raw_seq,
+                "sender_uid": uid,
+                "msg_type": msg_type,
+                "bvid": bvid,
+                "page": page,
+                "short_url": short_url,
+                "title": title,
+                "text": text,
+                "timestamp": optional_non_negative_int(msg.get("timestamp")) or 0,
+            }
+        )
+
+    extracted.sort(key=lambda item: item["seqno"])
+    return max_seqno, extracted
+
+
+def parse_inbox_notifications(
+    kind: str, data: dict[str, Any], *, since_ts: float = 0.0, limit: int = 10
+) -> tuple[float, list[dict[str, Any]]]:
+    """Parse ``/x/msgfeed/{reply,at,like}`` notifications newer than ``since_ts``."""
+    cap = max(1, min(int(limit), 10))
+    raw_items: list[Any] = []
+    if kind == "like":
+        latest = data.get("latest") if isinstance(data.get("latest"), dict) else {}
+        total = data.get("total") if isinstance(data.get("total"), dict) else {}
+        if isinstance(latest.get("items"), list):
+            raw_items.extend(latest["items"])
+        if isinstance(total.get("items"), list):
+            raw_items.extend(total["items"])
+        if not raw_items and isinstance(data.get("items"), list):
+            raw_items.extend(data["items"])
+    elif isinstance(data.get("items"), list):
+        raw_items.extend(data["items"])
+
+    ts_field = {"reply": "reply_time", "at": "at_time", "like": "like_time"}.get(kind, "time")
+    max_ts = float(since_ts)
+    parsed: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for row in raw_items[:30]:
+        if not isinstance(row, dict):
+            continue
+        raw_ts = row.get(
+            ts_field, row.get("reply_time", row.get("at_time", row.get("like_time", 0)))
+        )
+        ts = float(optional_non_negative_int(raw_ts) or 0)
+        if ts > max_ts:
+            max_ts = ts
+        if ts <= since_ts:
+            continue
+        row_id = str(row.get("id", f"{kind}:{ts}:{len(parsed)}"))
+        if row_id in seen_ids:
+            continue
+        seen_ids.add(row_id)
+
+        user_obj = row.get("user") if isinstance(row.get("user"), dict) else {}
+        if not user_obj and isinstance(row.get("users"), list) and row["users"]:
+            first_u = row["users"][0]
+            if isinstance(first_u, dict):
+                user_obj = first_u
+        item_obj = row.get("item") if isinstance(row.get("item"), dict) else {}
+        user_name = clean_bili_text(user_obj.get("nickname", ""))[:40]
+        title = clean_bili_text(item_obj.get("title", ""))[:80]
+        excerpt = clean_bili_text(
+            item_obj.get("source_content") or item_obj.get("target_reply_content") or ""
+        )[:120]
+        uri = str(item_obj.get("uri") or "")
+        bvid = extract_url_bvid(uri) if uri else None
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "user": user_name,
+            "title": title,
+            "excerpt": excerpt,
+            "ts": int(ts),
+        }
+        if bvid:
+            entry["bvid"] = bvid
+        if kind == "like":
+            cnt = optional_non_negative_int(row.get("counts"))
+            if cnt is not None:
+                entry["counts"] = cnt
+        parsed.append(entry)
+        if len(parsed) >= cap:
+            break
+
+    return max_ts, parsed
 
 
 def parse_view_info(
@@ -679,6 +1351,124 @@ def parse_view_info(
         raise error_cls("bili_video_schema_changed")
     assert isinstance(aid, int) and isinstance(cid, int)
     return aid, cid, video_duration(info.get("duration")), normalize_cover_url(info.get("pic"))
+
+
+def extract_view_pages_and_cid(
+    info: dict[str, Any], default_cid: int, *, page: int = 1
+) -> tuple[int, float | None, dict[str, Any] | None]:
+    """Resolve requested ``page`` cid/duration and bounded ``page_info`` from view payload."""
+    requested_page = (
+        max(1, min(int(page), 999))
+        if isinstance(page, int) and not isinstance(page, bool) and page >= 1
+        else 1
+    )
+    pages = info.get("pages")
+    if not isinstance(pages, list) or not pages:
+        return default_cid, video_duration(info.get("duration")), None
+
+    selected: dict[str, Any] | None = None
+    for idx, row in enumerate(pages):
+        if not isinstance(row, dict):
+            continue
+        p_num = row.get("page")
+        if isinstance(p_num, int) and not isinstance(p_num, bool) and p_num == requested_page:
+            selected = row
+            break
+        if idx + 1 == requested_page and selected is None:
+            selected = row
+    if selected is None and isinstance(pages[0], dict):
+        selected = pages[0]
+
+    resolved_cid = default_cid
+    resolved_duration = video_duration(info.get("duration"))
+    current_page = requested_page
+    part_title = ""
+    if isinstance(selected, dict):
+        raw_cid = selected.get("cid")
+        if isinstance(raw_cid, int) and not isinstance(raw_cid, bool) and raw_cid > 0:
+            resolved_cid = raw_cid
+        p_dur = video_duration(selected.get("duration"))
+        if p_dur is not None:
+            resolved_duration = p_dur
+        raw_p = selected.get("page")
+        if isinstance(raw_p, int) and not isinstance(raw_p, bool) and raw_p >= 1:
+            current_page = raw_p
+        part_title = clean_bili_text(selected.get("part", ""))[:80]
+
+    parts_preview: list[dict[str, Any]] = []
+    for idx, row in enumerate(pages[:10]):
+        if not isinstance(row, dict):
+            continue
+        p_num = row.get("page")
+        page_idx = (
+            p_num
+            if isinstance(p_num, int) and not isinstance(p_num, bool) and p_num >= 1
+            else idx + 1
+        )
+        parts_preview.append(
+            {
+                "page": page_idx,
+                "part": clean_bili_text(row.get("part", ""))[:60],
+            }
+        )
+    page_info: dict[str, Any] = {
+        "current_page": current_page,
+        "total_pages": len(pages),
+        "part_title": part_title,
+        "parts": parts_preview,
+    }
+    return resolved_cid, resolved_duration, page_info
+
+
+def extract_season_info(info: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract bounded ``ugc_season`` collection metadata from ``/x/web-interface/view``."""
+    season = info.get("ugc_season")
+    if not isinstance(season, dict):
+        return None
+    title = clean_bili_text(season.get("title", ""))[:100]
+    intro = clean_bili_text(season.get("intro", ""))[:200]
+    ep_count = optional_non_negative_int(season.get("ep_count"))
+    episodes: list[dict[str, str]] = []
+    sections = season.get("sections")
+    if isinstance(sections, list):
+        for sec in sections[:3]:
+            if not isinstance(sec, dict):
+                continue
+            for ep in (sec.get("episodes") or [])[:10]:
+                if not isinstance(ep, dict):
+                    continue
+                ep_bv = str(ep.get("bvid") or "")
+                ep_title = clean_bili_text(ep.get("title", ""))[:80]
+                if ep_title or BVID_RE.fullmatch(ep_bv):
+                    entry: dict[str, str] = {"title": ep_title}
+                    if BVID_RE.fullmatch(ep_bv):
+                        entry["bvid"] = ep_bv
+                    episodes.append(entry)
+                if len(episodes) >= 10:
+                    break
+            if len(episodes) >= 10:
+                break
+    if not title and not episodes:
+        return None
+    out: dict[str, Any] = {"title": title}
+    if ep_count is not None:
+        out["ep_count"] = ep_count
+    if intro:
+        out["intro"] = intro
+    if episodes:
+        out["episodes"] = episodes
+    return out
+
+
+def extract_view_owner(info: dict[str, Any]) -> tuple[str, str]:
+    """Extract validated ``(up_mid, up_name)`` from ``/x/web-interface/view``."""
+    owner = info.get("owner")
+    if not isinstance(owner, dict):
+        return "", ""
+    raw_mid = str(owner.get("mid", ""))
+    up_mid = raw_mid if MID_RE.fullmatch(raw_mid) else ""
+    up_name = clean_bili_text(owner.get("name", ""))[:50]
+    return up_mid, up_name
 
 
 def select_subtitle_url(
@@ -721,6 +1511,71 @@ def parse_hot_comments(replies: dict[str, Any], *, max_comments: int = 5) -> lis
     return comments
 
 
+def parse_sub_reply_items(raw_subs: Any, *, max_subs: int = 3) -> list[str]:
+    """Extract up to ``max_subs`` cleaned sub-reply text snippets."""
+    if not isinstance(raw_subs, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_subs[: max_subs * 2]:
+        if not isinstance(item, dict):
+            continue
+        msg = clean_bili_text(str((item.get("content") or {}).get("message", "")))[:180].strip()
+        if msg and msg not in seen:
+            seen.add(msg)
+            out.append(msg)
+        if len(out) >= max_subs:
+            break
+    return out
+
+
+def parse_inline_sub_replies(
+    replies: dict[str, Any], *, max_roots: int = 5, max_subs: int = 3
+) -> tuple[list[dict[str, Any]], list[tuple[int, str]]]:
+    """Extract inline sub-replies and identify up to 2 root rpids needing ``/x/v2/reply/reply``.
+
+    Returns ``(inline_threads, missing_roots)`` where ``missing_roots`` contains
+    ``(rpid, root_message)`` entries that have ``rcount > 0`` and no inline replies.
+    """
+    raw_roots: list[Any] = []
+    top_reply = (replies.get("upper") or {}).get("top")
+    if isinstance(top_reply, dict):
+        raw_roots.append(top_reply)
+    raw_roots.extend((replies.get("hots") or replies.get("replies") or [])[:max_roots])
+
+    threads: list[dict[str, Any]] = []
+    missing_roots: list[tuple[int, str]] = []
+    seen_rpids: set[int] = set()
+
+    for r in raw_roots:
+        if not isinstance(r, dict):
+            continue
+        root_msg = clean_bili_text(str((r.get("content") or {}).get("message", "")))[:120].strip()
+        if not root_msg:
+            continue
+        raw_rpid = r.get("rpid")
+        rpid = (
+            raw_rpid
+            if isinstance(raw_rpid, int) and not isinstance(raw_rpid, bool) and raw_rpid > 0
+            else 0
+        )
+        if rpid and rpid in seen_rpids:
+            continue
+        if rpid:
+            seen_rpids.add(rpid)
+        subs = parse_sub_reply_items(r.get("replies"), max_subs=max_subs)
+        if subs:
+            threads.append({"root": root_msg, "replies": subs})
+        else:
+            rcount = optional_non_negative_int(r.get("rcount")) or 0
+            if rpid > 0 and rcount > 0 and len(missing_roots) < 2:
+                missing_roots.append((rpid, root_msg))
+        if len(threads) >= max_roots:
+            break
+
+    return threads, missing_roots
+
+
 def build_video_material(
     *,
     bvid: str,
@@ -733,6 +1588,12 @@ def build_video_material(
     comments: list[str],
     cover_url: str | None = None,
     include_cid_and_cover: bool = True,
+    page_info: dict[str, Any] | None = None,
+    season_info: dict[str, Any] | None = None,
+    up_mid: str = "",
+    up_name: str = "",
+    danmaku_highlights: dict[str, Any] | None = None,
+    comment_sub_replies: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Construct the canonical bounded video material dictionary."""
     result: dict[str, Any] = {
@@ -752,6 +1613,18 @@ def build_video_material(
         result["cid"] = cid
         if cover_url is not None:
             result["cover_url"] = cover_url
+    if up_mid:
+        result["up_mid"] = up_mid
+    if up_name:
+        result["up_name"] = up_name
+    if page_info:
+        result["page_info"] = page_info
+    if season_info:
+        result["season_info"] = season_info
+    if danmaku_highlights:
+        result["danmaku_highlights"] = danmaku_highlights
+    if comment_sub_replies:
+        result["comment_sub_replies"] = comment_sub_replies
     return result
 
 
@@ -809,8 +1682,28 @@ def bound_patrol_payload(
             payload["hot_comments_unverified"], list
         ):
             payload["hot_comments_unverified"] = payload["hot_comments_unverified"][:1]
-    if size_fn(payload) > max_bytes and "memory_preferences" in payload:
-        payload.pop("memory_preferences", None)
+        if "comment_sub_replies" in payload and isinstance(payload["comment_sub_replies"], list):
+            payload["comment_sub_replies"] = payload["comment_sub_replies"][:1]
+        if "danmaku_highlights" in payload and isinstance(payload["danmaku_highlights"], dict):
+            dm = dict(payload["danmaku_highlights"])
+            if isinstance(dm.get("top_danmaku"), list):
+                dm["top_danmaku"] = dm["top_danmaku"][:5]
+            if isinstance(dm.get("density_peaks"), list):
+                dm["density_peaks"] = dm["density_peaks"][:2]
+            payload["danmaku_highlights"] = dm
+    if size_fn(payload) > max_bytes:
+        for droppable in (
+            "rich_dynamics",
+            "danmaku_highlights",
+            "comment_sub_replies",
+            "season_info",
+            "page_info",
+            "memory_preferences",
+        ):
+            if droppable in payload:
+                payload.pop(droppable, None)
+                if size_fn(payload) <= max_bytes:
+                    break
     if size_fn(payload) > max_bytes:
         raise error_cls("context_too_large")
     return payload
@@ -922,8 +1815,20 @@ def build_account_status(
     refresh_status: str | None = None,
     last_refresh_check_at: float | None = None,
     last_refreshed_at: float | None = None,
+    coin_balance: float | None = None,
+    auto_followed_count: int = 0,
+    owner_dm_cursor: int = 0,
 ) -> dict[str, Any]:
     """Build the canonical sanitized admin status dictionary."""
+    effective_coin = coin_balance
+    if effective_coin is None and isinstance(account, dict):
+        raw_bal = account.get("coin_balance")
+        if (
+            isinstance(raw_bal, (int, float))
+            and not isinstance(raw_bal, bool)
+            and math.isfinite(float(raw_bal))
+        ):
+            effective_coin = raw_bal
     return {
         "config": policy.model_dump(),
         "source": "sqlite" if overridden else "env",
@@ -941,6 +1846,9 @@ def build_account_status(
             "last_refreshed_at": last_refreshed_at,
         },
         "account_mask": mask_account_mid(account),
+        "coin_balance": effective_coin,
+        "auto_followed_count": max(0, int(auto_followed_count)),
+        "owner_dm_cursor": max(0, int(owner_dm_cursor)),
         "checked_at": checked_at,
         "cooldown_until": cooldown_until,
         "last_error": last_error,
@@ -1072,7 +1980,7 @@ class BiliPublicProtocolMixin:
                         "GET",
                         origin + path,
                         params=params,
-                        headers=dict(PUBLIC_DEFAULT_HEADERS),
+                        headers=build_public_headers(live=live),
                     )
 
                 data, envelope_risk_412 = validate_public_envelope(result, logger=logger)
@@ -1254,8 +2162,11 @@ class BiliAccountProtocolMixin:
             await invoke_guard_callback(public[1], error_cls=self._error_cls, catch_exceptions=True)
         self._ensure_current()
 
-    def _headers(self, *, subtitle: bool = False) -> dict[str, str]:
-        return build_bili_headers(self.creds, subtitle=subtitle, user_agent=USER_AGENT)
+    def _headers(
+        self, *, subtitle: bool = False, origin: str = "api", anonymous: bool = False
+    ) -> dict[str, str]:
+        creds = {} if anonymous else self.creds
+        return build_bili_headers(creds, subtitle=subtitle, origin=origin, user_agent=USER_AGENT)
 
     async def _pace_request(self) -> None:
         if self._has_prior_request():
@@ -1272,22 +2183,23 @@ class BiliAccountProtocolMixin:
         *,
         post: dict[str, Any] | None = None,
         subtitle: bool = False,
+        origin: str = "api",
         cookies: dict[str, str],
     ) -> dict[str, Any] | None:
         """Run one ``bili.request`` RPC via CN node; return None when local fallback applies."""
         pol = self._account_policy
+        rpc_params: dict[str, Any] = {
+            "method": "POST" if post is not None else "GET",
+            "path": path,
+            "params": params or {},
+            "post": post,
+            "subtitle": bool(subtitle),
+            "cookies": cookies,
+        }
+        if origin != "api":
+            rpc_params["origin"] = origin
         try:
-            res = await self._node_call(
-                "bili.request",
-                {
-                    "method": "POST" if post is not None else "GET",
-                    "path": path,
-                    "params": params or {},
-                    "post": post,
-                    "subtitle": bool(subtitle),
-                    "cookies": cookies,
-                },
-            )
+            res = await self._node_call("bili.request", rpc_params)
         except self._rpc_error_types as exc:
             code, detail = self._extract_error(exc)
             if code in pol.transport_errors:
@@ -1381,11 +2293,17 @@ class BiliAccountProtocolMixin:
         *,
         post: dict[str, Any] | None = None,
         subtitle: bool = False,
+        origin: str = "api",
     ) -> dict[str, Any]:
         pol = self._account_policy
         public = self.public_read_context.get() is not None
         validate_bili_request_target(
-            path, post=post, subtitle=subtitle, public=public, error_cls=self._error_cls
+            path,
+            post=post,
+            subtitle=subtitle,
+            public=public,
+            origin=origin,
+            error_cls=self._error_cls,
         )
         await self._ensure_request_current()
         async with self.network_lock:
@@ -1395,8 +2313,9 @@ class BiliAccountProtocolMixin:
             if not subtitle:
                 await self._ensure_buvid4_locked()
             await self._pace_request()
-            headers = self._headers(subtitle=subtitle)
-            url = path if subtitle else API_ORIGIN + path
+            anonymous = public and not self.creds["sessdata"]
+            headers = self._headers(subtitle=subtitle, origin=origin, anonymous=anonymous)
+            url = path if subtitle else API_ORIGINS[origin] + path
             try:
                 obj: dict[str, Any] | None = None
                 if self._can_delegate():
@@ -1404,7 +2323,12 @@ class BiliAccountProtocolMixin:
                         self.creds, subtitle=subtitle, public=public
                     )
                     obj = await self._delegated_bili_request(
-                        path, params, post=post, subtitle=subtitle, cookies=req_cookies
+                        path,
+                        params,
+                        post=post,
+                        subtitle=subtitle,
+                        origin=origin,
+                        cookies=req_cookies,
                     )
                 if obj is None:
                     obj = await self._fetch_json(
@@ -1421,7 +2345,7 @@ class BiliAccountProtocolMixin:
                     exc.response.status_code,
                     policy=pol,
                     subtitle=subtitle,
-                    has_session_cookie=not public,
+                    has_session_cookie=not anonymous,
                 )
                 if risk_reason is not None:
                     await self._risk(risk_reason)
@@ -1470,16 +2394,102 @@ class BiliAccountProtocolMixin:
             return None
         return validate_cover_thumbnail_response(res)
 
-    async def _fetch_nav_identity(self) -> tuple[int, str, tuple[str, str]]:
-        """Call ``/x/web-interface/nav`` and return validated ``(epoch, mid, wbi_keys)``."""
+    async def _fetch_danmaku_local(
+        self, cid: int, duration: float | None, *, public: bool = False
+    ) -> dict[str, Any] | None:
+        """Local fallback fetching up to 2 ``seg.so`` protobuf segments and summarizing them."""
+        pol = self._account_policy
+        seg_count = 2 if (duration is not None and duration > 360.0) else 1
+        all_elems: list[dict[str, Any]] = []
+        anonymous = public and not self.creds.get("sessdata")
+
+        for seg_idx in range(1, seg_count + 1):
+            await self._ensure_request_current()
+            async with self.network_lock:
+                await self._ensure_request_current()
+                await self._pace_request()
+                headers = self._headers(subtitle=False, origin="api", anonymous=anonymous)
+                try:
+                    async with self.http.stream(
+                        "GET",
+                        API_ORIGIN + DANMAKU_SEG_PATH,
+                        params={"type": 1, "oid": cid, "segment_index": seg_idx},
+                        headers=headers,
+                        follow_redirects=False,
+                    ) as response:
+                        if 300 <= response.status_code < 400:
+                            break
+                        if response.status_code >= 400:
+                            risk_reason = classify_http_status_risk(
+                                response.status_code,
+                                policy=pol,
+                                subtitle=False,
+                                has_session_cookie=not anonymous,
+                            )
+                            if risk_reason is not None:
+                                await self._risk(risk_reason)
+                            break
+                        buf = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            buf.extend(chunk)
+                            if len(buf) > MAX_SEG_BYTES:
+                                buf.clear()
+                                break
+                        raw = bytes(buf)
+                except self._error_cls:
+                    raise
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    break
+                finally:
+                    self._mark_requested()
+
+            if not raw:
+                break
+            parsed = parse_dm_seg_mobile_reply(raw)
+            if not parsed:
+                break
+            all_elems.extend(parsed)
+
+        if not all_elems:
+            return None
+        return summarize_danmaku(all_elems, duration=duration, max_items=20)
+
+    async def _fetch_danmaku_highlights(
+        self, cid: int, duration: float | None, *, public: bool = False
+    ) -> dict[str, Any] | None:
+        """Sample danmaku highlights via CN node or local protobuf fallback."""
+        pol = self._account_policy
+        if self._can_delegate():
+            req_cookies = select_request_cookies(self.creds, subtitle=False, public=public)
+            payload: dict[str, Any] = {"cid": cid, "max_items": 20, "cookies": req_cookies}
+            if duration is not None:
+                payload["duration"] = duration
+            try:
+                res = await self._node_call("bili.danmaku_sample", payload)
+                return normalize_danmaku_highlights(res, max_items=20)
+            except self._rpc_error_types as exc:
+                code, _ = self._extract_error(exc)
+                if code in RISK_CODES:
+                    await self._risk(code)
+                if code in pol.transport_errors and self._fallback_local():
+                    return await self._fetch_danmaku_local(cid, duration, public=public)
+                return None
+            except Exception:
+                return None
+        return await self._fetch_danmaku_local(cid, duration, public=public)
+
+    async def _fetch_nav_identity(self) -> tuple[int, str, tuple[str, str], float | None]:
+        """Call ``/x/web-interface/nav`` -> ``(epoch, mid, wbi_keys, coin_balance)``."""
         epoch = self.credentials_epoch
         data = await self._request(NAV_PATH)
         self._ensure_current(epoch=epoch)
-        risk_reason, mid, keys = parse_nav_account(data, error_cls=self._error_cls)
+        risk_reason, mid, keys, coin_balance = parse_nav_account(data, error_cls=self._error_cls)
         if risk_reason is not None:
             await self._risk(risk_reason)
         assert keys is not None
-        return epoch, mid, keys
+        return epoch, mid, keys, coin_balance
 
     async def candidates(self) -> list[dict[str, Any]]:
         """Collect deduplicated candidate videos from home feed and subscribed dynamic feed."""
@@ -1488,20 +2498,34 @@ class BiliAccountProtocolMixin:
             RCMD_FEED_PATH,
             wbi_sign(RCMD_FEED_PARAMS, self.keys, self.clock(), error_cls=self._error_cls),
         )
-        dynamic = await self._request(DYNAMIC_FEED_PATH, dict(DYNAMIC_FEED_PARAMS))
+        dyn_params = (
+            dict(DYNAMIC_FEED_ALL_PARAMS)
+            if self.policy.enable_rich_dynamics
+            else dict(DYNAMIC_FEED_PARAMS)
+        )
+        dynamic = await self._request(DYNAMIC_FEED_PATH, dyn_params)
+        self._last_rich_dynamics: list[dict[str, Any]] = (
+            parse_rich_dynamics(dynamic, limit=12) if self.policy.enable_rich_dynamics else []
+        )
         found = parse_rcmd_feed_candidates(feed)
         found.update(parse_dynamic_feed_candidates(dynamic))
         seen_or_coro = self._get_blocked_candidates(list(found), self.clock())
         seen = await seen_or_coro if inspect.isawaitable(seen_or_coro) else seen_or_coro
         return [v for k, v in found.items() if k not in seen][:15]
 
-    async def material(self, bvid: str) -> tuple[int, dict[str, Any]]:
-        """Collect bounded public video metadata, WBI subtitles, and hot comments."""
+    async def material(self, bvid: str, *, page: int = 1) -> tuple[int, dict[str, Any]]:
+        """Collect bounded metadata, pages/season, subtitles, comments, sub-replies & danmaku."""
         self._ensure_current()
         if not isinstance(bvid, str) or not BVID_RE.fullmatch(bvid):
             raise self._error_cls("invalid_bvid")
         info = await self._request(VIEW_PATH, {"bvid": bvid})
-        aid, cid, duration, cover_url = parse_view_info(bvid, info, error_cls=self._error_cls)
+        aid, default_cid, default_duration, cover_url = parse_view_info(
+            bvid, info, error_cls=self._error_cls
+        )
+        cid, page_duration, page_info = extract_view_pages_and_cid(info, default_cid, page=page)
+        duration = page_duration if page_duration is not None else default_duration
+        season_info = extract_season_info(info)
+        up_mid, up_name = extract_view_owner(info)
 
         in_patrol = self.patrol_context.get() is not None
         transcript, complete, subtitle_status = "", False, "missing"
@@ -1530,16 +2554,41 @@ class BiliAccountProtocolMixin:
                 subtitle_status = "unavailable"
 
         comments: list[str] = []
+        comment_sub_replies: list[dict[str, Any]] = []
+        missing_sub_roots: list[tuple[int, str]] = []
         try:
             replies = await self._request(
                 REPLY_PATH, {"type": 1, "oid": aid, "sort": 1, "ps": 5, "pn": 1}
             )
             comments = parse_hot_comments(replies)
+            if self.policy.enable_sub_replies:
+                comment_sub_replies, missing_sub_roots = parse_inline_sub_replies(replies)
         except self._error_cls as exc:
             if self._extract_error(exc)[0] not in ACCOUNT_UNAVAILABLE_ERRORS:
                 raise
 
-        return aid, build_video_material(
+        if self.policy.enable_sub_replies and missing_sub_roots:
+            for rpid, root_msg in missing_sub_roots[:2]:
+                try:
+                    sub_data = await self._request(
+                        REPLY_SUB_PATH,
+                        {"type": 1, "oid": aid, "root": rpid, "ps": 3, "pn": 1},
+                    )
+                except self._error_cls as exc:
+                    if self._extract_error(exc)[0] not in ACCOUNT_UNAVAILABLE_ERRORS:
+                        raise
+                    continue
+                subs = parse_sub_reply_items(sub_data.get("replies"), max_subs=3)
+                if subs:
+                    comment_sub_replies.append({"root": root_msg, "replies": subs})
+
+        danmaku_highlights: dict[str, Any] | None = None
+        if self.policy.enable_danmaku:
+            danmaku_highlights = await self._fetch_danmaku_highlights(
+                cid, duration, public=self.public_read_context.get() is not None
+            )
+
+        mat = build_video_material(
             bvid=bvid,
             cid=cid,
             info=info,
@@ -1550,10 +2599,24 @@ class BiliAccountProtocolMixin:
             comments=comments,
             cover_url=cover_url,
             include_cid_and_cover=self._account_policy.include_cid_and_cover_in_material,
+            page_info=page_info,
+            season_info=season_info,
+            up_mid=up_mid,
+            up_name=up_name,
+            danmaku_highlights=danmaku_highlights,
+            comment_sub_replies=comment_sub_replies or None,
         )
+        up_cache = getattr(self, "_last_material_up", None)
+        if not isinstance(up_cache, dict):
+            up_cache = {}
+            self._last_material_up = up_cache
+        if len(up_cache) >= 32:
+            up_cache.pop(next(iter(up_cache)))
+        up_cache[bvid] = (up_mid, up_name, str(mat.get("title") or "")[:80])
+        return aid, mat
 
     async def public_material(
-        self, video: Any, guard: Callable[[], Any] | None = None
+        self, video: Any, guard: Callable[[], Any] | None = None, *, page: int = 1
     ) -> dict[str, Any]:
         """Read one validated public video without enabling autonomous account patrol."""
         bvid, fallback = build_public_material_fallback(
@@ -1561,6 +2624,11 @@ class BiliAccountProtocolMixin:
             error_cls=self._error_cls,
             validate_bvid=self._account_policy.validate_bvid_in_public_material,
         )
+        effective_page = page
+        if effective_page == 1 and isinstance(video, dict):
+            raw_p = video.get("page")
+            if isinstance(raw_p, int) and not isinstance(raw_p, bool) and 1 <= raw_p <= 999:
+                effective_page = raw_p
         token = self.public_read_context.set((self.credentials_epoch, guard))
         try:
             await self._ensure_request_current()
@@ -1570,7 +2638,7 @@ class BiliAccountProtocolMixin:
                 data = await self._request(NAV_PATH)
                 await self._ensure_request_current()
                 self.keys = wbi_keys(data, error_cls=self._error_cls)
-            _, mat = await self.material(bvid)
+            _, mat = await self.material(bvid, page=effective_page)
             await self._ensure_request_current()
             return mat
         except self._error_cls as exc:
@@ -1586,6 +2654,149 @@ class BiliAccountProtocolMixin:
             return fallback
         finally:
             self.public_read_context.reset(token)
+
+    async def _ensure_wbi_keys_for_read(self) -> tuple[str, str]:
+        if self.keys is not None:
+            return self.keys
+        if self.creds.get("sessdata"):
+            await self.nav()
+            assert self.keys is not None
+            return self.keys
+        data = await self._request(NAV_PATH)
+        self.keys = wbi_keys(data, error_cls=self._error_cls)
+        return self.keys
+
+    async def search(
+        self,
+        keyword: str,
+        *,
+        search_type: str = "video",
+        page: int = 1,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Run WBI-signed read-only Bilibili search (``video`` or ``bili_user``)."""
+        self._ensure_current()
+        if not self.policy.allow_search:
+            raise self._error_cls("bili_search_disabled")
+        cleaned_kw = clean_bili_text(keyword)[:80]
+        if not cleaned_kw:
+            raise self._error_cls("invalid_search_keyword")
+        st = str(search_type or "video").strip()
+        if st not in {"video", "bili_user"}:
+            raise self._error_cls("invalid_search_type")
+        p = max(1, min(int(page), 5)) if isinstance(page, int) and not isinstance(page, bool) else 1
+        cap = (
+            max(1, min(int(limit), 10))
+            if isinstance(limit, int) and not isinstance(limit, bool)
+            else 10
+        )
+
+        token = self.public_read_context.set((self.credentials_epoch, None))
+        try:
+            keys = await self._ensure_wbi_keys_for_read()
+            signed = wbi_sign(
+                {"search_type": st, "keyword": cleaned_kw, "page": p},
+                keys,
+                self.clock(),
+                error_cls=self._error_cls,
+            )
+            data = await self._request(SEARCH_TYPE_PATH, signed)
+        finally:
+            self.public_read_context.reset(token)
+        items = parse_search_results(data, search_type=st, limit=cap)
+        return {"keyword": cleaned_kw, "search_type": st, "page": p, "items": items}
+
+    async def trending(self, *, rid: int | str | None = None, limit: int = 15) -> dict[str, Any]:
+        """Fetch read-only Bilibili popular feed or allowlisted ranking partition."""
+        self._ensure_current()
+        cap = (
+            max(1, min(int(limit), 20))
+            if isinstance(limit, int) and not isinstance(limit, bool)
+            else 15
+        )
+        token = self.public_read_context.set((self.credentials_epoch, None))
+        try:
+            if rid is None or (isinstance(rid, str) and not rid.strip()):
+                data = await self._request(POPULAR_PATH, {"pn": 1, "ps": cap})
+                return {
+                    "source": "popular",
+                    "rid": None,
+                    "label": "综合热门",
+                    "items": parse_trending_feed(data, limit=cap),
+                }
+            resolved = resolve_ranking_rid(rid)
+            if resolved is None:
+                raise self._error_cls("invalid_ranking_rid")
+            data = await self._request(RANKING_PATH, {"rid": resolved, "type": "all"})
+            return {
+                "source": "ranking",
+                "rid": resolved,
+                "label": RANKING_RID_NAMES.get(resolved, str(resolved)),
+                "items": parse_trending_feed(data, limit=cap),
+            }
+        finally:
+            self.public_read_context.reset(token)
+
+    async def browse(self, kind: str, *, media_id: str = "", limit: int = 15) -> dict[str, Any]:
+        """Read-only browse of toview, favorites, history, live_following, or rich_dynamics."""
+        self._ensure_current()
+        clean_kind = str(kind or "").strip()
+        if clean_kind not in _BROWSE_KINDS:
+            raise self._error_cls("invalid_browse_kind")
+        cap = (
+            max(1, min(int(limit), 20))
+            if isinstance(limit, int) and not isinstance(limit, bool)
+            else 15
+        )
+        if clean_kind == "toview":
+            data = await self._request(TOVIEW_PATH)
+            return {"kind": "toview", "items": parse_toview_list(data, limit=min(20, cap))}
+        if clean_kind == "favorites":
+            clean_mid = str(media_id or "").strip()
+            if clean_mid:
+                if not MID_RE.fullmatch(clean_mid):
+                    raise self._error_cls("invalid_media_id")
+                data = await self._request(
+                    FAV_RESOURCE_LIST_PATH,
+                    {"media_id": clean_mid, "pn": 1, "ps": min(15, cap)},
+                )
+                return {
+                    "kind": "favorites",
+                    "media_id": clean_mid,
+                    "items": parse_fav_items(data, limit=min(15, cap)),
+                }
+            if not self.account or not self.account.get("mid"):
+                await self.nav()
+            assert self.account is not None
+            folders_data = await self._request(FAV_FOLDERS_PATH, {"up_mid": self.account["mid"]})
+            folders = parse_fav_folders(folders_data)
+            target_fid = self.policy.favorite_folder_id or (folders[0]["id"] if folders else "")
+            items: list[dict[str, Any]] = []
+            if target_fid:
+                res_data = await self._request(
+                    FAV_RESOURCE_LIST_PATH,
+                    {"media_id": target_fid, "pn": 1, "ps": min(15, cap)},
+                )
+                items = parse_fav_items(res_data, limit=min(15, cap))
+            return {
+                "kind": "favorites",
+                "media_id": target_fid,
+                "folders": folders,
+                "items": items,
+            }
+        if clean_kind == "history":
+            data = await self._request(HISTORY_CURSOR_PATH, {"ps": min(15, cap), "type": "archive"})
+            return {"kind": "history", "items": parse_watch_history(data, limit=min(15, cap))}
+        if clean_kind == "live_following":
+            data = await self._request(
+                LIVE_FOLLOWING_PATH, {"page": 1, "page_size": min(15, cap)}, origin="live"
+            )
+            return {
+                "kind": "live_following",
+                "items": parse_live_following(data, limit=min(15, cap)),
+            }
+        data = await self._request(DYNAMIC_FEED_PATH, dict(DYNAMIC_FEED_ALL_PARAMS))
+        return {"kind": "rich_dynamics", "items": parse_rich_dynamics(data, limit=min(12, cap))}
 
     def _bounded(self, payload: dict[str, Any]) -> dict[str, Any]:
         return bound_patrol_payload(
@@ -1606,7 +2817,60 @@ class BiliAccountProtocolMixin:
             raise self._error_cls("bili_account_cooling_down")
         await self._check_patrol_budget()
 
-    async def _interaction(self, bvid: str, aid: int, pick: Pick, epoch: int) -> None:
+    def _get_coin_balance(self) -> float | None:
+        if isinstance(self.account, dict):
+            raw = self.account.get("coin_balance")
+            if (
+                isinstance(raw, (int, float))
+                and not isinstance(raw, bool)
+                and math.isfinite(float(raw))
+            ):
+                return float(raw)
+        return None
+
+    async def _on_coin_spent(self, spent: int) -> None:
+        if isinstance(self.account, dict):
+            bal = self._get_coin_balance()
+            if bal is not None:
+                self.account["coin_balance"] = max(0.0, round(bal - spent, 2))
+
+    async def _count_day_actions_by_kinds(
+        self, day: str, kinds: frozenset[str] | None = None
+    ) -> int:
+        return await self._count_day_actions(day)
+
+    async def _begin_kind_interaction_action(
+        self,
+        target: str,
+        kind: str,
+        daily_limit: int,
+        *,
+        limit_kinds: frozenset[str] | None = None,
+    ) -> tuple[str, Any]:
+        return await self._begin_interaction_action(target, kind, daily_limit)
+
+    async def _count_active_auto_follows(self) -> int:
+        return 0
+
+    async def _record_auto_follow(
+        self, *, mid: str, uname: str, reason: str, source_bvid: str
+    ) -> None:
+        return None
+
+    async def _interaction(
+        self,
+        bvid: str,
+        aid: int,
+        pick: Pick,
+        epoch: int,
+        *,
+        up_mid: str = "",
+        up_name: str = "",
+        reason: str = "",
+    ) -> None:
+        like_fav_kinds = frozenset({"like", "favorite"})
+        relation_cache: dict[str, Any] | None = None
+
         for kind, requested, path, data in interaction_specs(aid, pick):
             async with self.policy_lock:
                 self._ensure_current(epoch=epoch)
@@ -1623,11 +2887,14 @@ class BiliAccountProtocolMixin:
                 if await self._is_patrol_hard_stopped():
                     raise self._error_cls("budget_hard_stop")
                 day = self.local().date().isoformat()
-                if await self._count_day_actions(day) >= cfg.daily_action_limit:
-                    return
+                if (
+                    await self._count_day_actions_by_kinds(day, like_fav_kinds)
+                    >= cfg.daily_action_limit
+                ):
+                    break
                 if kind == "like":
-                    relation = await self._request(RELATION_PATH, {"bvid": bvid})
-                    if relation.get("like"):
+                    relation_cache = await self._request(RELATION_PATH, {"bvid": bvid})
+                    if relation_cache.get("like"):
                         continue
                 if kind == "favorite":
                     if not self.account or not self.account.get("mid"):
@@ -1641,13 +2908,13 @@ class BiliAccountProtocolMixin:
                     )
                     data["add_media_ids"] = cfg.favorite_folder_id
                     data["del_media_ids"] = ""
-                outcome, token = await self._begin_interaction_action(
-                    bvid, kind, cfg.daily_action_limit
+                outcome, token = await self._begin_kind_interaction_action(
+                    bvid, kind, cfg.daily_action_limit, limit_kinds=like_fav_kinds
                 )
                 if outcome == "skip":
                     continue
                 if outcome == "limit":
-                    return
+                    break
                 post_data = {**data, "csrf": self.creds["bili_jct"]}
                 try:
                     await self._request(path, post=post_data)
@@ -1656,40 +2923,164 @@ class BiliAccountProtocolMixin:
                     raise
                 await self._finish_interaction_action(token, bvid, kind, "done")
 
+        # Tier 2: Coin (independent daily cap + coin balance reserve guard)
+        if pick.coin:
+            coin_kinds = frozenset({"coin"})
+            async with self.policy_lock:
+                self._ensure_current(epoch=epoch)
+                cfg = self.policy
+                if cfg.enabled and cfg.allow_coin and epoch == self.credentials_epoch:
+                    if not self.creds["bili_jct"]:
+                        raise self._error_cls("bili_csrf_missing")
+                    if await self._is_patrol_hard_stopped():
+                        raise self._error_cls("budget_hard_stop")
+                    day = self.local().date().isoformat()
+                    bal = self._get_coin_balance()
+                    if (
+                        bal is not None
+                        and bal >= cfg.min_coin_balance_reserve + cfg.coin_multiply
+                        and await self._count_day_actions_by_kinds(day, coin_kinds)
+                        < cfg.daily_coin_limit
+                    ):
+                        if relation_cache is None:
+                            relation_cache = await self._request(RELATION_PATH, {"bvid": bvid})
+                        if not relation_cache.get("coin"):
+                            outcome, token = await self._begin_kind_interaction_action(
+                                bvid, "coin", cfg.daily_coin_limit, limit_kinds=coin_kinds
+                            )
+                            if outcome == "ok":
+                                post_data = {
+                                    "aid": aid,
+                                    "multiply": cfg.coin_multiply,
+                                    "select_like": 0,
+                                    "csrf": self.creds["bili_jct"],
+                                }
+                                try:
+                                    await self._request(COIN_ADD_PATH, post=post_data)
+                                except BaseException:
+                                    await self._finish_interaction_action(
+                                        token, bvid, "coin", "uncertain"
+                                    )
+                                    raise
+                                await self._finish_interaction_action(token, bvid, "coin", "done")
+                                await self._on_coin_spent(cfg.coin_multiply)
+
+        # Tier 2: Controlled UP Follow (independent daily cap + total auto-follow cap)
+        if not up_mid:
+            cached_up = getattr(self, "_last_material_up", {}).get(bvid)
+            if isinstance(cached_up, tuple) and len(cached_up) == 3:
+                up_mid, up_name, cached_reason = cached_up
+                if not reason:
+                    reason = cached_reason
+        if pick.follow_up and MID_RE.fullmatch(str(up_mid or "")):
+            follow_kinds = frozenset({"follow"})
+            target_mid = str(up_mid)
+            async with self.policy_lock:
+                self._ensure_current(epoch=epoch)
+                cfg = self.policy
+                self_mid = str((self.account or {}).get("mid") or "")
+                if (
+                    cfg.enabled
+                    and cfg.allow_follow
+                    and epoch == self.credentials_epoch
+                    and target_mid != self_mid
+                ):
+                    if not self.creds["bili_jct"]:
+                        raise self._error_cls("bili_csrf_missing")
+                    if await self._is_patrol_hard_stopped():
+                        raise self._error_cls("budget_hard_stop")
+                    day = self.local().date().isoformat()
+                    if (
+                        await self._count_day_actions_by_kinds(day, follow_kinds)
+                        < cfg.daily_follow_limit
+                        and await self._count_active_auto_follows() < cfg.max_auto_follow_total
+                    ):
+                        rel = await self._request(USER_RELATION_PATH, {"fid": target_mid})
+                        if rel.get("attribute") not in {2, 6}:
+                            target_key = f"up:{target_mid}"
+                            outcome, token = await self._begin_kind_interaction_action(
+                                target_key,
+                                "follow",
+                                cfg.daily_follow_limit,
+                                limit_kinds=follow_kinds,
+                            )
+                            if outcome == "ok":
+                                post_data = {
+                                    "fid": target_mid,
+                                    "act": 1,
+                                    "re_src": 11,
+                                    "csrf": self.creds["bili_jct"],
+                                }
+                                try:
+                                    await self._request(RELATION_MODIFY_PATH, post=post_data)
+                                except BaseException:
+                                    await self._finish_interaction_action(
+                                        token, target_key, "follow", "uncertain"
+                                    )
+                                    raise
+                                await self._finish_interaction_action(
+                                    token, target_key, "follow", "done"
+                                )
+                                await self._record_auto_follow(
+                                    mid=target_mid,
+                                    uname=clean_bili_text(up_name)[:50],
+                                    reason=clean_bili_text(reason)[:160],
+                                    source_bvid=bvid,
+                                )
+
 
 __all__ = [
     "ACCOUNT_UNAVAILABLE_ERRORS",
     "BUILTIN_ACCOUNT_POLICY",
     "CDN_DECOUPLED_RISK_HTTP_STATUSES",
     "CIRCUIT_BREAK_SECONDS",
+    "COIN_ADD_PATH",
+    "COIN_TODAY_EXP_PATH",
     "DEFAULT_RISK_HTTP_STATUSES",
+    "DYNAMIC_FEED_ALL_PARAMS",
     "DYNAMIC_FEED_PARAMS",
     "DYNAMIC_FEED_PATH",
     "FAV_DEAL_PATH",
     "FAV_FOLDERS_PATH",
+    "FAV_RESOURCE_LIST_PATH",
+    "HISTORY_CURSOR_PATH",
     "LIKE_PATH",
     "LIVE_API_PATHS",
+    "LIVE_FOLLOWING_PATH",
     "LIVE_ROOM_INFO_PATH",
+    "MSGFEED_AT_PATH",
+    "MSGFEED_LIKE_PATH",
+    "MSGFEED_REPLY_PATH",
     "NAV_PATH",
     "NODE_TRANSPORT_ERRORS",
     "PLAYER_WBI_PATH",
     "PLUGIN_ACCOUNT_POLICY",
     "PLUGIN_NODE_TRANSPORT_ERRORS",
     "PLUGIN_POST_FALLBACK_TRANSPORT_ERRORS",
+    "POPULAR_PATH",
     "POST_FALLBACK_TRANSPORT_ERRORS",
     "PUBLIC_API_PATHS",
     "PUBLIC_CACHE_MAX_SIZE",
     "PUBLIC_DEFAULT_HEADERS",
     "PUBLIC_RISK_API_CODES",
+    "RANKING_PATH",
     "RCMD_FEED_PARAMS",
     "RCMD_FEED_PATH",
     "REDIRECT_STATUS_CODES",
+    "RELATION_MODIFY_PATH",
     "RELATION_PATH",
     "REPLY_PATH",
+    "REPLY_SUB_PATH",
     "RISK_API_CODES",
+    "SEARCH_TYPE_PATH",
     "SILENT_PATROL_FAILURE_REASONS",
     "SPACE_FEED_PATH",
     "SUBTITLE_UNAVAILABLE_ERRORS",
+    "TOVIEW_PATH",
+    "USER_RELATION_PATH",
+    "VC_API_ORIGIN",
+    "VC_FETCH_MSGS_PATH",
+    "VC_SEND_MSG_PATH",
     "VIEW_PATH",
     "BiliAccountPolicy",
     "BiliAccountProtocolMixin",
@@ -1698,13 +3089,17 @@ __all__ = [
     "bound_patrol_payload",
     "build_account_status",
     "build_bili_headers",
+    "build_public_headers",
     "build_public_material_fallback",
     "build_video_material",
     "build_watched_event_payload",
     "classify_delegated_http_status_risk",
     "classify_envelope_risk",
     "classify_http_status_risk",
+    "extract_season_info",
     "extract_video_tags",
+    "extract_view_owner",
+    "extract_view_pages_and_cid",
     "format_cookie_header",
     "format_surfed_entry",
     "format_watched_lookup",
@@ -1715,20 +3110,34 @@ __all__ = [
     "merge_credentials",
     "normalize_cover_url",
     "optional_non_negative_int",
+    "parse_coin_balance",
     "parse_dynamic_feed_candidates",
+    "parse_fav_folders",
+    "parse_fav_items",
     "parse_hot_comments",
+    "parse_inbox_notifications",
+    "parse_inline_sub_replies",
+    "parse_live_following",
     "parse_live_info",
     "parse_nav_account",
+    "parse_owner_dm_messages",
     "parse_patrol_selection",
     "parse_public_video",
     "parse_public_video_fields",
     "parse_rcmd_feed_candidates",
+    "parse_rich_dynamics",
+    "parse_search_results",
     "parse_space_updates",
     "parse_space_updates_raw",
     "parse_spi_buvid4_response",
+    "parse_sub_reply_items",
+    "parse_toview_list",
+    "parse_trending_feed",
     "parse_view_info",
+    "parse_watch_history",
     "select_request_cookies",
     "select_subtitle_url",
+    "strip_html_em",
     "strip_legacy_policy_fields",
     "validate_bili_request_target",
     "validate_cover_thumbnail_response",

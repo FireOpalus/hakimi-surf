@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from typing import Any
 
-from hakimi_plugin_sdk.bili_common import extract_bvid
+from hakimi_plugin_sdk.bili_common import URL_RE, extract_bvid, extract_url_video_ref
 
 from .affection import LEGACY_AFFECTION_PLATFORMS
 from .affection_rules import (
@@ -88,6 +88,16 @@ def _callable_supports_kwarg(fn: Any, name: str) -> bool:
         return _supports_kwarg_cached(target, name)
     except TypeError:
         return supports_kwarg(fn, name)
+
+
+def _extract_bvid_page(text: str, bvid: str) -> int:
+    if not isinstance(text, str) or not text or not bvid:
+        return 1
+    for raw in URL_RE.findall(text):
+        ref = extract_url_video_ref(raw.rstrip("。，）)"))
+        if ref is not None and ref[0] == bvid:
+            return ref[1]
+    return 1
 
 
 def _build_web_search_audit(
@@ -2075,8 +2085,21 @@ class _ServiceTurnMixin:
                 raise Rejected("video_watch_invalidated")
 
         await video_guard()
+        page = _extract_bvid_page(message.text, bvid)
+        if page == 1 and ctx.members:
+            for member in ctx.members:
+                member_page = _extract_bvid_page(member.text, bvid)
+                if member_page > 1:
+                    page = member_page
+                    break
         video = await self.bili.video(bvid)
-        material = await self.bili_watcher.public_material(video, guard=video_guard)
+        pm_fn = self.bili_watcher.public_material
+        pm_kwargs: dict[str, Any] = {"guard": video_guard}
+        if _callable_supports_kwarg(pm_fn, "page"):
+            pm_kwargs["page"] = page
+        material = await pm_fn(video, **pm_kwargs)
+        if page > 1 and isinstance(material, dict) and "page" not in material:
+            material = {**material, "page": page}
         if (
             not ctx.sandbox
             and not self.bot_guard.known_bot(message)

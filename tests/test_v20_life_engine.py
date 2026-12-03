@@ -278,6 +278,8 @@ async def test_gemini_life_plan_interactions_and_vertex_gc(
             "bvid",
             "like",
             "favorite",
+            "coin",
+            "follow_up",
             "share_owner",
             "private_topic_ref",
         }

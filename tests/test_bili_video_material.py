@@ -344,3 +344,102 @@ async def test_anonymous_nav_exception_never_relaxes_other_risk_conditions(watch
     assert watcher.blocked_until > watcher.clock() + 43000
     assert len(watcher.alerts) == 1 and not watcher.svc.ai.calls
     assert len(requested) == (2 if case == "other_endpoint" else 1)
+
+
+def _encode_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _encode_dm_seg(elems: list[tuple[int, int, str, int]]) -> bytes:
+    payload = bytearray()
+    for prog_ms, mode, text, weight in elems:
+        elem = bytearray()
+        elem.extend(b"\x10" + _encode_varint(prog_ms))
+        elem.extend(b"\x18" + _encode_varint(mode))
+        raw_txt = text.encode("utf-8")
+        elem.extend(b"\x3a" + _encode_varint(len(raw_txt)) + raw_txt)
+        elem.extend(b"\x48" + _encode_varint(weight))
+        payload.extend(b"\x0a" + _encode_varint(len(elem)) + elem)
+    return bytes(payload)
+
+
+async def test_material_extracts_pages_season_owner_sub_replies_and_local_danmaku(watcher, video):
+    seg_bytes = _encode_dm_seg(
+        [
+            (12_000, 1, "前方高能", 8),
+            (14_000, 1, "前方高能", 9),
+            (15_000, 1, "太强了", 7),
+            (16_000, 7, '{"special":"ignored"}', 10),
+        ]
+    )
+    watcher.responses["/x/web-interface/view"] = {
+        "bvid": BV,
+        "aid": 100,
+        "cid": 200,
+        "duration": 180,
+        "title": "分P与合集测试",
+        "desc": "简介",
+        "owner": {"mid": 98765, "name": "硬核UP"},
+        "pages": [
+            {"cid": 200, "page": 1, "part": "第一讲", "duration": 60},
+            {"cid": 202, "page": 2, "part": "第二讲核心", "duration": 120},
+        ],
+        "ugc_season": {
+            "title": "Python底层系列",
+            "ep_count": 2,
+            "intro": "系列简介",
+            "sections": [{"episodes": [{"bvid": BV, "title": "第1集"}]}],
+        },
+    }
+    watcher.responses["/x/v2/reply"] = {
+        "replies": [
+            {
+                "rpid": 5001,
+                "rcount": 2,
+                "content": {"message": "主评一"},
+                "replies": [{"content": {"message": "内联楼中楼1"}}],
+            },
+            {
+                "rpid": 5002,
+                "rcount": 3,
+                "content": {"message": "主评二"},
+                "replies": [],
+            },
+        ]
+    }
+    watcher.responses["/x/v2/reply/reply"] = {
+        "replies": [
+            {"content": {"message": "拉取楼中楼A"}},
+            {"content": {"message": "拉取楼中楼B"}},
+        ]
+    }
+    orig_transport = watcher.http._transport
+
+    async def handler(req):
+        if req.url.path == "/x/v2/dm/web/seg.so":
+            watcher.calls.append(req)
+            assert req.url.params.get("oid") == "202"
+            return httpx.Response(200, content=seg_bytes)
+        return await orig_transport.handle_async_request(req)
+
+    watcher.http._transport = httpx.MockTransport(handler)
+    mat = await watcher.public_material(video, page=2)
+    assert mat["page_info"]["current_page"] == 2
+    assert mat["page_info"]["part_title"] == "第二讲核心"
+    assert mat["duration"] == 120.0
+    assert mat["season_info"]["title"] == "Python底层系列"
+    assert mat["up_mid"] == "98765" and mat["up_name"] == "硬核UP"
+    assert len(mat["comment_sub_replies"]) == 2
+    assert mat["comment_sub_replies"][0]["replies"] == ["内联楼中楼1"]
+    assert mat["comment_sub_replies"][1]["replies"] == ["拉取楼中楼A", "拉取楼中楼B"]
+    assert mat["danmaku_highlights"]["total_sampled"] == 3
+    assert any("前方高能 (x2)" in line for line in mat["danmaku_highlights"]["top_danmaku"])
+    assert not any("special" in line for line in mat["danmaku_highlights"]["top_danmaku"])

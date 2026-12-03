@@ -135,6 +135,8 @@ class WireBiliPick(BaseModel):
     bvid: str
     like: bool = False
     favorite: bool = False
+    coin: bool = False
+    follow_up: bool = False
     share_owner: bool = False
     private_topic_ref: str = ""
 

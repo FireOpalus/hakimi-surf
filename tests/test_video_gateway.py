@@ -341,3 +341,120 @@ async def test_real_files_sdk_async_upload_uses_beta_and_overrides_short_timeout
         await client.aio.aclose()
         client.close()
         await transport.aclose()
+
+
+def test_video_download_worker_uses_chrome136_fingerprint_and_no_cdn_origin(tmp_path, monkeypatch):
+    from hakimi.video_download_worker import (
+        BROWSER_BASE_HEADERS,
+        USER_AGENT,
+        _api_get_json,
+        _download_single_url,
+    )
+
+    monkeypatch.chdir(tmp_path)
+
+    assert "Chrome/136" in USER_AGENT and "HakimiSurf" not in USER_AGENT
+    assert BROWSER_BASE_HEADERS["Accept-Language"] == "zh-CN,zh;q=0.9,en;q=0.8"
+    assert "136" in BROWSER_BASE_HEADERS["Sec-Ch-Ua"]
+
+    seen: list[dict[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append({k.lower(): v for k, v in req.headers.items()})
+        if req.url.host == "api.bilibili.com":
+            return httpx.Response(200, json={"code": 0, "data": {}})
+        return httpx.Response(200, content=b"media-bytes")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        _api_get_json(
+            client,
+            "https://api.bilibili.com/x/web-interface/nav",
+            cookies={"SESSDATA": "s1"},
+            last_api_at=[0.0],
+            sleep_fn=lambda _: None,
+        )
+        api_hdrs = seen[-1]
+        assert api_hdrs["user-agent"] == USER_AGENT
+        assert api_hdrs["origin"] == "https://www.bilibili.com"
+        assert api_hdrs["referer"] == "https://www.bilibili.com/"
+        assert "SESSDATA=s1" in api_hdrs["cookie"]
+
+        ok, written, status, err = _download_single_url(
+            client,
+            "https://upos-sz-mirrorcosov.bilivideo.com/upgcxcode/demo.m4s",
+            tmp_path / "demo.m4s",
+            max_bytes=1024,
+        )
+        assert ok and written == len(b"media-bytes") and status == 200 and err is None
+        cdn_hdrs = seen[-1]
+        assert cdn_hdrs["user-agent"] == USER_AGENT
+        assert cdn_hdrs["referer"] == "https://www.bilibili.com/"
+        assert "origin" not in cdn_hdrs and "cookie" not in cdn_hdrs
+
+
+async def test_real_gateway_nas_audio_keyframes_screen_and_generate(
+    settings, store, sdk_pair, message
+):
+    import base64
+    import hashlib
+
+    from hakimi.audio_media import ModelAudio
+    from hakimi.media import ModelImage
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if request.url.path.endswith("decisions"):
+            return httpx.Response(200, json=decision_response())
+        response = interaction_response()
+        response["usage"].update(total_input_tokens=4200, total_tokens=4280)
+        return httpx.Response(200, json=response)
+
+    gateway = GeminiGateway(settings, store, *sdk_pair(handler))
+    try:
+        raw_mp3 = b"ID3-fake-mp3-bytes" * 10
+        raw_jpg = b"\xff\xd8\xff\xe0fake-jpeg-storyboard"
+        audio = ModelAudio(
+            data=base64.b64encode(raw_mp3).decode("ascii"),
+            mime_type="audio/mp3",
+            duration_sec=120.0,
+            byte_size=len(raw_mp3),
+            digest=hashlib.sha256(raw_mp3).hexdigest(),
+        )
+        img = ModelImage(
+            data=base64.b64encode(raw_jpg).decode("ascii"),
+            mime_type="image/jpeg",
+            digest=hashlib.sha256(raw_jpg).hexdigest(),
+            resolution="high",
+        )
+        await gateway.screen(
+            {"nas_audio_bvid": "BV1xx411c7mD"},
+            "owner",
+            purpose="source",
+            budget_lane="chat",
+            images=[img.gate()],
+            audios=[audio],
+        )
+        reply = await gateway.generate(
+            {
+                "bvid": "BV1xx411c7mD",
+                "title": "长视频音频测试",
+                "current_message": "概括这个视频内容",
+                "analysis_mode": "nas_audio_keyframes",
+            },
+            "owner",
+            summary=True,
+            budget_lane="chat",
+            message=message,
+            images=[img],
+            audios=[audio],
+        )
+        assert reply == "你好喵。"
+        assert [r.url.path for r in calls] == [
+            "/v1beta/decisions",
+            "/v1/interactions",
+            "/v1beta/decisions",
+        ]
+    finally:
+        await gateway.close()

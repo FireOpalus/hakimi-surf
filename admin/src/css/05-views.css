@@ -875,3 +875,141 @@ body:not(.authenticated) main {
   fill: #000000;
   stroke: none;
 }
+
+/* B 站全套策略、关注列表与动态草稿审批 */
+.bili-check-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  margin: 6px 0 10px;
+}
+.bili-check-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--fs-md);
+  cursor: pointer;
+}
+.bili-policy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px 14px;
+  align-items: end;
+  margin: 8px 0;
+}
+.bili-policy-grid label {
+  margin: 0;
+}
+.bili-inline-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-top: 10px;
+}
+#video-watch-nas-badge {
+  margin: 0;
+}
+.bili-draft-composer {
+  margin: 12px 0 16px;
+}
+.bili-draft-composer h3 {
+  margin: 0 0 8px;
+}
+.bili-draft-compose-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px 14px;
+  align-items: end;
+  margin-top: 8px;
+}
+.bili-draft-compose-row label {
+  margin: 0;
+}
+.bili-draft-picked {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0 0;
+}
+.bili-draft-picked:empty {
+  display: none;
+}
+.bili-draft-picked-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  font-size: var(--fs-xs);
+  color: var(--ink);
+}
+.bili-draft-picked-item button {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: var(--fs-xs);
+}
+.bili-draft-list {
+  display: grid;
+  gap: 14px;
+  margin-top: 12px;
+}
+.bili-draft-card {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--card-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bili-draft-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bili-draft-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+}
+.bili-draft-text {
+  margin: 0;
+  white-space: pre-wrap;
+  line-height: 1.65;
+  color: var(--ink);
+  font-size: var(--fs-md);
+}
+.bili-draft-editor {
+  min-height: 78px;
+}
+.bili-draft-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.bili-draft-thumbs img {
+  width: 112px;
+  height: 112px;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+}
+.bili-draft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}

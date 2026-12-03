@@ -64,10 +64,30 @@ SUBTITLE_HOSTS: frozenset[str] = frozenset(
 
 API_ORIGIN = "https://api.bilibili.com"
 LIVE_API_ORIGIN = "https://api.live.bilibili.com"
+VC_API_ORIGIN = "https://api.vc.bilibili.com"
+API_ORIGINS: dict[str, str] = {
+    "api": API_ORIGIN,
+    "live": LIVE_API_ORIGIN,
+    "vc": VC_API_ORIGIN,
+}
+ORIGIN_REFERERS: dict[str, tuple[str, str]] = {
+    "api": ("https://www.bilibili.com/", "https://www.bilibili.com"),
+    "live": ("https://live.bilibili.com/", "https://live.bilibili.com"),
+    "vc": ("https://message.bilibili.com/", "https://message.bilibili.com"),
+}
 SPI_PATH = "/x/frontend/finger/spi"
+DANMAKU_SEG_PATH = "/x/v2/dm/web/seg.so"
 
-USER_AGENT = "HakimiSurf/0.4 text patrol"
-PUBLIC_USER_AGENT = "HakimiSurf/0.1 (public metadata reader)"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/136.0.0.0 Safari/537.36"
+)
+PUBLIC_USER_AGENT = USER_AGENT
+ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,en;q=0.8"
+SEC_CH_UA = '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"'
+SEC_CH_UA_MOBILE = "?0"
+SEC_CH_UA_PLATFORM = '"Windows"'
 
 GET_PATHS: frozenset[str] = frozenset(
     {
@@ -77,14 +97,88 @@ GET_PATHS: frozenset[str] = frozenset(
         "/x/web-interface/view",
         "/x/player/wbi/v2",
         "/x/v2/reply",
+        "/x/v2/reply/reply",
         "/x/web-interface/archive/relation",
         "/x/v3/fav/folder/created/list-all",
+        "/x/web-interface/wbi/search/type",
+        "/x/web-interface/popular",
+        "/x/web-interface/ranking/v2",
+        "/x/v2/history/toview",
+        "/x/v3/fav/resource/list",
+        "/x/web-interface/history/cursor",
+        "/x/web-interface/coin/today/exp",
+        "/x/relation",
+        "/x/msgfeed/reply",
+        "/x/msgfeed/at",
+        "/x/msgfeed/like",
     }
 )
-POST_PATHS: frozenset[str] = frozenset({"/x/web-interface/archive/like", "/x/v3/fav/resource/deal"})
-PUBLIC_READ_PATHS: frozenset[str] = frozenset(
-    {"/x/web-interface/nav", "/x/web-interface/view", "/x/player/wbi/v2", "/x/v2/reply"}
+POST_PATHS: frozenset[str] = frozenset(
+    {
+        "/x/web-interface/archive/like",
+        "/x/v3/fav/resource/deal",
+        "/x/web-interface/coin/add",
+        "/x/relation/modify",
+    }
 )
+LIVE_AUTH_GET_PATHS: frozenset[str] = frozenset(
+    {
+        "/xlive/web-ucenter/user/following",
+    }
+)
+VC_GET_PATHS: frozenset[str] = frozenset(
+    {
+        "/svr_sync/v1/svr_sync/fetch_session_msgs",
+    }
+)
+VC_POST_PATHS: frozenset[str] = frozenset(
+    {
+        "/web_im/v1/web_im/send_msg",
+    }
+)
+PUBLIC_READ_PATHS: frozenset[str] = frozenset(
+    {
+        "/x/web-interface/nav",
+        "/x/web-interface/view",
+        "/x/player/wbi/v2",
+        "/x/v2/reply",
+        "/x/v2/reply/reply",
+        "/x/web-interface/wbi/search/type",
+        "/x/web-interface/popular",
+        "/x/web-interface/ranking/v2",
+    }
+)
+RANKING_ALLOWED_RIDS: frozenset[int] = frozenset(
+    {0, 1, 3, 4, 5, 36, 119, 129, 155, 160, 168, 181, 188, 211, 217, 223, 234}
+)
+RANKING_RID_NAMES: dict[int, str] = {
+    0: "全站",
+    1: "动画",
+    3: "音乐",
+    4: "游戏",
+    5: "娱乐",
+    36: "知识",
+    119: "鬼畜",
+    129: "舞蹈",
+    155: "时尚",
+    160: "生活",
+    168: "国创",
+    181: "影视",
+    188: "科技",
+    211: "美食",
+    217: "动物圈",
+    223: "汽车",
+    234: "运动",
+}
+RANKING_NAME_TO_RID: dict[str, int] = {
+    **{label: rid for rid, label in RANKING_RID_NAMES.items()},
+    "综合": 0,
+    "热门": 0,
+    "动漫": 1,
+    "动物": 217,
+    "国创相关": 168,
+    "数码": 188,
+}
 
 PRIVATE_SHARE_PRIORITY_SECONDS = 24 * 3600
 RISK_COOLDOWN_SECONDS = 43200.0
@@ -324,6 +418,21 @@ def subtitle_text(body: Any, duration: float | None) -> tuple[str, bool, str]:
     return joined, complete, status
 
 
+def resolve_ranking_rid(value: Any) -> int | None:
+    """Resolve an integer rid or Chinese partition label against ``RANKING_ALLOWED_RIDS``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value in RANKING_ALLOWED_RIDS else None
+    text = clean_bili_text(value)
+    if not text:
+        return None
+    if text.isdigit():
+        num = int(text)
+        return num if num in RANKING_ALLOWED_RIDS else None
+    return RANKING_NAME_TO_RID.get(text)
+
+
 # ---------------------------------------------------------------------------
 # Strict Pydantic policy, credential & selection models
 # ---------------------------------------------------------------------------
@@ -340,10 +449,43 @@ class BiliPolicy(BaseModel):
     favorite_folder_id: str = Field(default="", pattern=r"^[1-9][0-9]{0,19}$|^$")
     daily_action_limit: int = Field(default=1, ge=1, le=2)
 
+    # Tier 1 perception (read-only)
+    enable_danmaku: bool = True
+    enable_sub_replies: bool = True
+    allow_search: bool = True
+    enable_rich_dynamics: bool = True
+
+    # Tier 2 coin & follow (default OFF)
+    allow_coin: bool = False
+    daily_coin_limit: int = Field(default=1, ge=1, le=2)
+    coin_multiply: int = Field(default=1, ge=1, le=2)
+    min_coin_balance_reserve: int = Field(default=10, ge=0, le=500)
+    allow_follow: bool = False
+    daily_follow_limit: int = Field(default=1, ge=1, le=1)
+    max_auto_follow_total: int = Field(default=20, ge=1, le=50)
+
+    # Tier 2 Owner DM & Inbox (default OFF)
+    owner_bili_uid: str = Field(default="", pattern=r"^[1-9][0-9]{0,19}$|^$")
+    enable_owner_dm_watch: bool = False
+    allow_owner_dm_reply: bool = False
+    enable_inbox_digest: bool = False
+
+    # Tier 3 Dynamic Drafts (default OFF)
+    allow_dynamic_draft: bool = False
+    daily_draft_limit: int = Field(default=2, ge=1, le=5)
+
     @model_validator(mode="after")
     def folder_required(self) -> BiliPolicy:
         if self.allow_favorite and not self.favorite_folder_id:
             raise ValueError("An explicit owned favorite folder is required")
+        if self.enable_owner_dm_watch and not self.owner_bili_uid:
+            raise ValueError("owner_bili_uid is required when enable_owner_dm_watch is enabled")
+        if self.allow_owner_dm_reply and (
+            not self.enable_owner_dm_watch or not self.owner_bili_uid
+        ):
+            raise ValueError(
+                "allow_owner_dm_reply requires enable_owner_dm_watch and non-empty owner_bili_uid"
+            )
         return self
 
 
@@ -374,6 +516,8 @@ class Pick(BaseModel):
     bvid: str = Field(pattern="^" + BVID + "$")
     like: bool = False
     favorite: bool = False
+    coin: bool = False
+    follow_up: bool = False
     share_owner: bool = False
     private_topic_ref: str = Field(default="", max_length=48)
 
@@ -388,8 +532,10 @@ class Selection(BaseModel):
 
 
 __all__ = [
+    "ACCEPT_LANGUAGE",
     "ALL_CREDENTIAL_KEYS",
     "API_ORIGIN",
+    "API_ORIGINS",
     "BVID",
     "BVID_RE",
     "BV_RE",
@@ -397,25 +543,37 @@ __all__ = [
     "COOKIE_NAMES",
     "COVER_URL_RE",
     "CREDENTIAL_KEYS",
+    "DANMAKU_SEG_PATH",
     "FESTIVAL_PATH_RE",
     "GET_PATHS",
     "LIVE_API_ORIGIN",
+    "LIVE_AUTH_GET_PATHS",
     "MAX_COVER_THUMB_BYTES",
     "MID_RE",
     "MIXIN_KEY_ENC_TAB",
+    "ORIGIN_REFERERS",
     "POST_PATHS",
     "PRIVATE_SHARE_PRIORITY_SECONDS",
     "PUBLIC_DEGRADE_ERRORS",
     "PUBLIC_READ_PATHS",
     "PUBLIC_USER_AGENT",
+    "RANKING_ALLOWED_RIDS",
+    "RANKING_NAME_TO_RID",
+    "RANKING_RID_NAMES",
     "REFRESH_TOKEN_KEY",
     "RISK_CODES",
     "RISK_COOLDOWN_SECONDS",
+    "SEC_CH_UA",
+    "SEC_CH_UA_MOBILE",
+    "SEC_CH_UA_PLATFORM",
     "SHORT_LINK_HOSTS",
     "SPI_PATH",
     "SUBTITLE_HOSTS",
     "URL_RE",
     "USER_AGENT",
+    "VC_API_ORIGIN",
+    "VC_GET_PATHS",
+    "VC_POST_PATHS",
     "BiliPolicy",
     "CredentialUpdate",
     "Pick",
@@ -429,6 +587,7 @@ __all__ = [
     "extract_wbi_keys",
     "filter_wbi_value",
     "has_voucher",
+    "resolve_ranking_rid",
     "subtitle_text",
     "subtitle_timestamp",
     "validate_cookie",

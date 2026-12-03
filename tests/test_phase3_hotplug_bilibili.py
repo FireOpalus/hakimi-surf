@@ -915,7 +915,11 @@ async def test_patrol_engine_risk_cooldown_notify_and_public_material() -> None:
         assert engine.patrol_unavailable() == "bili_account_cooling_down"
         assert fake_client.kv["account_state"]["last_error"] == "bili_account_risk"
         assert fake_client.status_pushes[-1]["unavailable_actions"] == {
-            "bili.patrol": "bili_account_cooling_down"
+            "bili.patrol": "bili_account_cooling_down",
+            "bili.search": "bili_account_cooling_down",
+            "bili.trending": "bili_account_cooling_down",
+            "bili.browse": "bili_account_cooling_down",
+            "bili.draft_dynamic": "bili_dynamic_draft_disabled",
         }
         assert len(fake_client.owner_notifications) == 1
         assert fake_client.owner_notifications[0][0] == "bili_account_bili_account_risk"
@@ -1005,6 +1009,13 @@ async def test_plugin_main_hello_and_all_rpcs(monkeypatch: pytest.MonkeyPatch) -
     ]
     assert hello["thinking_scenes"][0]["output_cap"] == "summary_output_tokens"
     assert hello["actions"][0]["name"] == "bili.patrol"
+    assert [a["name"] for a in hello["actions"]] == [
+        "bili.patrol",
+        "bili.search",
+        "bili.trending",
+        "bili.browse",
+        "bili.draft_dynamic",
+    ]
     assert hello["actions"][0]["budget_lane"] == "patrol"
     assert hello["actions"][0]["timeout_seconds"] == 1500.0
     assert hello["actions"][0]["aliases"] == [

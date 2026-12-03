@@ -36,7 +36,18 @@ CDN_TRANSIENT_RETRIES = 2
 CDN_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504, 567})
 CDN_FAILOVER_STATUSES = frozenset({403, 404, 410, 416})
 API_RISK_STATUSES = frozenset({412, 429})
-USER_AGENT = "HakimiSurf/0.4 text patrol"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/136.0.0.0 Safari/537.36"
+)
+BROWSER_BASE_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Sec-Ch-Ua": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
+}
 BVID = r"BV[1-9A-HJ-NP-Za-km-z]{10}"
 
 BILIVIDEO_HOST_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.bilivideo\.(?:com|cn)$")
@@ -675,8 +686,9 @@ def _api_get_json(
     last_api_at[0] = time.monotonic()
 
     headers = {
+        **BROWSER_BASE_HEADERS,
         "Referer": "https://www.bilibili.com/",
-        "User-Agent": USER_AGENT,
+        "Origin": "https://www.bilibili.com",
     }
     cookie_header = "; ".join(f"{k}={v}" for k, v in cookies.items() if v)
     if cookie_header:
@@ -769,8 +781,8 @@ def _download_single_url(
             redirects = 0
             while True:
                 headers = {
+                    **BROWSER_BASE_HEADERS,
                     "Referer": "https://www.bilibili.com/",
-                    "User-Agent": USER_AGENT,
                     "Range": f"bytes={written}-",
                 }
                 try:

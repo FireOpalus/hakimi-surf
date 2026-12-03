@@ -212,7 +212,10 @@ async def test_text_round_dedups_no_media_or_cookies_to_subtitle_and_defaults_re
     assert [c[0] for c in watcher.svc.ai.calls] == ["screen", "generate", "screen", "generate"]
     assert all(r.method == "GET" for r in watcher.calls)
     subtitle = next(r for r in watcher.calls if r.url.host == "aisubtitle.hdslb.com")
-    assert not subtitle.headers["cookie"]
+    assert not subtitle.headers.get("cookie")
+    assert "origin" not in subtitle.headers
+    assert "Chrome/136" in subtitle.headers.get("user-agent", "")
+    assert "HakimiSurf" not in subtitle.headers.get("user-agent", "")
     assert all(0 <= n <= 6 for n in watcher.naps) and len(watcher.naps) == len(watcher.calls) - 1
     assert watcher.svc.ai.calls[-1][1]["material_scope"] == "partial_subtitle"
     before = len(watcher.svc.ai.calls)

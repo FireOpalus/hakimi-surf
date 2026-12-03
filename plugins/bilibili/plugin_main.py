@@ -103,6 +103,137 @@ class BilibiliPlugin:
                     timeout_seconds=1500.0,
                     handler=self._handle_patrol_action,
                 ),
+                ActionSpec(
+                    name="bili.search",
+                    description="在 B 站按关键词主动搜索视频或 UP 主（只读）",
+                    arguments={
+                        "type": "object",
+                        "properties": {
+                            "keyword": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 80,
+                                "description": "搜索关键词",
+                            },
+                            "search_type": {
+                                "type": "string",
+                                "enum": ["video", "bili_user"],
+                                "default": "video",
+                                "description": "搜索类型（video 或 bili_user）",
+                            },
+                            "page": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 5,
+                                "default": 1,
+                                "description": "页码（1-5）",
+                            },
+                        },
+                        "required": ["keyword"],
+                        "additionalProperties": False,
+                    },
+                    origins=["planner", "rule", "admin"],
+                    effortful=False,
+                    window="active",
+                    budget_lane="patrol",
+                    timeout_seconds=60.0,
+                    handler=self._handle_search_action,
+                ),
+                ActionSpec(
+                    name="bili.trending",
+                    description="查看 B 站全站综合热门或指定分区排行榜（只读）",
+                    arguments={
+                        "type": "object",
+                        "properties": {
+                            "rid": {
+                                "type": "string",
+                                "maxLength": 24,
+                                "default": "",
+                                "description": (
+                                    "可选分区 ID 或分区名（如 科技/知识/游戏/动画，留空看综合热门）"
+                                ),
+                            },
+                        },
+                        "required": [],
+                        "additionalProperties": False,
+                    },
+                    origins=["planner", "rule", "admin"],
+                    effortful=False,
+                    window="active",
+                    budget_lane="patrol",
+                    timeout_seconds=60.0,
+                    handler=self._handle_trending_action,
+                ),
+                ActionSpec(
+                    name="bili.browse",
+                    description="只读浏览 B 站稍后再看、收藏夹、观看历史、关注直播或图文动态",
+                    arguments={
+                        "type": "object",
+                        "properties": {
+                            "kind": {
+                                "type": "string",
+                                "enum": [
+                                    "toview",
+                                    "favorites",
+                                    "history",
+                                    "live_following",
+                                    "rich_dynamics",
+                                ],
+                                "default": "rich_dynamics",
+                                "description": "浏览类型",
+                            },
+                            "media_id": {
+                                "type": "string",
+                                "maxLength": 24,
+                                "default": "",
+                                "description": "可选收藏夹 ID（仅 favorites 时使用）",
+                            },
+                        },
+                        "required": ["kind"],
+                        "additionalProperties": False,
+                    },
+                    origins=["planner", "rule", "admin"],
+                    effortful=False,
+                    window="active",
+                    budget_lane="patrol",
+                    timeout_seconds=60.0,
+                    handler=self._handle_browse_action,
+                ),
+                ActionSpec(
+                    name="bili.draft_dynamic",
+                    description="起草一条 B 站动态草稿提交给 Owner 审批（绝不直接公开发布）",
+                    arguments={
+                        "type": "object",
+                        "properties": {
+                            "text": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 500,
+                                "description": "动态正文草稿（<=500字）",
+                            },
+                            "topic_hint": {
+                                "type": "string",
+                                "maxLength": 100,
+                                "default": "",
+                                "description": "可选话题或灵感来源",
+                            },
+                            "source_ref": {
+                                "type": "string",
+                                "maxLength": 80,
+                                "default": "",
+                                "description": "可选关联 BV 号",
+                            },
+                        },
+                        "required": ["text"],
+                        "additionalProperties": False,
+                    },
+                    origins=["planner", "rule", "admin"],
+                    effortful=False,
+                    window="active",
+                    budget_lane="patrol",
+                    timeout_seconds=60.0,
+                    handler=self._handle_draft_dynamic_action,
+                ),
             ),
             thinking_scenes=BILIBILI_THINKING_SCENES,
             initial_status={"autonomous": False, "backend": "local", "cn_delegate": False},
@@ -141,6 +272,12 @@ class BilibiliPlugin:
         self.client.rpc("bili.recent_surfed")(self._rpc_recent_surfed)
         self.client.rpc("bili.ensure_buvid4")(self._rpc_ensure_buvid4)
         self.client.rpc("bili.cover_thumb")(self._rpc_cover_thumb)
+        self.client.rpc("bili.search")(self._rpc_search)
+        self.client.rpc("bili.trending")(self._rpc_trending)
+        self.client.rpc("bili.browse")(self._rpc_browse)
+        self.client.rpc("bili.follows.list")(self._rpc_follows_list)
+        self.client.rpc("bili.follows.unfollow")(self._rpc_follows_unfollow)
+        self.client.rpc("bili.inbox.poll")(self._rpc_inbox_poll)
 
         self.client.rpc("bili.account.status")(self._rpc_account_status)
         self.client.rpc("bili.account.set_policy")(self._rpc_account_set_policy)
@@ -173,7 +310,7 @@ class BilibiliPlugin:
 
     async def _cookie_refresh_loop(self) -> None:
         while True:
-            await self._sleep(self._refresh_interval)
+            await asyncio.sleep(self._refresh_interval)
             try:
                 if (
                     not getattr(self.client, "connected", False)
@@ -307,6 +444,111 @@ class BilibiliPlugin:
             "details": {"summary": summary, "result": run},
         }
 
+    async def _handle_search_action(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_args = params.get("arguments")
+        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        keyword = str(args.get("keyword") or params.get("keyword") or "").strip()
+        search_type = str(args.get("search_type") or params.get("search_type") or "video").strip()
+        raw_page = args.get("page", params.get("page", 1))
+        page = (
+            int(raw_page)
+            if isinstance(raw_page, int) and not isinstance(raw_page, bool) and raw_page >= 1
+            else 1
+        )
+        try:
+            result = await self.engine.search(keyword, search_type=search_type, page=page)
+        except (BiliClientError, PluginRpcError) as exc:
+            return {
+                "status": "gated_skip",
+                "reason": exc.code,
+                "details": {"summary": await self.sensor_summary()},
+            }
+        items = result.get("items") or []
+        return {
+            "status": "done",
+            "reason": "search_completed",
+            "details": {
+                "summary": f"B站搜索「{result['keyword']}」返回 {len(items)} 条结果",
+                "result": result,
+            },
+        }
+
+    async def _handle_trending_action(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_args = params.get("arguments")
+        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        rid = args.get("rid", params.get("rid"))
+        try:
+            result = await self.engine.trending(rid=rid)
+        except (BiliClientError, PluginRpcError) as exc:
+            return {
+                "status": "gated_skip",
+                "reason": exc.code,
+                "details": {"summary": await self.sensor_summary()},
+            }
+        items = result.get("items") or []
+        return {
+            "status": "done",
+            "reason": "trending_completed",
+            "details": {
+                "summary": f"B站「{result['label']}」返回 {len(items)} 条热门视频",
+                "result": result,
+            },
+        }
+
+    async def _handle_browse_action(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_args = params.get("arguments")
+        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        kind = str(args.get("kind") or params.get("kind") or "rich_dynamics").strip()
+        media_id = str(args.get("media_id") or params.get("media_id") or "").strip()
+        try:
+            result = await self.engine.browse(kind, media_id=media_id)
+        except (BiliClientError, PluginRpcError) as exc:
+            return {
+                "status": "gated_skip",
+                "reason": exc.code,
+                "details": {"summary": await self.sensor_summary()},
+            }
+        items = result.get("items") or []
+        return {
+            "status": "done",
+            "reason": "browse_completed",
+            "details": {
+                "summary": f"B站浏览 {kind} 返回 {len(items)} 条内容",
+                "result": result,
+            },
+        }
+
+    async def _handle_draft_dynamic_action(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_args = params.get("arguments")
+        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+        text = str(args.get("text") or params.get("text") or "")
+        topic_hint = str(args.get("topic_hint") or params.get("topic_hint") or "")
+        source_ref = str(args.get("source_ref") or params.get("source_ref") or "")
+        raw_images = args.get("images", params.get("images"))
+        images = list(raw_images) if isinstance(raw_images, list) else None
+        try:
+            result = await self.engine.draft_dynamic(
+                text=text,
+                source="patrol",
+                topic_hint=topic_hint,
+                source_ref=source_ref,
+                images=images,
+            )
+        except (BiliClientError, PluginRpcError) as exc:
+            return {
+                "status": "gated_skip",
+                "reason": exc.code,
+                "details": {"summary": await self.sensor_summary()},
+            }
+        return {
+            "status": "done",
+            "reason": "draft_created",
+            "details": {
+                "summary": "已生成 B 站动态草稿，等待 Owner 审批后发布",
+                "result": result,
+            },
+        }
+
     async def _rpc_resolve_short(self, params: dict[str, Any]) -> dict[str, Any]:
         url = str(params.get("url") or "")
         bvid = await self.public_client.resolve_short(url)
@@ -326,7 +568,63 @@ class BilibiliPlugin:
 
     async def _rpc_public_material(self, params: dict[str, Any]) -> dict[str, Any]:
         video_obj = params.get("video") if isinstance(params.get("video"), dict) else params
-        return await self.engine.public_material(video_obj)
+        raw_page = params.get("page")
+        if raw_page is None and isinstance(video_obj, dict):
+            raw_page = video_obj.get("page", 1)
+        page = (
+            int(raw_page)
+            if isinstance(raw_page, int) and not isinstance(raw_page, bool) and 1 <= raw_page <= 999
+            else 1
+        )
+        return await self.engine.public_material(video_obj, page=page)
+
+    async def _rpc_search(self, params: dict[str, Any]) -> dict[str, Any]:
+        keyword = str(params.get("keyword") or "")
+        search_type = str(params.get("search_type") or "video")
+        raw_page = params.get("page", 1)
+        page = (
+            int(raw_page)
+            if isinstance(raw_page, int) and not isinstance(raw_page, bool) and raw_page >= 1
+            else 1
+        )
+        raw_limit = params.get("limit", 10)
+        limit = (
+            int(raw_limit)
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit >= 1
+            else 10
+        )
+        return await self.engine.search(keyword, search_type=search_type, page=page, limit=limit)
+
+    async def _rpc_trending(self, params: dict[str, Any]) -> dict[str, Any]:
+        rid = params.get("rid")
+        raw_limit = params.get("limit", 15)
+        limit = (
+            int(raw_limit)
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit >= 1
+            else 15
+        )
+        return await self.engine.trending(rid=rid, limit=limit)
+
+    async def _rpc_browse(self, params: dict[str, Any]) -> dict[str, Any]:
+        kind = str(params.get("kind") or "")
+        media_id = str(params.get("media_id") or "")
+        raw_limit = params.get("limit", 15)
+        limit = (
+            int(raw_limit)
+            if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit >= 1
+            else 15
+        )
+        return await self.engine.browse(kind, media_id=media_id, limit=limit)
+
+    async def _rpc_follows_list(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return await self.engine.list_follows()
+
+    async def _rpc_follows_unfollow(self, params: dict[str, Any]) -> dict[str, Any]:
+        mid = str(params.get("mid") or "")
+        return await self.engine.unfollow_up(mid)
+
+    async def _rpc_inbox_poll(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return await self.engine.poll_inbox()
 
     async def _rpc_lookup_watched(self, params: dict[str, Any]) -> dict[str, Any]:
         bvid = str(params.get("bvid") or "")
