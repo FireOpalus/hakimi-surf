@@ -1,5 +1,5 @@
 ((App)=>{
-const {$,text,el,dateTime,lifeFmt,table,dirtyRegistry,trackDirty,updatePageDirtyBadge,onLogout,bindFormSubmit,regionName}=App.core;
+const {$,text,el,pill,dateTime,lifeFmt,table,dirtyRegistry,trackDirty,updatePageDirtyBadge,onLogout,bindFormSubmit,regionName}=App.core;
 const api=(...a)=>App.core.api(...a),apiRaw=(...a)=>App.core.apiRaw(...a),busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDialog=(...a)=>App.core.confirmDialog(...a);
 
 const modulePage=new Map(
@@ -8,11 +8,13 @@ const modulePage=new Map(
     .filter(([,tabKey])=>Boolean(tabKey))
 );
 const pluginPages=new Map();
+let lastKnownPlugins=[];
 const weatherLocationPath='life/modules/weather/location';
 const weatherSources={environment:'环境默认',coordinates:'手动经纬度',city:'城市搜索',server_ip:'服务器 IP'};
 let weatherCandidate=null,weatherPlaces=[],weatherLookupVersion=0,weatherSaving=false;
 
 function updateConnection(d){
+  App.views.lastOnebotStatus={onebot:d.onebot,detail:d.onebot_detail||{}};
   text('connection-label',({online:'OneBot 在线',reconnecting:'OneBot 重连中',http_mode:'HTTP 接入'})[d.onebot]||'OneBot 未连接');
   $('connection-dot').className='status-dot '+(d.onebot==='online'?'online':d.onebot==='reconnecting'?'offline':'');
   const ws=d.onebot_detail||{};
@@ -221,6 +223,18 @@ function moduleSwitch(d){
   input.addEventListener('change',async()=>{
     const wanted=input.checked;
     if(switchingModules.has(d.id))return;
+    if(!wanted){
+      const ok=await confirmDialog(
+        '确认关闭模块「'+moduleTitle(d)+'」？关闭聊天平台模块将取消排队中的回复与主动投递。',
+        {danger:true,confirmLabel:'确认关闭'}
+      );
+      if(!ok){
+        input.checked=true;
+        syncModuleSwitches(d.id,true);
+        return;
+      }
+      if(switchingModules.has(d.id))return;
+    }
     switchingModules.add(d.id);
     syncModuleSwitches(d.id,wanted);
     let confirmed=!wanted;
@@ -261,10 +275,13 @@ function renderModuleTools(container,d){
   trackSchedulePanel(schedulePanel,d);
   renderModuleActions(actions,d.actions);
 }
-async function loadModule(id){
-  const tools=$(modulePage.get(id)+'-actions');
-  cleanupScheduleDirty(tools);
-  tools.replaceChildren();
+async function loadModule(id,{handleOffline=true}={}){
+  const pageKey=modulePage.get(id);
+  const tools=pageKey?$(pageKey+'-actions'):null;
+  if(tools){
+    cleanupScheduleDirty(tools);
+    tools.replaceChildren();
+  }
   const mcControls=App.views.mcControls||[];
   if(id==='qq_social'){
     text('connection-label','等待连接状态');$('connection-dot').className='status-dot';
@@ -277,8 +294,24 @@ async function loadModule(id){
     text('mc-plan-summary','');$('mc-build-ideas').replaceChildren();$('mc-waypoints-list').replaceChildren();$('mc-action-log').replaceChildren();
     mcControls.forEach(control=>$(control).disabled=true);
   }
-  const d=await api('life/modules/'+encodeURIComponent(id));
-  applyModuleDetail(d);
+  try{
+    const d=await api('life/modules/'+encodeURIComponent(id));
+    applyModuleDetail(d);
+    return d;
+  }catch(err){
+    if(handleOffline&&err?.name!=='AbortError'&&App.core.token&&isModuleOfflineError(err)){
+      if(pageKey&&App.core.tab===pageKey){
+        const slot=$('module-heading-switch');
+        slot.replaceChildren();slot.hidden=true;
+      }
+      if(tools){
+        const label=moduleTitle({id});
+        renderModuleOfflineHint(tools,'远程模块「'+label+'」当前未在线或未注册，暂无法读取动作与调度配置；可前往远程插件总线检查连接状态。');
+      }
+      return null;
+    }
+    throw err;
+  }
 }
 function applyModuleDetail(d){
   const id=d.id,key=modulePage.get(id);
@@ -311,10 +344,10 @@ function applyModuleDetail(d){
     if(patrolBtn)patrolBtn.disabled=!d.enabled;
   }
 }
-function catalogCard(m,{page,indicator,meta,note}){
+function catalogCard(m,{page,indicator,meta,note,actionTab,actionLabel}){
   const title=moduleTitle(m),card=el('article',undefined,'module-card');
   const heading=el('div',undefined,'module-name-row'),glyph=el('span',undefined,'module-icon');
-  const icon=$('catalog-icon-'+m.id)?.content.firstElementChild||$('nav-'+(page||'modules')).querySelector('svg');
+  const icon=$('catalog-icon-'+m.id)?.content.firstElementChild||$('nav-'+(page||'modules'))?.querySelector('svg')||$('nav-modules')?.querySelector('svg');
   if(icon)glyph.append(icon.cloneNode(true));
   heading.append(el('h3',title),indicator);
   const foot=el('div',undefined,'module-foot');
@@ -325,6 +358,9 @@ function catalogCard(m,{page,indicator,meta,note}){
   if(page){
     const open=el('button','打开模块 →','module-open');open.type='button';
     open.setAttribute('aria-label','打开'+title);open.dataset.openTab=page;foot.append(open);
+  }else if(actionTab){
+    const open=el('button',actionLabel||'前往插件总线 →','module-open');open.type='button';
+    open.setAttribute('aria-label',actionLabel||('查看'+title+'连接状态'));open.dataset.openTab=actionTab;foot.append(open);
   }else{
     foot.append(el('span','后台常驻 · 无独立页面','module-open-none'));
   }
@@ -338,6 +374,49 @@ function moduleCard(m){
     meta:regionName(m.region)+' · '+m.action_count+' 项动作',note:moduleIssue(m)});
   card.dataset.moduleId=m.id;
   return card;
+}
+function offlinePluginCard(p){
+  const id=String(p.plugin_id||'');
+  const disabled=p.enabled===false;
+  const page=modulePage.get(id)||null;
+  const lastSeen=p.last_seen_at?('上次在线：'+dateTime(p.last_seen_at)):'尚未建立过连接';
+  const desc=disabled?'该远程插件凭据已在插件总线中停用。':'远程插件当前离线，重连后将自动恢复动作与管理页。';
+  const card=catalogCard(
+    {id,title:p.display_name||id,description:desc},
+    {
+      page,
+      actionTab:page?null:'plugin-bus',
+      actionLabel:'前往插件总线 →',
+      indicator:pill(disabled?'凭据已停用':'远程插件离线','muted'),
+      meta:regionName(p.node_region||'KR')+' · '+(disabled?'已停用':'离线'),
+      note:lastSeen
+    }
+  );
+  card.classList.add('module-card-offline');
+  card.dataset.moduleId=id;
+  card.dataset.pluginOffline='1';
+  return card;
+}
+function renderPrivacyTable(target,rows,path,{emptyText,savedMessage='会话隐私等级已保存',onUpdated}={}){
+  if(!App.core.token)return;
+  const list=Array.isArray(rows)?rows:[];
+  table(target,['会话','账号','群组或用户','隐私等级'],list.map(row=>{
+    const select=el('select',undefined,'table-select');
+    select.setAttribute('aria-label',row.target_id+' 隐私等级');
+    for(const [value,label] of [['default','默认（高隐私）'],['high','高隐私'],['low','低隐私']]){
+      const option=el('option',label);option.value=value;select.append(option);
+    }
+    select.value=row.override_privacy;
+    select.addEventListener('change',()=>busy(select,async()=>{
+      try{
+        const next=await api(path,'PUT',{key:row.key,privacy:select.value});
+        if(onUpdated)onUpdated(next);
+        else renderPrivacyTable(target,next,path,{emptyText,savedMessage,onUpdated});
+        notice(savedMessage);
+      }catch(error){select.value=row.override_privacy;throw error;}
+    }));
+    return [row.kind==='group'?'群聊':'私聊',row.platform+' / '+row.bot_id,row.target_id,select];
+  }),emptyText);
 }
 const pluginShortcuts={
   song_finder:{
@@ -394,31 +473,30 @@ function registerPluginPage(m){
   sections.set(key,section);tabButtons.push(navBtn);modulePage.set(m.id,key);
   finderEntries.push({key,label:section.title,context:App.actions.sectionLocation(section)});
   const path='life/modules/'+encodeURIComponent(m.id)+'/privacy';
-  function draw(rows){
-    if(!App.core.token)return;
-    table(privacy,['会话','账号','群组或用户','隐私等级'],rows.map(row=>{
-      const select=el('select',undefined,'table-select');select.setAttribute('aria-label',row.target_id+' 隐私等级');
-      for(const [value,label] of [['default','默认（高隐私）'],['high','高隐私'],['low','低隐私']]){
-        const option=el('option',label);option.value=value;select.append(option);
-      }
-      select.value=row.override_privacy;
-      select.addEventListener('change',()=>busy(select,async()=>{
-        try{draw(await api(path,'PUT',{key:row.key,privacy:select.value}));notice('会话隐私等级已保存');}
-        catch(error){select.value=row.override_privacy;throw error;}
-      }));
-      return [row.kind==='group'?'群聊':'私聊',row.platform+' / '+row.bot_id,row.target_id,select];
-    }));
-  }
+  const draw=rows=>renderPrivacyTable(privacy,rows,path);
   const readers=[()=>loadModule(m.id)];
-  if(protocols.length)readers.push(()=>api(path).then(draw));
+  if(protocols.length)readers.push(()=>api(path).then(draw).catch(err=>{
+    if(err?.name==='AbortError'||!App.core.token)throw err;
+    if(isModuleOfflineError(err)){
+      renderModuleOfflineHint(privacy,'远程插件离线期间无法读取会话隐私列表，可前往远程插件总线检查连接状态。');
+      return;
+    }
+    throw err;
+  }));
   if(m.owner_delivery){
     const card=el('section',undefined,'card'),state=el('p',undefined,'muted'),row=el('div',undefined,'row');
     state.setAttribute('aria-live','polite');
     const route='life/modules/'+encodeURIComponent(m.id)+'/owner-delivery';
     const read=async()=>{
-      const d=await api(route);
-      state.textContent=(d.connected?'在线':'等待连接')+' · '+(d.delivery_enabled?'允许投递':'已停用投递')+
-        (d.next_digest_at?' · 下次日报 '+lifeFmt(d.next_digest_at,d.timezone):'');
+      try{
+        const d=await api(route);
+        state.textContent=(d.connected?'在线':'等待连接')+' · '+(d.delivery_enabled?'允许投递':'已停用投递')+
+          (d.next_digest_at?' · 下次日报 '+lifeFmt(d.next_digest_at,d.timezone):'');
+      }catch(err){
+        if(err?.name==='AbortError'||!App.core.token)throw err;
+        if(isModuleOfflineError(err)){state.textContent='远程插件离线，暂无法读取 Owner 投递状态。';return;}
+        throw err;
+      }
     };
     readers.push(read);
     for(const [action,label] of [['test','发送测试私信（0 Token）'],['digest','立即生成并发送今日汇报']]){
@@ -447,7 +525,7 @@ function isModuleOfflineError(err){
   const msg=String(err?.message||'');
   return msg.includes('模块当前未注册')||msg.includes('module_not_registered')||msg.includes('chat_module_not_found')||msg==='HTTP 404';
 }
-function renderTelegramOfflineHint(container,message){
+function renderModuleOfflineHint(container,message){
   const box=el('div',undefined,'stack-xs');
   const btn=el('button','前往远程插件总线 →','secondary');
   btn.type='button';
@@ -461,32 +539,21 @@ function renderTelegramPrivacy(rows){
   text('tg-privacy-note',list.length
     ?'高隐私使用付费安全审核，低隐私可使用已配置的免费审核；所有会话的主模型通道跟随全局。'
     :'Telegram 插件在线，暂无已记录的 Telegram 会话（产生对话后可在此调整单会话隐私等级）。');
-  const path='life/modules/telegram/privacy';
-  table('tg-privacy-table',['会话','账号','群组或用户','隐私等级'],list.map(row=>{
-    const select=el('select',undefined,'table-select');
-    select.setAttribute('aria-label',row.target_id+' 隐私等级');
-    for(const [value,label] of [['default','默认（高隐私）'],['high','高隐私'],['low','低隐私']]){
-      const option=el('option',label);option.value=value;select.append(option);
-    }
-    select.value=row.override_privacy;
-    select.addEventListener('change',()=>busy(select,async()=>{
-      try{
-        renderTelegramPrivacy(await api(path,'PUT',{key:row.key,privacy:select.value}));
-        notice('Telegram 会话隐私等级已保存');
-      }catch(error){select.value=row.override_privacy;throw error;}
-    }));
-    return [row.kind==='group'?'群聊':'私聊',row.platform+' / '+row.bot_id,row.target_id,select];
-  }),'暂无已记录的 Telegram 会话。');
+  renderPrivacyTable('tg-privacy-table',list,'life/modules/telegram/privacy',{
+    emptyText:'暂无已记录的 Telegram 会话。',
+    savedMessage:'Telegram 会话隐私等级已保存',
+    onUpdated:renderTelegramPrivacy
+  });
 }
 async function loadTelegramModule(){
   try{
-    await loadModule('telegram');
+    await loadModule('telegram',{handleOffline:false});
   }catch(err){
     if(err?.name==='AbortError'||!App.core.token)throw err;
     if(isModuleOfflineError(err)){
       const slot=$('module-heading-switch');
       if(App.core.tab==='telegram'){slot.replaceChildren();slot.hidden=true;}
-      renderTelegramOfflineHint($('telegram-actions'),'Telegram 远程插件当前未在线，暂无法读取模块动作；上方热配置仍可编辑并保存，插件重连后自动下发。');
+      renderModuleOfflineHint($('telegram-actions'),'Telegram 远程插件当前未在线，暂无法读取模块动作；上方热配置仍可编辑并保存，插件重连后自动下发。');
       return;
     }
     throw err;
@@ -501,7 +568,7 @@ async function loadTelegramPrivacy(){
     if(err?.name==='AbortError'||!App.core.token)throw err;
     if(isModuleOfflineError(err)){
       text('tg-privacy-note','Telegram 远程插件当前未在线，连线后可在此管理各会话隐私等级。');
-      renderTelegramOfflineHint($('tg-privacy-table'),'插件离线期间无法读取会话隐私列表，可前往远程插件总线检查连接状态。');
+      renderModuleOfflineHint($('tg-privacy-table'),'插件离线期间无法读取会话隐私列表，可前往远程插件总线检查连接状态。');
       return;
     }
     throw err;
@@ -515,18 +582,35 @@ async function telegramTab(){
     loadTelegramPrivacy()
   ]);
 }
+const systemStateMeta={
+  error:{label:'异常',variant:'err',rank:0},
+  unconfigured:{label:'未配置',variant:'warn',rank:1},
+  starting:{label:'启动中',variant:'warn',rank:1},
+  disabled:{label:'已关闭',variant:'muted',rank:1},
+  ready:{label:'运行中',variant:'ok',rank:2}
+};
+function systemStateInfo(state){
+  const key=String(state||'ready').toLowerCase();
+  return {key,...(systemStateMeta[key]||{label:key||'常驻',variant:'muted',rank:1})};
+}
 function systemCard(m){
   const status=m.status||{};
+  const st=systemStateInfo(status.state);
   const page=m.panel&&App.actions.sections?.has(m.panel)?m.panel:null;
   const note=[status.last_error,status.last_success&&'上次同步 '+dateTime(status.last_success)].filter(Boolean).join(' · ');
-  const card=catalogCard(m,{page,indicator:el('span','常驻','module-resident'),meta:status.detail,note});
+  const card=catalogCard(m,{page,indicator:pill(st.label,st.variant),meta:status.detail,note});
   card.dataset.systemModule=m.id;
+  card.dataset.systemState=st.key;
   return card;
 }
 async function systemDirectory(){
   const catalog=$('system-catalog');
   try{
-    const list=await api('system-modules');catalog.replaceChildren(...list.map(systemCard));
+    const list=await api('system-modules');
+    if(!App.core.token)return;
+    App.views.cachedSystemModules=list;
+    const sorted=[...list].sort((a,b)=>systemStateInfo(a?.status?.state).rank-systemStateInfo(b?.status?.state).rank);
+    catalog.replaceChildren(...sorted.map(systemCard));
   }catch(error){
     if(error.name==='AbortError')throw error;
     catalog.replaceChildren(el('p','系统状态暂时无法读取，请刷新目录。','empty-state'));
@@ -541,20 +625,53 @@ async function fetchModuleDirectoryList(background,signal){
   }
   return api('life/modules');
 }
+async function fetchRemotePluginsSnapshot(background){
+  if(background)return null;
+  try{
+    const res=await api('plugins');
+    return Array.isArray(res?.plugins)?res.plugins:null;
+  }catch(err){
+    if(err?.name==='AbortError')throw err;
+    return null;
+  }
+}
 async function moduleDirectory({background=false}={}){
   const container=$('module-catalog');
   const reqSignal=background?App.core.sessionRequests.signal:App.core.tabRequests.signal;
   try{
-    const list=await fetchModuleDirectoryList(background,reqSignal);
+    const [list,remotePlugins]=await Promise.all([
+      fetchModuleDirectoryList(background,reqSignal),
+      fetchRemotePluginsSnapshot(background)
+    ]);
     if(!App.core.token||reqSignal.aborted)return;
+    if(Array.isArray(remotePlugins))lastKnownPlugins=remotePlugins;
     const registered=new Set(list.map(m=>m.id));
-    for(const [id,remove] of pluginPages)if(!registered.has(id))remove();
-    list.forEach(registerPluginPage);
-    for(const group of $('modules-nav').querySelectorAll('[data-module]')){
-      group.hidden=group.dataset.module!=='telegram'&&!registered.has(group.dataset.module);
+    const currentTab=App.core.tab;
+    let evictedPlugin=null;
+    for(const [id,remove] of [...pluginPages.entries()]){
+      if(!registered.has(id)){
+        if(currentTab==='plugin-'+id)evictedPlugin=id;
+        remove();
+      }
     }
-    container.replaceChildren(...list.map(moduleCard));
-    if(!list.length)container.append(el('p','当前没有已安装的模块。','empty-state'));
+    list.forEach(registerPluginPage);
+    const offlinePlugins=lastKnownPlugins.filter(p=>p&&p.plugin_id&&!registered.has(p.plugin_id)&&!p.online);
+    const offlineIds=new Set(offlinePlugins.map(p=>p.plugin_id));
+    for(const group of $('modules-nav').querySelectorAll('[data-module]')){
+      const mid=group.dataset.module;
+      group.hidden=mid!=='telegram'&&!registered.has(mid)&&!offlineIds.has(mid);
+    }
+    const cards=[...list.map(moduleCard),...offlinePlugins.map(offlinePluginCard)];
+    container.replaceChildren(...cards);
+    if(!cards.length)container.append(el('p','当前没有已安装的模块。','empty-state'));
+    if(evictedPlugin&&App.core.token){
+      notice('远程插件「'+evictedPlugin+'」已离线，已切换回模块目录');
+      if(App.actions.sections?.has('modules')&&typeof App.actions.navigate==='function'){
+        App.actions.navigate('modules',{replaceHash:true});
+      }else if(typeof App.actions.selectTab==='function'){
+        App.actions.selectTab('modules');
+      }
+    }
   }catch(error){
     if(error.name==='AbortError')throw error;
     if(!App.core.token||reqSignal.aborted||(background&&App.core.tab!=='modules'))return;
@@ -564,6 +681,8 @@ async function moduleDirectory({background=false}={}){
 
 onLogout(()=>{
   for(const remove of pluginPages.values())remove();
+  lastKnownPlugins=[];
+  App.views.lastOnebotStatus=null;
   text('connection-label','等待连接状态');
   $('connection-dot').className='status-dot';
   text('ws-heartbeat','—');text('ws-source','—');
@@ -580,10 +699,11 @@ onLogout(()=>{
 });
 
 Object.assign(App.views,{
-  updateConnection,telegramTab,systemDirectory,moduleDirectory,renderTelegramPrivacy
+  updateConnection,telegramTab,systemDirectory,moduleDirectory,renderTelegramPrivacy,
+  systemCard,offlinePluginCard,renderPrivacyTable,renderModuleOfflineHint
 });
 Object.assign(App.actions,{
   modulePage,pluginPages,loadModule,applyModuleDetail,registerPluginPage,
-  renderModuleActions,cleanupScheduleDirty,resetWeatherEditor,showWeatherLocation
+  renderModuleActions,cleanupScheduleDirty,resetWeatherEditor,showWeatherLocation,moduleSwitch
 });
 })(App);

@@ -176,7 +176,7 @@ async def reset_compression_config(request: Request):
 
 async def session_message(request, key):
     if not re.fullmatch(r"[a-f0-9]{64}", key):
-        raise HTTPException(404)
+        raise HTTPException(404, "session_not_found")
     return await service(request).store.runtime.session(key)
 
 
@@ -238,11 +238,13 @@ async def sandbox(request: Request):
 async def _sandbox(request: Request, audit_id: str):
     data = await body(request, Sandbox)
     svc = service(request)
-    request.app.state.admin_auth.costly()
+    if not svc.s.onebot_enabled:
+        raise Rejected("sandbox_requires_onebot")
     lock = request.app.state.sandbox_lock
     if lock.locked():
         raise HTTPException(409, "sandbox_busy")
     async with lock:
+        request.app.state.admin_auth.costly()
         # A private copied configuration: synthetic IDs cannot touch real scopes or grants.
         s = svc.s.model_copy(deep=True)
         if not s.onebot_enabled:
@@ -520,8 +522,7 @@ async def dual_memory_mirror_config(request: Request, key: str):
 
 @router.post("/sessions/{key}/memory/{direction}")
 async def dual_memory_sync(request: Request, key: str, direction: Literal["push", "pull"]):
+    msg = await session_message(request, key)
     request.app.state.admin_auth.costly()
     svc = service(request)
-    return await svc.memory_mirror.sync(
-        await session_message(request, key), push=direction == "push"
-    )
+    return await svc.memory_mirror.sync(msg, push=direction == "push")

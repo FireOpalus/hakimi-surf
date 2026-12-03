@@ -11,7 +11,7 @@
   <div class="grid">
     <div class="card">
       <h2>绑定外部账号</h2>
-      <p class="muted">将指定平台的账号手工关联至现有身份（若该账号原属其他独立档案，请先确认归属或改用合并操作）。</p>
+      <p class="muted">将指定平台的账号手工关联至现有身份（若该账号原属其他独立档案将触发迁移确认；绑定至 <code>owner</code> 需高危二次确认并手输 <code>owner</code>）。</p>
       <form id="id-link-form">
         <datalist id="id-person-options"></datalist>
         <datalist id="id-platform-options">
@@ -49,6 +49,7 @@
     <h2>统一身份档案列表</h2>
     <div class="row between">
       <label for="identity-search" class="aff-search-label">筛选身份、账号或标签<input id="identity-search" class="aff-search-input" type="search" maxlength="120" placeholder="输入 person_id、显示名称、标签、平台或 user_id"></label>
+      <span id="identity-persons-count" class="muted"></span>
     </div>
     <div id="identity-persons-list" class="stack-cards"></div>
   </div>

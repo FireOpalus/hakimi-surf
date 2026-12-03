@@ -1,12 +1,15 @@
 """Encrypted mutable settings and bounded, content-free operational telemetry."""
 
 import asyncio
+import contextvars
 import json
 import logging
 import re
 import time
 from collections import deque
-from datetime import datetime
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .admission_policy import AdmissionConfig
@@ -30,6 +33,7 @@ from .provider_diagnostics import safe_attempts
 from .provider_routing import ProviderRoutingManager
 from .rest_policy import RestHoursConfig
 from .security import Rejected
+from .sqlite_ddl import exec_ddl_statements
 from .thinking_policy import (
     CORE_THINKING_SCENES,
     PRIMARY_MODELS,
@@ -45,6 +49,69 @@ from .web_search import WebSearch
 ADMIN_CONFIG_DDL = (
     "CREATE TABLE IF NOT EXISTS admin_config (key TEXT PRIMARY KEY, payload BLOB NOT NULL);"
 )
+ADMIN_CONFIG_HISTORY_DDL = (
+    "CREATE TABLE IF NOT EXISTS admin_config_history ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "at TEXT NOT NULL, "
+    "key TEXT NOT NULL, "
+    "route TEXT NOT NULL DEFAULT '', "
+    "method TEXT NOT NULL DEFAULT '', "
+    "before_sealed TEXT, "
+    "after_sealed TEXT, "
+    "changed_keys TEXT NOT NULL DEFAULT '[]'"
+    ");"
+    "CREATE INDEX IF NOT EXISTS admin_config_history_key_id "
+    "ON admin_config_history(key, id DESC);"
+)
+CONFIG_HISTORY_LIMIT_PER_KEY = 50
+CONFIG_HISTORY_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,160}$")
+
+_ADMIN_AUDIT_CTX: contextvars.ContextVar[Callable[[], tuple[str, str]] | None] = (
+    contextvars.ContextVar("hakimi_admin_audit_ctx", default=None)
+)
+
+
+def bind_admin_audit_context(
+    getter: Callable[[], tuple[str, str]],
+) -> contextvars.Token[Callable[[], tuple[str, str]] | None]:
+    """Bind a per-request callback returning sanitized (route_template, method)."""
+    return _ADMIN_AUDIT_CTX.set(getter)
+
+
+def reset_admin_audit_context(
+    token: contextvars.Token[Callable[[], tuple[str, str]] | None],
+) -> None:
+    """Restore previous admin audit context."""
+    _ADMIN_AUDIT_CTX.reset(token)
+
+
+def _current_audit_context() -> tuple[str, str]:
+    getter = _ADMIN_AUDIT_CTX.get()
+    if getter is None:
+        return "", ""
+    try:
+        route, method = getter()
+    except Exception:
+        return "", ""
+    return str(route or "")[:160], str(method or "")[:16]
+
+
+def _compute_changed_keys(before: Any, after: Any) -> list[str]:
+    """Return sorted field names that differed between before/after (never values)."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        all_keys = set(before.keys()) | set(after.keys())
+        changed = [
+            str(k)[:64]
+            for k in all_keys
+            if (k not in before) or (k not in after) or (before.get(k) != after.get(k))
+        ]
+        return sorted(set(changed))
+    if before is None and isinstance(after, dict):
+        return sorted({str(k)[:64] for k in after.keys()}) or ["*"]
+    if isinstance(before, dict) and after is None:
+        return sorted({str(k)[:64] for k in before.keys()}) or ["*"]
+    return ["value"] if before != after else []
+
 
 SCHEMA = (
     """
@@ -53,6 +120,8 @@ CREATE TABLE IF NOT EXISTS module_switches (
 );
 """
     + ADMIN_CONFIG_DDL
+    + "\n"
+    + ADMIN_CONFIG_HISTORY_DDL
     + """
 CREATE TABLE IF NOT EXISTS session_registry (id TEXT PRIMARY KEY, identity BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS audit_events (
@@ -109,6 +178,8 @@ CODES = frozenset(
         "compression_stale",
         "notebook_refresh_failed",
         "admin_action_failed",
+        "admin_auth_failed",
+        "admin_auth_rate_limited",
         "owner_dm_uncertain",
         "owner_dm_failed",
         "owner_dm_worker_error",
@@ -191,6 +262,7 @@ class RuntimeState:
         self.gcp_billing = GcpBillingManager(store)
         self.affection = AffectionManager(store)
         self._registered_sessions: set[str] = set()
+        self._history_schema_ready: bool = False
 
     async def event(self, code, source="system", *, diagnostics=None):
         if code not in CODES or source not in {"system", "production", "sandbox", "memory"}:
@@ -230,13 +302,252 @@ class RuntimeState:
         while self.sink.pending:
             await self.event(self.sink.pending.popleft())
 
-    async def save_config(self, key, value):
-        async with self.store.transaction():
-            await self.store.db.execute(
-                "INSERT INTO admin_config VALUES (?,?) ON CONFLICT(key) DO "
-                "UPDATE SET payload=excluded.payload",
-                (key, self.store.vault.seal("admin:" + key, value)),
+    async def _ensure_config_history_table_in_tx(self) -> None:
+        if self._history_schema_ready:
+            return
+        await exec_ddl_statements(self.store.db, ADMIN_CONFIG_HISTORY_DDL)
+        self._history_schema_ready = True
+
+    def _open_admin_config_blob(self, key: str, blob: bytes) -> Any:
+        try:
+            return self.store.vault.open("admin:" + key, blob)
+        except Rejected as exc:
+            if key == "voice_gateway_override" and str(exc) == "ciphertext_context_mismatch":
+                return self.store.vault.open("voice-gateway-override:v1", blob)
+            raise
+
+    def _seal_history_blob(self, key: str, value: Any) -> str:
+        return self.store.vault.seal("admin-history:" + key, value).decode("ascii")
+
+    def _open_history_blob(self, key: str, sealed_text: str) -> Any:
+        return self.store.vault.open("admin-history:" + key, sealed_text.encode("ascii"))
+
+    async def _record_config_history_tx(
+        self,
+        key: str,
+        *,
+        before_val: Any,
+        after_val: Any,
+        has_before: bool,
+        has_after: bool,
+        route: str | None = None,
+        method: str | None = None,
+    ) -> int:
+        await self._ensure_config_history_table_in_tx()
+        ctx_route, ctx_method = _current_audit_context()
+        eff_route = str(route if route is not None else ctx_route)[:160]
+        eff_method = str(method if method is not None else ctx_method)[:16]
+        before_sealed = self._seal_history_blob(key, before_val) if has_before else None
+        after_sealed = self._seal_history_blob(key, after_val) if has_after else None
+        changed = _compute_changed_keys(
+            before_val if has_before else None,
+            after_val if has_after else None,
+        )
+        at_iso = datetime.fromtimestamp(self.clock(), UTC).isoformat()
+        cur = await self.store.db.execute(
+            "INSERT INTO admin_config_history "
+            "(at, key, route, method, before_sealed, after_sealed, changed_keys) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                at_iso,
+                key,
+                eff_route,
+                eff_method,
+                before_sealed,
+                after_sealed,
+                json.dumps(changed, ensure_ascii=False, separators=(",", ":")),
+            ),
+        )
+        new_id = int(cur.lastrowid or 0)
+        await self.store.db.execute(
+            "DELETE FROM admin_config_history WHERE key=? AND id NOT IN "
+            "(SELECT id FROM admin_config_history WHERE key=? ORDER BY id DESC LIMIT ?)",
+            (key, key, CONFIG_HISTORY_LIMIT_PER_KEY),
+        )
+        return new_id
+
+    async def _write_config_in_tx(
+        self,
+        key: str,
+        value: Any,
+        *,
+        route: str | None = None,
+        method: str | None = None,
+    ) -> None:
+        prev_row = await self.store.one("SELECT payload FROM admin_config WHERE key=?", (key,))
+        has_before = prev_row is not None and bool(prev_row[0])
+        before_val = self._open_admin_config_blob(key, bytes(prev_row[0])) if has_before else None
+        await self.store.db.execute(
+            "INSERT INTO admin_config VALUES (?,?) ON CONFLICT(key) DO "
+            "UPDATE SET payload=excluded.payload",
+            (key, self.store.vault.seal("admin:" + key, value)),
+        )
+        await self._record_config_history_tx(
+            key,
+            before_val=before_val,
+            after_val=value,
+            has_before=has_before,
+            has_after=True,
+            route=route,
+            method=method,
+        )
+
+    async def _delete_config_in_tx(
+        self,
+        key: str,
+        *,
+        route: str | None = None,
+        method: str | None = None,
+    ) -> None:
+        prev_row = await self.store.one("SELECT payload FROM admin_config WHERE key=?", (key,))
+        has_before = prev_row is not None and bool(prev_row[0])
+        before_val = self._open_admin_config_blob(key, bytes(prev_row[0])) if has_before else None
+        await self.store.db.execute("DELETE FROM admin_config WHERE key=?", (key,))
+        if has_before:
+            await self._record_config_history_tx(
+                key,
+                before_val=before_val,
+                after_val=None,
+                has_before=True,
+                has_after=False,
+                route=route,
+                method=method,
             )
+
+    async def save_config(
+        self,
+        key: str,
+        value: Any,
+        *,
+        route: str | None = None,
+        method: str | None = None,
+    ):
+        async with self.store.transaction():
+            await self._write_config_in_tx(key, value, route=route, method=method)
+
+    async def delete_config(
+        self,
+        key: str,
+        *,
+        route: str | None = None,
+        method: str | None = None,
+    ):
+        async with self.store.transaction():
+            await self._delete_config_in_tx(key, route=route, method=method)
+
+    async def list_config_history(
+        self, key: str, *, limit: int = CONFIG_HISTORY_LIMIT_PER_KEY
+    ) -> list[dict[str, Any]]:
+        if not isinstance(key, str) or not CONFIG_HISTORY_KEY_RE.fullmatch(key):
+            raise Rejected("invalid_config_key")
+        bounded = max(1, min(CONFIG_HISTORY_LIMIT_PER_KEY, int(limit)))
+        async with self.store.lock:
+            exists = await self.store.one(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='admin_config_history'"
+            )
+            if not exists:
+                return []
+            rows = await self.store.all(
+                "SELECT id, at, route, method, changed_keys "
+                "FROM admin_config_history WHERE key=? ORDER BY id DESC LIMIT ?",
+                (key, bounded),
+            )
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                changed = json.loads(row["changed_keys"])
+                if not isinstance(changed, list):
+                    changed = []
+            except ValueError:
+                changed = []
+            items.append(
+                {
+                    "id": int(row["id"]),
+                    "at": str(row["at"]),
+                    "route": str(row["route"]),
+                    "method": str(row["method"]),
+                    "changed_keys": [str(k)[:64] for k in changed],
+                }
+            )
+        return items
+
+    async def rollback_config_history(
+        self,
+        key: str,
+        history_id: int,
+        *,
+        route: str | None = None,
+        method: str = "ROLLBACK",
+    ) -> dict[str, Any]:
+        if not isinstance(key, str) or not CONFIG_HISTORY_KEY_RE.fullmatch(key):
+            raise Rejected("invalid_config_key")
+        if isinstance(history_id, bool) or not isinstance(history_id, int) or history_id <= 0:
+            raise Rejected("invalid_history_id")
+
+        async with self.store.transaction():
+            await self._ensure_config_history_table_in_tx()
+            hist_row = await self.store.one(
+                "SELECT id, before_sealed FROM admin_config_history WHERE id=? AND key=?",
+                (history_id, key),
+            )
+            if hist_row is None:
+                raise Rejected("config_history_not_found")
+            cur_row = await self.store.one("SELECT payload FROM admin_config WHERE key=?", (key,))
+            has_current = cur_row is not None and bool(cur_row[0])
+            current_val = (
+                self._open_admin_config_blob(key, bytes(cur_row[0])) if has_current else None
+            )
+            raw_before = hist_row["before_sealed"]
+            if raw_before is None:
+                await self.store.db.execute("DELETE FROM admin_config WHERE key=?", (key,))
+                restored_val = None
+                has_after = False
+                restored_deleted = True
+            else:
+                restored_val = self._open_history_blob(key, str(raw_before))
+                await self.store.db.execute(
+                    "INSERT INTO admin_config VALUES (?,?) ON CONFLICT(key) DO "
+                    "UPDATE SET payload=excluded.payload",
+                    (key, self.store.vault.seal("admin:" + key, restored_val)),
+                )
+                has_after = True
+                restored_deleted = False
+            new_history_id = await self._record_config_history_tx(
+                key,
+                before_val=current_val,
+                after_val=restored_val,
+                has_before=has_current,
+                has_after=has_after,
+                route=route,
+                method=method,
+            )
+            changed_keys = _compute_changed_keys(
+                current_val if has_current else None,
+                restored_val if has_after else None,
+            )
+
+        # Synchronize live in-memory runtime state immediately after rollback commit.
+        if key == "filters":
+            self.filters.config = self.filters.env_config
+            self.filters.overridden = False
+            self.filters.initialized = False
+        elif key in {"web_search", "web_search_deepseek"}:
+            self.web_search.initialized = False
+        elif key.startswith("policy:") and restored_deleted:
+            self.s.group_policies.pop(key[7:], None)
+        await self.load_config()
+        if key == "debounce" and hasattr(self.store, "groups"):
+            self.store.groups.config = self.debounce_override or self.env_debounce
+        if key == "budget" and hasattr(self.store, "_load_budget_config"):
+            await self.store._load_budget_config()
+        return {
+            "status": "rolled_back",
+            "key": key,
+            "rolled_back_to_history_id": history_id,
+            "new_history_id": new_history_id,
+            "restored_deleted": restored_deleted,
+            "changed_keys": changed_keys,
+        }
 
     async def load_config(self):
         self._registered_sessions.clear()
@@ -388,12 +699,9 @@ class RuntimeState:
         async with self.debounce_lock:
             async with self.store.transaction():
                 if value is None:
-                    await self.store.db.execute("DELETE FROM admin_config WHERE key='debounce'")
+                    await self._delete_config_in_tx("debounce")
                 else:
-                    await self.store.db.execute(
-                        "INSERT OR REPLACE INTO admin_config VALUES ('debounce',?)",
-                        (self.store.vault.seal("admin:debounce", value.model_dump()),),
-                    )
+                    await self._write_config_in_tx("debounce", value.model_dump())
                 await self.store.groups.retime_pending_in_transaction(value or self.env_debounce)
             self.debounce_override = value
         return self.debounce_status()
@@ -412,26 +720,17 @@ class RuntimeState:
 
     async def _persist_model_preferences(self, value):
         extra = value.model_dump(include={"primary_model", "scene_levels"})
-        await self.store.db.execute(
-            "INSERT OR REPLACE INTO admin_config VALUES ('model_preferences',?)",
-            (self.store.vault.seal("admin:model_preferences", extra),),
-        )
+        await self._write_config_in_tx("model_preferences", extra)
 
     async def _write_thinking(self, value):
         # The original row remains readable by the previous engine during a rollback.
         async with self.store.transaction():
             if value is None:
-                await self.store.db.execute(
-                    "DELETE FROM admin_config WHERE key IN ('thinking','model_preferences')"
-                )
+                await self._delete_config_in_tx("thinking")
+                await self._delete_config_in_tx("model_preferences")
             else:
-                await self.store.db.execute(
-                    "INSERT OR REPLACE INTO admin_config VALUES ('thinking',?)",
-                    (
-                        self.store.vault.seal(
-                            "admin:thinking", value.model_dump(include=set(SETTING_FIELDS))
-                        ),
-                    ),
+                await self._write_config_in_tx(
+                    "thinking", value.model_dump(include=set(SETTING_FIELDS))
                 )
                 await self._persist_model_preferences(value)
         self.s._thinking_override = value
@@ -556,13 +855,9 @@ class RuntimeState:
         async with lock:
             async with self.store.transaction():
                 if value is None:
-                    await self.store.db.execute("DELETE FROM admin_config WHERE key=?", (key,))
+                    await self._delete_config_in_tx(key)
                 else:
-                    await self.store.db.execute(
-                        "INSERT INTO admin_config VALUES (?,?) ON CONFLICT(key) "
-                        "DO UPDATE SET payload=excluded.payload",
-                        (key, self.store.vault.seal("admin:" + key, value.model_dump())),
-                    )
+                    await self._write_config_in_tx(key, value.model_dump())
                 if key == "patrol_limits":
                     deadline = time.time() + effective.patrol_interval_seconds
                     await self.store.db.execute(
@@ -699,12 +994,9 @@ class RuntimeState:
 
     async def persist_rest_hours(self, value):
         if value is None:
-            await self.store.db.execute("DELETE FROM admin_config WHERE key='rest_hours'")
+            await self._delete_config_in_tx("rest_hours")
         else:
-            await self.store.db.execute(
-                "INSERT OR REPLACE INTO admin_config VALUES ('rest_hours',?)",
-                (self.store.vault.seal("admin:rest_hours", value.model_dump()),),
-            )
+            await self._write_config_in_tx("rest_hours", value.model_dump())
 
     def apply_rest_override(self, value):
         self._apply_rest_hours(value if value is not None else self.env_rest_hours)
@@ -736,20 +1028,12 @@ class RuntimeState:
         async with self.store.transaction():
             await self.store.db.execute("DELETE FROM admin_config WHERE key='bot_ids'")
             if value is None:
-                await self.store.db.execute("DELETE FROM admin_config WHERE key='admission'")
+                await self._delete_config_in_tx("admission")
             else:
-                await self.store.db.execute(
-                    "INSERT INTO admin_config VALUES ('admission',?) ON CONFLICT(key) "
-                    "DO UPDATE SET payload=excluded.payload",
-                    (self.store.vault.seal("admin:admission", value.model_dump(mode="json")),),
-                )
+                await self._write_config_in_tx("admission", value.model_dump(mode="json"))
             for gid in added:
                 key = "policy:onebot:" + gid
-                await self.store.db.execute(
-                    "INSERT INTO admin_config VALUES (?,?) ON CONFLICT(key) "
-                    "DO UPDATE SET payload=excluded.payload",
-                    (key, self.store.vault.seal("admin:" + key, "at_only")),
-                )
+                await self._write_config_in_tx(key, "at_only")
         for gid in added:
             self.s.group_policies["onebot:" + gid] = "at_only"
         self._apply_admission(effective)
@@ -826,8 +1110,7 @@ class RuntimeState:
         # Serialize with compression commits, not with the slow model calls.
         async with self.compression_lock:
             if value is None:
-                async with self.store.transaction():
-                    await self.store.db.execute("DELETE FROM admin_config WHERE key='compression'")
+                await self.delete_config("compression")
                 self.compression = self.env_compression
                 self.compression_overridden = False
                 self.s.history_high_tokens = self.env_compression.history_high_tokens
@@ -879,7 +1162,12 @@ class RuntimeState:
             rows = await self.store.all(
                 "SELECT id,identity FROM session_registry ORDER BY id LIMIT 1000"
             )
-        return [
-            (row["id"], Message.model_validate(self.store.vault.open(row["id"], row["identity"])))
-            for row in rows
-        ]
+        if not rows:
+            return []
+        raw_rows = [(row["id"], row["identity"]) for row in rows]
+        vault = self.store.vault
+
+        def _decode() -> list[tuple[str, Message]]:
+            return [(sid, Message.model_validate(vault.open(sid, blob))) for sid, blob in raw_rows]
+
+        return await asyncio.to_thread(_decode)

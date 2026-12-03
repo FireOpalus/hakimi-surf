@@ -150,7 +150,7 @@
   </div>
 </div>
 
-<dialog id="session-dialog">
+<dialog id="session-dialog" aria-labelledby="session-title">
   <h2 id="session-title">会话摘要</h2>
   <p id="session-info" class="muted"></p>
   <textarea id="summary-text" maxlength="800" rows="9" aria-label="滚动摘要"></textarea>
@@ -174,7 +174,7 @@
 
 <dialog id="module-finder" class="finder" aria-labelledby="finder-title">
   <div class="finder-head"><h2 id="finder-title">查找模块或设置</h2><button id="finder-close" type="button" class="icon-button" aria-label="关闭搜索"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
-  <label class="finder-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg><input id="finder-query" type="search" autocomplete="off" maxlength="100" placeholder="输入名称，例如「防抖」" aria-label="搜索模块和设置" role="combobox" aria-autocomplete="list" aria-controls="finder-results" aria-expanded="true"></label>
+  <label class="finder-field"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg><input id="finder-query" type="search" autocomplete="off" maxlength="100" placeholder="输入名称，例如「防抖」" aria-label="搜索模块和设置" role="combobox" aria-autocomplete="list" aria-controls="finder-results" aria-expanded="false"></label>
   <div id="finder-results" class="finder-results" role="listbox" aria-label="匹配的模块和设置"></div>
   <p id="finder-empty" class="finder-empty" role="status" hidden>没有匹配的设置，试试模块名称。</p>
 </dialog>

@@ -3,19 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .admin_common import body, domain_lock, read_binary_upload, require_component, service
+from .admin_common import (
+    body,
+    domain_lock,
+    require_component,
+    service,
+    stream_binary_upload_to_file,
+)
 from .security import Rejected
+from .song_schemas import (
+    _SONG_FINDER_CANDIDATE_ID_RE,
+    _sanitize_drive_id,
+    parse_learn_song_params,
+    parse_learn_song_source,
+    validate_song_meta,
+)
 from .songs import (
     ALLOWED_SONG_EXTENSIONS,
     ALLOWED_SONG_MIMES,
     AVAILABLE_COVER_ENGINES,
     DEFAULT_COVER_ENGINE,
     MAX_BACKING_GAIN_DB,
+    MAX_LEARN_UPLOAD_BYTES,
     MAX_REF_VOICE_UPLOAD_BYTES,
     MAX_SONG_DURATION_SECONDS,
     MAX_SONG_LIBRARY_BYTES,
@@ -24,15 +40,19 @@ from .songs import (
     MAX_SONGS,
     MIN_BACKING_GAIN_DB,
     MIN_SONG_PITCH,
+    SongLibrary,
     _safe_learn_upload_name,
     validate_clip_window,
     validate_song_title,
 )
 
+log = logging.getLogger("hakimi")
 router = APIRouter(prefix="/admin/api/songs")
 
 MAX_ADMIN_INBOX_UPLOAD_BYTES = MAX_SONG_UPLOAD_BYTES
 MAX_ADMIN_REF_VOICE_UPLOAD_BYTES = MAX_REF_VOICE_UPLOAD_BYTES
+_ALLOWED_UPLOAD_MIMES = ALLOWED_SONG_MIMES | {"audio/x-flac"}
+_DRIVE_REFRESH_COOLDOWN_SECONDS = 5.0
 
 _BAD_REQUEST_CODES = frozenset(
     {
@@ -258,7 +278,7 @@ def _parse_stream_audio_headers(
     if request.headers.get("content-encoding", "identity") != "identity":
         raise HTTPException(415, "compressed_song_upload_forbidden")
     content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
-    if content_type not in ALLOWED_SONG_MIMES:
+    if content_type not in _ALLOWED_UPLOAD_MIMES:
         raise HTTPException(415, invalid_audio_code)
 
     raw_len = request.headers.get("content-length")
@@ -312,16 +332,49 @@ def _wants_refresh(request: Request) -> bool:
     return False
 
 
+def _refresh_cooldown_map(request: Request) -> dict[str, float]:
+    state = request.app.state
+    table = getattr(state, "song_refresh_cooldowns", None)
+    if not isinstance(table, dict):
+        table = {}
+        state.song_refresh_cooldowns = table
+    return table
+
+
+def _effective_force_refresh(request: Request, kind: str, requested: bool) -> bool:
+    """Allow immediate manual refresh while dampening rapid bursts to protect Drive quota."""
+    if not requested:
+        return False
+    cooldowns = _refresh_cooldown_map(request)
+    now = time.monotonic()
+    last = cooldowns.get(kind, float("-inf"))
+    if (now - last) < _DRIVE_REFRESH_COOLDOWN_SECONDS:
+        return False
+    cooldowns[kind] = now
+    return True
+
+
+def _clear_refresh_cooldown(request: Request, *kinds: str) -> None:
+    cooldowns = _refresh_cooldown_map(request)
+    if not kinds:
+        cooldowns.clear()
+        return
+    for kind in kinds:
+        cooldowns.pop(kind, None)
+
+
 @router.get("/storage")
 async def song_storage(request: Request):
     lib = library(request)
-    return await lib.drive_storage_status(probe=True, force_refresh=_wants_refresh(request))
+    force = _effective_force_refresh(request, "storage", _wants_refresh(request))
+    return await lib.drive_storage_status(probe=True, force_refresh=force)
 
 
 @router.post("/storage/refresh")
 async def refresh_song_storage(request: Request):
     lib = library(request)
-    return await lib.drive_storage_status(probe=True, force_refresh=True)
+    force = _effective_force_refresh(request, "storage", True)
+    return await lib.drive_storage_status(probe=True, force_refresh=force)
 
 
 @router.put("/storage")
@@ -329,7 +382,9 @@ async def update_song_storage(request: Request):
     payload = await body(request, SongStorageBody)
     async with domain_lock(request, "songs"):
         try:
-            return await library(request).set_drive_folder_id(payload.drive_songs_folder_id)
+            res = await library(request).set_drive_folder_id(payload.drive_songs_folder_id)
+            _clear_refresh_cooldown(request)
+            return res
         except Rejected as exc:
             raise _map_song_rejected(exc) from None
 
@@ -338,7 +393,9 @@ async def update_song_storage(request: Request):
 async def reset_song_storage(request: Request):
     async with domain_lock(request, "songs"):
         try:
-            return await library(request).set_drive_folder_id(None)
+            res = await library(request).set_drive_folder_id(None)
+            _clear_refresh_cooldown(request)
+            return res
         except Rejected as exc:
             raise _map_song_rejected(exc) from None
 
@@ -346,7 +403,8 @@ async def reset_song_storage(request: Request):
 @router.get("/inbox")
 async def song_inbox(request: Request):
     try:
-        return await library(request).list_inbox(force_refresh=_wants_refresh(request))
+        force = _effective_force_refresh(request, "inbox", _wants_refresh(request))
+        return await library(request).list_inbox(force_refresh=force)
     except Rejected as exc:
         raise _map_song_rejected(exc) from None
 
@@ -354,7 +412,8 @@ async def song_inbox(request: Request):
 @router.post("/inbox/refresh")
 async def refresh_song_inbox(request: Request):
     try:
-        return await library(request).list_inbox(force_refresh=True)
+        force = _effective_force_refresh(request, "inbox", True)
+        return await library(request).list_inbox(force_refresh=force)
     except Rejected as exc:
         raise _map_song_rejected(exc) from None
 
@@ -382,13 +441,15 @@ async def upload_song_inbox(request: Request):
         raise HTTPException(408, "song_inbox_upload_timeout") from None
     except Rejected as exc:
         raise _map_song_rejected(exc) from None
+    _clear_refresh_cooldown(request, "inbox", "storage")
     return {"file_id": res["file_id"], "name": res["name"], "size": res["size"]}
 
 
 @router.get("/voices")
 async def song_voices(request: Request):
     try:
-        return await library(request).list_voices(force_refresh=_wants_refresh(request))
+        force = _effective_force_refresh(request, "voices", _wants_refresh(request))
+        return await library(request).list_voices(force_refresh=force)
     except Rejected as exc:
         raise _map_song_rejected(exc) from None
 
@@ -396,7 +457,8 @@ async def song_voices(request: Request):
 @router.post("/voices/refresh")
 async def refresh_song_voices(request: Request):
     try:
-        return await library(request).list_voices(force_refresh=True)
+        force = _effective_force_refresh(request, "voices", True)
+        return await library(request).list_voices(force_refresh=force)
     except Rejected as exc:
         raise _map_song_rejected(exc) from None
 
@@ -424,6 +486,7 @@ async def upload_song_ref_voice(request: Request):
         raise HTTPException(408, "song_ref_voice_upload_timeout") from None
     except Rejected as exc:
         raise _map_song_rejected(exc) from None
+    _clear_refresh_cooldown(request, "voices", "storage")
     return {"file_id": res["file_id"], "name": res["name"], "size": res["size"]}
 
 
@@ -439,32 +502,44 @@ async def upload(request: Request):
         _float_header(request, "x-song-start", default=0.0),
         _float_header(request, "x-song-duration", default=MAX_SONG_DURATION_SECONDS),
     )
-    raw = await read_binary_upload(
+    lib = library(request)
+    async with stream_binary_upload_to_file(
         request,
-        allowed_mimes=ALLOWED_SONG_MIMES,
+        allowed_mimes=_ALLOWED_UPLOAD_MIMES,
         max_bytes=MAX_SONG_UPLOAD_BYTES,
         timeout_seconds=180,
         compressed_error="compressed_song_upload_forbidden",
         mime_error="song_audio_required",
         size_error="song_upload_too_large",
         timeout_error="song_upload_timeout",
-    )
-    return await library(request).upload(
-        title,
-        raw,
-        artist=artist,
-        tags=tags,
-        filename=filename,
-        start_sec=start_sec,
-        duration_sec=duration_sec,
-    )
+        prefix="hakimi-song-upload-",
+    ) as (tmp_path, _total_bytes):
+        raw = await asyncio.to_thread(tmp_path.read_bytes)
+        try:
+            res = await lib.upload(
+                title,
+                raw,
+                artist=artist,
+                tags=tags,
+                filename=filename,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+            )
+        finally:
+            raw = b""
+        _clear_refresh_cooldown(request, "storage")
+        return res
 
 
 @router.post("/search-sources")
 async def search_sources(request: Request):
     payload = await body(request, SearchSourcesBody)
+    lib = library(request)
+    if not payload.query.strip():
+        raise HTTPException(400, "invalid_query")
+    request.app.state.admin_auth.costly(bucket="songs_search", limit=5, window=60.0)
     try:
-        return await library(request).search_remote_sources(
+        return await lib.search_remote_sources(
             payload.query,
             artist=payload.artist,
             strategy=payload.strategy,
@@ -477,25 +552,133 @@ async def search_sources(request: Request):
 @router.post("/fetch-to-inbox")
 async def fetch_to_inbox(request: Request):
     payload = await body(request, FetchToInboxBody)
-    async with domain_lock(request, "songs"):
-        try:
-            return await library(request).fetch_remote_source_to_inbox(
+    lib = library(request)
+    try:
+        clean_candidate = str(payload.candidate_id or "").strip()
+        if clean_candidate and not _SONG_FINDER_CANDIDATE_ID_RE.fullmatch(clean_candidate):
+            raise Rejected("invalid_query")
+        clean_query = " ".join(str(payload.query or "").split()).strip()
+        clean_title = (
+            validate_song_title(payload.title)
+            if payload.title and str(payload.title).strip()
+            else ""
+        )
+        if not clean_candidate and not clean_query and not clean_title:
+            raise Rejected("invalid_query")
+        clean_artist = validate_song_meta(payload.artist, max_len=60) if payload.artist else ""
+        use_split_lock = (
+            isinstance(lib, SongLibrary)
+            and getattr(lib.fetch_remote_source_to_inbox, "__func__", None)
+            is SongLibrary.fetch_remote_source_to_inbox
+        )
+        if use_split_lock and (
+            not lib._use_direct_drive("upload_drive_inbox")
+            and not callable(getattr(lib.compute, "upload_drive_inbox", None))
+        ):
+            raise Rejected("song_drive_not_configured")
+    except Rejected as exc:
+        raise _map_song_rejected(exc) from None
+
+    request.app.state.admin_auth.costly(bucket="songs_fetch", limit=5, window=60.0)
+    try:
+        if not use_split_lock:
+            res = await lib.fetch_remote_source_to_inbox(
                 payload.query,
                 title=payload.title,
                 artist=payload.artist,
                 candidate_id=payload.candidate_id,
                 strategy=payload.strategy,
             )
-        except Rejected as exc:
-            raise _map_song_rejected(exc) from None
+            _clear_refresh_cooldown(request, "inbox", "storage")
+            return res
+
+        # Download runs outside domain_lock("songs") so other song controls stay responsive.
+        (
+            raw_source,
+            safe_name,
+            mime_type,
+            source_provider,
+            meta_dict,
+        ) = await lib._fetch_remote_song_source(
+            clean_title or clean_query[:60],
+            clean_artist,
+            query=clean_query,
+            candidate_id=clean_candidate,
+            strategy=payload.strategy,
+        )
+        async with domain_lock(request, "songs"):
+            uploaded = await lib._upload_inbox_bytes(safe_name, raw_source, mime_type=mime_type)
+            _clear_refresh_cooldown(request, "inbox", "storage")
+        raw_file_id = uploaded.get("file_id") if isinstance(uploaded, dict) else ""
+        file_id = _sanitize_drive_id(raw_file_id)
+        if not file_id:
+            raise Rejected("song_drive_invalid_file")
+        out_name = str(uploaded.get("name") or safe_name)
+        log.info(
+            "event=song_finder_saved_to_inbox provider=%s bytes=%d candidate=%s",
+            source_provider,
+            len(raw_source),
+            bool(clean_candidate),
+        )
+        return {
+            "file_id": file_id,
+            "name": out_name,
+            "size": len(raw_source),
+            "provider": source_provider,
+            "title": str(meta_dict.get("title") or clean_title or clean_query)[:160],
+            "uploader": str(meta_dict.get("uploader") or "")[:80],
+            "duration_sec": round(float(meta_dict.get("duration_sec") or 0.0), 1),
+            "song_finder": lib.song_finder_status(),
+        }
+    except Rejected as exc:
+        raise _map_song_rejected(exc) from None
 
 
 @router.post("/learn")
 async def learn(request: Request):
     payload = await body(request, LearnSongBody)
+    lib = library(request)
     async with domain_lock(request, "songs"):
         try:
-            return await library(request).request_learn_song(
+            params = parse_learn_song_params(
+                title=payload.title,
+                artist=payload.artist,
+                tags=payload.tags,
+                pitch=payload.pitch,
+                engine=payload.engine,
+                ref_voice=payload.ref_voice,
+                ref_audio_file_id=payload.ref_audio_file_id,
+                svc_steps=payload.svc_steps,
+                model_name=payload.model_name,
+                index_rate=(float(payload.index_rate) if payload.index_rate is not None else None),
+                protect=(float(payload.protect) if payload.protect is not None else None),
+                volume_envelope=(
+                    float(payload.volume_envelope) if payload.volume_envelope is not None else None
+                ),
+                backing_gain_db=(
+                    float(payload.backing_gain_db) if payload.backing_gain_db is not None else None
+                ),
+                skip_backing=payload.skip_backing,
+                skip_dereverb=payload.skip_dereverb,
+                gpu=payload.gpu,
+            )
+            if hasattr(lib, "_compute_configured") and not lib._compute_configured():
+                raise Rejected("colab_unconfigured")
+            parse_learn_song_source(
+                clean_title=params.title,
+                audio_bytes=None,
+                audio_filename="",
+                inbox_filename=payload.inbox_filename,
+                inbox_file_id=payload.inbox_file_id,
+                auto_search=payload.auto_search,
+                max_learn_upload_bytes=MAX_LEARN_UPLOAD_BYTES,
+            )
+        except Rejected as exc:
+            raise _map_song_rejected(exc) from None
+
+        request.app.state.admin_auth.costly(bucket="songs_learn", limit=5, window=60.0)
+        try:
+            res = await lib.request_learn_song(
                 payload.title,
                 artist=payload.artist,
                 tags=payload.tags,
@@ -521,6 +704,8 @@ async def learn(request: Request):
                 gpu=payload.gpu,
                 requester="admin",
             )
+            _clear_refresh_cooldown(request, "storage", "inbox", "voices")
+            return res
         except Rejected as exc:
             raise _map_song_rejected(exc) from None
 

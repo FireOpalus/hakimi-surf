@@ -75,10 +75,14 @@
   <div class="card" id="world-rhythm"><div class="row between"><h2>世界作息与调度</h2><button id="refresh-rest-hours" type="button" class="secondary">刷新作息</button></div>
     <p id="rest-hours-status" class="muted" role="status"></p>
     <form id="life-config-form">
-      <div class="row"><label><input id="life-enabled" type="checkbox"> 启用世界引擎</label><label><input id="rest-enabled" type="checkbox"> 定时睡眠</label><label><input id="rest-day-enabled" type="checkbox"> 自主小憩</label><label><input id="rest-owner-private" type="checkbox"> 休息时响应 Owner 私聊</label></div>
+      <div class="row"><label><input id="life-enabled" type="checkbox"> 启用世界引擎</label><label><input id="rest-enabled" type="checkbox"> 定时睡眠</label><label><input id="rest-day-enabled" type="checkbox"> 自主小憩</label><label><input id="rest-owner-private" type="checkbox"> 休息时响应 Owner 私聊</label><label><input id="life-resonance-enabled" type="checkbox"> 启用语义共鸣分享</label></div>
       <div class="grid"><label>入睡时间<input id="rest-start" type="time" required></label><label>起床时间<input id="rest-end" type="time" required></label></div>
       <p id="wake-window" class="rhythm-preview" aria-live="polite"></p>
-      <div class="grid"><label for="life-max-daily">自主活动共用每日上限（0–30 次）<input id="life-max-daily" type="number" min="0" max="30" step="1" required></label></div>
+      <div class="grid">
+        <label for="life-max-daily">自主活动共用每日上限（0–30 次）<input id="life-max-daily" type="number" min="0" max="30" step="1" required></label>
+        <label for="life-max-owner-daily">Owner 主动私聊每日上限（0–30，留空跟随共用）<input id="life-max-owner-daily" type="number" min="0" max="30" step="1" placeholder="留空跟随共用"></label>
+        <label for="life-max-group-daily">群聊主动冒泡每日上限（0–30，留空跟随共用）<input id="life-max-group-daily" type="number" min="0" max="30" step="1" placeholder="留空跟随共用"></label>
+      </div>
       <p class="muted">白天由哈基米结合精力、无聊度与挂念值自行安排活动或小憩。入睡–起床时段统一作为睡眠与主动消息免打扰时间；清醒每小时消耗 2 点精力并累积 24 点无聊度，睡眠每 4 分钟恢复 1 点，小憩前 10 分钟每 1 分钟恢复 1 点、10–30 分钟每 2 分钟恢复 1 点、30 分钟后每 6 分钟恢复 1 点（每日最多 2 次，冷却 3 小时，入睡前 2 小时不小憩）。</p>
       <details>
         <summary>规划与休眠间隔</summary>
