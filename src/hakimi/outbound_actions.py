@@ -140,10 +140,31 @@ class ChatActionTrigger(BaseModel):
     arguments_json: str | None = None
 
 
-BILI_LOOKUP_PUBLIC_MODES = frozenset({"search_video", "search_user", "trending"})
+BILI_LOOKUP_PUBLIC_MODES = frozenset({"search_video", "search_user", "trending", "watch_video"})
 BILI_LOOKUP_OWNER_MODES = frozenset(
     {"toview", "favorites", "history", "live_following", "rich_dynamics"}
 )
+_BILI_WATCH_QUERY_RE = re.compile(
+    r"^(BV[1-9A-HJ-NP-Za-km-z]{10})(?:(?:#| +)[pP]=([1-9][0-9]{0,2}))?$",
+    re.ASCII,
+)
+
+
+def parse_bili_watch_query(raw: str | None) -> tuple[str, int] | None:
+    """Strictly parse a Bilibili `watch_video` target (`BV...` with optional `#p=N` / ` p=N`)."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = clean_text(raw).strip()
+    if not cleaned or "\n" in cleaned or "\r" in cleaned or "\t" in cleaned:
+        return None
+    match = _BILI_WATCH_QUERY_RE.fullmatch(cleaned)
+    if not match:
+        return None
+    bvid = match.group(1)
+    page = int(match.group(2)) if match.group(2) else 1
+    if not (1 <= page <= 999):
+        return None
+    return bvid, page
 
 
 class BiliLookup(BaseModel):
@@ -152,6 +173,7 @@ class BiliLookup(BaseModel):
         "search_video",
         "search_user",
         "trending",
+        "watch_video",
         "toview",
         "favorites",
         "history",
@@ -330,6 +352,7 @@ def _sanitize_bili_lookup(
     *,
     allow: bool,
     allow_owner_browse: bool,
+    allow_watch: bool,
     abstain: bool,
     settings,
 ) -> BiliLookup | None:
@@ -337,6 +360,8 @@ def _sanitize_bili_lookup(
         return None
     mode = raw.mode
     if mode in BILI_LOOKUP_OWNER_MODES and not allow_owner_browse:
+        return None
+    if mode == "watch_video" and not allow_watch:
         return None
     secrets = configured_secrets(settings) if settings else []
     raw_query = raw.query if isinstance(raw.query, str) else ""
@@ -347,6 +372,13 @@ def _sanitize_bili_lookup(
         or any(s and len(s) >= 8 and (s in raw_query or s in cleaned_query) for s in secrets)
     ):
         return None
+    if mode == "watch_video":
+        parsed = parse_bili_watch_query(raw_query)
+        if parsed is None:
+            return None
+        bvid, page = parsed
+        normalized = bvid if page == 1 else f"{bvid}#p={page}"
+        return BiliLookup(mode="watch_video", query=normalized)
     if mode in {"search_video", "search_user"}:
         if not (1 <= len(cleaned_query) <= MAX_BILI_LOOKUP_QUERY_CHARS):
             return None
@@ -383,6 +415,7 @@ def parse_actions(
     allow_web_search: bool = False,
     allow_bili_lookup: bool = False,
     allow_bili_owner_browse: bool = False,
+    allow_bili_watch: bool = False,
 ):
     try:
         value = json.loads(raw)
@@ -499,6 +532,7 @@ def parse_actions(
         actions.bili_lookup,
         allow=allow_bili_lookup,
         allow_owner_browse=allow_bili_owner_browse,
+        allow_watch=allow_bili_watch,
         abstain=actions.abstain,
         settings=settings,
     )

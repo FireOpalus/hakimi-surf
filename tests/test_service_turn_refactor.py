@@ -573,6 +573,11 @@ async def test_natural_language_bili_search_skips_pre_gate_web_search_and_rewrit
                 assert search_only is True
                 return turn1
             assert payload.get("bili_lookup_status") == "grounded"
+            assert payload.get("bili_lookup_available") is True
+            assert payload.get("bili_watch_available") is True
+            assert payload.get("bili_lookup_requested") is None
+            assert payload.get("bili_lookup_owner_browse") is None
+            assert payload.get("web_search_available") is None
             findings = payload.get("bili_lookup_findings") or {}
             assert findings["mode"] == "search_video"
             assert findings["items"][0]["bvid"] == "BV1xx411c7mD"
@@ -714,3 +719,756 @@ async def test_bili_lookup_privacy_gate_and_graceful_failure(settings, store, me
         assert "冷却" in reply["text"]
     finally:
         await svc.stop()
+
+
+async def test_bili_two_hop_search_then_watch_video_chain(settings, store, message):
+    """2-hop search -> watch_video fetches material, runs VideoWatch, and replies naturally."""
+    from hakimi.bot_server import assemble_chat_input
+    from hakimi.gemini_generate import SchemaRetryGuard
+    from hakimi.outbound_actions import BILI_LOOKUP_PUBLIC_MODES, CHAT_RESPONSE_FORMAT
+
+    assert "watch_video" in BILI_LOOKUP_PUBLIC_MODES
+    bili_schema = CHAT_RESPONSE_FORMAT["$defs"]["BiliLookup"]
+    assert "watch_video" in bili_schema["properties"]["mode"]["enum"]
+    assert set(bili_schema["required"]) == {"mode", "query"}
+    assert set(CHAT_RESPONSE_FORMAT["required"]) == set(ChatActions.model_fields)
+
+    await store.runtime.set_rest_hours(RestHoursConfig(enabled=False))
+    await store.runtime.web_search.save(WebSearchConfig(enabled=True, daily_limit=5))
+
+    video = Video(
+        bvid="BV1xx411c7mD",
+        mid="54321",
+        title="卜肉熊最新评测：开源桌面小工具合集",
+        description="本期盘点 3 个超好用的效率小工具",
+        author="卜肉熊",
+        published_at=1700000000,
+    )
+    bili_search_calls: list[tuple[str, str, int]] = []
+    public_material_calls: list[tuple[str, int]] = []
+    analyze_calls: list[tuple[str, int | None, str, bool]] = []
+
+    class _TwoHopGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.intent = RouteDecision("chat", tier=1, need_external_lookup=True)
+            self.web_search_calls: list[str] = []
+            self.chat_gen_count = 0
+            self.summary_gen_count = 0
+
+        async def search(self, query, subject, **kwargs):
+            self.web_search_calls.append(query)
+            return "unexpected google fallback"
+
+        async def generate(self, payload, subject, **kwargs):
+            await call_guard(kwargs)
+            if kwargs.get("summary"):
+                self.summary_gen_count += 1
+                assert payload.get("bvid") == video.bvid
+                assert payload.get("page") == 2
+                assert "字幕实测" in payload.get("subtitle_excerpt", "")
+                return "正片第2P实测了窗口平铺与剪贴板工具，结论是轻量稳定。"
+
+            self.chat_gen_count += 1
+            if self.chat_gen_count == 1:
+                assert payload.get("bili_lookup_available") is True
+                assert payload.get("bili_watch_available") is True
+                assert payload.get("bili_lookup_requested") is True
+                assert "web_search_status" not in payload
+                assembled1 = assemble_chat_input(payload, kwargs["message"], settings)
+                assert "watch_video" in assembled1
+                turn1 = _action_json(
+                    bubbles=[""],
+                    bili_lookup={"mode": "search_video", "query": "卜肉熊"},
+                )
+                _, abstained, search_only = SchemaRetryGuard._validate_chat_actions(turn1)
+                assert abstained is False and search_only is True
+                return turn1
+
+            if self.chat_gen_count == 2:
+                assert payload.get("bili_lookup_status") == "grounded"
+                assert payload.get("bili_lookup_available") is True
+                assert payload.get("bili_watch_available") is True
+                assert payload.get("bili_lookup_requested") is None
+                assert payload.get("bili_lookup_owner_browse") is None
+                assert payload.get("web_search_available") is None
+                assert payload.get("web_search_requested") is None
+                assert kwargs["route"].tier == 2
+                assembled2 = assemble_chat_input(payload, kwargs["message"], settings)
+                assert "bili_lookup_findings" in assembled2
+                assert "bili_lookup_result_hint" in assembled2
+                assert "watch_video" in assembled2
+                turn2 = _action_json(
+                    bubbles=[""],
+                    bili_lookup={"mode": "watch_video", "query": "BV1xx411c7mD p=2"},
+                )
+                _, abstained, search_only = SchemaRetryGuard._validate_chat_actions(turn2)
+                assert abstained is False and search_only is True
+                return turn2
+
+            assert self.chat_gen_count == 3
+            assert payload.get("bili_lookup_available") is None
+            assert payload.get("bili_watch_available") is None
+            assert payload.get("bili_watch_status") == "done"
+            watch_findings = payload.get("bili_watch_findings") or {}
+            assert watch_findings["bvid"] == video.bvid
+            assert watch_findings["page"] == 2
+            assert "卜肉熊最新评测" in watch_findings["title"]
+            assert watch_findings["mode"] == "text"
+            assert watch_findings["scope"] == "full_subtitle"
+            assert "窗口平铺" in watch_findings["summary"]
+            assembled3 = assemble_chat_input(payload, kwargs["message"], settings)
+            assert "bili_watch_findings" in assembled3
+            assert "bili_watch_result_hint" in assembled3
+            return _action_json(
+                bubbles=[
+                    "帮主人搜到卜肉熊最新那期（BV1xx411c7mD）还看完第2P啦，主要实测了窗口平铺和剪贴板工具，轻量又稳喵~"
+                ]
+            )
+
+    gw = _TwoHopGateway()
+    bili = FakeBili([video])
+    svc = Service(settings, store, gw, bili, FakeSender())
+    try:
+
+        async def _fake_search(keyword, *, search_type="video", page=1, limit=10):
+            del page
+            bili_search_calls.append((keyword, search_type, limit))
+            return {
+                "keyword": keyword,
+                "search_type": search_type,
+                "items": [
+                    {
+                        "bvid": video.bvid,
+                        "title": video.title,
+                        "up": video.author,
+                        "views": 64000,
+                        "duration": "08:12",
+                    }
+                ],
+            }
+
+        async def _fake_public_material(v, guard=None, *, page=1):
+            if guard:
+                await guard()
+            public_material_calls.append((v.bvid, page))
+            return {
+                "bvid": v.bvid,
+                "page": page,
+                "title": v.title,
+                "description": v.description,
+                "duration": 492,
+                "subtitle_excerpt": "字幕实测：第2P展示窗口平铺与剪贴板历史，内存占用极低。",
+                "subtitle_complete": True,
+                "subtitle_status": "ok",
+                "hot_comments_unverified": ["好耶，立刻装上！"],
+                "material_scope": "full_subtitle",
+            }
+
+        orig_analyze = svc.video_watch.analyze
+
+        async def _spy_analyze(bvid, material, subject, lane, **kwargs):
+            analyze_calls.append(
+                (bvid, material.get("page"), lane, bool(kwargs.get("force_video", False)))
+            )
+            return await orig_analyze(bvid, material, subject, lane, **kwargs)
+
+        svc.bili_watcher.search = _fake_search  # type: ignore[method-assign]
+        svc.bili_watcher.public_material = _fake_public_material  # type: ignore[method-assign]
+        svc.video_watch.analyze = _spy_analyze  # type: ignore[method-assign]
+
+        msg = message.model_copy(
+            update={
+                "event_id": "evt-bili-2hop-1",
+                "text": "帮我去B站搜一下卜肉熊顺便看看最新那期讲了啥",
+            }
+        )
+        await svc.handle_message(_make_job(store, msg, "job-bili-2hop-1"))
+
+        assert gw.chat_gen_count == 3
+        assert gw.summary_gen_count == 1
+        assert gw.web_search_calls == []
+        assert bili_search_calls == [("卜肉熊", "video", 6)]
+        assert bili.calls == [video.bvid]
+        assert public_material_calls == [(video.bvid, 2)]
+        assert analyze_calls == [(video.bvid, 2, "chat", False)]
+
+        reply = await store.claim_reply()
+        assert reply is not None
+        assert "窗口平铺" in reply["text"]
+    finally:
+        await svc.stop()
+
+
+async def test_bili_direct_one_hop_watch_video_from_followup_context(settings, store, message):
+    """Follow-up watch request without a URL runs 1-hop `watch_video` and blocks chaining."""
+    from hakimi.bot_server import assemble_chat_input
+    from hakimi.video_watch import VideoAnalysis
+
+    await store.runtime.set_rest_hours(RestHoursConfig(enabled=False))
+
+    video = Video(
+        bvid="BV1xx411c7mD",
+        mid="12345",
+        title="科普：猫猫为什么喜欢纸箱",
+        description="动物行为学小课堂",
+        author="动物观察员",
+        published_at=1700000100,
+    )
+    watch_calls: list[str] = []
+
+    class _OneHopWatchGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.intent = RouteDecision("chat", tier=1)
+            self.gen_count = 0
+
+        async def generate(self, payload, subject, **kwargs):
+            await call_guard(kwargs)
+            self.gen_count += 1
+            if self.gen_count == 1:
+                assert payload.get("bili_lookup_available") is True
+                assert payload.get("bili_watch_available") is True
+                return _action_json(
+                    bubbles=[""],
+                    bili_lookup={"mode": "watch_video", "query": video.bvid},
+                )
+            assert self.gen_count == 2
+            assert payload.get("bili_lookup_available") is None
+            assert payload.get("bili_watch_available") is None
+            assert payload.get("web_search_available") is None
+            assert kwargs["route"].tier == 2
+            assert payload.get("bili_watch_status") == "done"
+            wf = payload.get("bili_watch_findings") or {}
+            assert wf["bvid"] == video.bvid
+            assert wf["page"] == 1
+            assert wf["scope"] == "partial_subtitle"
+            assert wf["note"] == "disabled"
+            assert "纸箱能降低猫咪压力" in wf["summary"]
+            assembled2 = assemble_chat_input(payload, kwargs["message"], settings)
+            assert "bili_watch_findings" in assembled2
+            assert "bili_watch_result_hint" in assembled2
+            # Even if the model tries a second watch_video on Pass 2, it must be stripped.
+            return _action_json(
+                bubbles=["看完了喵！纸箱能给猫猫安全感还能降压力，难怪本喵也想钻进去~"],
+                bili_lookup={"mode": "watch_video", "query": "BV1Q541167Qg"},
+            )
+
+    gw = _OneHopWatchGateway()
+    bili = FakeBili([video])
+    svc = Service(settings, store, gw, bili, FakeSender())
+    try:
+        # Simulate prior turn mentioning the BV ID; user now refers to it without URL/BV.
+        await svc.sessions.remember(
+            message,
+            "搜个猫猫视频",
+            f"搜到一条《{video.title}》（{video.bvid}）！",
+        )
+
+        # Fake public_material deliberately omits `page` kwarg to verify supports_kwarg fallback.
+        async def _legacy_public_material(v, guard=None):
+            if guard:
+                await guard()
+            return {
+                "bvid": v.bvid,
+                "title": v.title,
+                "description": v.description,
+                "subtitle_excerpt": "纸箱能提供封闭感并降低猫咪压力。",
+                "material_scope": "partial_subtitle",
+            }
+
+        async def _fake_analyze(bvid, material, subject, lane, **kwargs):
+            del material, subject, lane, kwargs
+            watch_calls.append(bvid)
+            return VideoAnalysis(
+                text="视频讲解了纸箱能降低猫咪压力并帮助保暖。",
+                material_scope="partial_subtitle",
+                mode="text",
+                reason="disabled",
+            )
+
+        svc.bili_watcher.public_material = _legacy_public_material  # type: ignore[method-assign]
+        svc.video_watch.analyze = _fake_analyze  # type: ignore[method-assign]
+
+        followup = message.model_copy(
+            update={"event_id": "evt-bili-1hop-watch", "text": "帮我看看你刚说的那个视频讲了啥"}
+        )
+        await svc.handle_message(_make_job(store, followup, "job-bili-1hop-watch"))
+
+        assert gw.gen_count == 2
+        assert bili.calls == [video.bvid]
+        assert watch_calls == [video.bvid]
+
+        reply = await store.claim_reply()
+        assert reply is not None
+        assert "纸箱" in reply["text"]
+        assert reply["actions"]["bili_lookup"] is None
+    finally:
+        await svc.stop()
+
+
+async def test_bili_watch_video_validation_anti_loop_and_graceful_failure(settings, store, message):
+    """Strict BV validation, Hop-2 search anti-loop, and graceful degradation on watch errors."""
+    from hakimi.outbound_actions import parse_actions
+
+    # 1. `allow_bili_watch` defaults to False and gates `watch_video` strictly per hop
+    raw_valid = _action_json(
+        bubbles=[""], bili_lookup={"mode": "watch_video", "query": "BV1xx411c7mD"}
+    )
+    parsed_gated, _ = parse_actions(
+        raw_valid,
+        public=False,
+        settings=settings,
+        allow_bili_lookup=True,
+    )
+    assert parsed_gated.bili_lookup is None
+
+    # 2. Normalization of valid BV + page variants
+    for raw_q, expected_q in (
+        ("BV1xx411c7mD", "BV1xx411c7mD"),
+        ("BV1xx411c7mD#p=1", "BV1xx411c7mD"),
+        ("BV1xx411c7mD#p=2", "BV1xx411c7mD#p=2"),
+        ("BV1xx411c7mD p=12", "BV1xx411c7mD#p=12"),
+        ("BV1xx411c7mD#P=999", "BV1xx411c7mD#p=999"),
+    ):
+        parsed_ok, _ = parse_actions(
+            _action_json(bubbles=[""], bili_lookup={"mode": "watch_video", "query": raw_q}),
+            public=True,
+            settings=settings,
+            allow_bili_lookup=True,
+            allow_bili_watch=True,
+        )
+        assert parsed_ok.bili_lookup is not None
+        assert parsed_ok.bili_lookup.mode == "watch_video"
+        assert parsed_ok.bili_lookup.query == expected_q
+
+    # 3. Strict rejection of URLs, free text, invalid pages, bad BV IDs, and secrets
+    secret_val = settings.gemini_api_key.get_secret_value()
+    for bad_q in (
+        None,
+        "",
+        "https://www.bilibili.com/video/BV1xx411c7mD",
+        "https://evil.example/BV1xx411c7mD",
+        "BV1xx411c7mD?p=2",
+        "BV1xx411c7mD#p=0",
+        "BV1xx411c7mD#p=1000",
+        "BV1xx411c7mD 看看讲了啥",
+        "BV1xx411c7mD\np=2",
+        "bv1xx411c7mD",
+        "BV100411c7mD",
+        "BV1short",
+        f"BV1xx411c7mD {secret_val}",
+    ):
+        parsed_bad, _ = parse_actions(
+            _action_json(bubbles=[""], bili_lookup={"mode": "watch_video", "query": bad_q}),
+            public=False,
+            settings=settings,
+            allow_bili_lookup=True,
+            allow_bili_watch=True,
+        )
+        assert parsed_bad.bili_lookup is None, f"expected rejection for {bad_q!r}"
+
+    await store.runtime.set_rest_hours(RestHoursConfig(enabled=False))
+
+    # 4. Hop 2 anti-loop: non-watch `bili_lookup` (e.g. second `search_video`) on Pass 2 is stripped
+    search_hits = 0
+
+    class _Hop2LoopAttemptGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.intent = RouteDecision("chat", tier=1)
+            self.gen_count = 0
+
+        async def generate(self, payload, subject, **kwargs):
+            await call_guard(kwargs)
+            self.gen_count += 1
+            if self.gen_count == 1:
+                return _action_json(
+                    bubbles=[""], bili_lookup={"mode": "search_video", "query": "猫猫"}
+                )
+            # Pass 2 tries to chain another search_video instead of watch_video -> must NOT loop!
+            return _action_json(
+                bubbles=["搜到啦，这期看起来很有意思喵~"],
+                bili_lookup={"mode": "search_video", "query": "二次搜索"},
+            )
+
+    gw_loop = _Hop2LoopAttemptGateway()
+    svc_loop = Service(settings, store, gw_loop, FakeBili(), FakeSender())
+    try:
+
+        async def _fake_search(keyword, *, search_type="video", page=1, limit=10):
+            nonlocal search_hits
+            del keyword, search_type, page, limit
+            search_hits += 1
+            return {"items": [{"bvid": "BV1xx411c7mD", "title": "猫猫日常", "up": "UP"}]}
+
+        svc_loop.bili_watcher.search = _fake_search  # type: ignore[method-assign]
+        msg_loop = message.model_copy(
+            update={"event_id": "evt-bili-antiloop", "text": "帮我去B站搜一下猫猫"}
+        )
+        await svc_loop.handle_message(_make_job(store, msg_loop, "job-bili-antiloop"))
+        assert gw_loop.gen_count == 2
+        assert search_hits == 1
+        reply_loop = await store.claim_reply()
+        assert reply_loop is not None
+        assert reply_loop["actions"]["bili_lookup"] is None
+    finally:
+        await svc_loop.stop()
+
+    # 5. Graceful degradation on `bili_account_cooling_down` and `daily_limit`
+    for err_code, fail_in_material in (
+        ("bili_account_cooling_down", True),
+        ("daily_limit", False),
+    ):
+        video = Video(
+            bvid="BV1xx411c7mD",
+            mid="12345",
+            title="测试视频",
+            description="简介",
+            author="UP",
+            published_at=1700000200,
+        )
+
+        class _WatchFailGateway(FakeGateway):
+            def __init__(self, expected_err: str, target_bvid: str):
+                super().__init__()
+                self.expected_err = expected_err
+                self.target_bvid = target_bvid
+                self.intent = RouteDecision("chat", tier=1)
+                self.gen_count = 0
+
+            async def generate(self, payload, subject, **kwargs):
+                await call_guard(kwargs)
+                self.gen_count += 1
+                if self.gen_count == 1:
+                    return _action_json(
+                        bubbles=[""],
+                        bili_lookup={"mode": "watch_video", "query": self.target_bvid},
+                    )
+                assert payload.get("bili_watch_status") == self.expected_err
+                assert "bili_watch_findings" not in payload
+                return _action_json(bubbles=[f"暂时看不了这个视频（{self.expected_err}）喵~"])
+
+        gw_fail = _WatchFailGateway(err_code, video.bvid)
+        svc_fail = Service(settings, store, gw_fail, FakeBili([video]), FakeSender())
+        try:
+            if fail_in_material:
+
+                async def _fail_material(v, guard=None, *, page=1, _code=err_code):
+                    del v, guard, page
+                    raise Rejected(_code)
+
+                svc_fail.bili_watcher.public_material = _fail_material  # type: ignore[method-assign]
+            else:
+
+                async def _ok_material(v, guard=None, *, page=1):
+                    del guard, page
+                    return {"bvid": v.bvid, "title": v.title, "material_scope": "metadata_only"}
+
+                async def _fail_analyze(bvid, material, subject, lane, _code=err_code, **kwargs):
+                    del bvid, material, subject, lane, kwargs
+                    raise Rejected(_code)
+
+                svc_fail.bili_watcher.public_material = _ok_material  # type: ignore[method-assign]
+                svc_fail.video_watch.analyze = _fail_analyze  # type: ignore[method-assign]
+
+            msg_fail = message.model_copy(
+                update={
+                    "event_id": f"evt-watch-fail-{err_code}",
+                    "text": "帮我看看你刚才提到的那个视频",
+                }
+            )
+            await svc_fail.handle_message(_make_job(store, msg_fail, f"job-watch-fail-{err_code}"))
+            assert gw_fail.gen_count == 2
+            assert svc_fail.counters["bili_watch_failed"] == 1
+            reply_fail = await store.claim_reply()
+            assert reply_fail is not None
+            assert err_code in reply_fail["text"]
+        finally:
+            await svc_fail.stop()
+
+
+async def test_bili_stripped_empty_lookup_recovers_instead_of_blank_reply(settings, store, message):
+    """Stripped Hop-1/Hop-2 lookup with empty bubbles recovers cleanly via one final LLM pass."""
+    await store.runtime.set_rest_hours(RestHoursConfig(enabled=False))
+
+    # 1. Hop-1 `bubbles=[""]` + invalid `watch_video` URL -> Pass 2 recovers with real text
+    class _Hop1BadUrlGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.intent = RouteDecision("chat", tier=1)
+            self.gen_count = 0
+
+        async def generate(self, payload, subject, **kwargs):
+            await call_guard(kwargs)
+            self.gen_count += 1
+            if self.gen_count == 1:
+                return _action_json(
+                    bubbles=[""],
+                    bili_lookup={
+                        "mode": "watch_video",
+                        "query": "https://www.bilibili.com/video/BV1xx411c7mD",
+                    },
+                )
+            assert self.gen_count == 2
+            assert payload.get("bili_lookup_available") is None
+            assert payload.get("bili_watch_available") is None
+            assert payload.get("web_search_available") is None
+            assert payload.get("bili_watch_status") == "invalid_bvid"
+            return _action_json(bubbles=["抱歉没拿到有效 BV 号，发我 BV 号就能帮你看喵~"])
+
+    gw1 = _Hop1BadUrlGateway()
+    bili1 = FakeBili()
+    svc1 = Service(settings, store, gw1, bili1, FakeSender())
+    try:
+        analyze_hits1 = 0
+
+        async def _forbid_analyze1(*args, **kwargs):
+            nonlocal analyze_hits1
+            del args, kwargs
+            analyze_hits1 += 1
+            raise AssertionError("video_watch.analyze must not run on stripped invalid URL")
+
+        svc1.video_watch.analyze = _forbid_analyze1  # type: ignore[method-assign]
+        msg1 = message.model_copy(
+            update={"event_id": "evt-hop1-bad-url", "text": "帮我看看你刚说的那个视频"}
+        )
+        await svc1.handle_message(_make_job(store, msg1, "job-hop1-bad-url"))
+        assert gw1.gen_count == 2
+        assert bili1.calls == []
+        assert analyze_hits1 == 0
+        reply1 = await store.claim_reply()
+        assert reply1 is not None
+        assert "有效 BV 号" in reply1["text"]
+    finally:
+        await svc1.stop()
+
+    # 2. Hop-2 `bubbles=[""]` + invalid `watch_video` URL OR disallowed `search_video` -> Pass 3
+    for case_name, bad_hop2_lookup, expect_invalid_bvid in (
+        (
+            "hop2-bad-url",
+            {"mode": "watch_video", "query": "https://www.bilibili.com/video/BV1xx411c7mD"},
+            True,
+        ),
+        (
+            "hop2-disallowed-search",
+            {"mode": "search_video", "query": "重复搜索"},
+            False,
+        ),
+    ):
+
+        class _Hop2RecoverGateway(FakeGateway):
+            def __init__(self, hop2_payload: dict[str, object], expect_err: bool):
+                super().__init__()
+                self.hop2_payload = hop2_payload
+                self.expect_err = expect_err
+                self.intent = RouteDecision("chat", tier=1)
+                self.gen_count = 0
+
+            async def generate(self, payload, subject, **kwargs):
+                await call_guard(kwargs)
+                self.gen_count += 1
+                if self.gen_count == 1:
+                    return _action_json(
+                        bubbles=[""],
+                        bili_lookup={"mode": "search_video", "query": "卜肉熊"},
+                    )
+                if self.gen_count == 2:
+                    assert payload.get("bili_lookup_status") == "grounded"
+                    assert payload.get("bili_lookup_available") is True
+                    assert payload.get("bili_watch_available") is True
+                    return _action_json(bubbles=[""], bili_lookup=self.hop2_payload)
+                assert self.gen_count == 3
+                assert payload.get("bili_lookup_available") is None
+                assert payload.get("bili_watch_available") is None
+                assert payload.get("bili_lookup_findings") is not None
+                if self.expect_err:
+                    assert payload.get("bili_watch_status") == "invalid_bvid"
+                else:
+                    assert "bili_watch_status" not in payload
+                return _action_json(bubbles=["搜到卜肉熊这期《工具合集》（BV1xx411c7mD）啦喵~"])
+
+        gw2 = _Hop2RecoverGateway(bad_hop2_lookup, expect_invalid_bvid)
+        svc2 = Service(settings, store, gw2, FakeBili(), FakeSender())
+        try:
+            search_calls2 = 0
+            watch_calls2 = 0
+
+            async def _fake_search2(keyword, *, search_type="video", page=1, limit=10):
+                nonlocal search_calls2
+                del keyword, search_type, page, limit
+                search_calls2 += 1
+                return {"items": [{"bvid": "BV1xx411c7mD", "title": "工具合集", "up": "卜肉熊"}]}
+
+            async def _forbid_watch2(*args, **kwargs):
+                nonlocal watch_calls2
+                del args, kwargs
+                watch_calls2 += 1
+                raise AssertionError("_execute_bili_watch must not run on stripped Hop-2 lookup")
+
+            svc2.bili_watcher.search = _fake_search2  # type: ignore[method-assign]
+            svc2.video_watch.analyze = _forbid_watch2  # type: ignore[method-assign]
+
+            msg2 = message.model_copy(
+                update={
+                    "event_id": f"evt-{case_name}",
+                    "text": "帮我去B站搜一下卜肉熊顺便看看最新那期讲了啥",
+                }
+            )
+            await svc2.handle_message(_make_job(store, msg2, f"job-{case_name}"))
+            assert gw2.gen_count == 3
+            assert search_calls2 == 1
+            assert watch_calls2 == 0
+            reply2 = await store.claim_reply()
+            assert reply2 is not None
+            assert "BV1xx411c7mD" in reply2["text"]
+        finally:
+            await svc2.stop()
+
+
+async def test_bili_watch_direct_watched_guard_and_affection_text_only_fallback(
+    settings, store, message
+):
+    """`direct_video_watched` disables watch capability; Lv.3 affection uses text-only summary."""
+    from hakimi.affection_rules import AffectionConfig, capabilities_for_score
+
+    await store.runtime.set_rest_hours(RestHoursConfig(enabled=False))
+    await store.runtime.affection.set_config(AffectionConfig(enabled=True))
+
+    # 1. `direct_video_watched=True` forces `_bili_lookup_capability` -> `allow_watch=False`
+    svc_cap = Service(settings, store, FakeGateway(), FakeBili(), FakeSender())
+    try:
+        owner_caps = capabilities_for_score(100, is_owner=True)
+        base_ctx = TurnContext(
+            job=_make_job(store, message, "job-cap-check"),
+            turn=None,  # type: ignore[arg-type]
+            message=message,
+            members=[message],
+            watermark="wm-cap",
+            aff=store.runtime.affection,
+            caps=owner_caps,
+            caps_msg=message,
+            aff_active=True,
+            direct_chat=True,
+            direct=message.text,
+            deep=False,
+            public=False,
+            verified_owner_turn=True,
+            direct_video_watched=False,
+        )
+        can_lookup, _, can_watch = svc_cap._bili_lookup_capability(base_ctx, allow_lookup=True)
+        assert can_lookup is True
+        assert can_watch is True
+
+        base_ctx.direct_video_watched = True
+        can_lookup2, _, can_watch2 = svc_cap._bili_lookup_capability(base_ctx, allow_lookup=True)
+        assert can_lookup2 is True
+        assert can_watch2 is False
+    finally:
+        await svc_cap.stop()
+
+    # 2. `aff_active=True` with Lv.3 member (`allow_bili_summary=True`, `allow_video_watch=False`)
+    #    uses text-only `ai.screen` + `ai.generate(summary=True)` without `video_watch.analyze`.
+    video = Video(
+        bvid="BV1xx411c7mD",
+        mid="99887",
+        title="普通群友点播字幕视频",
+        description="只读字幕简介测试",
+        author="科普UP",
+        published_at=1700000300,
+    )
+    gid = next(iter(settings.onebot_allowed_groups))
+    lv3_msg = message.model_copy(
+        update={
+            "event_id": "evt-lv3-watch",
+            "kind": "group",
+            "conversation_id": gid,
+            "user_id": "34567",
+            "addressed": True,
+            "attention_reason": "mention",
+            "text": "帮我看看你刚说的那个视频讲了啥",
+        }
+    )
+    source_screens: list[dict] = []
+    analyze_hits = 0
+
+    class _AffTextOnlyGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.intent = RouteDecision("chat", tier=1)
+            self.chat_gen_count = 0
+            self.summary_gen_count = 0
+
+        async def screen(self, payload, subject, *, purpose="source", **kwargs):
+            await call_guard(kwargs)
+            if (
+                purpose == "source"
+                and isinstance(payload, dict)
+                and payload.get("bvid") == video.bvid
+            ):
+                source_screens.append(copy.deepcopy(payload))
+            return await super().screen(payload, subject, purpose=purpose, **kwargs)
+
+        async def generate(self, payload, subject, **kwargs):
+            await call_guard(kwargs)
+            if kwargs.get("summary"):
+                self.summary_gen_count += 1
+                assert payload.get("bvid") == video.bvid
+                assert "完整字幕片段" in payload.get("subtitle_excerpt", "")
+                return "字幕要点：视频总结了三个实用 Python 调试技巧。"
+            self.chat_gen_count += 1
+            if self.chat_gen_count == 1:
+                assert payload.get("bili_lookup_available") is True
+                assert payload.get("bili_watch_available") is True
+                return _action_json(
+                    bubbles=[""],
+                    bili_lookup={"mode": "watch_video", "query": video.bvid},
+                )
+            assert self.chat_gen_count == 2
+            assert payload.get("bili_watch_status") == "done"
+            wf = payload.get("bili_watch_findings") or {}
+            assert wf["mode"] == "text"
+            assert wf["scope"] == "full_subtitle"
+            assert "三个实用 Python 调试技巧" in wf["summary"]
+            return _action_json(bubbles=["刚帮你扫完字幕了，里面讲了三个 Python 调试技巧"])
+
+    gw_aff = _AffTextOnlyGateway()
+    svc_aff = Service(settings, store, gw_aff, FakeBili([video]), FakeSender())
+    try:
+
+        async def _fake_material_aff(v, guard=None, *, page=1):
+            del guard, page
+            return {
+                "bvid": v.bvid,
+                "title": v.title,
+                "description": v.description,
+                "subtitle_excerpt": "完整字幕片段：介绍断点、日志和 profiler 三个调试技巧。",
+                "subtitle_complete": True,
+                "subtitle_status": "ok",
+                "material_scope": "full_subtitle",
+            }
+
+        async def _forbid_analyze_aff(*args, **kwargs):
+            nonlocal analyze_hits
+            del args, kwargs
+            analyze_hits += 1
+            raise AssertionError("Lv.3 member must NOT call video_watch.analyze")
+
+        svc_aff.bili_watcher.public_material = _fake_material_aff  # type: ignore[method-assign]
+        svc_aff.video_watch.analyze = _forbid_analyze_aff  # type: ignore[method-assign]
+
+        lv3_caps = await store.runtime.affection.capabilities_for(lv3_msg)
+        assert lv3_caps.allow_bili_summary is True
+        assert lv3_caps.allow_video_watch is False
+
+        await svc_aff.handle_message(_make_job(store, lv3_msg, "job-lv3-watch"))
+
+        assert analyze_hits == 0
+        assert len(source_screens) == 1
+        assert gw_aff.summary_gen_count == 1
+        assert gw_aff.chat_gen_count == 2
+        reply_aff = await store.claim_reply()
+        assert reply_aff is not None
+        assert "调试技巧" in reply_aff["text"]
+    finally:
+        await svc_aff.stop()
