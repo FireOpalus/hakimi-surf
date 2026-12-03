@@ -74,6 +74,8 @@ SVC_BLACKWELL_TORCH_PACKAGES: tuple[str, ...] = (
 DUAL_UPLOAD_RESERVE_SEC = 180.0
 DUAL_SECOND_ENGINE_MIN_BUDGET_SEC = 120.0
 DUAL_SECOND_ENGINE_TIME_FACTOR = 0.85
+POST_COVER_CACHE_MIN_BUDGET_SEC = 600.0
+_GZIP_FALLBACK_MAX_BYTES = 64 * 1024 * 1024
 
 SVC_PIP_PACKAGES: tuple[str, ...] = (
     "torch==2.5.1",
@@ -343,17 +345,18 @@ def _ensure_ffmpeg() -> None:
 
 
 def _ensure_svc_system_deps() -> None:
-    """Ensure ffmpeg, sox, and git are installed for 44.1 kHz SVC engines."""
+    """Ensure ffmpeg, sox, git, and zstd are installed for 44.1 kHz SVC engines."""
     if (
         shutil.which("ffmpeg")
         and shutil.which("ffprobe")
         and shutil.which("sox")
         and shutil.which("git")
+        and shutil.which("zstd")
     ):
         return
-    log("Installing ffmpeg/sox/git via apt-get for SVC runtime...")
+    log("Installing ffmpeg/sox/git/zstd via apt-get for SVC runtime...")
     _run(["apt-get", "update", "-qq"])
-    _run(["apt-get", "install", "-y", "-qq", "ffmpeg", "sox", "libsox-fmt-all", "git"])
+    _run(["apt-get", "install", "-y", "-qq", "ffmpeg", "sox", "libsox-fmt-all", "git", "zstd"])
 
 
 def _link_shared_hf_cache(repo_dir: Path, shared_cache_dir: Path) -> None:
@@ -990,7 +993,7 @@ def _compress_tar_to_zst(raw_tar: Path, output_path: Path) -> str:
     try:
         if zstd_bin:
             proc = subprocess.run(
-                [zstd_bin, "-T0", "-3", "-q", "-f", str(raw_tar), "-o", str(tmp_out)],
+                [zstd_bin, "-T0", "-1", "-q", "-f", str(raw_tar), "-o", str(tmp_out)],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -999,7 +1002,14 @@ def _compress_tar_to_zst(raw_tar: Path, output_path: Path) -> str:
                 tmp_out.replace(output_path)
                 return "zstd"
             tmp_out.unlink(missing_ok=True)
-        # Fallback to gzip compression when zstd CLI is unavailable on host/test env.
+        # Fallback to gzip compression only for small archives (host/test envs without zstd);
+        # single-threaded Python gzip on multi-GB weights stalls for >10 minutes on Colab.
+        raw_size = raw_tar.stat().st_size if raw_tar.is_file() else 0
+        if raw_size > _GZIP_FALLBACK_MAX_BYTES:
+            raise RuntimeError(
+                f"zstd binary required for large archive ({raw_size} B > "
+                f"{_GZIP_FALLBACK_MAX_BYTES} B)"
+            )
         import gzip
 
         with raw_tar.open("rb") as src, gzip.open(tmp_out, "wb", compresslevel=3) as dst:
@@ -1225,10 +1235,11 @@ def pack_svc_weight_cache(
     *,
     sep_models_dir: Path = DEFAULT_SEP_MODELS_DIR,
     svc_hf_cache: Path = DEFAULT_SVC_HF_CACHE,
+    include_svc_hf_cache: bool = True,
 ) -> dict[str, Any]:
-    """Pack BS-RoFormer `sep_models` + `/content/svc-hf-cache` weights into `.tar.zst`."""
+    """Pack BS-RoFormer `sep_models` (and optionally `svc_hf_cache`) into `.tar.zst`."""
     sep_entries = _collect_weight_entries(sep_models_dir, "sep_models")
-    svc_entries = _collect_hf_cache_entries(svc_hf_cache)
+    svc_entries = _collect_hf_cache_entries(svc_hf_cache) if include_svc_hf_cache else []
     entries = sep_entries + svc_entries
     if not entries:
         raise FileNotFoundError("No SVC or separator weight files found to pack into cache archive")
@@ -1597,6 +1608,7 @@ def _writeback_drive_cache(
     rvc_venv: Path = DEFAULT_RVC_VENV,
     sep_venv: Path = DEFAULT_SEP_VENV,
     fingerprint: str = "",
+    include_svc_hf_cache: bool = True,
 ) -> bool:
     """Atomically write cache archive first, then commit `.manifest.json` to Drive."""
     if not drive_token or not cache_folder_id:
@@ -1619,7 +1631,10 @@ def _writeback_drive_cache(
     try:
         if cache_type == "svc_weights":
             packed = pack_svc_weight_cache(
-                archive_path, sep_models_dir=sep_models_dir, svc_hf_cache=svc_hf_cache
+                archive_path,
+                sep_models_dir=sep_models_dir,
+                svc_hf_cache=svc_hf_cache,
+                include_svc_hf_cache=include_svc_hf_cache,
             )
             archive_name = f"{cache_key}.tar.zst"
             mime_type = (
@@ -4171,6 +4186,8 @@ def _maybe_writeback_cover_weight_cache(
     drive_token: str,
     meta: dict[str, Any],
     raw_engine: str,
+    *,
+    remaining_budget_sec: float | None = None,
 ) -> None:
     cache_folder = os.environ.get("HAKIMI_CACHE_FOLDER_ID", "").strip()
     if not (
@@ -4185,6 +4202,13 @@ def _maybe_writeback_cover_weight_cache(
         for c in (meta.get("candidates") or ())
     ):
         log("Skipping post-cover weight cache writeback due to tight job time budget.")
+        return
+    if remaining_budget_sec is not None and remaining_budget_sec < POST_COVER_CACHE_MIN_BUDGET_SEC:
+        log(
+            "Skipping post-cover weight cache writeback "
+            f"(remaining time budget {remaining_budget_sec:.0f}s < "
+            f"{POST_COVER_CACHE_MIN_BUDGET_SEC:.0f}s)."
+        )
         return
     eff_req_engine = str(meta.get("engine_requested") or raw_engine or "dual").strip().lower()
     if eff_req_engine == "rvc":
@@ -4201,7 +4225,13 @@ def _maybe_writeback_cover_weight_cache(
             work_dir=DEFAULT_WORK_DIR,
         )
     else:
-        if not _has_svc_cached_weights(DEFAULT_SEP_MODELS_DIR, DEFAULT_SVC_HF_CACHE):
+        include_svc_hf = _env_bool("HAKIMI_CACHE_INCLUDE_SVC_HF", False)
+        has_weights = (
+            _has_svc_cached_weights(DEFAULT_SEP_MODELS_DIR, DEFAULT_SVC_HF_CACHE)
+            if include_svc_hf
+            else bool(_collect_weight_entries(DEFAULT_SEP_MODELS_DIR, "sep_models"))
+        )
+        if not has_weights:
             return
         w_key = compute_weight_cache_key("svc")
         written = _writeback_drive_cache(
@@ -4212,6 +4242,7 @@ def _maybe_writeback_cover_weight_cache(
             sep_models_dir=DEFAULT_SEP_MODELS_DIR,
             svc_hf_cache=DEFAULT_SVC_HF_CACHE,
             work_dir=DEFAULT_WORK_DIR,
+            include_svc_hf_cache=include_svc_hf,
         )
     print(
         CACHE_STATUS_PREFIX
@@ -4223,6 +4254,7 @@ def _maybe_writeback_cover_weight_cache(
 
 
 def _handle_env_cover(drive_token: str) -> None:
+    cover_started = time.monotonic()
     source_path = Path(os.environ.get("HAKIMI_SOURCE_AUDIO", "/content/work/source_song"))
     raw_engine = os.environ.get("HAKIMI_COVER_ENGINE", "").strip().lower()
     pth_env = os.environ.get("HAKIMI_PTH_PATH", "").strip()
@@ -4241,6 +4273,7 @@ def _handle_env_cover(drive_token: str) -> None:
     svc_cfg = _env_float("HAKIMI_SVC_CFG", DEFAULT_SVC_CFG)
     raw_budget = os.environ.get("HAKIMI_COVER_TIME_BUDGET_SEC", "").strip()
     time_budget_sec = _env_float("HAKIMI_COVER_TIME_BUDGET_SEC", 0.0) if raw_budget else None
+    effective_budget = time_budget_sec if (time_budget_sec and time_budget_sec > 0) else None
 
     direct_inputs = _download_cover_direct_inputs(
         drive_token,
@@ -4275,13 +4308,23 @@ def _handle_env_cover(drive_token: str) -> None:
         fallback_start_sec=_env_float("HAKIMI_FALLBACK_START_SEC", 60.0),
         chunk_mb=chunk_mb,
         skip_chunk_split=use_direct_outputs,
-        time_budget_sec=time_budget_sec if (time_budget_sec and time_budget_sec > 0) else None,
+        time_budget_sec=effective_budget,
     )
     if use_direct_outputs:
         _upload_cover_outputs_to_drive(
             drive_token, songs_folder, meta, direct_inputs, chunk_mb=chunk_mb
         )
-    _maybe_writeback_cover_weight_cache(drive_token, meta, raw_engine)
+    remaining_budget_sec = (
+        max(0.0, effective_budget - (time.monotonic() - cover_started))
+        if effective_budget is not None
+        else None
+    )
+    _maybe_writeback_cover_weight_cache(
+        drive_token,
+        meta,
+        raw_engine,
+        remaining_budget_sec=remaining_budget_sec,
+    )
 
 
 _ENV_ACTION_HANDLERS: dict[str, Callable[[str], None]] = {
