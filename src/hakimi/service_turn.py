@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import functools
 import hashlib
+import json
 import re
 import time
 import uuid
@@ -37,8 +38,13 @@ from .group_pipeline import other_mentions, record_line
 from .media_turn import PRIOR_AUDIO_REF_RE, PRIOR_IMAGE_REF_RE, recall_historical_images
 from .memory_compressor import check_memory_text
 from .mentions import parse_reply, valid_at_targets
-from .models import Message
-from .outbound_actions import BILI_LOOKUP_OWNER_MODES, BiliLookup, parse_actions
+from .models import Message, Video
+from .outbound_actions import (
+    BILI_LOOKUP_OWNER_MODES,
+    BiliLookup,
+    parse_actions,
+    parse_bili_watch_query,
+)
 from .outgoing import (
     platform_supports_emoji_like,
     platform_supports_quick_ack,
@@ -82,7 +88,7 @@ _BOT_NEARBY_SCREEN_CACHE_MAX = 512
 _BOT_NEARBY_SCREEN_CACHE_TTL = 360.0
 _BILI_BRAND_RE = re.compile(r"(?:[bB]站|哔哩哔哩|bilibili|小破站)", re.IGNORECASE)
 _BILI_LOOKUP_VERB_RE = re.compile(
-    r"(?:搜|查|找|热门|排行|榜单|必看|稍后再看|收藏夹|历史记录|关注|开播|直播|动态|[uU][pP]主|视频)"
+    r"(?:搜|查|找|看(?:一下|一?看|片)|热门|排行|榜单|必看|稍后再看|收藏夹|历史记录|关注|开播|直播|动态|[uU][pP]主|视频)"
 )
 
 
@@ -90,6 +96,40 @@ def _has_bilibili_lookup_cue(text: str) -> bool:
     if not isinstance(text, str) or not text.strip():
         return False
     return bool(_BILI_BRAND_RE.search(text) and _BILI_LOOKUP_VERB_RE.search(text))
+
+
+def _extract_raw_lookup_request(raw_output: str) -> tuple[str | None, bool]:
+    """Inspect raw JSON output for an attempted `bili_lookup` or `search_query`."""
+    try:
+        parsed = json.loads(raw_output)
+    except (ValueError, TypeError):
+        return None, False
+    if not isinstance(parsed, dict):
+        return None, False
+    raw_bili = parsed.get("bili_lookup")
+    raw_bili_mode = (
+        raw_bili.get("mode")
+        if isinstance(raw_bili, dict) and isinstance(raw_bili.get("mode"), str)
+        else None
+    )
+    raw_sq = parsed.get("search_query")
+    has_raw_sq = isinstance(raw_sq, str) and bool(raw_sq.strip())
+    return raw_bili_mode, (raw_bili is not None or has_raw_sq)
+
+
+def _actions_have_deliverable_content(actions: Any) -> bool:
+    """Return True if parsed `ChatActions` intentionally abstain or carry user-visible output."""
+    if actions.abstain:
+        return True
+    if any(str(b or "").strip() for b in actions.bubbles):
+        return True
+    return bool(
+        actions.voice_text
+        or actions.sing_song
+        or (actions.sticker is not None and actions.sticker.label)
+        or actions.emoji_like
+        or actions.poke_qq
+    )
 
 
 def _sanitize_bili_lookup_items(
@@ -291,6 +331,8 @@ class TurnContext:
     web_search_model_available: bool = False
     bili_lookup_available: bool = False
     bili_lookup_owner_browse: bool = False
+    bili_watch_available: bool = False
+    direct_video_watched: bool = False
     gen_trace: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
@@ -1686,7 +1728,9 @@ class _ServiceTurnMixin:
             )
         await self._message_guard(ctx)
 
-    def _bili_lookup_capability(self, ctx: TurnContext, *, allow_lookup: bool) -> tuple[bool, bool]:
+    def _bili_lookup_capability(
+        self, ctx: TurnContext, *, allow_lookup: bool
+    ) -> tuple[bool, bool, bool]:
         message = ctx.message
         if (
             not allow_lookup
@@ -1695,20 +1739,203 @@ class _ServiceTurnMixin:
             or "bili_lookup_status" in ctx.payload
             or not bool(getattr(self.s, "bilibili_enabled", False))
         ):
-            return False, False
+            return False, False, False
         modules = getattr(self, "modules", None)
         if modules is not None and modules.inactive_reason("bilibili_surf"):
-            return False, False
+            return False, False, False
         watcher = getattr(self, "bili_watcher", None)
         if watcher is None or not (hasattr(watcher, "search") and hasattr(watcher, "trending")):
-            return False, False
+            return False, False, False
         allow_owner_browse = bool(
             message.kind == "private"
             and not ctx.public
             and ctx.verified_owner_turn
             and hasattr(watcher, "browse")
         )
-        return True, allow_owner_browse
+        allow_watch = bool(
+            getattr(self, "video_watch", None) is not None
+            and getattr(self, "bili", None) is not None
+            and hasattr(watcher, "public_material")
+            and "bili_watch_status" not in ctx.payload
+            and not ctx.direct_video_watched
+            and can_watch_video(message, ctx.members)
+            and (not ctx.aff_active or ctx.caps.allow_bili_summary)
+        )
+        return True, allow_owner_browse, allow_watch
+
+    async def _execute_bili_watch(self, ctx: TurnContext, lookup: BiliLookup) -> None:
+        message = ctx.message
+        self.store.groups.phase(message, "generating")
+        ctx.payload["bili_watch_status"] = "unavailable"
+        parsed_ref = parse_bili_watch_query(lookup.query)
+        if parsed_ref is None:
+            ctx.payload["bili_watch_status"] = "invalid_bvid"
+            await self._message_guard(ctx)
+            return
+        bvid, page = parsed_ref
+        await self._message_guard(ctx)
+        watcher = getattr(self, "bili_watcher", None)
+        bili = getattr(self, "bili", None)
+        video_watch = getattr(self, "video_watch", None)
+        if (
+            watcher is None
+            or bili is None
+            or video_watch is None
+            or not hasattr(watcher, "public_material")
+            or (ctx.aff_active and not ctx.caps.allow_bili_summary)
+        ):
+            return
+        if getattr(getattr(video_watch, "config", None), "enabled", False):
+            deadline = message.created_at + 900
+            if deadline > float(ctx.job.get("expires", 0) or 0):
+                ctx.job["expires"] = deadline
+                async with self.store.transaction():
+                    await self.store.db.execute(
+                        "UPDATE jobs SET expires=? WHERE id=? AND status='working'",
+                        (deadline, ctx.job["id"]),
+                    )
+        try:
+            try:
+                video_meta = await bili.video(bvid)
+            except Rejected as exc:
+                if str(exc) in _SEARCH_RETHROW_ERRORS or str(exc) in {
+                    "bili_account_cooling_down",
+                    "bili_account_risk",
+                    "bili_cookie_expired",
+                    "invalid_bvid",
+                }:
+                    raise
+                video_meta = Video(
+                    bvid=bvid,
+                    mid="",
+                    title="",
+                    description="",
+                    author="",
+                    published_at=0,
+                )
+            pm_fn = watcher.public_material
+            pm_kwargs: dict[str, Any] = {}
+            if _callable_supports_kwarg(pm_fn, "guard"):
+                pm_kwargs["guard"] = ctx.guard
+            if _callable_supports_kwarg(pm_fn, "page"):
+                pm_kwargs["page"] = page
+            material = await pm_fn(video_meta, **pm_kwargs)
+            if page > 1 and isinstance(material, dict) and "page" not in material:
+                material = {**material, "page": page}
+            if (
+                not ctx.sandbox
+                and not self.bot_guard.known_bot(message)
+                and hasattr(watcher, "lookup_watched")
+            ):
+                prior = await watcher.lookup_watched(bvid, message=message)
+                if prior and isinstance(material, dict):
+                    material = {**material, "patrol_deja_vu": prior}
+            with model_work("bili.chat_watch", message.event_id or ctx.job["id"]):
+                if not ctx.aff_active or ctx.caps.allow_video_watch:
+                    analysis = await video_watch.analyze(
+                        bvid,
+                        material,
+                        ctx.job["subject"],
+                        "chat",
+                        message=message,
+                        deep=ctx.deep,
+                        force_video=False,
+                        guard=ctx.guard,
+                    )
+                    raw_summary = analysis.text
+                    watch_mode = str(getattr(analysis, "mode", "text") or "text")
+                    watch_scope = str(
+                        getattr(
+                            analysis,
+                            "material_scope",
+                            getattr(analysis, "scope", "metadata_only"),
+                        )
+                        or "metadata_only"
+                    )
+                    watch_reason = getattr(analysis, "reason", None)
+                else:
+                    mat_payload = video_watch.bounded(material, ctx.direct, patrol=False)
+                    await self.ai.screen(
+                        mat_payload,
+                        ctx.job["subject"],
+                        purpose="source",
+                        budget_lane="chat",
+                        message=message,
+                        before_call=ctx.guard,
+                    )
+                    await self._message_guard(ctx)
+                    raw_summary = await self.ai.generate(
+                        mat_payload,
+                        ctx.job["subject"],
+                        summary=True,
+                        deep=ctx.deep,
+                        budget_lane="chat",
+                        message=message,
+                        before_call=ctx.guard,
+                    )
+                    watch_mode = "text"
+                    watch_scope = str(
+                        mat_payload.get("material_scope", "metadata_only") or "metadata_only"
+                    )
+                    watch_reason = None
+            secrets = configured_secrets(self.s)
+            raw_title = (
+                (material.get("title") if isinstance(material, dict) else None)
+                or getattr(video_meta, "title", "")
+                or ""
+            )
+            clean_title = ""
+            if isinstance(raw_title, str) and raw_title.strip():
+                try:
+                    clean_title = safe_output(
+                        " ".join(clean_text(raw_title).split()).strip(),
+                        secrets,
+                        limit=120,
+                    )
+                except Rejected:
+                    clean_title = ""
+            filtered_summary = filter_reply_links(str(raw_summary or ""), public=ctx.public)
+            cleaned_summary = clean_text(filtered_summary).strip()
+            clean_summary = (
+                safe_output(cleaned_summary, secrets, limit=1500) if cleaned_summary else ""
+            )
+            if not clean_summary:
+                ctx.payload["bili_watch_status"] = "empty"
+                await self._message_guard(ctx)
+                return
+            clean_mode = (
+                safe_output(" ".join(clean_text(watch_mode).split()).strip(), secrets, limit=48)
+                if watch_mode.strip()
+                else "text"
+            )
+            clean_scope = (
+                safe_output(" ".join(clean_text(watch_scope).split()).strip(), secrets, limit=48)
+                if watch_scope.strip()
+                else "metadata_only"
+            )
+            findings: dict[str, Any] = {
+                "bvid": bvid,
+                "page": page,
+                "title": clean_title,
+                "mode": clean_mode,
+                "scope": clean_scope,
+                "summary": clean_summary,
+            }
+            if watch_reason:
+                cleaned_note = " ".join(clean_text(str(watch_reason)).split()).strip()
+                if cleaned_note:
+                    try:
+                        findings["note"] = safe_output(cleaned_note, secrets, limit=64)
+                    except Rejected:
+                        pass
+            ctx.payload["bili_watch_findings"] = findings
+            ctx.payload["bili_watch_status"] = "done"
+        except Rejected as exc:
+            if str(exc) in _SEARCH_RETHROW_ERRORS:
+                raise
+            ctx.payload["bili_watch_status"] = str(exc) or "unavailable"
+            self.record("bili_watch_failed")
+        await self._message_guard(ctx)
 
     async def _execute_bili_lookup(self, ctx: TurnContext, lookup: BiliLookup) -> None:
         message = ctx.message
@@ -1786,12 +2013,13 @@ class _ServiceTurnMixin:
         natural_web_cue = natural_search_cue(raw_turn_text)
         controller = self.store.runtime.web_search
         defer_to_model_search = False
-        can_bili_lookup, can_bili_owner = self._bili_lookup_capability(
+        can_bili_lookup, can_bili_owner, can_bili_watch = self._bili_lookup_capability(
             ctx, allow_lookup=allow_lookup
         )
         bili_cue = can_bili_lookup and not explicit_web and _has_bilibili_lookup_cue(raw_turn_text)
         ctx.bili_lookup_available = False
         ctx.bili_lookup_owner_browse = False
+        ctx.bili_watch_available = False
         ctx.web_search_model_available = False
 
         query_name = getattr(ctx.intent, "module_query", None)
@@ -1809,10 +2037,13 @@ class _ServiceTurnMixin:
         elif bili_cue:
             ctx.bili_lookup_available = True
             ctx.bili_lookup_owner_browse = can_bili_owner
+            ctx.bili_watch_available = can_bili_watch
             ctx.payload["bili_lookup_available"] = True
             ctx.payload["bili_lookup_requested"] = True
             if can_bili_owner:
                 ctx.payload["bili_lookup_owner_browse"] = True
+            if can_bili_watch:
+                ctx.payload["bili_watch_available"] = True
         elif (
             allow_lookup
             and (not ctx.aff_active or ctx.caps.allow_search)
@@ -1861,9 +2092,12 @@ class _ServiceTurnMixin:
         if can_bili_lookup and not bili_cue and "module_query_result" not in ctx.payload:
             ctx.bili_lookup_available = True
             ctx.bili_lookup_owner_browse = can_bili_owner
+            ctx.bili_watch_available = can_bili_watch
             ctx.payload["bili_lookup_available"] = True
             if can_bili_owner:
                 ctx.payload["bili_lookup_owner_browse"] = True
+            if can_bili_watch:
+                ctx.payload["bili_watch_available"] = True
         can_model_search = (
             allow_lookup
             and (not ctx.aff_active or ctx.caps.allow_search)
@@ -1960,6 +2194,7 @@ class _ServiceTurnMixin:
         *,
         tier: int,
         allow_search_req: bool,
+        allow_bili_watch_only: bool = False,
     ) -> tuple[Any, str | None]:
         message = ctx.message
         allowed_poke = (
@@ -1984,7 +2219,21 @@ class _ServiceTurnMixin:
             and hasattr(registry, "supports_presence_for")
             and registry.supports_presence_for(message.platform)
         )
-        return parse_actions(
+        allow_web_search = allow_search_req and ctx.web_search_model_available
+        allow_bili_lookup = (
+            ctx.bili_watch_available
+            if allow_bili_watch_only
+            else (allow_search_req and ctx.bili_lookup_available)
+        )
+        allow_bili_owner_browse = (
+            False if allow_bili_watch_only else (allow_search_req and ctx.bili_lookup_owner_browse)
+        )
+        allow_bili_watch = (
+            ctx.bili_watch_available
+            if allow_bili_watch_only
+            else (allow_search_req and ctx.bili_watch_available)
+        )
+        actions, folded = parse_actions(
             raw_output,
             public=ctx.public,
             allowed_at=ctx.allowed_at,
@@ -2010,10 +2259,37 @@ class _ServiceTurnMixin:
             allow_sing_song=ctx.allow_sing_song,
             song_titles=self.songs.titles,
             allow_audio_gist=ctx.audio_turn,
-            allow_web_search=(allow_search_req and ctx.web_search_model_available),
-            allow_bili_lookup=(allow_search_req and ctx.bili_lookup_available),
-            allow_bili_owner_browse=(allow_search_req and ctx.bili_lookup_owner_browse),
+            allow_web_search=allow_web_search,
+            allow_bili_lookup=allow_bili_lookup,
+            allow_bili_owner_browse=allow_bili_owner_browse,
+            allow_bili_watch=allow_bili_watch,
         )
+        if (
+            allow_bili_watch_only
+            and actions.bili_lookup is not None
+            and actions.bili_lookup.mode != "watch_video"
+        ):
+            actions.bili_lookup = None
+        return actions, folded
+
+    def _bump_chat_route_tier(
+        self, ctx: TurnContext, chat_route: Any, tier: int
+    ) -> tuple[Any, int]:
+        if tier >= 2:
+            return chat_route, tier
+        tier = self._clamp_tier_for_affection(ctx, 2)
+        if isinstance(chat_route, RouteDecision):
+            chat_route = RouteDecision(
+                str(chat_route),
+                tier=tier,
+                sandbox_mode=chat_route.sandbox_mode,
+                need_memory_recall=chat_route.need_memory_recall,
+                need_external_lookup=True,
+                module_query=chat_route.module_query,
+                reply_score=getattr(chat_route, "reply_score", None),
+                reply_threshold=getattr(chat_route, "reply_threshold", None),
+            )
+        return chat_route, tier
 
     async def _maybe_rewrite_with_model_search(
         self,
@@ -2029,14 +2305,46 @@ class _ServiceTurnMixin:
             ctx, generated, tier=tier, allow_search_req=True
         )
         if first_actions.bili_lookup is None and not first_actions.search_query:
-            return generated, (first_actions, first_folded), tier
+            raw_bili_mode, had_raw_lookup = _extract_raw_lookup_request(generated)
+            if not (had_raw_lookup and not _actions_have_deliverable_content(first_actions)):
+                return generated, (first_actions, first_folded), tier
+            ctx.payload.pop("web_search_available", None)
+            ctx.payload.pop("web_search_requested", None)
+            ctx.payload.pop("bili_lookup_available", None)
+            ctx.payload.pop("bili_lookup_requested", None)
+            ctx.payload.pop("bili_lookup_owner_browse", None)
+            ctx.payload.pop("bili_watch_available", None)
+            if raw_bili_mode == "watch_video":
+                ctx.payload["bili_watch_status"] = (
+                    "invalid_bvid" if ctx.bili_watch_available else "unavailable"
+                )
+            ctx.payload["interaction_chains"] = {}
+            await self.sessions.invalidate_chains(ctx.message)
+            generated = await self._generate_chat_once(
+                ctx, chat_route, scenario=scenario, batch=batch
+            )
+            await self._message_guard(ctx)
+            return generated, None, tier
         ctx.payload.pop("web_search_available", None)
         ctx.payload.pop("web_search_requested", None)
         ctx.payload.pop("bili_lookup_available", None)
         ctx.payload.pop("bili_lookup_requested", None)
         ctx.payload.pop("bili_lookup_owner_browse", None)
+        ctx.payload.pop("bili_watch_available", None)
+
+        allow_hop2_watch = False
         if first_actions.bili_lookup is not None:
-            await self._execute_bili_lookup(ctx, first_actions.bili_lookup)
+            if first_actions.bili_lookup.mode == "watch_video":
+                await self._execute_bili_watch(ctx, first_actions.bili_lookup)
+                chat_route, tier = self._bump_chat_route_tier(ctx, chat_route, tier)
+            else:
+                await self._execute_bili_lookup(ctx, first_actions.bili_lookup)
+                if ctx.payload.get("bili_lookup_findings"):
+                    chat_route, tier = self._bump_chat_route_tier(ctx, chat_route, tier)
+                    if ctx.bili_watch_available:
+                        allow_hop2_watch = True
+                        ctx.payload["bili_lookup_available"] = True
+                        ctx.payload["bili_watch_available"] = True
         else:
             try:
                 clean_model_query = sanitize_model_search_query(
@@ -2059,21 +2367,36 @@ class _ServiceTurnMixin:
                 )
             if clean_model_query is not None:
                 await self._execute_web_search(ctx, clean_model_query, trigger="model")
-        if (ctx.payload.get("web_search_findings") or ctx.payload.get("bili_lookup_findings")) and (
-            tier < 2
+            if ctx.payload.get("web_search_findings"):
+                chat_route, tier = self._bump_chat_route_tier(ctx, chat_route, tier)
+
+        ctx.payload["interaction_chains"] = {}
+        await self.sessions.invalidate_chains(ctx.message)
+        generated = await self._generate_chat_once(ctx, chat_route, scenario=scenario, batch=batch)
+        await self._message_guard(ctx)
+        if not allow_hop2_watch or not generated.lstrip().startswith("{"):
+            ctx.payload.pop("bili_lookup_available", None)
+            ctx.payload.pop("bili_watch_available", None)
+            return generated, None, tier
+
+        second_actions, second_folded = self._parse_chat_actions(
+            ctx, generated, tier=tier, allow_search_req=False, allow_bili_watch_only=True
+        )
+        ctx.payload.pop("bili_lookup_available", None)
+        ctx.payload.pop("bili_watch_available", None)
+        if (
+            second_actions.bili_lookup is not None
+            and second_actions.bili_lookup.mode == "watch_video"
         ):
-            tier = self._clamp_tier_for_affection(ctx, 2)
-            if isinstance(chat_route, RouteDecision):
-                chat_route = RouteDecision(
-                    str(chat_route),
-                    tier=tier,
-                    sandbox_mode=chat_route.sandbox_mode,
-                    need_memory_recall=chat_route.need_memory_recall,
-                    need_external_lookup=True,
-                    module_query=chat_route.module_query,
-                    reply_score=getattr(chat_route, "reply_score", None),
-                    reply_threshold=getattr(chat_route, "reply_threshold", None),
-                )
+            await self._execute_bili_watch(ctx, second_actions.bili_lookup)
+            chat_route, tier = self._bump_chat_route_tier(ctx, chat_route, tier)
+        else:
+            raw_bili_mode, had_raw_lookup = _extract_raw_lookup_request(generated)
+            if not (had_raw_lookup and not _actions_have_deliverable_content(second_actions)):
+                return generated, (second_actions, second_folded), tier
+            if raw_bili_mode == "watch_video":
+                ctx.payload["bili_watch_status"] = "invalid_bvid"
+        ctx.payload["interaction_chains"] = {}
         await self.sessions.invalidate_chains(ctx.message)
         generated = await self._generate_chat_once(ctx, chat_route, scenario=scenario, batch=batch)
         await self._message_guard(ctx)
@@ -2104,7 +2427,9 @@ class _ServiceTurnMixin:
         await self._message_guard(ctx)
         ctx.allowed_reply = ctx.payload["allowed_reply_ids"]
         pre_parsed: tuple[Any, str | None] | None = None
-        if (can_model_search or ctx.bili_lookup_available) and generated.lstrip().startswith("{"):
+        if (
+            can_model_search or ctx.bili_lookup_available or ctx.bili_watch_available
+        ) and generated.lstrip().startswith("{"):
             generated, pre_parsed, tier = await self._maybe_rewrite_with_model_search(
                 ctx,
                 generated,
@@ -2254,6 +2579,7 @@ class _ServiceTurnMixin:
         await self.store.runtime.filters.update_audit(ctx.audit_id, "queued")
 
     async def _run_bili_video_turn(self, ctx: TurnContext, bvid: str) -> str:
+        ctx.direct_video_watched = True
         message = ctx.message
         deadline = message.created_at + (
             900 if self.video_watch.config.enabled else self.s.event_ttl_seconds
