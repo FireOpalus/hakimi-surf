@@ -1527,6 +1527,8 @@ class WorldExperience:
 
     async def reserve_news(self, message, ticket, now):
         """A targeted sharing turn owns one item while its dispatch is in flight."""
+        if not self.ready:
+            return {}
         event = ticket.get("source_event_id")
         audience = self.audience(message)
         async with self.store.transaction():
@@ -1550,6 +1552,43 @@ class WorldExperience:
                 (ticket["id"], row["event_id"]),
             )
         return {k: row[k] for k in ("source", "ref", "title")}
+
+    async def shared_public_refs(self, now: float) -> set[str]:
+        """Return non-empty refs (e.g. BVIDs) of already-shared public world_news items."""
+        if not self.ready:
+            return set()
+        async with self.store.lock:
+            rows = await self.store.all(
+                "SELECT DISTINCT ref FROM world_news WHERE audience='' "
+                "AND shared_at IS NOT NULL AND expires>? AND ref!=''",
+                (now,),
+            )
+        return {str(r["ref"]).strip() for r in rows if str(r["ref"] or "").strip()}
+
+    async def recent_shared_titles(
+        self, now: float, *, window_seconds: float = 24 * 3600.0, limit: int = 5
+    ) -> list[str]:
+        """Return recent already-shared public world_news titles to avoid cross-channel repeats."""
+        if not self.ready:
+            return []
+        cutoff = now - max(60.0, float(window_seconds))
+        bounded_limit = max(1, min(int(limit), 12))
+        async with self.store.lock:
+            rows = await self.store.all(
+                "SELECT title FROM world_news WHERE audience='' AND shared_at IS NOT NULL "
+                "AND shared_at>=? AND title!='' ORDER BY shared_at DESC LIMIT ?",
+                (cutoff, bounded_limit * 2),
+            )
+        titles: list[str] = []
+        seen: set[str] = set()
+        for r in rows:
+            title = str(r["title"] or "").strip()
+            if title and title not in seen:
+                seen.add(title)
+                titles.append(title)
+                if len(titles) >= bounded_limit:
+                    break
+        return titles
 
     async def filter_digest(self, payload, now):
         async with self.store.lock:
@@ -1605,8 +1644,13 @@ class WorldExperience:
             count = (
                 await self.store.one(
                     "SELECT COUNT(*) FROM world_news WHERE audience='' AND "
-                    "shared_at IS NULL AND expires>?",
-                    (now,),
+                    "shared_at IS NULL AND expires>? AND NOT EXISTS "
+                    "(SELECT 1 FROM scheduled_intents t WHERE "
+                    "(t.id=world_news.intent_id OR "
+                    "(t.source_event_id!='' AND t.source_event_id=world_news.event_id "
+                    "AND (t.action_name='social.speak' OR t.action_name LIKE '%.speak'))) "
+                    "AND t.status IN ('pending','executing','uncertain') AND t.expire_at>?)",
+                    (now, now),
                 )
             )[0]
         interest = row["interest_topic"] if row["interest_until"] > now else ""

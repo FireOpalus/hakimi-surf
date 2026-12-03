@@ -261,9 +261,9 @@ async def test_one_way_privacy_isolation_and_vault_sealing(settings, store):
         dual_memory=dual_mem,
         owner_cloud_memory=cloud_mem,
         clock=lambda: now[0],
-        # Allow 2 group targets here to verify strict 3-way isolation (Owner vs Group A vs Group B)
+        # Allow 3 total targets (Owner + 2 groups) here to verify strict 3-way isolation
         # on the same experience; Top-1 Winner-Takes-All default is verified in dedicated tests.
-        config=ResonanceConfig(max_group_targets_per_topic=2),
+        config=ResonanceConfig(max_targets_per_topic=3, max_group_targets_per_topic=2),
     )
     await resonance.initialize()
 
@@ -819,8 +819,13 @@ async def test_social_speak_resonance_injection_and_mark_delivered(settings, sto
         ]
     )
     _seed_active_group(svc, "40000", now[0])
+    # Allow both Owner and Group A here to test cross-scope share_id spoofing + Group delivery
     resonance = ShareResonanceEngine(
-        svc, owner_memory=owner_mem, dual_memory=dual_mem, clock=lambda: now[0]
+        svc,
+        owner_memory=owner_mem,
+        dual_memory=dual_mem,
+        clock=lambda: now[0],
+        config=ResonanceConfig(max_targets_per_topic=2, max_group_targets_per_topic=1),
     )
     await resonance.initialize()
     svc.share_resonance = resonance
@@ -1187,7 +1192,10 @@ async def test_top1_winner_takes_all_owner_independence_and_can_now_priority(set
     await resonance.initialize()
 
     # Subtest A: Group 50000 is active (can_now=True), Group 40000 is quiet (can_now=False)
-    # Despite 40000 having higher impulse (0.92 vs 0.72), Top-1 picks 50000 because can_now=True!
+    # Subtest A: Group 50000 is active (can_now=True), Group 40000 is quiet (can_now=False),
+    # and Owner is also can_now=True (higher margin). Unified Top-1 picks ONLY ONE target globally!
+    # First put Owner on cooldown so Group 50000 vs Group 40000 can_now priority is isolated:
+    await resonance.record_shared("owner:20000", now=now[0] - 60)
     _seed_active_group(svc, "50000", now[0])
     res_a = await resonance.on_public_experience(
         source="minecraft",
@@ -1201,14 +1209,15 @@ async def test_top1_winner_takes_all_owner_independence_and_can_now_priority(set
         source_event_id="evt-1",
     )
     scopes_a = {r["target_scope"] for r in res_a}
-    assert scopes_a == {"owner:20000", "onebot:50000"}
-    g50 = next(r for r in res_a if r["target_scope"] == "onebot:50000")
+    assert scopes_a == {"onebot:50000"}
+    g50 = res_a[0]
     assert g50["enqueued"] is True
     assert g50["intent_id"]
     assert await resonance.pending_for_context("onebot:40000", now=now[0]) == []
+    assert await resonance.pending_for_context("owner:20000", now=now[0]) == []
 
-    # Active pending on Group 50000 blocks ANY group from duplicating the same topic_key,
-    # even if Group 40000 becomes active now — while Owner stays completely independent!
+    # Active pending on Group 50000 blocks ALL audiences (Group 40000 AND Owner!) from duplicating
+    # the same topic_key!
     _seed_active_group(svc, "40000", now[0] + 30)
     res_dup = await resonance.on_public_experience(
         source="minecraft",
@@ -1221,11 +1230,13 @@ async def test_top1_winner_takes_all_owner_independence_and_can_now_priority(set
         topic_key="mc:mc_rare_find:diamond_ore",
         source_event_id="evt-2",
     )
-    assert [r["target_scope"] for r in res_dup if not r["is_owner"]] == []
-    assert any(r["is_owner"] for r in res_dup)
+    assert res_dup == []
 
-    # Subtest B: When NO group can receive now, Top-1 picks the highest-impulse group (40000) warm
+    # Subtest B: When NO group can receive now and Owner is on cooldown, Top-1 picks the
+    # highest-margin candidate warm (Group 40000 impulse 0.92-0.54=0.38 vs Owner 0.85-0.42=0.43 ->
+    # test with Owner memory cleared or lower score so Group 40000 wins warm cleanly)
     svc.hot.rings.clear()
+    owner_mem.hits[0]["score"] = 0.65  # Owner margin = 0.72*0.65+0.28*0.75-0.42 = 0.258 < G40 0.332
     res_warm = await resonance.on_public_experience(
         source="bilibili_surf",
         event_type="bili_video_watched",
@@ -1237,18 +1248,22 @@ async def test_top1_winner_takes_all_owner_independence_and_can_now_priority(set
         topic_key="bili:BV1SORT0001",
         source_event_id="evt-sort-1",
     )
-    group_warm = [r for r in res_warm if not r["is_owner"]]
-    assert len(group_warm) == 1
-    assert group_warm[0]["target_scope"] == "onebot:40000"
-    assert group_warm[0]["enqueued"] is False
-    assert group_warm[0]["queued_reason"] == "group_inactive"
+    assert len(res_warm) == 1
+    assert res_warm[0]["target_scope"] == "onebot:40000"
+    assert res_warm[0]["enqueued"] is False
+    assert res_warm[0]["queued_reason"] == "group_inactive"
     assert len(await resonance.pending_for_context("onebot:40000", now=now[0] + 60)) == 1
     assert all(
         item["experience"]["ref"] != "BV1SORT0001"
         for item in await resonance.pending_for_context("onebot:50000", now=now[0] + 60)
     )
+    assert all(
+        item["experience"]["ref"] != "BV1SORT0001"
+        for item in await resonance.pending_for_context("owner:20000", now=now[0] + 60)
+    )
 
-    # Subtest C: Concurrent on_public_experience calls on the same new topic persist only ONE group
+    # Subtest C: Concurrent on_public_experience calls on the same new topic persist ONLY ONE row
+    # globally across all audiences (Owner + Groups).
     _seed_active_group(svc, "40000", now[0] + 120)
     _seed_active_group(svc, "50000", now[0] + 120)
     c1, c2 = await asyncio.gather(
@@ -1277,11 +1292,11 @@ async def test_top1_winner_takes_all_owner_independence_and_can_now_priority(set
     )
     race_topic = store.vault.digest("share-resonance-topic", "bili:BV1RACE0001")
     race_rows = await store.all(
-        "SELECT id, target_scope FROM pending_shares WHERE is_owner=0 AND topic_key=?",
+        "SELECT id, target_scope FROM pending_shares WHERE topic_key=?",
         (race_topic,),
     )
     assert len(race_rows) == 1
-    assert len([r for r in (c1 + c2) if not r["is_owner"]]) == 1
+    assert len(c1 + c2) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1334,7 +1349,7 @@ async def test_ttl_rules_group_topic_cooldown_and_dedupe_recovery(settings, stor
     )
     await resonance.initialize()
 
-    # Verify TTL calculation rules:
+    # Verify TTL calculation rules (with Owner on cooldown or testing winning target directly):
     # 1) novelty < 0.70 without ttl_seconds -> routine_share_ttl_seconds (6h)
     r_routine = await resonance.on_public_experience(
         source="bilibili_surf",
@@ -1346,9 +1361,9 @@ async def test_ttl_rules_group_topic_cooldown_and_dedupe_recovery(settings, stor
         now=now[0],
         topic_key="routine:daily:1",
     )
-    g_routine = next(r for r in r_routine if not r["is_owner"])
+    assert len(r_routine) == 1
     row_routine = await resonance.load_share_for_scope(
-        g_routine["share_id"], g_routine["target_scope"], now=now[0]
+        r_routine[0]["share_id"], r_routine[0]["target_scope"], now=now[0]
     )
     assert row_routine is not None
     assert row_routine["expires_at"] == pytest.approx(now[0] + 6 * 3600.0)
@@ -1364,9 +1379,9 @@ async def test_ttl_rules_group_topic_cooldown_and_dedupe_recovery(settings, stor
         now=now[0],
         topic_key="high:video:1",
     )
-    g_high = next(r for r in r_high if not r["is_owner"])
+    assert len(r_high) == 1
     row_high = await resonance.load_share_for_scope(
-        g_high["share_id"], g_high["target_scope"], now=now[0]
+        r_high[0]["share_id"], r_high[0]["target_scope"], now=now[0]
     )
     assert row_high is not None
     assert row_high["expires_at"] == pytest.approx(now[0] + 24 * 3600.0)
@@ -1383,9 +1398,9 @@ async def test_ttl_rules_group_topic_cooldown_and_dedupe_recovery(settings, stor
         topic_key="custom:ttl:1",
         ttl_seconds=15.0,
     )
-    g_custom = next(r for r in r_custom if not r["is_owner"])
+    assert len(r_custom) == 1
     row_custom = await resonance.load_share_for_scope(
-        g_custom["share_id"], g_custom["target_scope"], now=now[0]
+        r_custom[0]["share_id"], r_custom[0]["target_scope"], now=now[0]
     )
     assert row_custom is not None
     assert row_custom["expires_at"] == pytest.approx(now[0] + 60.0)
@@ -1402,12 +1417,14 @@ async def test_ttl_rules_group_topic_cooldown_and_dedupe_recovery(settings, stor
         topic_key="custom:ttl:1",
         source_event_id="evt-custom-2",
     )
-    g_custom_2 = next(r for r in r_custom_after_exp if not r["is_owner"])
-    assert g_custom_2["created"] is True
-    assert g_custom_2["share_id"] != g_custom["share_id"]
+    assert len(r_custom_after_exp) == 1
+    assert r_custom_after_exp[0]["created"] is True
+    assert r_custom_after_exp[0]["share_id"] != r_custom[0]["share_id"]
 
-    # Group 6h topic cooldown & UNIQUE(dedupe_key) recovery after cooldown elapses:
+    # Global 6h topic cooldown & UNIQUE(dedupe_key) recovery across ALL audiences (Owner + Groups):
     t0 = now[0] + 300.0
+    # Put Owner on cooldown so Group wins
+    await resonance.record_shared("owner:20000", now=t0 - 60.0)
     _seed_active_group(svc, "40000", t0)
     r_cd1 = await resonance.on_public_experience(
         source="minecraft",
@@ -1420,11 +1437,12 @@ async def test_ttl_rules_group_topic_cooldown_and_dedupe_recovery(settings, stor
         topic_key="mc:mc_rare_find:ancient_debris",
         source_event_id="evt-deb-1",
     )
-    g_deb1 = next(r for r in r_cd1 if not r["is_owner"])
+    assert len(r_cd1) == 1
+    g_deb1 = r_cd1[0]
     assert g_deb1["target_scope"] == "onebot:40000"
     assert await resonance.mark_delivered(g_deb1["share_id"], now=t0 + 10.0) is True
 
-    # +2 hours (inside 6h group_topic_cooldown_seconds): ALL public groups blocked, Owner allowed!
+    # +2 hours (inside 6h topic cooldown): ALL audiences (Groups AND Owner!) are blocked!
     t_within = t0 + 2 * 3600.0
     _seed_active_group(svc, "40000", t_within)
     _seed_active_group(svc, "50000", t_within)
@@ -1439,13 +1457,26 @@ async def test_ttl_rules_group_topic_cooldown_and_dedupe_recovery(settings, stor
         topic_key="mc:mc_rare_find:ancient_debris",
         source_event_id="evt-deb-2",
     )
-    assert [r for r in r_within if not r["is_owner"]] == []
-    owner_within = [r for r in r_within if r["is_owner"]]
-    assert len(owner_within) == 1
+    assert r_within == []
 
     # +7 hours (past 6h cooldown): same group 40000 can receive fresh row cleanly (no UNIQUE lock!)
+    # while SAME source_event_id ("evt-deb-1") remains PERMANENTLY blocked even after 7+ hours!
     t_after = t0 + 7 * 3600.0
+    await resonance.record_shared("owner:20000", now=t_after - 60.0)
     _seed_active_group(svc, "40000", t_after)
+    r_same_ev_late = await resonance.on_public_experience(
+        source="minecraft",
+        event_type="mc_rare_find",
+        title="挖到远古残骸",
+        summary="7小时后同一事件绝不重复",
+        ref="evt-deb-1",
+        novelty=0.80,
+        now=t_after,
+        topic_key="mc:mc_rare_find:ancient_debris",
+        source_event_id="evt-deb-1",
+    )
+    assert r_same_ev_late == []
+
     r_after = await resonance.on_public_experience(
         source="minecraft",
         event_type="mc_rare_find",
@@ -1457,7 +1488,8 @@ async def test_ttl_rules_group_topic_cooldown_and_dedupe_recovery(settings, stor
         topic_key="mc:mc_rare_find:ancient_debris",
         source_event_id="evt-deb-3",
     )
-    g_after = next(r for r in r_after if not r["is_owner"])
+    assert len(r_after) == 1
+    g_after = r_after[0]
     assert g_after["created"] is True
     assert g_after["target_scope"] == "onebot:40000"
     assert g_after["share_id"] != g_deb1["share_id"]
@@ -1514,17 +1546,18 @@ async def test_mark_delivered_cascade_and_dismiss_group_shares_for_event(setting
             ],
         }
     )
-    # Use max_group_targets_per_topic=2 to intentionally seed multi-group pending rows
+    # Use max_targets_per_topic=3, max_group_targets_per_topic=2 to intentionally seed
+    # multi-audience pending rows (Owner + Group A + Group B)
     resonance = ShareResonanceEngine(
         svc,
         owner_memory=owner_mem,
         dual_memory=dual_mem,
         clock=lambda: now[0],
-        config=ResonanceConfig(max_group_targets_per_topic=2),
+        config=ResonanceConfig(max_targets_per_topic=3, max_group_targets_per_topic=2),
     )
     await resonance.initialize()
 
-    # 1) mark_delivered on Group 40000 cascade-dismisses Group 50000, NEVER touches Owner
+    # 1) mark_delivered on Group 40000 cascade-dismisses BOTH Group 50000 AND Owner!
     hits1 = await resonance.on_public_experience(
         source="bilibili_surf",
         event_type="bili_video_watched",
@@ -1540,7 +1573,7 @@ async def test_mark_delivered_cascade_and_dismiss_group_shares_for_event(setting
     assert {"owner:20000", "onebot:40000", "onebot:50000"} == set(by_scope1)
 
     assert await resonance.mark_delivered(by_scope1["onebot:40000"]["share_id"], now=now[0]) is True
-    # Sibling Group 50000 is now dismissed; calling mark_delivered on it returns False
+    # Sibling Group 50000 AND Owner are now dismissed; calling mark_delivered on them returns False
     g50_row = await store.one(
         "SELECT status FROM pending_shares WHERE id=?", (by_scope1["onebot:50000"]["share_id"],)
     )
@@ -1549,14 +1582,37 @@ async def test_mark_delivered_cascade_and_dismiss_group_shares_for_event(setting
         await resonance.mark_delivered(by_scope1["onebot:50000"]["share_id"], now=now[0] + 1)
         is False
     )
-    # Owner row is STILL pending!
     owner_row = await store.one(
         "SELECT status FROM pending_shares WHERE id=?", (by_scope1["owner:20000"]["share_id"],)
     )
-    assert owner_row["status"] == "pending"
+    assert owner_row["status"] == "dismissed"
+
+    # 1b) Conversely, mark_delivered on Owner cascade-dismisses sibling Group 40000 & Group 50000!
+    hits1b = await resonance.on_public_experience(
+        source="bilibili_surf",
+        event_type="bili_video_watched",
+        title="汉斯季默终末地专访",
+        summary="汉斯季默谈星空与工业配乐",
+        ref="BV1ZIMMER01",
+        novelty=0.80,
+        now=now[0] + 5,
+        topic_key="bili:BV1ZIMMER01",
+        source_event_id="evt-zimmer-1",
+    )
+    by_scope1b = {h["target_scope"]: h for h in hits1b}
+    assert {"owner:20000", "onebot:40000", "onebot:50000"} == set(by_scope1b)
+    assert (
+        await resonance.mark_delivered(by_scope1b["owner:20000"]["share_id"], now=now[0] + 6)
+        is True
+    )
+    for gscope in ("onebot:40000", "onebot:50000"):
+        grow = await store.one(
+            "SELECT status FROM pending_shares WHERE id=?", (by_scope1b[gscope]["share_id"],)
+        )
+        assert grow["status"] == "dismissed"
 
     # 2) dismiss_group_shares_for_event matches by source_event_id, raw/digested topic_key,
-    #    (source, ref), and (source, title), and NEVER touches Owner (is_owner=1)!
+    #    (source, ref), and (source, title) across ALL audiences (Owner + Groups)!
     async def _seed_pair(ref: str, title: str, topic: str, event_id: str) -> dict[str, str]:
         res = await resonance.on_public_experience(
             source="bilibili_surf",
@@ -1572,35 +1628,35 @@ async def test_mark_delivered_cascade_and_dismiss_group_shares_for_event(setting
         return {h["target_scope"]: h["share_id"] for h in res}
 
     p_ev = await _seed_pair("BV1EV1", "按事件ID核销", "bili:BV1EV1", "evt-match-ev")
-    assert await resonance.dismiss_group_shares_for_event(source_event_id="evt-match-ev") == 2
-    assert await resonance.load_share_for_scope(p_ev["owner:20000"], "owner:20000") is not None
+    assert await resonance.dismiss_group_shares_for_event(source_event_id="evt-match-ev") == 3
+    assert await resonance.load_share_for_scope(p_ev["owner:20000"], "owner:20000") is None
     assert await resonance.load_share_for_scope(p_ev["onebot:40000"], "onebot:40000") is None
 
     p_raw_t = await _seed_pair("BV1RT1", "按原始topic核销", "bili:BV1RT1", "evt-rt-1")
-    assert await resonance.dismiss_group_shares_for_event(topic_key="bili:BV1RT1") == 2
-    assert await resonance.load_share_for_scope(p_raw_t["owner:20000"], "owner:20000") is not None
+    assert await resonance.dismiss_group_shares_for_event(topic_key="bili:BV1RT1") == 3
+    assert await resonance.load_share_for_scope(p_raw_t["owner:20000"], "owner:20000") is None
 
     p_dig_t = await _seed_pair("BV1DT1", "按摘要topic核销", "bili:BV1DT1", "evt-dt-1")
     digested = store.vault.digest("share-resonance-topic", "bili:BV1DT1")
-    assert await resonance.dismiss_group_shares_for_event(topic_key=digested) == 2
-    assert await resonance.load_share_for_scope(p_dig_t["owner:20000"], "owner:20000") is not None
+    assert await resonance.dismiss_group_shares_for_event(topic_key=digested) == 3
+    assert await resonance.load_share_for_scope(p_dig_t["owner:20000"], "owner:20000") is None
 
     p_ref = await _seed_pair("BV1REF1", "按来源与ref核销", "bili:BV1REF1", "evt-ref-1")
     # Wrong source must NOT dismiss
     assert await resonance.dismiss_group_shares_for_event(source="minecraft", ref="BV1REF1") == 0
     assert (
-        await resonance.dismiss_group_shares_for_event(source="bilibili_surf", ref="BV1REF1") == 2
+        await resonance.dismiss_group_shares_for_event(source="bilibili_surf", ref="BV1REF1") == 3
     )
-    assert await resonance.load_share_for_scope(p_ref["owner:20000"], "owner:20000") is not None
+    assert await resonance.load_share_for_scope(p_ref["owner:20000"], "owner:20000") is None
 
     p_title = await _seed_pair("BV1TTL1", "按来源与标题核销", "bili:BV1TTL1", "evt-ttl-1")
     assert (
         await resonance.dismiss_group_shares_for_event(
             source="bilibili_surf", title="按来源与标题核销"
         )
-        == 2
+        == 3
     )
-    assert await resonance.load_share_for_scope(p_title["owner:20000"], "owner:20000") is not None
+    assert await resonance.load_share_for_scope(p_title["owner:20000"], "owner:20000") is None
 
     # 3) In-flight self-dismissal race (apply_receipts -> dismiss_group_shares_for_event runs
     #    before social_speak -> mark_delivered): loaded share STILL promotes to delivered!
@@ -1617,7 +1673,7 @@ async def test_mark_delivered_cascade_and_dismiss_group_shares_for_event(setting
         title="并发回执核销测试",
         now=now[0] + 21,
     )
-    assert dismissed_n == 2
+    assert dismissed_n == 3
     # Simulate social_speak immediately calling mark_delivered on Group 40000's share
     assert await resonance.mark_delivered(p_race["onebot:40000"], now=now[0] + 22) is True
     delivered_g40 = await resonance.load_share_for_scope(
@@ -1628,9 +1684,10 @@ async def test_mark_delivered_cascade_and_dismiss_group_shares_for_event(setting
     assert delivered_g40["delivered_at"] == pytest.approx(now[0] + 22)
     eng_40 = await _read_engagement(resonance, "onebot:40000")
     assert eng_40["last_shared_at"] == pytest.approx(now[0] + 22)
-    # Idempotent: second mark_delivered returns False; unloaded Group 50000 stays dismissed
+    # Idempotent: second mark_delivered returns False; unloaded Group 50000 & Owner stay dismissed
     assert await resonance.mark_delivered(p_race["onebot:40000"], now=now[0] + 23) is False
     assert await resonance.mark_delivered(p_race["onebot:50000"], now=now[0] + 23) is False
+    assert await resonance.mark_delivered(p_race["owner:20000"], now=now[0] + 23) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1678,15 +1735,16 @@ async def test_pop_due_shares_preflight_blocks_inactive_and_dedupes_legacy_rows(
             ],
         }
     )
-    # Seed legacy multi-group warm rows while both groups are quiet (empty svc.hot)
+    # Seed legacy multi-audience warm rows while both groups are quiet and Owner is on cooldown
     resonance = ShareResonanceEngine(
         svc,
         owner_memory=owner_mem,
         dual_memory=dual_mem,
         clock=lambda: now[0],
-        config=ResonanceConfig(max_group_targets_per_topic=2),
+        config=ResonanceConfig(max_targets_per_topic=3, max_group_targets_per_topic=2),
     )
     await resonance.initialize()
+    await resonance.record_shared("owner:20000", now=now[0] - 60)
 
     hits = await resonance.on_public_experience(
         source="bilibili_surf",
@@ -1700,6 +1758,7 @@ async def test_pop_due_shares_preflight_blocks_inactive_and_dedupes_legacy_rows(
         source_event_id="evt-sdv-1",
     )
     by_scope = {h["target_scope"]: h for h in hits}
+    assert by_scope["owner:20000"]["enqueued"] is False
     assert by_scope["onebot:40000"]["enqueued"] is False
     assert by_scope["onebot:40000"]["queued_reason"] == "group_inactive"
     assert by_scope["onebot:50000"]["enqueued"] is False
@@ -1748,28 +1807,35 @@ async def test_pop_due_shares_preflight_blocks_inactive_and_dedupes_legacy_rows(
     )
     assert (can_mock, reason_mock) == (True, "")
 
-    # Subtest D: Both groups active -> pop_due_shares promotes ONLY ONE group for same topic_key!
+    # Subtest D: Both groups active (and Owner still on cooldown) -> pop_due_shares promotes
+    # ONLY ONE target globally for same topic_key!
     _seed_active_group(svc, "50000", t_act)
     promoted = await resonance.pop_due_shares(now=t_act, limit=5)
-    promoted_groups = [p for p in promoted if not p["is_owner"]]
-    assert len(promoted_groups) == 1
-    assert promoted_groups[0]["target_scope"] == "onebot:40000"
+    assert len(promoted) == 1
+    assert promoted[0]["target_scope"] == "onebot:40000"
 
-    # While Group 40000 has an active ticket, a follow-up pop_due_shares still skips Group 50000
+    # While Group 40000 has an active (unexpired) ticket, a follow-up pop_due_shares skips BOTH
+    # Group 50000 AND Owner (even after Owner's 30m cooldown elapses at t_act + 1900s!)
     assert await resonance.pop_due_shares("onebot:50000", now=t_act + 60, limit=5) == []
+    assert await resonance.pop_due_shares("owner:20000", now=t_act + 1900, limit=5) == []
 
     # Simulate Group 40000 delivered directly in DB (bypassing cascade) to verify pop_due_shares
-    # detects delivered-within-cooldown topic and auto-dismisses residual Group 50000 row!
+    # detects delivered event and auto-dismisses BOTH residual Group 50000 AND Owner rows!
     async with store.transaction():
         await store.db.execute(
             "UPDATE pending_shares SET status='delivered', delivered_at=? WHERE id=?",
             (t_act + 90, by_scope["onebot:40000"]["share_id"]),
         )
     assert await resonance.pop_due_shares("onebot:50000", now=t_act + 120, limit=5) == []
+    assert await resonance.pop_due_shares("owner:20000", now=t_act + 8 * 3600, limit=5) == []
     g50_after = await store.one(
         "SELECT status FROM pending_shares WHERE id=?", (by_scope["onebot:50000"]["share_id"],)
     )
+    owner_after = await store.one(
+        "SELECT status FROM pending_shares WHERE id=?", (by_scope["owner:20000"]["share_id"],)
+    )
     assert g50_after["status"] == "dismissed"
+    assert owner_after["status"] == "dismissed"
 
 
 # ---------------------------------------------------------------------------
@@ -1825,7 +1891,7 @@ async def test_same_ref_not_requeued_after_cooldown_and_dismiss_legacy_and_concu
     await resonance.initialize()
 
     # 1) Same ref (bvid) re-submitted AFTER 6h cooldown without a distinct source_event_id
-    #    MUST NOT clear dedupe_key=NULL or re-insert a duplicate row (for Group OR Owner)!
+    #    MUST NOT clear dedupe_key=NULL or re-insert a duplicate row (across ANY audience)!
     _seed_active_group(svc, "40000", now[0])
     first = await resonance.on_public_experience(
         source="bilibili_surf",
@@ -1837,10 +1903,9 @@ async def test_same_ref_not_requeued_after_cooldown_and_dismiss_legacy_and_concu
         now=now[0],
         topic_key="bili:BV1SAMEVIDEO",
     )
-    g1 = next(r for r in first if not r["is_owner"])
-    o1 = next(r for r in first if r["is_owner"])
-    assert await resonance.mark_delivered(g1["share_id"], now=now[0] + 10) is True
-    assert await resonance.mark_delivered(o1["share_id"], now=now[0] + 10) is True
+    assert len(first) == 1
+    winner1 = first[0]
+    assert await resonance.mark_delivered(winner1["share_id"], now=now[0] + 10) is True
 
     t_past_cd = now[0] + 8 * 3600.0
     _seed_active_group(svc, "40000", t_past_cd)
@@ -1854,15 +1919,10 @@ async def test_same_ref_not_requeued_after_cooldown_and_dismiss_legacy_and_concu
         now=t_past_cd,
         topic_key="bili:BV1SAMEVIDEO",
     )
-    g_dup = next(r for r in dup_after_cd if not r["is_owner"])
-    o_dup = next(r for r in dup_after_cd if r["is_owner"])
-    assert g_dup["created"] is False and g_dup["share_id"] == g1["share_id"]
-    assert g_dup["queued_reason"] == "already_delivered"
-    assert o_dup["created"] is False and o_dup["share_id"] == o1["share_id"]
-    assert o_dup["queued_reason"] == "already_delivered"
+    assert dup_after_cd == []
     # Verify dedupe_key on original delivered row was NOT nulled out
     orig_row = await store.one(
-        "SELECT dedupe_key, status FROM pending_shares WHERE id=?", (g1["share_id"],)
+        "SELECT dedupe_key, status FROM pending_shares WHERE id=?", (winner1["share_id"],)
     )
     assert orig_row["dedupe_key"] is not None and orig_row["status"] == "delivered"
 
@@ -1877,8 +1937,8 @@ async def test_same_ref_not_requeued_after_cooldown_and_dismiss_legacy_and_concu
         now=now[0],
         topic_key="mc:mc_rare_find:deep_cave",
     )
-    g_er1 = next(r for r in empty_ref1 if not r["is_owner"])
-    assert await resonance.mark_delivered(g_er1["share_id"], now=now[0] + 5) is True
+    assert len(empty_ref1) == 1
+    assert await resonance.mark_delivered(empty_ref1[0]["share_id"], now=now[0] + 5) is True
     empty_ref2 = await resonance.on_public_experience(
         source="minecraft",
         event_type="mc_rare_find",
@@ -1889,8 +1949,9 @@ async def test_same_ref_not_requeued_after_cooldown_and_dismiss_legacy_and_concu
         now=t_past_cd,
         topic_key="mc:mc_rare_find:deep_cave",
     )
-    g_er2 = next(r for r in empty_ref2 if not r["is_owner"])
-    assert g_er2["created"] is True and g_er2["share_id"] != g_er1["share_id"]
+    assert len(empty_ref2) == 1
+    assert empty_ref2[0]["created"] is True
+    assert empty_ref2[0]["share_id"] != empty_ref1[0]["share_id"]
 
     # 2) dismiss_group_shares_for_event fallback matches legacy migrated MC row where
     #    column source_event_id="" but sealed experience["ref"] == source_event_id!
@@ -1957,7 +2018,7 @@ async def test_same_ref_not_requeued_after_cooldown_and_dismiss_legacy_and_concu
         owner_memory=owner_mem,
         dual_memory=dual_mem,
         clock=lambda: t_past_cd,
-        config=ResonanceConfig(max_group_targets_per_topic=2),
+        config=ResonanceConfig(max_targets_per_topic=3, max_group_targets_per_topic=2),
     )
     await multi_res.initialize()
     conc_hits = await multi_res.on_public_experience(
@@ -2007,8 +2068,94 @@ async def test_same_ref_not_requeued_after_cooldown_and_dismiss_legacy_and_concu
     finally:
         store.transaction = orig_tx  # type: ignore[method-assign]
 
-    assert updated == 1
+    assert updated == 2  # owner + g40 dismissed; g50 was already dismissed before tx!
     assert g40_id in multi_res._recently_dismissed_by_event
     assert g50_id not in multi_res._recently_dismissed_by_event
     # Because g50 was NOT dismissed by dismiss_group_shares_for_event, mark_delivered(g50) is False!
     assert await multi_res.mark_delivered(g50_id, now=t_past_cd + 35) is False
+
+
+# ---------------------------------------------------------------------------
+# 14. Cross-Audience Burst Guard & Same-Scope In-Flight Ticket Suppression
+# ---------------------------------------------------------------------------
+
+
+async def test_same_scope_in_flight_burst_routes_second_video_without_duplication(settings, store):
+    """Reproduces the 10:21 + 10:22 back-to-back Bilibili patrol burst on Owner DM + QQ Group."""
+    now = [_ts(10, 21)]
+    svc, _engine = await _make_service(settings, store, now_ref=now, groups={"40000"})
+
+    owner_mem = _SpyOwnerMemory(
+        [
+            {
+                "id": "om-b1",
+                "source": "owner_chat",
+                "topic": "视频幕后与配乐",
+                "text": "BOISER喜欢看动画幕后与汉斯季默配乐访谈",
+                "score": 0.72,
+                "entities": ["汉斯季默", "幕后"],
+            }
+        ]
+    )
+    dual_mem = _SpyDualMemory(
+        {
+            "onebot:40000": [
+                {
+                    "id": "g40-b1",
+                    "source": "chronicle",
+                    "topic": "终末地配乐",
+                    "text": "群里聊过明日方舟终末地和汉斯季默主题曲",
+                    "score": 0.90,
+                    "entities": ["终末地", "汉斯季默"],
+                }
+            ]
+        }
+    )
+    resonance = ShareResonanceEngine(
+        svc, owner_memory=owner_mem, dual_memory=dual_mem, clock=lambda: now[0]
+    )
+    await resonance.initialize()
+
+    # Video 1 at 10:21 (Group 40000 is quiet -> Owner wins & enqueues; Group gets NO row)
+    r1 = await resonance.on_public_experience(
+        source="bilibili_surf",
+        event_type="bili_video_watched",
+        title="7秒半的视频做1年?陶阿狗君的幕后有多离谱?",
+        summary="陶阿狗君动画幕后",
+        ref="BV1Ci1Az5EsP",
+        novelty=0.62,
+        now=now[0],
+        topic_key="bili:BV1Ci1Az5EsP",
+        source_event_id="evt-tao-1",
+    )
+    assert len(r1) == 1
+    assert r1[0]["target_scope"] == "owner:20000"
+    assert r1[0]["enqueued"] is True
+    assert await resonance.pending_for_context("onebot:40000", now=now[0]) == []
+
+    # Video 2 at 10:22 (70s later): Owner already has an in-flight resonance ticket ->
+    # Owner is blocked by ticket_in_flight, so Hans Zimmer routes warmly to Group 40000 ONLY!
+    r2 = await resonance.on_public_experience(
+        source="bilibili_surf",
+        event_type="bili_video_watched",
+        title="主题曲制作幕后专访:汉斯·季默|星空与工业",
+        summary="明日方舟终末地汉斯季默专访",
+        ref="BV1Rs13z9ECY",
+        novelty=0.62,
+        now=now[0] + 70,
+        topic_key="bili:BV1Rs13z9ECY",
+        source_event_id="evt-zimmer-1",
+    )
+    assert len(r2) == 1
+    assert r2[0]["target_scope"] == "onebot:40000"
+    assert r2[0]["enqueued"] is False
+    assert r2[0]["queued_reason"] == "group_inactive"
+    # Owner did NOT get spammed with a second ticket 1 minute later
+    owner_tickets = await store.one(
+        "SELECT COUNT(*) FROM scheduled_intents "
+        "WHERE target_scope='owner:20000' AND origin='resonance'"
+    )
+    assert owner_tickets[0] == 1
+    # And Group 40000 did NOT get a duplicate row for Video 1
+    grp_pending = await resonance.pending_for_context("onebot:40000", now=now[0] + 70)
+    assert [item["experience"]["ref"] for item in grp_pending] == ["BV1Rs13z9ECY"]

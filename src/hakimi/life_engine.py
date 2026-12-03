@@ -47,6 +47,7 @@ from .planning_journal import PlannerJournal
 from .proactive_policy import hours_bounds, minute_of_day, within_hours
 from .reply_style import trim_complete_text
 from .social import RecipientResolver, is_verified_owner_scope, resolve_owner_scope
+from .social_speak import JIT_TRIGGER_MESSAGE as JIT_TRIGGER_MESSAGE
 from .thinking_policy import preferences as model_preferences
 from .thinking_policy import supported_level
 from .work_usage import model_work
@@ -62,11 +63,6 @@ from .world_state import (
 
 log = logging.getLogger("hakimi")
 
-JIT_TRIGGER_MESSAGE = (
-    "[系统主动意图触发：这是你自己先前排定的主动发言时刻。请结合 "
-    "jit_proactive_intent、待分享见闻与近期上下文，用自然松弛的口语开口；"
-    "私聊可自然开启新话头或挂念日常，群聊若正逢严肃争执或完全插不上嘴可将 abstain 设为 true]"
-)
 DESKTOP_CONTEXT_HINT = "BOISER 近期刚在电脑端忙正事，默契关心一句注意休息喝水，绝不问怎么没回消息"
 GROUP_SCRUBBED_INTENT_NOTE = "去群里看看大家在聊什么，顺势自然接话或结合公开见闻互动"
 NEAR_HORIZON_SECONDS = 3 * 3600
@@ -564,6 +560,44 @@ class LifeBlockPlanner:
         }
         if active_session is not None:
             current_world_state["active_session_exit_action"] = active_session[1].name
+        public_events = [ev for ev in events if not ev.payload.get("private_first")]
+        handled_event_ids: set[str] = set()
+        if public_events:
+            ev_ids = [ev.id for ev in public_events]
+            placeholders = ",".join("?" for _ in ev_ids)
+            async with self.store.lock:
+                tbls = {
+                    str(r[0])
+                    for r in await self.store.all(
+                        "SELECT name FROM sqlite_master WHERE type='table' "
+                        "AND name IN ('world_news','scheduled_intents','pending_shares')"
+                    )
+                }
+                if "world_news" in tbls:
+                    for r in await self.store.all(
+                        f"SELECT event_id FROM world_news WHERE audience='' "
+                        f"AND shared_at IS NOT NULL AND event_id IN ({placeholders})",
+                        tuple(ev_ids),
+                    ):
+                        handled_event_ids.add(str(r[0]))
+                if "scheduled_intents" in tbls:
+                    for r in await self.store.all(
+                        f"SELECT source_event_id FROM scheduled_intents "
+                        f"WHERE source_event_id IN ({placeholders}) "
+                        f"AND (action_name='social.speak' OR action_name LIKE '%.speak') "
+                        f"AND (status IN ('done','uncertain') "
+                        f"OR (status IN ('pending','executing') AND expire_at>?))",
+                        (*ev_ids, ts),
+                    ):
+                        handled_event_ids.add(str(r[0]))
+                if "pending_shares" in tbls:
+                    for r in await self.store.all(
+                        f"SELECT source_event_id FROM pending_shares "
+                        f"WHERE source_event_id IN ({placeholders}) "
+                        f"AND (status='delivered' OR (status='pending' AND expires_at>?))",
+                        (*ev_ids, ts),
+                    ):
+                        handled_event_ids.add(str(r[0]))
         planner_payload: dict[str, Any] = {
             "local_time": preflight.local_dt.strftime("%Y-%m-%d %H:%M"),
             "weekday": ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[
@@ -578,9 +612,9 @@ class LifeBlockPlanner:
                     "event_type": ev.event_type,
                     "importance": ev.importance,
                     "payload": ev.payload,
+                    **({"share_already_handled": True} if ev.id in handled_event_ids else {}),
                 }
-                for ev in events
-                if not ev.payload.get("private_first")
+                for ev in public_events
             ],
             **module_data,
             "available_actions": available_actions,

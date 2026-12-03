@@ -931,20 +931,34 @@ class OwnerProactive:
                                 await self.digests.sync_intents_tx(key, self.clock())
                         log.info("event=owner_dm_uncertain")
                     return submitted
+                shared_public_digest: list[dict[str, str]] = []
+                digest_confirmed_at = self.clock()
                 async with self.store.transaction():
                     await self.store.db.execute(
                         "UPDATE pending_owner_dms SET status='delivered',sent_at=?,receipt=? "
                         "WHERE id=?",
-                        (self.clock(), self.store.vault.seal("receipt:" + key, receipt), key),
+                        (
+                            digest_confirmed_at,
+                            self.store.vault.seal("receipt:" + key, receipt),
+                            key,
+                        ),
                     )
                     if row["kind"] == "digest":
-                        await self.digests.sync_intents_tx(key, self.clock())
+                        await self.digests.sync_intents_tx(key, digest_confirmed_at)
                         if world and world.experience.ready:
-                            await world.experience.confirmed_tx(
-                                self.target(), key, self.clock(), [payload["text"]]
+                            shared = await world.experience.confirmed_tx(
+                                self.target(), key, digest_confirmed_at, [payload["text"]]
                             )
+                            if isinstance(shared, list):
+                                shared_public_digest = shared
                     confirmed = await self.store.one(
                         "SELECT * FROM pending_owner_dms WHERE id=?", (key,)
+                    )
+                if shared_public_digest:
+                    from .outgoing import _dismiss_shared_group_resonance
+
+                    await _dismiss_shared_group_resonance(
+                        self.service, shared_public_digest, digest_confirmed_at
                     )
                 await self._finish_memory(confirmed)
             ws = getattr(self.service, "world_state", None)
