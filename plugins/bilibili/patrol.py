@@ -426,6 +426,8 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
     def _base_read_unavailable(self) -> str | None:
         if not self._is_module_enabled():
             return "module_disabled"
+        if not self.policy.enabled:
+            return "bili_patrol_disabled"
         if self.blocked_until > self.clock():
             return "bili_account_cooling_down"
         return None

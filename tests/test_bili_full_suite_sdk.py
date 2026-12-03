@@ -974,6 +974,17 @@ async def test_builtin_watcher_and_surf_module_full_suite_parity(watcher) -> Non
         "bili.draft_dynamic",
     ]
     assert mod.draft_unavailable() == "bili_dynamic_draft_disabled"
+    # Autonomous planner actions stay gated when BiliPolicy.enabled is False,
+    # while direct watcher.search()/trending() (used by slash commands) remain callable.
+    assert mod.patrol_unavailable() == "bili_patrol_disabled"
+    assert mod.read_unavailable() == "bili_patrol_disabled"
+    assert mod.search_unavailable() == "bili_patrol_disabled"
+    assert mod.browse_unavailable() == "bili_patrol_disabled"
+    await watcher.set_policy(BiliPolicy(enabled=True))
+    assert mod.read_unavailable() is None
+    assert mod.search_unavailable() is None
+    assert mod.browse_unavailable() is None
+    await watcher.set_policy(BiliPolicy(enabled=False))
 
     s_res = await watcher.search("量子")
     assert s_res["items"][0]["title"] == "量子力学"
