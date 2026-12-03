@@ -727,9 +727,7 @@ def test_admin_dimension_normalization_helper(raw_dim: str, expected: str):
     assert st["gear_summary"] == "铁镐/铁甲/盾牌"
 
 
-async def test_minecraft_slot_origin_parity_args_tactical_downgrade_and_bedtime_sleep_server(
-    settings, store
-):
+async def test_minecraft_slot_origin_parity_args_tactical_downgrade_and_disconnect(settings, store):
     from pydantic import ValidationError
 
     from hakimi.modules.actions import ActionCall
@@ -799,7 +797,7 @@ async def test_minecraft_slot_origin_parity_args_tactical_downgrade_and_bedtime_
     latest_health = await ws.latest_event("minecraft", "mc_health_alert")
     assert latest_health is not None and latest_health.importance == "normal"
 
-    # Bedtime disconnect auto-sets sleep_server=True ONLY when solo (no nearby_players)
+    # Disconnect never emits server power control fields across bedtime/day_rest/planner exits
     disconnect_spec = actions_by_name["mc.disconnect"]
     await mc.update_snapshot({"connected": True, "nearby_players": []})
     dispatched.clear()
@@ -810,9 +808,8 @@ async def test_minecraft_slot_origin_parity_args_tactical_downgrade_and_bedtime_
             100.0,
         )
     )
-    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": True}
+    assert dispatched[-1] == {"action_type": "disconnect"}
 
-    # With nearby_players present, sleeping disconnect keeps sleep_server=False
     await mc.update_snapshot({"connected": True, "nearby_players": ["Boiser"]})
     dispatched.clear()
     await disconnect_spec.run(
@@ -822,9 +819,8 @@ async def test_minecraft_slot_origin_parity_args_tactical_downgrade_and_bedtime_
             101.0,
         )
     )
-    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": False}
+    assert dispatched[-1] == {"action_type": "disconnect"}
 
-    # day_rest disconnect keeps sleep_server=False even when solo
     await mc.update_snapshot({"connected": True, "nearby_players": []})
     dispatched.clear()
     await disconnect_spec.run(
@@ -834,20 +830,8 @@ async def test_minecraft_slot_origin_parity_args_tactical_downgrade_and_bedtime_
             102.0,
         )
     )
-    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": False}
+    assert dispatched[-1] == {"action_type": "disconnect"}
 
-    # Explicit sleep_server=False is NEVER overridden even during solo bedtime exit
-    dispatched.clear()
-    await disconnect_spec.run(
-        ActionCall(
-            {"origin": "timer", "target_scope": "", "exit_reason": "sleeping"},
-            disconnect_spec.arguments(sleep_server=False),
-            103.0,
-        )
-    )
-    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": False}
-
-    # Plain disconnect without exit_reason normalizes sleep_server to explicit bool False
     dispatched.clear()
     await disconnect_spec.run(
         ActionCall(
@@ -856,7 +840,7 @@ async def test_minecraft_slot_origin_parity_args_tactical_downgrade_and_bedtime_
             104.0,
         )
     )
-    assert dispatched[-1] == {"action_type": "disconnect", "sleep_server": False}
+    assert dispatched[-1] == {"action_type": "disconnect"}
 
 
 async def test_patrol_diary_world_experience_and_resonance_v211_mc_events(settings, store, message):

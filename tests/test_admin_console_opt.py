@@ -2760,9 +2760,9 @@ def test_minecraft_v211_telemetry_localization_and_controls():
         "mc-telemetry-details",
         "mc-build-ideas",
         "life-mc-intent",
-        "life-mc-sleep-server",
     ):
         assert req_id in id_set, f"Missing MC v2.11 DOM id: {req_id}"
+    assert "life-mc-sleep-server" not in id_set
 
     find_js_engine("No local JS engine (node/jsc) available for MC v2.11 UI test")
     core_js = (ADMIN_DIR / "src" / "js" / "01-core.js").read_text(encoding="utf-8")
@@ -3142,14 +3142,6 @@ def test_minecraft_v211_telemetry_localization_and_controls():
         'failed connect must NOT clear life-mc-intent'
       );
 
-      $('life-mc-sleep-server').checked = true;
-      $('life-mc-disconnect').dispatch('click');
-      await Promise.all(pendingTasks.splice(0));
-      assert(
-        $('life-mc-sleep-server').checked === true,
-        'failed disconnect must NOT clear sleep_server'
-      );
-
       apiResponder = () => Promise.resolve({{
         status: 'ok', ok: false, result: {{ summary: 'soft_fail' }}
       }});
@@ -3174,7 +3166,7 @@ def test_minecraft_v211_telemetry_localization_and_controls():
       await Promise.all(pendingTasks.splice(0));
       assert($('life-mc-chat-msg').value === '', 'succeeded chat must clear life-mc-chat-msg');
 
-      // 3b. Connect / Disconnect optional intent & sleep_server controls
+      // 3b. Connect optional intent & plain Disconnect controls
       apiCalls.length = 0;
       $('life-mc-intent').value = '   ';
       $('life-mc-connect').dispatch('click');
@@ -3191,24 +3183,15 @@ def test_minecraft_v211_telemetry_localization_and_controls():
       assert($('life-mc-intent').value === '', 'intent input cleared after connect');
 
       apiCalls.length = 0;
-      $('life-mc-sleep-server').checked = false;
-      $('life-mc-disconnect').dispatch('click');
-      await Promise.all(pendingTasks.splice(0));
-      assert(!('sleep_server' in apiCalls[0].data), 'unchecked sleep_server must not be sent');
-
-      apiCalls.length = 0;
-      $('life-mc-sleep-server').checked = true;
       $('life-mc-disconnect').dispatch('click');
       await Promise.all(pendingTasks.splice(0));
       assert(apiCalls[0].data.action_type === 'disconnect', 'disconnect action_type');
-      assert(apiCalls[0].data.sleep_server === true, 'checked sleep_server must send true');
-      assert($('life-mc-sleep-server').checked === false, 'checkbox reset after disconnect');
+      assert(!('sleep_server' in apiCalls[0].data), 'disconnect must not send sleep_server');
 
       // 4. Logout clears all new MC telemetry panels & inputs
       $('life-mc-intent').value = 'unsent';
       $('life-mc-topic').value = 'unsent-topic';
       $('life-mc-chat-msg').value = 'unsent-chat';
-      $('life-mc-sleep-server').checked = true;
       for (const fn of logoutHooks) fn();
       const clearedIds = [
         'mc-status-pills', 'mc-guard-pills', 'mc-brain-stats',
@@ -3228,11 +3211,6 @@ def test_minecraft_v211_telemetry_localization_and_controls():
       assert(
         $('life-mc-chat-msg').value === '' && $('life-mc-chat-msg').disabled === true,
         'logout resets & disables chat-msg'
-      );
-      assert(
-        $('life-mc-sleep-server').checked === false
-          && $('life-mc-sleep-server').disabled === true,
-        'logout resets sleep_server'
       );
 
       if (typeof print === 'function') print('MC_V211_UI_OK');

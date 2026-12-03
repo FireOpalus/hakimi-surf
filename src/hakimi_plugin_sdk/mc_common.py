@@ -347,7 +347,6 @@ MC_ALLOWED_DISPATCH_FIELDS: tuple[str, ...] = (
     "z",
     "target_player",
     "message",
-    "sleep_server",
     "intent_note",
     "mood",
     "gate_condition",
@@ -1281,7 +1280,7 @@ class ConnectArgs(McNoArgs):
 
 
 class DisconnectArgs(McNoArgs):
-    sleep_server: bool | None = None
+    pass
 
 
 class BuildArgs(McNoArgs):

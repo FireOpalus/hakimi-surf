@@ -377,7 +377,7 @@ async def test_minecraft_plugin_declares_exit_action_goodbye_and_recap(
         dispatch_calls = [p for a, p in nt.calls if a == "mc.dispatch_goal"]
         assert dispatch_calls == [
             {"action_type": "chat", "message": "时间不早啦，猫猫困了先下线睡觉去咯，晚安喵~"},
-            {"action_type": "disconnect", "sleep_server": False},
+            {"action_type": "disconnect"},
         ]
         assert len(emitted_recaps) == 1
         assert emitted_recaps[-1][0]["reason"] == "sleeping"
@@ -408,13 +408,13 @@ async def test_minecraft_plugin_declares_exit_action_goodbye_and_recap(
         dispatch_calls = [p for a, p in nt.calls if a == "mc.dispatch_goal"]
         assert dispatch_calls == [
             {"action_type": "chat", "message": "猫猫有点累了，先下线小憩一会儿，待会儿见喵~"},
-            {"action_type": "disconnect", "sleep_server": False},
+            {"action_type": "disconnect"},
         ]
         assert len(emitted_recaps) == 1
         assert emitted_recaps[-1][0]["reason"] == "day_rest"
         assert "小憩一会儿" in emitted_recaps[-1][1]["summary"]
 
-        # 3. Solo sleeping (no nearby_players) -> no goodbye chat, auto sleep_server=True + recap
+        # 3. Solo sleeping (no nearby_players) -> no goodbye chat, plain disconnect + recap
         emitted_recaps.clear()
         await plugin.update_snapshot(
             {
@@ -438,35 +438,10 @@ async def test_minecraft_plugin_declares_exit_action_goodbye_and_recap(
         )
         assert out_solo.status == "done"
         assert [p for a, p in nt.calls if a == "mc.dispatch_goal"] == [
-            {"action_type": "disconnect", "sleep_server": True}
+            {"action_type": "disconnect"}
         ]
         assert len(emitted_recaps) == 1
         assert emitted_recaps[-1][0]["reason"] == "sleeping"
-
-        # 3b. Solo sleeping with explicit sleep_server=False respects caller override
-        emitted_recaps.clear()
-        await plugin.update_snapshot(
-            {
-                "connected": True,
-                "bridge_ready": True,
-                "mc_enabled": True,
-                "mc_configured": True,
-                "nearby_players": [],
-                "updated_at": now_box[0],
-            }
-        )
-        nt.calls.clear()
-        out_solo_keep = await disconnect_spec.run(
-            ActionCall(
-                {"origin": "timer", "target_scope": "", "exit_reason": "sleeping"},
-                disconnect_spec.arguments.model_validate({"sleep_server": False}),
-                now_box[0],
-            )
-        )
-        assert out_solo_keep.status == "done"
-        assert [p for a, p in nt.calls if a == "mc.dispatch_goal"] == [
-            {"action_type": "disconnect", "sleep_server": False}
-        ]
 
         # 4. Normal disconnect (no exit_reason) -> no goodbye chat, recap("disconnect")
         emitted_recaps.clear()
@@ -491,7 +466,7 @@ async def test_minecraft_plugin_declares_exit_action_goodbye_and_recap(
         )
         assert out_normal.status == "done"
         assert [p for a, p in nt.calls if a == "mc.dispatch_goal"] == [
-            {"action_type": "disconnect", "sleep_server": False}
+            {"action_type": "disconnect"}
         ]
         assert len(emitted_recaps) == 1
         assert emitted_recaps[-1][0]["reason"] == "disconnect"

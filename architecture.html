@@ -378,7 +378,7 @@
         <article class="plugin-card">
           <header><h3><a href="plugins/minecraft/plugin_main.py">Minecraft 桥接</a></h3><code>minecraft</code></header>
           <div class="plugin-meta"><a class="plugin-badge" href="plugins/Dockerfile">轻量公共镜像</a><code>mc.*</code></div>
-          <p>三层游玩大脑与桥接控制：境内第 0 层 <code>mc_agent</code>（0 Token）负责背包/昼夜/周边资源快照、安全防拆家寻路与卡死脱困、落水浮水与防直挖脚下护栏、工具等级预检与露天优选、自动吃穿、连采拾取、2×2/3×3 合成（含上游原木缺口折算）、熔炉烧炼（<code>mc.smelt</code>）、受控打猎/过夜/箱子存取/白名单放置/递物/夜间掩体（<code>mc.hunt</code>/<code>sleep</code>/<code>chest</code>/<code>place</code>/<code>give</code>/<code>shelter</code>）与护卫打怪；境外第 1 层复用内核静态白名单 <code>gemini-decision-1</code> 做巡航门控与公屏意图搭车；第 2 层主模型支持进服 15s 冷启动、开荒科技树规范（<code>2048</code> 输出上限）、KV 持久化路标、<code>active_plan</code> 连贯加速步进与最近 30 步动作流水，协同 <code>mc-powerd</code> 调度目标与里程碑并降噪战术事件。</p>
+          <p>三层游玩大脑与桥接控制：境内第 0 层 <code>mc_agent</code>（0 Token）负责背包/昼夜/周边资源快照、安全防拆家寻路与卡死脱困、落水浮水与防直挖脚下护栏、工具等级预检与露天优选、自动吃穿、连采拾取、2×2/3×3 合成（含上游原木缺口折算）、熔炉烧炼（<code>mc.smelt</code>）、受控打猎/过夜/箱子存取/白名单放置/递物/夜间掩体（<code>mc.hunt</code>/<code>sleep</code>/<code>chest</code>/<code>place</code>/<code>give</code>/<code>shelter</code>）与护卫打怪；境外第 1 层复用内核静态白名单 <code>gemini-decision-1</code> 做巡航门控与公屏意图搭车；第 2 层主模型支持进服 15s 冷启动、开荒科技树规范（<code>2048</code> 输出上限）、KV 持久化路标、<code>active_plan</code> 连贯加速步进与最近 30 步动作流水，直连常驻 Minecraft 服务端调度目标与里程碑并降噪战术事件。</p>
           <div class="plugin-links"><a href="plugins/minecraft/plugin_main.py">plugin_main.py</a><a href="plugins/minecraft/play_brain.py">play_brain.py</a><a href="src/hakimi/decision_templates.py">decision_templates.py</a><a href="https://github.com/FireOpalus/hakimi-mc-agent" target="_blank" rel="noreferrer">hakimi-mc-agent</a><a href="https://github.com/FireOpalus/hakimi-mc-server" target="_blank" rel="noreferrer">hakimi-mc-server</a></div>
         </article>
         <article class="plugin-card">
@@ -429,7 +429,7 @@
           <li><strong>B 站记录观看事实</strong><code>bili_video_watched</code><small>视频学习完成，发布带标题与摘要的事件。</small></li>
           <li><strong>规则识别建造主题</strong><code>bili.build_inspiration</code><small>Minecraft 注册的规则匹配公开素材，生成一张有截止时间的建造计划票据。</small></li>
           <li><strong>引擎领取票据</strong><code>mc.build_plan</code><small>GatekeeperWorker 检查执行条件，JITExecutor 在 SQLite 中领取票据，再调用已登记的处理器。</small></li>
-          <li><strong>境内节点确认计划</strong><code>NodeTransport → mc_agent</code><small>目标经 node_agent 的私网桥交给游戏端；需要上号时由 <code>mc-powerd</code> 按需唤醒境内服务端并在无人闲置后自动休眠。</small></li>
+          <li><strong>境内节点确认计划</strong><code>NodeTransport → mc_agent</code><small>目标经 node_agent 的私网桥交给游戏端；需要上号时直连境内常驻 Minecraft 服务端（无人 60 秒自动暂停世界刻）。</small></li>
         </ol>
         <figcaption>
           后续游戏进展可产生新的里程碑。内核平台中立的 <code>social.milestone</code> 分享规则按当前活跃投递平台（如 QQ 或 Telegram）或可用群生成 <code>social.speak</code> 票据（兼容 <code>qq.speak</code>），经 <code>RecipientResolver</code>、目标平台 <code>chat_connected</code>、共享 <code>SocialScheduleOptions</code> 与免打扰时段核对后投递。
@@ -456,7 +456,7 @@
       <div class="section-head"><h2 id="deployment-title">模块在哪里运行</h2><p>引擎、管理台与外部适配端的连接方向</p></div>
       <div class="lanes">
         <div class="lane"><h3>境内 · QQ / NapCat</h3><span class="link-label">反向 WSS</span><div><strong>境外 Nginx → hakimi-bot</strong><p><code>qq_social</code> 已收口为纯 QQ/OneBot 协议与外显适配器（<code>chat_connected</code>、<code>authorize_chat</code>、<code>apply_presence</code> → <code>longnick</code>，出站投递走 <code>Sender</code>），复用已认证连接处理事件与回执；语音经 <code>get_record(out_format="mp3")</code> 拉取原声直传 Gemini（取消 NapCat ASR）。</p></div></div>
-        <div class="lane"><h3>境内 · node_agent</h3><span class="link-label">独立节点 WSS</span><div><strong>境外 NodeTransport ↔ B 站与 Minecraft 插件</strong><p>境内节点上报能力，按请求接收限定任务。B 站可委派采集；游戏端由第 0 层 <code>mc_agent</code>（0 Token 背包快照、自动吃穿、2×2/3×3 合成与护卫打怪）常驻待机，配合境内回环守护进程 <code>mc-powerd</code> 按需唤醒与闲置自动休眠 Minecraft 服务端，支持管理台、自主规划及通用 <code>owner_chat</code> 即时触发。</p></div></div>
+        <div class="lane"><h3>境内 · node_agent</h3><span class="link-label">独立节点 WSS</span><div><strong>境外 NodeTransport ↔ B 站与 Minecraft 插件</strong><p>境内节点上报能力，按请求接收限定任务。B 站可委派采集；游戏端由第 0 层 <code>mc_agent</code>（0 Token 背包快照、自动吃穿、2×2/3×3 合成与护卫打怪）常驻待机，按需直连境内常驻 Minecraft 服务端（Paper 无人 60 秒自动暂停世界刻），支持管理台、自主规划及通用 <code>owner_chat</code> 即时触发。</p></div></div>
         <div class="lane"><h3>桌面 · 语音与看屏适配端</h3><span class="link-label">两条可选 WS</span><div><strong>境外 FastAPI → 对应常驻服务</strong><p>语音与看屏分别配置入口、校验适配端身份。屏幕隐私开关与会话模式控制帧的使用范围。</p></div></div>
         <div class="lane"><h3>境外宿主机 · Colab Worker</h3><span class="link-label">Docker 网桥回环</span><div><strong>境外 hakimi-bot → 172.19.0.1:12146（Bearer 隔离）</strong><p>宿主机独立守护进程 <code>hakimi-colab-worker.service</code>（<code>scripts/colab_worker.py</code> + <code>scripts/colab_jobs/</code> 插件式 GPU 作业包）纯化为通用 GPU 作业控制面与执行层：凭据与 Colab CLI 不进只读容器，剥离全部 Drive OAuth 与 <code>/v1/drive/*</code> 代理，支持 60s TTL 状态缓存与分析结果缓存、协作取消防 GPU 泄漏、受管热保活孤儿巡检豁免，以及默认 <code>dual</code> SVC 的 Drive 第三级权重缓存；仅凭瞬态 <code>dispatch_context</code> 短效令牌访问授权对象。</p></div></div>
         <div class="lane"><h3>Google Drive · Hakimi_Songs/</h3><span class="link-label">主引擎直连 HTTPS</span><div><strong>境外 hakimi-bot（SongDriveStore）→ Google Drive v3 API</strong><p><code>song_studio</code> 复用只读 <code>/run/secrets/roaming-oauth.json</code> 独立管理双版本翻唱主存、参考干声与 RVC 模型（<code>models/</code>）及原曲收件箱（2 MiB 分块 Resumable 流式上传 ≤ 100 MiB、45s 探测 TTL 缓存与 429/5xx 指数退避重试，播放与版本切换不依赖 Colab Worker 在线）。</p></div></div>

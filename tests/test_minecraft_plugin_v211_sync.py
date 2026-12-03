@@ -511,8 +511,8 @@ async def test_build_plan_offline_kv_event_ledger_brain_awareness_and_availabili
 
 
 @pytest.mark.asyncio
-async def test_bedtime_sleep_server_idle_disconnect_reason_and_wake_failure_cleanup() -> None:
-    """Verify bedtime sleep_server=True, idle-disconnect recap+stop, and wake-timeout cleanup."""
+async def test_bedtime_disconnect_idle_disconnect_reason_and_connect_failure_cleanup() -> None:
+    """Verify bedtime disconnect, idle-disconnect recap, and connect-failure cleanup."""
     now_box = [NOW]
     bridge_calls: list[tuple[str, dict[str, Any]]] = []
     emitted: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
@@ -524,7 +524,7 @@ async def test_bedtime_sleep_server_idle_disconnect_reason_and_wake_failure_clea
                 "ok": True,
                 "accepted": True,
                 "bridge_ready": True,
-                "snapshot": {"connected": False, "activity": "唤醒MC服务端中"},
+                "snapshot": {"connected": False, "activity": "连接中"},
             }
         return {"ok": True, "accepted": True, "bridge_ready": True}
 
@@ -552,31 +552,19 @@ async def test_bedtime_sleep_server_idle_disconnect_reason_and_wake_failure_clea
     plugin.client.report_activity = _fake_report_activity  # type: ignore[method-assign]
     plugin.node_online = True
     try:
-        # 1. Bedtime exit_reason="sleeping" with solo bot (no nearby players) -> sleep_server=True!
+        # 1. Bedtime exit_reason="sleeping" solo -> plain disconnect (no server power control)
         await plugin.update_snapshot(connected_snapshot(nearby_players=[]))
         bridge_calls.clear()
         out_bedtime = await plugin._handle_action(
-            "disconnect", {"arguments": {"sleep_server": None}, "exit_reason": "sleeping"}
+            "disconnect", {"arguments": {}, "exit_reason": "sleeping"}
         )
         assert out_bedtime["status"] == "done"
         assert bridge_calls[-1] == (
             "mc.dispatch_goal",
-            {"action_type": "disconnect", "sleep_server": True},
+            {"action_type": "disconnect"},
         )
 
-        # 2. Explicit sleep_server=False during bedtime is respected!
-        await plugin.update_snapshot(connected_snapshot(nearby_players=[]))
-        bridge_calls.clear()
-        out_explicit_false = await plugin._handle_action(
-            "disconnect", {"arguments": {"sleep_server": False}, "exit_reason": "sleeping"}
-        )
-        assert out_explicit_false["status"] == "done"
-        assert bridge_calls[-1] == (
-            "mc.dispatch_goal",
-            {"action_type": "disconnect", "sleep_server": False},
-        )
-
-        # 3. Bedtime with nearby players online -> sends goodbye chat AND sleep_server=False!
+        # 2. Bedtime with nearby players online -> sends goodbye chat AND plain disconnect
         await plugin.update_snapshot(connected_snapshot(nearby_players=["M1haiier"]))
         bridge_calls.clear()
         out_with_player = await plugin._handle_action(
@@ -589,10 +577,10 @@ async def test_bedtime_sleep_server_idle_disconnect_reason_and_wake_failure_clea
         )
         assert bridge_calls[-1] == (
             "mc.dispatch_goal",
-            {"action_type": "disconnect", "sleep_server": False},
+            {"action_type": "disconnect"},
         )
 
-        # 4. mc_idle_disconnected preserves exact reason & calls disconnect(sleep_server=True),
+        # 3. mc_idle_disconnected preserves exact reason without extra server-sleep disconnect,
         #    and follow-up offline snapshot does NOT overwrite reason or emit duplicate recap!
         for idle_reason in ("solo_session_limit", "idle_alone"):
             emitted.clear()
@@ -628,20 +616,17 @@ async def test_bedtime_sleep_server_idle_disconnect_reason_and_wake_failure_clea
             recaps = [ev for ev in emitted if ev[0] == "mc_session_recap"]
             assert len(recaps) == 1
             assert recaps[0][1]["reason"] == idle_reason
-            assert (
-                "mc.dispatch_goal",
-                {"action_type": "disconnect", "sleep_server": True},
-            ) in bridge_calls
+            assert bridge_calls == []
 
-        # 5. Wake failure/timeout back to activity=="待机" clears stale session_intent even though
-        #    connected NEVER became True!
+        # 4. Connect failure/timeout back to activity=="待机" clears stale session_intent even
+        #    though connected NEVER became True!
         conn_res = await plugin.dispatch_goal({"action_type": "connect", "intent": "去下界探险"})
         assert conn_res["ok"] is True
         assert plugin.snapshot.connected is False
-        assert plugin.snapshot.activity == "唤醒MC服务端中"
+        assert plugin.snapshot.activity == "连接中"
         assert plugin.session_intent == "去下界探险"
 
-        # Wake times out -> CN L0 emits offline snapshot with activity=="待机"
+        # Connect fails -> CN L0 emits offline snapshot with activity=="待机"
         await plugin._on_node_event(
             {
                 "event": "mc.snapshot",

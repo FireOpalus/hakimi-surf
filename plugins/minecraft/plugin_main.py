@@ -115,7 +115,7 @@ _BRAIN_MILESTONE_EVENTS = frozenset(
         "mc_combat_retreat",
     }
 )
-_WAKE_FAILED_IDLE_ACTIVITIES = frozenset({"待机", "已暂停", "连接已断开", "离线"})
+_CONNECT_FAILED_IDLE_ACTIVITIES = frozenset({"待机", "已暂停", "连接已断开", "离线"})
 _fmt_num = fmt_num
 
 _ACTION_SPECS: dict[str, tuple[str, dict[str, Any], type[BaseModel]]] = {
@@ -123,7 +123,7 @@ _ACTION_SPECS: dict[str, tuple[str, dict[str, Any], type[BaseModel]]] = {
     for verb, (desc, args_cls) in {
         "connect": (
             "登录进入 Minecraft 服务器上线游玩（白天精力充沛、想自己挖矿盖房探索或"
-            "陪玩家玩时均可安排；如服务端休眠会自动唤醒）",
+            "陪玩家玩时均可安排）",
             ConnectArgs,
         ),
         "disconnect": (
@@ -246,8 +246,7 @@ class MinecraftPlugin:
         self._in_node_disconnect_grace: bool = False
         self._grace_prev_connected: bool = False
         self._pending_disconnect_drop: bool = False
-        self._pending_disconnect_players: tuple[str, ...] = ()
-        self._wake_pending: bool = False
+        self._connect_pending: bool = False
         self.brain = McPlayBrain(self, config=brain_config)
         if (
             self.bridge_transport is not None
@@ -357,8 +356,7 @@ class MinecraftPlugin:
         self._in_node_disconnect_grace = False
         self._grace_prev_connected = False
         self._pending_disconnect_drop = False
-        self._pending_disconnect_players = ()
-        self._wake_pending = False
+        self._connect_pending = False
         await self.brain.stop()
         await self.client.stop()
         if self._owns_http:
@@ -404,7 +402,6 @@ class MinecraftPlugin:
         if not isinstance(data, dict):
             return self.snapshot
         prev_connected = self.snapshot.connected
-        prev_players = self.snapshot.nearby_players
         was_initialized = self._has_snapshot
         had_grace = self._grace_prev_connected
         self._update_bridge_flags(data)
@@ -429,26 +426,22 @@ class MinecraftPlugin:
             return self.snapshot
         if curr.connected:
             self._pending_disconnect_drop = False
-            self._pending_disconnect_players = ()
-            self._wake_pending = False
+            self._connect_pending = False
             self.brain.note_players(curr.nearby_players)
         elif (was_initialized or had_grace) and (prev_connected or had_grace):
             # Latch mid-action disconnect so recap/mc_disconnected are never swallowed.
             self._pending_disconnect_drop = True
-            self._pending_disconnect_players = prev_players
         return curr
 
     async def flush_pending_disconnect(self, *, reason: str = "disconnected") -> bool:
         """Finalize a mid-action disconnect latched by ``ingest_rpc_snapshot``."""
         if not self._pending_disconnect_drop or self.snapshot.connected:
             self._pending_disconnect_drop = False
-            self._pending_disconnect_players = ()
             return False
         self._pending_disconnect_drop = False
-        self._pending_disconnect_players = ()
         self._in_node_disconnect_grace = False
         self._grace_prev_connected = False
-        self._wake_pending = False
+        self._connect_pending = False
         self._cancel_node_disconnect_grace()
         await self._execute_disconnect_teardown(reason=reason)
         if self.client.connected:
@@ -550,16 +543,16 @@ class MinecraftPlugin:
             business_key=business_key,
         )
 
-    def _clear_stale_wake_intent_if_idle(self, activity: str) -> None:
-        """Clear stale wake state & `session_intent` when wake/connect falls back to idle."""
+    def _clear_stale_connect_intent_if_idle(self, activity: str) -> None:
+        """Clear stale connect state & `session_intent` when connect falls back to idle."""
         if (
             not self.snapshot.connected
             and not self._in_node_disconnect_grace
-            and (self.session_intent or self._wake_pending)
-            and str(activity or "").strip() in _WAKE_FAILED_IDLE_ACTIVITIES
+            and (self.session_intent or self._connect_pending)
+            and str(activity or "").strip() in _CONNECT_FAILED_IDLE_ACTIVITIES
         ):
             self.session_intent = ""
-            self._wake_pending = False
+            self._connect_pending = False
             if (
                 self.brain._session_started_at is not None
                 and not self.brain._session_chat_highlights
@@ -568,52 +561,27 @@ class MinecraftPlugin:
                 self.brain._session_started_at = None
                 self.brain._recap.session_started_wall_ts = None
 
-    async def _handle_idle_disconnected_milestone(
-        self, event_data: dict[str, Any], *, had_players: bool
-    ) -> None:
-        """Preserve exact idle-disconnect recap reason and sleep Paper cleanly when solo."""
+    async def _handle_idle_disconnected_milestone(self, event_data: dict[str, Any]) -> None:
+        """Preserve exact idle-disconnect recap reason when L0 auto-disconnects."""
         idle_reason = (
             _sanitize_text(str(event_data.get("reason") or ""), max_tokens=16)[:32]
             or "idle_disconnected"
         )
         await self.brain.flush_session_recap(reason=idle_reason)
-        if (
-            not had_players
-            and not self.snapshot.nearby_players
-            and self.bridge_ready
-            and self.node_online
-        ):
-            try:
-                await self.dispatch_goal(
-                    {
-                        "action_type": "disconnect",
-                        "sleep_server": True,
-                        "recap_reason": idle_reason,
-                    }
-                )
-            except Exception as exc:
-                log.warning(
-                    "event=mc_idle_disconnect_sleep_server_failed reason=%s err=%s",
-                    idle_reason,
-                    exc,
-                )
 
     async def update_snapshot(
         self,
         raw: dict[str, Any] | MinecraftSnapshot,
         *,
         milestone: dict[str, Any] | None = None,
-        clear_wake_intent: bool = True,
+        clear_connect_intent: bool = True,
     ) -> MinecraftSnapshot:
         """Sanitize snapshot, update local state, and emit transition milestones."""
         prev = self.snapshot
         was_initialized = self._has_snapshot
         had_grace = self._grace_prev_connected
         had_pending_drop = self._pending_disconnect_drop
-        pending_players = self._pending_disconnect_players
         self._pending_disconnect_drop = False
-        self._pending_disconnect_players = ()
-        prev_players = prev.nearby_players or pending_players
         effective_prev_connected = prev.connected or had_grace or had_pending_drop
         curr = self.apply_snapshot(raw)
         resumed_from_grace = False
@@ -621,18 +589,18 @@ class MinecraftPlugin:
             resumed_from_grace = had_grace
             self._in_node_disconnect_grace = False
             self._grace_prev_connected = False
-            self._wake_pending = False
+            self._connect_pending = False
             self._cancel_node_disconnect_grace()
             self.brain.note_session_connected()
             self.brain.note_players(curr.nearby_players)
         elif effective_prev_connected:
             self._in_node_disconnect_grace = False
             self._grace_prev_connected = False
-            self._wake_pending = False
+            self._connect_pending = False
             self._cancel_node_disconnect_grace()
             self.session_intent = ""
-        elif clear_wake_intent:
-            self._clear_stale_wake_intent_if_idle(curr.activity)
+        elif clear_connect_intent:
+            self._clear_stale_connect_intent_if_idle(curr.activity)
 
         explicit = milestone or (raw.get("milestone") if isinstance(raw, dict) else None)
         is_disconnect_drop = (
@@ -678,9 +646,7 @@ class MinecraftPlugin:
                     prepared_recap, reason=prepared_recap_reason
                 )
                 prepared_recap = None
-                await self._handle_idle_disconnected_milestone(
-                    exp_payload, had_players=bool(prev_players)
-                )
+                await self._handle_idle_disconnected_milestone(exp_payload)
             elif exp_type in _BRAIN_MILESTONE_EVENTS:
                 self.brain.on_milestone(exp_type, exp_payload)
 
@@ -1014,7 +980,7 @@ class MinecraftPlugin:
         data: dict[str, Any],
         *,
         allow_snapshot: bool = True,
-        clear_wake_intent: bool = True,
+        clear_connect_intent: bool = True,
     ) -> None:
         if allow_snapshot:
             has_nested = isinstance(data.get("snapshot"), dict)
@@ -1023,19 +989,18 @@ class MinecraftPlugin:
                 for flag in _BRIDGE_FLAG_KEYS:
                     if flag in data:
                         snap[flag] = data[flag]
-                await self.update_snapshot(snap, clear_wake_intent=clear_wake_intent)
+                await self.update_snapshot(snap, clear_connect_intent=clear_connect_intent)
             else:
                 prev_connected = self.snapshot.connected
                 had_grace = self._grace_prev_connected
                 had_pending_drop = self._pending_disconnect_drop
                 self._pending_disconnect_drop = False
-                self._pending_disconnect_players = ()
                 effective_prev_connected = prev_connected or had_grace or had_pending_drop
                 self.apply_status(data)
                 if self.snapshot.connected:
                     self._in_node_disconnect_grace = False
                     self._grace_prev_connected = False
-                    self._wake_pending = False
+                    self._connect_pending = False
                     self._cancel_node_disconnect_grace()
                     self.brain.note_session_connected()
                     self.brain.note_players(self.snapshot.nearby_players)
@@ -1043,12 +1008,12 @@ class MinecraftPlugin:
                 elif effective_prev_connected and not self.snapshot.connected:
                     self._in_node_disconnect_grace = False
                     self._grace_prev_connected = False
-                    self._wake_pending = False
+                    self._connect_pending = False
                     self._cancel_node_disconnect_grace()
                     await self._execute_disconnect_teardown(reason="disconnected")
                     self.brain.on_snapshot(self.snapshot, already_observed=True)
-                elif clear_wake_intent and "activity" in data:
-                    self._clear_stale_wake_intent_if_idle(self.snapshot.activity)
+                elif clear_connect_intent and "activity" in data:
+                    self._clear_stale_connect_intent_if_idle(self.snapshot.activity)
         else:
             self._update_bridge_flags(data)
         self.brain.on_state_change()
@@ -1182,9 +1147,7 @@ class MinecraftPlugin:
                 business_key=str(business_key) if business_key else None,
             )
             if clean_type == "mc_idle_disconnected":
-                await self._handle_idle_disconnected_milestone(
-                    event_data, had_players=bool(self.snapshot.nearby_players)
-                )
+                await self._handle_idle_disconnected_milestone(event_data)
             elif clean_type in _BRAIN_MILESTONE_EVENTS:
                 self.brain.on_milestone(clean_type, event_data)
 
@@ -1511,17 +1474,9 @@ class MinecraftPlugin:
             )
 
         recap_reason = str(ticket.get("recap_reason") or "").strip() or "disconnect"
-        exit_reason = str(ticket.get("exit_reason") or "").strip()
         clean_ticket = {**ticket, **validated.model_dump()}
         clean_ticket.pop("recap_reason", None)
         clean_ticket.pop("exit_reason", None)
-        if verb == "disconnect" and isinstance(validated, DisconnectArgs):
-            effective_sleep = (
-                validated.sleep_server
-                if validated.sleep_server is not None
-                else (exit_reason == "sleeping" and not self.snapshot.nearby_players)
-            )
-            clean_ticket["sleep_server"] = bool(effective_sleep)
 
         if verb == "build_plan" and isinstance(validated, BuildArgs):
             return await self._handle_build_plan(validated, clean_ticket)
@@ -1560,20 +1515,19 @@ class MinecraftPlugin:
         if verb == "connect" and ok:
             self.session_intent = _sanitize_text(validated.intent, max_tokens=40)[:80]
             if not self.snapshot.connected:
-                self._wake_pending = True
+                self._connect_pending = True
             self.brain.note_session_connected()
         elif verb == "chat" and ok and isinstance(validated, ChatArgs):
             self.brain.record_direct_chat(validated.message)
         elif verb == "disconnect" and (ok or not self.snapshot.connected):
-            self._wake_pending = False
+            self._connect_pending = False
             self._pending_disconnect_drop = False
-            self._pending_disconnect_players = ()
             await self.brain.flush_session_recap(reason=recap_reason)
             self.session_intent = ""
             self.brain.on_disconnect()
 
         if any(k in data for k in _STATUS_SYNC_KEYS):
-            await self._apply_status_data(data, clear_wake_intent=(verb != "connect"))
+            await self._apply_status_data(data, clear_connect_intent=(verb != "connect"))
         elif verb in ("connect", "disconnect") and self.client.connected:
             await self._push_client_status()
 

@@ -1149,7 +1149,7 @@ async def test_admin_mc_goal_chat_via_external_plugin(settings):
                 assert disc_res.json()["status"] == "ok"
                 assert nt.calls[-1] == (
                     "mc.dispatch_goal",
-                    {"action_type": "disconnect", "sleep_server": False},
+                    {"action_type": "disconnect"},
                 )
         finally:
             await plugin.client.stop()

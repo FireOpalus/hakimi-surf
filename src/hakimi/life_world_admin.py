@@ -197,7 +197,6 @@ class MinecraftAdminGoalRequest(BaseModel):
     radius: int | None = Field(default=None, ge=2, le=24)
     max_distance: float | None = Field(default=None, ge=1.0, le=2048.0)
     target_y: int | None = Field(default=None, ge=-64, le=320)
-    sleep_server: bool | None = None
     xz_only: bool | None = None
     x: float | None = None
     y: float | None = None
