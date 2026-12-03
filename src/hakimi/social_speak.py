@@ -21,6 +21,8 @@ from .social import RecipientResolver, owner_binding, owner_target, resolve_owne
 JIT_TRIGGER_MESSAGE = (
     "[系统主动意图触发：这是你自己先前排定的主动发言时刻。请结合 "
     "jit_proactive_intent、待分享见闻与近期上下文，用自然松弛的口语开口；"
+    "若 jit_proactive_intent 含 recently_shared_topics，说明那些话题近期已在其他频道或之前分享过，"
+    "除非当前上下文刚有人主动提起，否则绝不重复提及；"
     "私聊可自然开启新话头或挂念日常，群聊若正逢严肃争执或完全插不上嘴可将 abstain 设为 true]"
 )
 
@@ -358,6 +360,18 @@ async def speak_proactive(
         jit_intent["resonance_memories"] = resonance_memories
     if desktop_context_hint:
         jit_intent["desktop_context_hint"] = desktop_context_hint
+    exp_mgr = getattr(ws, "experience", None)
+    if not resonance_share_id and exp_mgr is not None and getattr(exp_mgr, "ready", False):
+        recent_titles_fn = getattr(exp_mgr, "recent_shared_titles", None)
+        if callable(recent_titles_fn):
+            raw_recent_titles = await recent_titles_fn(ts, limit=5)
+            cleaned_titles = [
+                clean_t
+                for raw_t in raw_recent_titles
+                if (clean_t := sanitize_sensor_text(str(raw_t or ""), service.s, max_tokens=28))
+            ]
+            if cleaned_titles:
+                jit_intent["recently_shared_topics"] = cleaned_titles
 
     payload: dict[str, Any] = {
         "current_message": JIT_TRIGGER_MESSAGE,
@@ -385,6 +399,38 @@ async def speak_proactive(
         payload["world_state_summary"] = ws_summary
 
     payload.update(await service.modules.context_data(limit=3, now=ts, message=target_msg))
+    if (
+        isinstance(payload.get("recent_bili_surfed"), list)
+        and payload["recent_bili_surfed"]
+        and exp_mgr is not None
+        and getattr(exp_mgr, "ready", False)
+    ):
+        shared_refs_fn = getattr(exp_mgr, "shared_public_refs", None)
+        if callable(shared_refs_fn):
+            shared_refs = await shared_refs_fn(ts)
+            if shared_refs:
+                allowed_refs = {
+                    str(ref_v).strip()
+                    for ref_v in (
+                        selected_news.get("ref") if isinstance(selected_news, dict) else "",
+                        resonance_experience.get("ref"),
+                    )
+                    if str(ref_v or "").strip()
+                }
+                blocked_refs = shared_refs - allowed_refs
+                if blocked_refs:
+                    filtered_surfed = [
+                        item
+                        for item in payload["recent_bili_surfed"]
+                        if not (
+                            isinstance(item, dict)
+                            and str(item.get("bvid") or "").strip() in blocked_refs
+                        )
+                    ]
+                    if filtered_surfed:
+                        payload["recent_bili_surfed"] = filtered_surfed
+                    else:
+                        payload.pop("recent_bili_surfed", None)
 
     if private_owner:
         cloud_mem = getattr(service, "cloud_memory", None)
@@ -478,12 +524,7 @@ async def speak_proactive(
                 raise
             except Exception:
                 pass
-        if (
-            resonance_share_id
-            and isinstance(resonance_bundle, dict)
-            and target_msg.kind == "group"
-            and not private_owner
-        ):
+        if resonance_share_id and isinstance(resonance_bundle, dict):
             exp_mgr = getattr(ws, "experience", None)
             mark_news_fn = (
                 getattr(exp_mgr, "mark_news_shared", None) if exp_mgr is not None else None

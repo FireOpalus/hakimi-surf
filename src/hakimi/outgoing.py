@@ -919,7 +919,7 @@ async def apply_receipts(service: RuntimeServices | Any, reply_id: str):
     )
     if world and world.experience.ready:
         await world.refresh()
-    if message.kind == "group" and newly_shared_public:
+    if newly_shared_public:
         await _dismiss_shared_group_resonance(service, newly_shared_public, confirmed_at)
     return data if appended else []
 

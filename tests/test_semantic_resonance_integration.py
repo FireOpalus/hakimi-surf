@@ -242,6 +242,8 @@ async def test_app_lifespan_wiring_public_event_resonance_and_admin_api(settings
         assert (await svc.store.one("SELECT COUNT(*) FROM pending_shares"))[0] == 0
 
         # Publish a public Bilibili event -> triggers non-blocking background resonance probe!
+        # Global cross-audience Top-1 picks ONLY ONE target (Owner DM wins while Group A is quiet),
+        # preventing cross-channel repetition of the same video between Owner DM and Group A!
         await svc.world_state.publish_event(
             "bilibili_surf",
             "bili_video_watched",
@@ -255,13 +257,33 @@ async def test_app_lifespan_wiring_public_event_resonance_and_admin_api(settings
         assert svc.background_tasks  # non-blocking tracked background task spawned
         await asyncio.gather(*list(svc.background_tasks))
 
-        # Both Owner and Group A got strictly isolated pending shares + resonance tickets!
         owner_pending = await svc.share_resonance.pending_for_context("owner:20000", now=now_ts)
         group_pending = await svc.share_resonance.pending_for_context("onebot:40000", now=now_ts)
         assert len(owner_pending) == 1
-        assert len(group_pending) == 1
-        assert "冰岛" not in json.dumps(group_pending, ensure_ascii=False)
+        assert len(group_pending) == 0
         assert "冰岛" in json.dumps(owner_pending, ensure_ascii=False)
+
+        # Publish a SECOND public Bilibili event while Owner already has an in-flight ticket ->
+        # Owner is suppressed by ticket_in_flight, so Group A gets this distinct topic cleanly
+        # with strictly isolated Group A memory (zero Owner memory leak)!
+        await svc.world_state.publish_event(
+            "bilibili_surf",
+            "bili_video_watched",
+            {
+                "bvid": "BV1PUBLIC002",
+                "title": "空洞骑士丝之歌原声音乐赏析",
+                "summary": "空洞骑士丝之歌最新Boss战音乐解析",
+            },
+            now=now_ts + 30,
+        )
+        assert svc.background_tasks
+        await asyncio.gather(*list(svc.background_tasks))
+        group_pending = await svc.share_resonance.pending_for_context(
+            "onebot:40000", now=now_ts + 30
+        )
+        assert len(group_pending) == 1
+        assert group_pending[0]["experience"]["ref"] == "BV1PUBLIC002"
+        assert "冰岛" not in json.dumps(group_pending, ensure_ascii=False)
 
         # Admin API exposes decoupled quotas, resonance_enabled, and read-only resonance/owner stats
         st_res = await client.get("/admin/api/life")
@@ -990,7 +1012,7 @@ async def test_social_speak_and_outgoing_bidirectional_news_resonance_cancellati
             "interest_lingering"
         ] == ""
 
-        # --- Part B: Owner DM resonance share MUST NOT cancel public world_news ---
+        # --- Part B: Owner DM resonance share ALSO marks public world_news & clears interest ---
         async with store.transaction():
             await store.db.execute(
                 "UPDATE world_rhythm SET interest_topic=?, interest_until=? WHERE id=1",
@@ -1024,18 +1046,21 @@ async def test_social_speak_and_outgoing_bidirectional_news_resonance_cancellati
         )
         assert outcome_owner.status == "done"
         assert "share-owner-1" in delivered_ids
-        # Public world_news for BV1OWN00001 and interest_lingering stay intact for public groups!
-        assert [n["ref"] for n in await svc.world_state.experience.news(grp_msg, now_ts + 5)] == [
-            "BV1OWN00001"
-        ]
-        assert (
-            "冰岛极光"
-            in (await svc.world_state.experience.preferences(now_ts + 5))["interest_lingering"]
-        )
-        assert dismissed_calls == []
+        # Owner DM resonance share marks BV1OWN00001 shared so public groups won't repeat it!
+        assert await svc.world_state.experience.news(grp_msg, now_ts + 5) == []
+        assert (await svc.world_state.experience.preferences(now_ts + 5))[
+            "interest_lingering"
+        ] == ""
 
         # --- Part C: Reverse cancellation (outgoing.apply_receipts -> dismiss_group_shares) ---
-        # 1) Group colloquial reply mentioning BV1OWN00001 triggers reverse dismiss outside tx
+        # 1) Group colloquial reply mentioning a fresh public news item triggers reverse dismiss
+        ev_rev_grp = await svc.world_state.publish_event(
+            "bilibili_surf",
+            "bili_video_watched",
+            {"bvid": "BV1GRP00002", "title": "冰岛极光延迟摄影全记录"},
+            business_key="rev-grp-1",
+            now=now_ts + 8,
+        )
         clock_ref[0] = now_ts + 10
         grp_reply = {
             "id": "reply-group-rev-1",
@@ -1056,12 +1081,12 @@ async def test_social_speak_and_outgoing_bidirectional_news_resonance_cancellati
             "interest_lingering"
         ] == ""
         assert len(dismissed_calls) == 1
-        assert dismissed_calls[0]["source_event_id"] == ev_owner.id
+        assert dismissed_calls[0]["source_event_id"] == ev_rev_grp.id
         assert dismissed_calls[0]["source"] == "bilibili_surf"
-        assert dismissed_calls[0]["ref"] == "BV1OWN00001"
-        assert dismissed_calls[0]["title"] == "冰岛极光延迟摄影"
+        assert dismissed_calls[0]["ref"] == "BV1GRP00002"
+        assert dismissed_calls[0]["title"] == "冰岛极光延迟摄影全记录"
 
-        # 2) Owner DM reply mentioning a public news item MUST NOT dismiss public group shares
+        # 2) Owner DM reply mentioning a public news item ALSO dismisses pending shares globally!
         ev_owner_dm = await svc.world_state.publish_event(
             "bilibili_surf",
             "bili_video_watched",
@@ -1084,8 +1109,8 @@ async def test_social_speak_and_outgoing_bidirectional_news_resonance_cancellati
             0,
         )
         await apply_receipts(svc, "reply-owner-rev-1")
-        assert len(dismissed_calls) == 1
-        assert ev_owner_dm.id not in {c["source_event_id"] for c in dismissed_calls}
+        assert len(dismissed_calls) == 2
+        assert ev_owner_dm.id in {c["source_event_id"] for c in dismissed_calls}
         if svc.background_tasks:
             await asyncio.gather(*list(svc.background_tasks))
     finally:
@@ -1251,7 +1276,7 @@ async def test_real_end_to_end_resonance_top1_race_and_reactive_dismiss(settings
             ),
         )
 
-        # --- (a) Real publish_event -> Top-1 group + Owner independent -> speak_proactive race ---
+        # --- (a) Real publish_event -> Global Top-1 across audiences + speak_proactive race ---
         ev1 = await svc.world_state.publish_event(
             "bilibili_surf",
             "bili_video_watched",
@@ -1271,16 +1296,27 @@ async def test_real_end_to_end_resonance_top1_race_and_reactive_dismiss(settings
             "WHERE source_event_id=? ORDER BY is_owner DESC, target_scope",
             (ev1.id,),
         )
-        owner_rows = [r for r in rows_ev1 if r["is_owner"] == 1]
-        group_rows = [r for r in rows_ev1 if r["is_owner"] == 0]
-        assert len(owner_rows) == 1
-        assert len(group_rows) == 1  # Strictly Top-1 across Group A & Group B
-        winner_share_id = str(group_rows[0]["id"])
-        winner_scope = str(group_rows[0]["target_scope"])
-        winner_msg = grp_a if winner_scope == "onebot:40000" else grp_b
-        owner_share_id = str(owner_rows[0]["id"])
+        # Strictly Top-1 globally across Owner + Group A + Group B!
+        assert len(rows_ev1) == 1
+        winner_share_id = str(rows_ev1[0]["id"])
+        winner_scope = str(rows_ev1[0]["target_scope"])
+        winner_is_owner = bool(rows_ev1[0]["is_owner"])
+        if winner_is_owner:
+            winner_msg = Message(
+                platform="onebot",
+                bot_id="10000",
+                event_id="e2e-own-0",
+                user_id="20000",
+                conversation_id="20000",
+                kind="private",
+                text="",
+                addressed=True,
+                created_at=now_ts,
+            )
+        else:
+            winner_msg = grp_a if winner_scope == "onebot:40000" else grp_b
 
-        # Claim the real enqueued resonance ticket for the winning group
+        # Claim the real enqueued resonance ticket for the single global winner
         ticket_row = await store.one(
             "SELECT id FROM scheduled_intents WHERE target_scope=? AND status='pending' "
             "ORDER BY created_at DESC LIMIT 1",
@@ -1308,7 +1344,7 @@ async def test_real_end_to_end_resonance_top1_race_and_reactive_dismiss(settings
         )
         assert outcome.status == "done"
 
-        # Verify winning group row survived the race and ended as delivered with delivered_at!
+        # Verify winning row (Owner or Group) survived the in-flight race and ended as delivered!
         winner_after = await store.one(
             "SELECT status, delivered_at FROM pending_shares WHERE id=?",
             (winner_share_id,),
@@ -1320,24 +1356,14 @@ async def test_real_end_to_end_resonance_top1_race_and_reactive_dismiss(settings
             eng_winner = await svc.share_resonance._load_engagement_tx(winner_scope)
         assert eng_winner["last_shared_at"] >= clock_ref[0]
 
-        # Public world_news and interest_lingering are cleared
+        # Public world_news and interest_lingering are cleared globally
         assert await svc.world_state.experience.news(winner_msg, clock_ref[0]) == []
         assert (await svc.world_state.experience.preferences(clock_ref[0]))[
             "interest_lingering"
         ] == ""
 
-        # Owner share remains strictly pending & untouched
-        owner_after = await store.one(
-            "SELECT status, delivered_at FROM pending_shares WHERE id=?",
-            (owner_share_id,),
-        )
-        assert owner_after is not None
-        assert owner_after["status"] == "pending"
-        assert owner_after["delivered_at"] is None
-
-        # --- (b) Reactive group chat colloquially mentioning ev2 dismisses warm pending ---
-        # Seed a quiet-hours / cooldown public event that matches Group A + Owner (only Group A has
-        # 冰岛极光 memory, and Group A is in cooldown or quiet hours -> warm pending_shares row).
+        # --- (b) Reactive group chat mentioning ev2 dismisses warm pending globally ---
+        # Seed a quiet-hours public event: Global Top-1 persists ONLY ONE warm pending_shares row
         quiet_ts = _ts(23, 45)
         clock_ref[0] = quiet_ts
         ev2 = await svc.world_state.publish_event(
@@ -1358,13 +1384,8 @@ async def test_real_end_to_end_resonance_top1_race_and_reactive_dismiss(settings
             "SELECT id, target_scope, is_owner, status FROM pending_shares WHERE source_event_id=?",
             (ev2.id,),
         )
-        ev2_grp = [r for r in rows_ev2 if r["is_owner"] == 0]
-        ev2_owner = [r for r in rows_ev2 if r["is_owner"] == 1]
-        assert len(ev2_grp) == 1
-        assert ev2_grp[0]["target_scope"] == "onebot:40000"
-        assert ev2_grp[0]["status"] == "pending"
-        assert len(ev2_owner) == 1
-        assert ev2_owner[0]["status"] == "pending"
+        assert len(rows_ev2) == 1
+        assert rows_ev2[0]["status"] == "pending"
         assert (
             "冰岛极光"
             in (await svc.world_state.experience.preferences(quiet_ts))["interest_lingering"]
@@ -1387,18 +1408,218 @@ async def test_real_end_to_end_resonance_top1_race_and_reactive_dismiss(settings
         )
         await apply_receipts(svc, "reply-e2e-reactive-1")
 
-        # world_news + interest_lingering cleared, Group A warm pending dismissed, Owner untouched!
+        # world_news + interest_lingering cleared AND warm pending (Owner or Group) is dismissed!
         assert await svc.world_state.experience.news(grp_a, clock_ref[0]) == []
         assert (await svc.world_state.experience.preferences(clock_ref[0]))[
             "interest_lingering"
         ] == ""
-        ev2_grp_after = await store.one(
-            "SELECT status FROM pending_shares WHERE id=?", (ev2_grp[0]["id"],)
+        ev2_after = await store.one(
+            "SELECT status FROM pending_shares WHERE id=?", (rows_ev2[0]["id"],)
         )
-        ev2_owner_after = await store.one(
-            "SELECT status FROM pending_shares WHERE id=?", (ev2_owner[0]["id"],)
+        assert ev2_after["status"] == "dismissed"
+    finally:
+        await svc.stop()
+
+
+async def test_proactive_speak_filters_shared_bili_and_planner_marks_handled_events(
+    settings, store
+):
+    """End-to-end guard: proactive social.speak strips already-shared recent_bili_surfed &
+    injects recently_shared_topics; LifeBlockPlanner annotates share_already_handled & hides
+    in-flight/shared events from public_unshared_count."""
+    from hakimi.modules.actions import ActionCall
+    from hakimi.social_speak import speak_proactive
+    from hakimi.world_state import IntentTicketCreate
+
+    s = _wire_settings(settings).model_copy(
+        update={
+            "onebot_allowed_groups": {"40000"},
+            "group_policies": {"onebot:40000": "at_only"},
+        }
+    )
+    gw = _GatewayWithEmbedder()
+    captured_payloads: list[dict[str, Any]] = []
+    orig_gen = gw.generate
+
+    async def _cap_gen(payload, *args, **kwargs):
+        captured_payloads.append(dict(payload))
+        return await orig_gen(payload, *args, **kwargs)
+
+    gw.generate = _cap_gen  # type: ignore[method-assign]
+
+    svc = Service(s, store, gw, FakeBili(), FakeSender())
+    now_ts = _ts(15, 0)
+    svc.world_state.clock = lambda: now_ts
+    svc.life_engine.clock = lambda: now_ts
+    svc.share_resonance.clock = lambda: now_ts
+    qq_mod = svc.modules.get("qq_social")
+    if qq_mod is not None:
+        qq_mod.connected = lambda: True
+
+    await svc.owner_memory.initialize()
+    await svc.world_state.initialize()
+    await svc.life_engine.initialize()
+    await svc.proactive.initialize()
+    await svc.share_resonance.initialize()
+
+    try:
+        # 1) Publish two Bilibili events: mark Hans Zimmer shared, leave Fresh Video unshared
+        ev_zimmer = await svc.world_state.publish_event(
+            "bilibili_surf",
+            "bili_video_watched",
+            {
+                "bvid": "BV1Rs13z9ECY",
+                "title": "主题曲制作幕后专访:汉斯·季默|星空与工业",
+            },
+            business_key="zimmer-e2e-1",
+            now=now_ts - 600,
         )
-        assert ev2_grp_after["status"] == "dismissed"
-        assert ev2_owner_after["status"] == "pending"
+        ev_fresh = await svc.world_state.publish_event(
+            "bilibili_surf",
+            "bili_video_watched",
+            {
+                "bvid": "BV1FRESH0001",
+                "title": "全新的独立游戏设计拆解",
+            },
+            business_key="fresh-e2e-1",
+            now=now_ts - 300,
+        )
+        if svc.background_tasks:
+            await asyncio.gather(*list(svc.background_tasks))
+
+        await svc.world_state.experience.mark_news_shared(
+            event_id=ev_zimmer.id,
+            source="bilibili_surf",
+            ref="BV1Rs13z9ECY",
+            title="主题曲制作幕后专访:汉斯·季默|星空与工业",
+            now=now_ts - 300,
+        )
+
+        # Mock modules.context_data to return BOTH videos in recent_bili_surfed
+        async def _fake_ctx_data(*, limit: int, now: float, message: Any = None) -> dict[str, Any]:
+            return {
+                "recent_bili_surfed": [
+                    {"bvid": "BV1Rs13z9ECY", "notes": "汉斯季默访谈"},
+                    {"bvid": "BV1FRESH0001", "notes": "独立游戏设计拆解"},
+                ]
+            }
+
+        svc.modules.context_data = _fake_ctx_data  # type: ignore[method-assign]
+
+        # Planner snapshot annotates ev_zimmer as share_already_handled=True;
+        # enqueuing an active ticket for ev_fresh drops public_unshared_count to 0!
+        prefs_before = await svc.world_state.experience.preferences(now_ts)
+        assert prefs_before["public_unshared_count"] == 1
+
+        fresh_ticket_id = await svc.world_state.enqueue_intent(
+            IntentTicketCreate(
+                action_name="social.speak",
+                action_type="social_presence_milestone_share",
+                target_scope="owner:20000",
+                target_module="social_presence",
+                origin="rule",
+                source_event_id=ev_fresh.id,
+                execute_after=now_ts + 30,
+                expire_at=now_ts + 1800,
+            ),
+            now=now_ts,
+        )
+        assert fresh_ticket_id
+        prefs_during = await svc.world_state.experience.preferences(now_ts)
+        assert prefs_during["public_unshared_count"] == 0
+
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from hakimi.life_engine import _PlanPreflight
+
+        local_dt = datetime.fromtimestamp(now_ts, ZoneInfo(s.bot_timezone))
+        cal = svc.life_engine.planner.calendar(local_dt.date())
+        preflight = _PlanPreflight(
+            local_dt=local_dt,
+            day=local_dt.date().isoformat(),
+            calendar=cal,
+            morning=False,
+            checkpoint=None,
+            state={"signal_at": 0.0, "last_signature": "", "last_explore_at": 0.0},
+        )
+        snap = await svc.life_engine.planner._collect_planning_snapshot(now_ts, preflight)
+        by_ev_id = {item["id"]: item for item in snap.planner_payload["unconsumed_events"]}
+        assert by_ev_id[ev_zimmer.id].get("share_already_handled") is True
+        assert by_ev_id[ev_fresh.id].get("share_already_handled") is True
+
+        # 2) Generic planner social.speak filters BV1Rs13z9ECY out of recent_bili_surfed
+        #    and injects recently_shared_topics into jit_proactive_intent!
+        grp_msg = Message(
+            platform="onebot",
+            bot_id="10000",
+            event_id="e2e-plan-speak",
+            user_id="0",
+            conversation_id="40000",
+            kind="group",
+            text="",
+            addressed=True,
+            created_at=now_ts,
+        )
+        plan_tid = await svc.world_state.enqueue_intent(
+            IntentTicketCreate(
+                action_name="social.speak",
+                action_type="speak",
+                target_scope="onebot:40000",
+                target_module="social_presence",
+                origin="planner",
+                execute_after=now_ts,
+                expire_at=now_ts + 1800,
+                intent_note="去群里看看大家在聊什么，顺势自然接话",
+            ),
+            now=now_ts,
+        )
+        plan_ticket = await svc.world_state.claim(plan_tid, now_ts)
+        gw.reply = json.dumps({"bubbles": ["大家下午好呀，在忙啥呢~"]})
+        out = await speak_proactive(
+            svc,
+            grp_msg,
+            ActionCall(
+                args={},
+                ticket=plan_ticket,
+                now=now_ts,
+                still_allowed=lambda: True,
+                evidence={},
+                desktop_hint="",
+            ),
+        )
+        assert out.status == "done"
+        assert captured_payloads
+        sent_payload = captured_payloads[-1]
+        assert [i["bvid"] for i in sent_payload.get("recent_bili_surfed", [])] == ["BV1FRESH0001"]
+        jit_sent = sent_payload["jit_proactive_intent"]
+        assert any("汉斯" in t for t in jit_sent.get("recently_shared_topics", []))
+
+        # 3) Legacy residual pending_shares row whose world_news is ALREADY shared_at IS NOT NULL
+        #    is auto-dismissed by load_share_for_scope() AND skipped/dismissed by pop_due_shares()!
+        legacy_sid, _, _, _ = await svc.share_resonance._persist_pending_share(
+            target_scope="onebot:40000",
+            is_owner=False,
+            impulse=0.80,
+            novelty=0.62,
+            resolved_topic_key=store.vault.digest("share-resonance-topic", "bili:BV1Rs13z9ECY"),
+            source_event_id=ev_zimmer.id,
+            ttl_seconds=24 * 3600.0,
+            experience={
+                "source": "bilibili_surf",
+                "event_type": "bili_video_watched",
+                "title": "主题曲制作幕后专访:汉斯·季默|星空与工业",
+                "summary": "汉斯季默专访",
+                "ref": "BV1Rs13z9ECY",
+            },
+            memories=[],
+            now=now_ts,
+        )
+        assert (
+            await svc.share_resonance.load_share_for_scope(legacy_sid, "onebot:40000", now=now_ts)
+            is None
+        )
+        legacy_row = await store.one("SELECT status FROM pending_shares WHERE id=?", (legacy_sid,))
+        assert legacy_row is not None and legacy_row["status"] == "dismissed"
     finally:
         await svc.stop()
