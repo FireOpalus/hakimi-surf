@@ -806,25 +806,19 @@ async def test_minecraft_plugin_e2e_actions_node_events_inspiration_and_reconnec
         assert disc_default_out.status == "done"
         assert nt.calls[-1] == (
             "mc.dispatch_goal",
-            {"action_type": "disconnect", "sleep_server": False},
+            {"action_type": "disconnect"},
         )
 
-        disc_sleep_args = disc_spec.arguments.model_validate({"sleep_server": True})
-        disc_sleep_out = await disc_spec.run(
-            ActionCall({"origin": "owner_chat", "target_scope": ""}, disc_sleep_args, NOW)
-        )
-        assert disc_sleep_out.status == "done"
-        assert nt.calls[-1] == (
-            "mc.dispatch_goal",
-            {"action_type": "disconnect", "sleep_server": True},
-        )
+        # Server power control (sleep_server) is forbidden in DisconnectArgs and never forwarded
+        from pydantic import ValidationError
 
-        calls_before_bad_disc = len(nt.calls)
-        bad_disc = await plugin.dispatch_goal({"action_type": "disconnect", "sleep_server": "yes"})
-        assert bad_disc["ok"] is False
-        assert bad_disc["reason"] == "invalid_action_arguments"
-        assert bad_disc["artifacts"]["not_dispatched"] is True
-        assert len(nt.calls) == calls_before_bad_disc
+        with pytest.raises(ValidationError):
+            disc_spec.arguments.model_validate({"sleep_server": True})
+        stripped_disc = await plugin.dispatch_goal(
+            {"action_type": "disconnect", "sleep_server": True}
+        )
+        assert stripped_disc["ok"] is True
+        assert nt.calls[-1] == ("mc.dispatch_goal", {"action_type": "disconnect"})
 
         # Admin pause & resume keep active_task=explore intact when resumed
         pause_spec = svc.modules.catalog.actions["mc.pause"]

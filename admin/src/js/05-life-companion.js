@@ -511,7 +511,7 @@ $('social-schedule-reset').addEventListener('click',e=>busy(e.target,async()=>{
   notice('已恢复默认共享社交主动排程');
 }));
 
-const mcControls=['life-mc-topic','life-mc-build','life-mc-intent','life-mc-connect','life-mc-disconnect','life-mc-sleep-server','life-mc-chat-msg','life-mc-chat-btn','life-mc-status-btn','life-mc-idle','life-mc-pause','life-mc-resume'];
+const mcControls=['life-mc-topic','life-mc-build','life-mc-intent','life-mc-connect','life-mc-disconnect','life-mc-chat-msg','life-mc-chat-btn','life-mc-status-btn','life-mc-idle','life-mc-pause','life-mc-resume'];
 const mcTodLabels={day:'白天',sunset:'黄昏',night:'夜晚',sunrise:'黎明'};
 const mcTriggerLabels={
   cruise:'巡航',
@@ -686,7 +686,6 @@ async function sendMcGoal(actionType,topic='',message='',extra={}){
   if(message)body.message=message;
   if(extra&&typeof extra==='object'){
     if(typeof extra.intent==='string'&&extra.intent.trim())body.intent=extra.intent.trim();
-    if(extra.sleep_server===true)body.sleep_server=true;
   }
   const res=await api('life/mc/goal','POST',body);
   if(res?.mc_status)renderMinecraft(res.mc_status);
@@ -710,10 +709,7 @@ $('life-mc-connect').addEventListener('click',e=>busy(e.target,async()=>{
   const intent=($('life-mc-intent').value||'').trim();
   if(await sendMcGoal('connect','','',intent?{intent}:{})&&intent)$('life-mc-intent').value='';
 }));
-$('life-mc-disconnect').addEventListener('click',e=>busy(e.target,async()=>{
-  const sleepServer=Boolean($('life-mc-sleep-server').checked);
-  if(await sendMcGoal('disconnect','','',sleepServer?{sleep_server:true}:{})&&sleepServer)$('life-mc-sleep-server').checked=false;
-}));
+$('life-mc-disconnect').addEventListener('click',e=>busy(e.target,()=>sendMcGoal('disconnect')));
 $('life-mc-status-btn').addEventListener('click',e=>busy(e.target,()=>sendMcGoal('status')));
 $('life-mc-idle').addEventListener('click',e=>busy(e.target,()=>sendMcGoal('idle')));
 $('life-mc-pause').addEventListener('click',e=>busy(e.target,()=>sendMcGoal('pause')));
@@ -1120,7 +1116,6 @@ onLogout(()=>{
   $('life-mc-intent').value='';
   $('life-mc-topic').value='';
   $('life-mc-chat-msg').value='';
-  $('life-mc-sleep-server').checked=false;
   for(const id of ['proactive-state','proactive-budget','world-morning','world-next','world-quiet','world-day-coverage','world-evening-coverage','rest-hours-status','wake-window','life-battery-status','life-world-status','life-node-status','life-desktop-status','life-source','social-schedule-status','life-mc-status','event-ledger-state','vc-state','vc-gw-state','sw-state'])text(id,'');
   text('mc-plan-summary','暂无连贯计划或路标记录。');
   ['vc-gw-brz-key-state','vc-gw-fish-key-state','vc-gw-sf-key-state','vc-gw-oai-key-state'].forEach(id=>text(id,'未读取'));

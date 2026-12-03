@@ -620,16 +620,16 @@ async def test_mc_plugin_dispatch_guards_brain_busy_milestone_decoupling_and_htt
             plugin.client.state_set = orig_state_set  # type: ignore[method-assign]
             plugin.client.emit_world_event = _rec_emit  # type: ignore[method-assign]
 
-        # 4. Wake-timeout idle clears brain._session_started_at even when intent is empty
+        # 4. Connect-timeout idle clears brain._session_started_at even when intent is empty
         await plugin.update_snapshot({"connected": False, "bridge_ready": True})
         bridge_reply.append({"ok": True, "accepted": True})
         await plugin.dispatch_goal({"action_type": "connect"})
         assert plugin.session_intent == ""
-        assert plugin._wake_pending is True
+        assert plugin._connect_pending is True
         assert plugin.brain._session_started_at is not None
         now[0] += 120.0
         await plugin.update_snapshot({"connected": False, "bridge_ready": True, "activity": "待机"})
-        assert plugin._wake_pending is False
+        assert plugin._connect_pending is False
         assert plugin.brain._session_started_at is None
         assert plugin.brain._recap.session_started_wall_ts is None
 
