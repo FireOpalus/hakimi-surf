@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .memes import extract_meme, validate_meme_label
 from .output_links import filter_reply_links
 from .reply_style import casual_reply, clean_chinese_punctuation, public_reply
-from .security import Rejected, clean_text, configured_secrets, safe_output
+from .security import CREDENTIAL_RE, Rejected, clean_text, configured_secrets, safe_output
 from .voice_reply import sanitize_voice_text
 
 ALLOWED_EMOJI_IDS = frozenset(
@@ -140,6 +140,27 @@ class ChatActionTrigger(BaseModel):
     arguments_json: str | None = None
 
 
+BILI_LOOKUP_PUBLIC_MODES = frozenset({"search_video", "search_user", "trending"})
+BILI_LOOKUP_OWNER_MODES = frozenset(
+    {"toview", "favorites", "history", "live_following", "rich_dynamics"}
+)
+
+
+class BiliLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal[
+        "search_video",
+        "search_user",
+        "trending",
+        "toview",
+        "favorites",
+        "history",
+        "live_following",
+        "rich_dynamics",
+    ]
+    query: str | None = None
+
+
 class ChatActions(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     abstain: bool
@@ -158,12 +179,14 @@ class ChatActions(BaseModel):
     sing_song: str | None = None
     audio_gist: str | None = None
     search_query: str | None = None
+    bili_lookup: BiliLookup | None = None
 
 
 # Stable for BOTH personas and all tiers, including sandbox turns. Never put IDs/tags in schema.
 MAX_IMAGE_DIGEST_CHARS = 120
 MAX_AUDIO_GIST_CHARS = 80
 MAX_SEARCH_QUERY_CHARS = 120
+MAX_BILI_LOOKUP_QUERY_CHARS = 80
 
 
 def require_all_schema_fields(node: Any) -> Any:
@@ -302,6 +325,40 @@ def _sanitize_trigger_action(
     return ChatActionTrigger(action_name=action_name, arguments_json=canonical)
 
 
+def _sanitize_bili_lookup(
+    raw: BiliLookup | None,
+    *,
+    allow: bool,
+    allow_owner_browse: bool,
+    abstain: bool,
+    settings,
+) -> BiliLookup | None:
+    if not allow or abstain or raw is None:
+        return None
+    mode = raw.mode
+    if mode in BILI_LOOKUP_OWNER_MODES and not allow_owner_browse:
+        return None
+    secrets = configured_secrets(settings) if settings else []
+    raw_query = raw.query if isinstance(raw.query, str) else ""
+    cleaned_query = " ".join(clean_text(raw_query).split()).strip()
+    if cleaned_query and (
+        CREDENTIAL_RE.search(raw_query)
+        or CREDENTIAL_RE.search(cleaned_query)
+        or any(s and len(s) >= 8 and (s in raw_query or s in cleaned_query) for s in secrets)
+    ):
+        return None
+    if mode in {"search_video", "search_user"}:
+        if not (1 <= len(cleaned_query) <= MAX_BILI_LOOKUP_QUERY_CHARS):
+            return None
+        return BiliLookup(mode=mode, query=cleaned_query)
+    if mode == "trending":
+        return BiliLookup(mode=mode, query=cleaned_query[:24] or None)
+    if mode == "favorites":
+        media_id = cleaned_query if re.fullmatch(r"[1-9][0-9]{0,19}", cleaned_query) else None
+        return BiliLookup(mode=mode, query=media_id)
+    return BiliLookup(mode=mode, query=None)
+
+
 def parse_actions(
     raw,
     *,
@@ -324,6 +381,8 @@ def parse_actions(
     song_titles: Iterable[str] = (),
     allow_audio_gist: bool = False,
     allow_web_search: bool = False,
+    allow_bili_lookup: bool = False,
+    allow_bili_owner_browse: bool = False,
 ):
     try:
         value = json.loads(raw)
@@ -436,6 +495,13 @@ def parse_actions(
             actions.search_query = None
     else:
         actions.search_query = None
+    actions.bili_lookup = _sanitize_bili_lookup(
+        actions.bili_lookup,
+        allow=allow_bili_lookup,
+        allow_owner_browse=allow_bili_owner_browse,
+        abstain=actions.abstain,
+        settings=settings,
+    )
     clean = []
     for text in actions.bubbles:
         text, _ = extract_meme(text)

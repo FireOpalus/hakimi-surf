@@ -32,6 +32,7 @@ def _action_json(
     bubbles: list[str] | None = None,
     abstain: bool = False,
     search_query: str | None = None,
+    bili_lookup: dict[str, object] | None = None,
     emoji_like: str | None = None,
     affection_delta: int = 0,
     audio_gist: str | None = None,
@@ -51,6 +52,7 @@ def _action_json(
             "affection_deltas": None,
             "audio_gist": audio_gist,
             "search_query": search_query,
+            "bili_lookup": bili_lookup,
         },
         ensure_ascii=False,
     )
@@ -513,3 +515,202 @@ async def test_finalize_chat_actions_turn_uses_turn_context_and_handles_abstain_
         assert actions_bl["farewell_bypass_user_ids"] == [bl_msg.user_id]
     finally:
         await svc3.stop()
+
+
+async def test_natural_language_bili_search_skips_pre_gate_web_search_and_rewrites(
+    settings, store, message
+):
+    """Natural-language Bilibili requests route to `bili_lookup` instead of Google `web_search`."""
+    from hakimi.bot_server import assemble_chat_input
+    from hakimi.gemini_generate import SchemaRetryGuard
+    from hakimi.outbound_actions import CHAT_RESPONSE_FORMAT
+
+    assert "bili_lookup" in CHAT_RESPONSE_FORMAT["properties"]
+    assert "bili_lookup" in CHAT_RESPONSE_FORMAT["required"]
+    assert set(CHAT_RESPONSE_FORMAT["required"]) == set(ChatActions.model_fields)
+
+    await store.runtime.set_rest_hours(RestHoursConfig(enabled=False))
+    await store.runtime.web_search.save(WebSearchConfig(enabled=True, daily_limit=5))
+
+    bili_search_calls: list[tuple[str, str, int]] = []
+    screen_payloads: list[dict] = []
+
+    class _BiliRewriteGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.intent = RouteDecision("chat", tier=1, need_external_lookup=True)
+            self.web_search_calls: list[str] = []
+            self.gen_count = 0
+
+        async def screen(self, payload, subject, *, purpose="source", **kwargs):
+            await call_guard(kwargs)
+            if isinstance(payload, dict) and "bili_lookup_items" in payload:
+                screen_payloads.append(copy.deepcopy(payload))
+            return await super().screen(payload, subject, purpose=purpose, **kwargs)
+
+        async def search(self, query, subject, **kwargs):
+            self.web_search_calls.append(query)
+            return "unexpected google fallback"
+
+        async def generate(self, payload, subject, **kwargs):
+            await call_guard(kwargs)
+            self.gen_count += 1
+            if self.gen_count == 1:
+                assert payload.get("bili_lookup_available") is True
+                assert payload.get("bili_lookup_requested") is True
+                assert payload.get("bili_lookup_owner_browse") is True
+                assert "web_search_status" not in payload
+                assert payload.get("web_search_requested") is None
+                # Verify prompt builder surfaces bili_lookup_hint without editing persona.py
+                assembled = assemble_chat_input(payload, kwargs["message"], settings)
+                assert "bili_lookup_hint" in assembled
+                turn1 = _action_json(
+                    bubbles=[""],
+                    bili_lookup={"mode": "search_video", "query": "明日方舟界园"},
+                )
+                _, abstained, search_only = SchemaRetryGuard._validate_chat_actions(turn1)
+                assert abstained is False
+                assert search_only is True
+                return turn1
+            assert payload.get("bili_lookup_status") == "grounded"
+            findings = payload.get("bili_lookup_findings") or {}
+            assert findings["mode"] == "search_video"
+            assert findings["items"][0]["bvid"] == "BV1xx411c7mD"
+            assert kwargs["route"].tier == 2
+            assembled2 = assemble_chat_input(payload, kwargs["message"], settings)
+            assert "bili_lookup_findings" in assembled2
+            assert "bili_lookup_result_hint" in assembled2
+            return _action_json(
+                bubbles=["帮你在 B 站搜到啦！有个《界园攻略》（BV1xx411c7mD）超火喵~"]
+            )
+
+    gw = _BiliRewriteGateway()
+    svc = Service(settings, store, gw, FakeBili(), FakeSender())
+    try:
+
+        async def _fake_bili_search(keyword, *, search_type="video", page=1, limit=10):
+            del page
+            bili_search_calls.append((keyword, search_type, limit))
+            return {
+                "keyword": keyword,
+                "search_type": search_type,
+                "items": [
+                    {
+                        "bvid": "BV1xx411c7mD",
+                        "title": "界园全结局保姆级攻略",
+                        "up": "罗德岛博士",
+                        "views": 128000,
+                        "duration": "12:30",
+                    }
+                ],
+            }
+
+        svc.bili_watcher.search = _fake_bili_search  # type: ignore[method-assign]
+        msg = message.model_copy(
+            update={"event_id": "evt-bili-nl-1", "text": "帮我去B站搜一下明日方舟界园"}
+        )
+        await svc.handle_message(_make_job(store, msg, "job-bili-nl-1"))
+
+        assert gw.gen_count == 2
+        assert gw.web_search_calls == []
+        assert bili_search_calls == [("明日方舟界园", "video", 6)]
+        assert len(screen_payloads) == 1
+        assert screen_payloads[0]["bili_lookup_mode"] == "search_video"
+
+        reply = await store.claim_reply()
+        assert reply is not None
+        assert "BV1xx411c7mD" in reply["text"]
+    finally:
+        await svc.stop()
+
+
+async def test_bili_lookup_privacy_gate_and_graceful_failure(settings, store, message):
+    """Owner browse modes stay private-only; secrets & upstream errors fail closed cleanly."""
+    from hakimi.outbound_actions import parse_actions
+
+    # 1. Public group strips owner-only browse mode even if allow_bili_lookup=True
+    raw_toview = _action_json(bubbles=[""], bili_lookup={"mode": "toview", "query": None})
+    parsed_pub, _ = parse_actions(
+        raw_toview,
+        public=True,
+        settings=settings,
+        allow_bili_lookup=True,
+        allow_bili_owner_browse=False,
+    )
+    assert parsed_pub.bili_lookup is None
+
+    # 2. Owner private allows toview; secrets in search query are rejected
+    parsed_owner, _ = parse_actions(
+        raw_toview,
+        public=False,
+        settings=settings,
+        allow_bili_lookup=True,
+        allow_bili_owner_browse=True,
+    )
+    assert parsed_owner.bili_lookup is not None
+    assert parsed_owner.bili_lookup.mode == "toview"
+
+    secret_val = settings.gemini_api_key.get_secret_value()
+    assert len(secret_val) >= 8
+    raw_secret = _action_json(
+        bubbles=[""], bili_lookup={"mode": "search_video", "query": f"test {secret_val}"}
+    )
+    parsed_sec, _ = parse_actions(
+        raw_secret,
+        public=False,
+        settings=settings,
+        allow_bili_lookup=True,
+        allow_bili_owner_browse=True,
+    )
+    assert parsed_sec.bili_lookup is None
+
+    # 3. Group turn with Owner speaker still denies owner browse (public group isolation)
+    await store.runtime.set_rest_hours(RestHoursConfig(enabled=False))
+
+    class _CooldownGateway(FakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.intent = RouteDecision("chat", tier=1)
+            self.gen_count = 0
+
+        async def generate(self, payload, subject, **kwargs):
+            await call_guard(kwargs)
+            self.gen_count += 1
+            if self.gen_count == 1:
+                assert payload.get("bili_lookup_available") is True
+                assert payload.get("bili_lookup_owner_browse") is None
+                return _action_json(bubbles=[""], bili_lookup={"mode": "trending", "query": "游戏"})
+            assert payload.get("bili_lookup_status") == "bili_account_cooling_down"
+            return _action_json(bubbles=["小号现在正在冷却中，过会儿再帮你刷热门喵~"])
+
+    gw = _CooldownGateway()
+    svc = Service(settings, store, gw, FakeBili(), FakeSender())
+    try:
+        trending_calls: list[int | None] = []
+
+        async def _fake_trending(*, rid=None, limit=15):
+            del limit
+            trending_calls.append(rid)
+            raise Rejected("bili_account_cooling_down")
+
+        svc.bili_watcher.trending = _fake_trending  # type: ignore[method-assign]
+        gid = next(iter(settings.onebot_allowed_groups))
+        grp_msg = message.model_copy(
+            update={
+                "kind": "group",
+                "conversation_id": gid,
+                "event_id": "evt-bili-grp-1",
+                "addressed": True,
+                "attention_reason": "mention",
+                "text": "帮我看看B站游戏排行榜",
+            }
+        )
+        await svc.handle_message(_make_job(store, grp_msg, "job-bili-grp-1"))
+
+        assert gw.gen_count == 2
+        assert trending_calls == [4]  # 游戏分区 rid=4
+        reply = await store.claim_reply()
+        assert reply is not None
+        assert "冷却" in reply["text"]
+    finally:
+        await svc.stop()

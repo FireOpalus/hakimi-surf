@@ -744,11 +744,15 @@ class SchemaRetryGuard:
                 trigger_action=None,
                 voice_text=None,
                 sing_song=None,
+                search_query=None,
+                bili_lookup=None,
             ).model_dump_json()
             return normalized, True, False
         search_turn_only = bool(
-            parsed_actions.search_query
-            and str(parsed_actions.search_query).strip()
+            (
+                (parsed_actions.search_query and str(parsed_actions.search_query).strip())
+                or parsed_actions.bili_lookup is not None
+            )
             and not any(str(b or "").strip() for b in parsed_actions.bubbles)
             and not parsed_actions.voice_text
             and not parsed_actions.sing_song
