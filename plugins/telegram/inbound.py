@@ -94,7 +94,10 @@ def normalize_command_and_mention(
         command_text is not None
         and (
             command_text.startswith("/哈基米")
-            or re.match(r"^/(?:存表情|偷表情|save-meme)(?:\s|$)", command_text)
+            or re.match(
+                r"^/(?:存表情|偷表情|save-meme|[bB]站搜索|bili-search|[bB]站热门|bili-hot)(?:\s|$)",
+                command_text,
+            )
         )
     ):
         return normalized_text, command_text, True, "command"

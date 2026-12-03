@@ -1030,6 +1030,25 @@ async def test_tg_plugin_quote_expansion_security_and_bili_links() -> None:
     assert parsed_save["images"][0]["file"] == "PH_QUOTED_1"
     assert parsed_save["images"][0]["origin"] == "引用消息"
 
+    # 5a-2. Group `/b站搜索` and `/bili-hot` work directly without @bot mention
+    for idx, cmd_text in enumerate(("/b站搜索 科普", "/bili-hot 游戏"), 1):
+        parsed_bili_cmd = plugin.parse_update(
+            {
+                "update_id": 2010 + idx,
+                "message": {
+                    "message_id": 9010 + idx,
+                    "date": 1700000100 + idx,
+                    "chat": {"id": int(GROUP_ID), "type": "supergroup", "title": "猫窝群"},
+                    "from": {"id": int(FRIEND_UID), "is_bot": False, "first_name": "小明"},
+                    "text": cmd_text,
+                },
+            }
+        )
+        assert parsed_bili_cmd is not None
+        assert parsed_bili_cmd["addressed"] is True
+        assert parsed_bili_cmd["attention_reason"] == "command"
+        assert parsed_bili_cmd["command_text"] == cmd_text
+
     # 5b. Quoted slash command CANNOT spoof command_text; text_link Bilibili URL is surfaced
     parsed_spoof = plugin.parse_update(
         {

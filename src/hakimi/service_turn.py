@@ -14,7 +14,13 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
 from typing import Any
 
-from hakimi_plugin_sdk.bili_common import URL_RE, extract_bvid, extract_url_video_ref
+from hakimi_plugin_sdk.bili_common import (
+    RANKING_RID_NAMES,
+    URL_RE,
+    extract_bvid,
+    extract_url_video_ref,
+    resolve_ranking_rid,
+)
 
 from .affection import LEGACY_AFFECTION_PLATFORMS
 from .affection_rules import (
@@ -32,7 +38,7 @@ from .media_turn import PRIOR_AUDIO_REF_RE, PRIOR_IMAGE_REF_RE, recall_historica
 from .memory_compressor import check_memory_text
 from .mentions import parse_reply, valid_at_targets
 from .models import Message
-from .outbound_actions import parse_actions
+from .outbound_actions import BILI_LOOKUP_OWNER_MODES, BiliLookup, parse_actions
 from .outgoing import (
     platform_supports_emoji_like,
     platform_supports_quick_ack,
@@ -42,7 +48,7 @@ from .outgoing import (
 )
 from .output_links import filter_reply_links
 from .routing import RouteDecision
-from .security import Rejected, authorize, owner
+from .security import Rejected, authorize, clean_text, configured_secrets, owner, safe_output
 from .session_manager import apply_audio_memory_tags, session_epoch
 from .social import owner_target_scope
 from .streaming import cancellable
@@ -55,6 +61,7 @@ from .web_search import (
     sanitize_model_search_query,
     search_query,
 )
+from .work_usage import model_work
 
 _SEARCH_RETHROW_ERRORS = frozenset(
     {
@@ -73,6 +80,62 @@ _BOT_NEARBY_SAFETY_REJECTIONS = frozenset(
 )
 _BOT_NEARBY_SCREEN_CACHE_MAX = 512
 _BOT_NEARBY_SCREEN_CACHE_TTL = 360.0
+_BILI_BRAND_RE = re.compile(r"(?:[bB]站|哔哩哔哩|bilibili|小破站)", re.IGNORECASE)
+_BILI_LOOKUP_VERB_RE = re.compile(
+    r"(?:搜|查|找|热门|排行|榜单|必看|稍后再看|收藏夹|历史记录|关注|开播|直播|动态|[uU][pP]主|视频)"
+)
+
+
+def _has_bilibili_lookup_cue(text: str) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return bool(_BILI_BRAND_RE.search(text) and _BILI_LOOKUP_VERB_RE.search(text))
+
+
+def _sanitize_bili_lookup_items(
+    raw_items: list[Any], *, secrets: list[str], limit: int
+) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for raw in raw_items[:limit]:
+        if not isinstance(raw, dict):
+            continue
+        clean_item: dict[str, Any] = {}
+        for key in (
+            "bvid",
+            "title",
+            "up",
+            "author",
+            "uname",
+            "mid",
+            "views",
+            "fans",
+            "duration",
+            "desc",
+            "description",
+            "text",
+            "type",
+            "room_id",
+            "area",
+            "live_status",
+            "pubdate",
+        ):
+            val = raw.get(key)
+            if val is None or val == "":
+                continue
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                clean_item[key] = val
+            elif isinstance(val, str):
+                trimmed = " ".join(clean_text(val).split()).strip()
+                if not trimmed:
+                    continue
+                cap = 160 if key in {"desc", "description", "text"} else 80
+                try:
+                    clean_item[key] = safe_output(trimmed, secrets, limit=cap)
+                except Rejected:
+                    continue
+        if clean_item:
+            sanitized.append(clean_item)
+    return sanitized
 
 
 @functools.lru_cache(maxsize=256)
@@ -225,6 +288,9 @@ class TurnContext:
     allowed_reply: list[str] = dataclasses.field(default_factory=list)
     audio_turn: bool = False
     audio_event_ids: list[str] = dataclasses.field(default_factory=list)
+    web_search_model_available: bool = False
+    bili_lookup_available: bool = False
+    bili_lookup_owner_browse: bool = False
     gen_trace: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
@@ -1620,6 +1686,98 @@ class _ServiceTurnMixin:
             )
         await self._message_guard(ctx)
 
+    def _bili_lookup_capability(self, ctx: TurnContext, *, allow_lookup: bool) -> tuple[bool, bool]:
+        message = ctx.message
+        if (
+            not allow_lookup
+            or (ctx.aff_active and not ctx.caps.allow_search)
+            or (message.kind == "group" and not bool(message.addressed))
+            or "bili_lookup_status" in ctx.payload
+            or not bool(getattr(self.s, "bilibili_enabled", False))
+        ):
+            return False, False
+        modules = getattr(self, "modules", None)
+        if modules is not None and modules.inactive_reason("bilibili_surf"):
+            return False, False
+        watcher = getattr(self, "bili_watcher", None)
+        if watcher is None or not (hasattr(watcher, "search") and hasattr(watcher, "trending")):
+            return False, False
+        allow_owner_browse = bool(
+            message.kind == "private"
+            and not ctx.public
+            and ctx.verified_owner_turn
+            and hasattr(watcher, "browse")
+        )
+        return True, allow_owner_browse
+
+    async def _execute_bili_lookup(self, ctx: TurnContext, lookup: BiliLookup) -> None:
+        message = ctx.message
+        self.store.groups.phase(message, "generating")
+        ctx.payload["bili_lookup_status"] = "unavailable"
+        watcher = getattr(self, "bili_watcher", None)
+        if watcher is None:
+            return
+        mode = lookup.mode
+        if mode in BILI_LOOKUP_OWNER_MODES and not ctx.bili_lookup_owner_browse:
+            ctx.payload["bili_lookup_status"] = "owner_private_only"
+            return
+        query = (lookup.query or "").strip()
+        label = ""
+        try:
+            if mode == "search_video":
+                res = await watcher.search(query, search_type="video", limit=6)
+            elif mode == "search_user":
+                res = await watcher.search(query, search_type="bili_user", limit=6)
+            elif mode == "trending":
+                rid = resolve_ranking_rid(query) if query else None
+                label = (
+                    f"{RANKING_RID_NAMES.get(rid, str(rid))}分区排行"
+                    if rid is not None
+                    else "综合热门"
+                )
+                res = await watcher.trending(rid=rid, limit=8)
+            else:
+                res = await watcher.browse(mode, media_id=query, limit=8)
+            raw_items = (
+                res.get("items")
+                if isinstance(res, dict) and isinstance(res.get("items"), list)
+                else []
+            )
+            secrets = configured_secrets(self.s)
+            cap = 6 if mode in {"search_video", "search_user"} else 8
+            sanitized_items = _sanitize_bili_lookup_items(raw_items, secrets=secrets, limit=cap)
+            if not sanitized_items:
+                ctx.payload["bili_lookup_status"] = "empty"
+                await self._message_guard(ctx)
+                return
+            with model_work("bili.chat_lookup", message.event_id or ctx.job["id"]):
+                await self.ai.screen(
+                    {
+                        "bili_lookup_mode": mode,
+                        "bili_lookup_query": query,
+                        **({"bili_lookup_label": label} if label else {}),
+                        "bili_lookup_items": sanitized_items,
+                    },
+                    ctx.job["subject"],
+                    purpose="source",
+                    budget_lane="chat",
+                    message=message,
+                    before_call=ctx.guard,
+                )
+            ctx.payload["bili_lookup_findings"] = {
+                "mode": mode,
+                "query": query,
+                **({"label": label} if label else {}),
+                "items": sanitized_items,
+            }
+            ctx.payload["bili_lookup_status"] = "grounded"
+        except Rejected as exc:
+            if str(exc) in _SEARCH_RETHROW_ERRORS:
+                raise
+            ctx.payload["bili_lookup_status"] = str(exc) or "unavailable"
+            self.record("bili_lookup_failed")
+        await self._message_guard(ctx)
+
     async def _prepare_lookup_and_search(self, ctx: TurnContext) -> bool:
         message = ctx.message
         allow_lookup = not ctx.sandbox and not self.bot_guard.known_bot(message)
@@ -1628,6 +1786,13 @@ class _ServiceTurnMixin:
         natural_web_cue = natural_search_cue(raw_turn_text)
         controller = self.store.runtime.web_search
         defer_to_model_search = False
+        can_bili_lookup, can_bili_owner = self._bili_lookup_capability(
+            ctx, allow_lookup=allow_lookup
+        )
+        bili_cue = can_bili_lookup and not explicit_web and _has_bilibili_lookup_cue(raw_turn_text)
+        ctx.bili_lookup_available = False
+        ctx.bili_lookup_owner_browse = False
+        ctx.web_search_model_available = False
 
         query_name = getattr(ctx.intent, "module_query", None)
         if allow_lookup and query_name in ctx.module_queries and not explicit_web:
@@ -1641,6 +1806,13 @@ class _ServiceTurnMixin:
                 "reason": outcome.reason,
                 **({"data": outcome.details} if outcome.status == "done" else {}),
             }
+        elif bili_cue:
+            ctx.bili_lookup_available = True
+            ctx.bili_lookup_owner_browse = can_bili_owner
+            ctx.payload["bili_lookup_available"] = True
+            ctx.payload["bili_lookup_requested"] = True
+            if can_bili_owner:
+                ctx.payload["bili_lookup_owner_browse"] = True
         elif (
             allow_lookup
             and (not ctx.aff_active or ctx.caps.allow_search)
@@ -1686,6 +1858,12 @@ class _ServiceTurnMixin:
                     )
                 if query is not None:
                     await self._execute_web_search(ctx, query, trigger=pre_trigger)
+        if can_bili_lookup and not bili_cue and "module_query_result" not in ctx.payload:
+            ctx.bili_lookup_available = True
+            ctx.bili_lookup_owner_browse = can_bili_owner
+            ctx.payload["bili_lookup_available"] = True
+            if can_bili_owner:
+                ctx.payload["bili_lookup_owner_browse"] = True
         can_model_search = (
             allow_lookup
             and (not ctx.aff_active or ctx.caps.allow_search)
@@ -1694,9 +1872,10 @@ class _ServiceTurnMixin:
             and "module_query_result" not in ctx.payload
             and controller.config.enabled
         )
+        ctx.web_search_model_available = can_model_search
         if can_model_search:
             ctx.payload["web_search_available"] = True
-            if defer_to_model_search or natural_web_cue:
+            if not bili_cue and (defer_to_model_search or natural_web_cue):
                 ctx.payload["web_search_requested"] = True
         return can_model_search
 
@@ -1831,7 +2010,9 @@ class _ServiceTurnMixin:
             allow_sing_song=ctx.allow_sing_song,
             song_titles=self.songs.titles,
             allow_audio_gist=ctx.audio_turn,
-            allow_web_search=allow_search_req,
+            allow_web_search=(allow_search_req and ctx.web_search_model_available),
+            allow_bili_lookup=(allow_search_req and ctx.bili_lookup_available),
+            allow_bili_owner_browse=(allow_search_req and ctx.bili_lookup_owner_browse),
         )
 
     async def _maybe_rewrite_with_model_search(
@@ -1847,32 +2028,40 @@ class _ServiceTurnMixin:
         first_actions, first_folded = self._parse_chat_actions(
             ctx, generated, tier=tier, allow_search_req=True
         )
-        if not first_actions.search_query:
+        if first_actions.bili_lookup is None and not first_actions.search_query:
             return generated, (first_actions, first_folded), tier
         ctx.payload.pop("web_search_available", None)
         ctx.payload.pop("web_search_requested", None)
-        try:
-            clean_model_query = sanitize_model_search_query(
-                first_actions.search_query,
-                ctx.message,
-                self.s,
-                batch_messages=ctx.members,
-            )
-        except Rejected as exc:
-            clean_model_query = None
-            ctx.payload["web_search_status"] = "skipped_query"
-            self.record("web_search_skipped_query")
-            await self.store.runtime.filters.record_generation(
-                ctx.audit_id,
-                web_search={
-                    "status": "skipped_query",
-                    "trigger": "model",
-                    "reason": str(exc),
-                },
-            )
-        if clean_model_query is not None:
-            await self._execute_web_search(ctx, clean_model_query, trigger="model")
-        if ctx.payload.get("web_search_findings") and tier < 2:
+        ctx.payload.pop("bili_lookup_available", None)
+        ctx.payload.pop("bili_lookup_requested", None)
+        ctx.payload.pop("bili_lookup_owner_browse", None)
+        if first_actions.bili_lookup is not None:
+            await self._execute_bili_lookup(ctx, first_actions.bili_lookup)
+        else:
+            try:
+                clean_model_query = sanitize_model_search_query(
+                    first_actions.search_query,
+                    ctx.message,
+                    self.s,
+                    batch_messages=ctx.members,
+                )
+            except Rejected as exc:
+                clean_model_query = None
+                ctx.payload["web_search_status"] = "skipped_query"
+                self.record("web_search_skipped_query")
+                await self.store.runtime.filters.record_generation(
+                    ctx.audit_id,
+                    web_search={
+                        "status": "skipped_query",
+                        "trigger": "model",
+                        "reason": str(exc),
+                    },
+                )
+            if clean_model_query is not None:
+                await self._execute_web_search(ctx, clean_model_query, trigger="model")
+        if (ctx.payload.get("web_search_findings") or ctx.payload.get("bili_lookup_findings")) and (
+            tier < 2
+        ):
             tier = self._clamp_tier_for_affection(ctx, 2)
             if isinstance(chat_route, RouteDecision):
                 chat_route = RouteDecision(
@@ -1915,7 +2104,7 @@ class _ServiceTurnMixin:
         await self._message_guard(ctx)
         ctx.allowed_reply = ctx.payload["allowed_reply_ids"]
         pre_parsed: tuple[Any, str | None] | None = None
-        if can_model_search and generated.lstrip().startswith("{"):
+        if (can_model_search or ctx.bili_lookup_available) and generated.lstrip().startswith("{"):
             generated, pre_parsed, tier = await self._maybe_rewrite_with_model_search(
                 ctx,
                 generated,
