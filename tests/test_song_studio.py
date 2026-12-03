@@ -897,9 +897,9 @@ async def test_song_admin_routes_learn_evict_and_extended_listing(settings, fake
             assert listing["colab_configured"] is True
             assert listing["learn_gpu_policy"] == {
                 "default_gpu": "L4",
-                "fallback_gpus": ["T4"],
-                "allowed_gpus": ["L4", "T4", "A100", "H100"],
-                "timeout_seconds": 2400,
+                "fallback_gpus": ["A100", "G4", "H100", "T4"],
+                "allowed_gpus": ["L4", "A100", "G4", "H100", "T4"],
+                "timeout_seconds": 3000,
             }
             assert listing["default_engine"] == "dual"
             assert listing["available_engines"] == ["dual", "yingmusic_svc", "seed_vc", "rvc"]
@@ -990,7 +990,7 @@ async def test_song_admin_routes_learn_evict_and_extended_listing(settings, fake
             assert finder_off.json()["detail"] == "song_finder_remote_unavailable"
             assert len(compute.submitted_jobs) == prev_submits
 
-            # Disallowed GPU (e.g. G4 excluded for RVC sm_120) rejected with 400 before submit
+            # Disallowed GPU (e.g. RTX4090) rejected with 400 before submit
             prev_submits = len(compute.submitted_jobs)
             bad_gpu = await client.post(
                 "/admin/api/songs/learn",
@@ -998,7 +998,7 @@ async def test_song_admin_routes_learn_evict_and_extended_listing(settings, fake
                     "title": "晴天",
                     "inbox_filename": "qt.flac",
                     "auto_search": False,
-                    "gpu": "G4",
+                    "gpu": "RTX4090",
                 },
             )
             assert bad_gpu.status_code == 400
@@ -1159,10 +1159,10 @@ async def test_song_library_uses_direct_drive_store_independently_of_colab(store
 async def test_song_studio_gpu_policy_registration_early_reject_and_command_error(settings, store):
     # 1) Single-source module constants
     assert RVC_COVER_DEFAULT_GPU == "L4"
-    assert RVC_COVER_FALLBACK_GPUS == ("T4",)
-    assert RVC_COVER_ALLOWED_GPUS == ("L4", "T4", "A100", "H100")
-    assert RVC_COVER_TIMEOUT_SECONDS == 2400
-    assert "G4" not in RVC_COVER_ALLOWED_GPUS
+    assert RVC_COVER_FALLBACK_GPUS == ("A100", "G4", "H100", "T4")
+    assert RVC_COVER_ALLOWED_GPUS == ("L4", "A100", "G4", "H100", "T4")
+    assert RVC_COVER_TIMEOUT_SECONDS == 3000
+    assert "G4" in RVC_COVER_ALLOWED_GPUS
     assert RVC_TRAIN_DEFAULT_GPU == "H100"
     assert RVC_TRAIN_FALLBACK_GPUS == ("A100",)
     assert RVC_TRAIN_ALLOWED_GPUS == ("H100", "A100")
@@ -1287,9 +1287,9 @@ async def test_song_studio_gpu_policy_registration_early_reject_and_command_erro
     cover_spec = compute.registered["rvc_cover"]
     assert cover_spec["owner_module"] == "song_studio"
     assert cover_spec["default_gpu"] == "L4"
-    assert cover_spec["fallback_gpus"] == ("T4",)
-    assert cover_spec["allowed_gpus"] == ("L4", "T4", "A100", "H100")
-    assert cover_spec["timeout_seconds"] == 2400
+    assert cover_spec["fallback_gpus"] == ("A100", "G4", "H100", "T4")
+    assert cover_spec["allowed_gpus"] == ("L4", "A100", "G4", "H100", "T4")
+    assert cover_spec["timeout_seconds"] == 3000
 
     train_spec = compute.registered["rvc_train"]
     assert train_spec["owner_module"] == "song_studio"
@@ -1308,16 +1308,16 @@ async def test_song_studio_gpu_policy_registration_early_reject_and_command_erro
     # 3) learn_gpu_policy reads from compute spec and falls back cleanly when compute=None
     assert mod.songs.learn_gpu_policy() == {
         "default_gpu": "L4",
-        "fallback_gpus": ["T4"],
-        "allowed_gpus": ["L4", "T4", "A100", "H100"],
-        "timeout_seconds": 2400,
+        "fallback_gpus": ["A100", "G4", "H100", "T4"],
+        "allowed_gpus": ["L4", "A100", "G4", "H100", "T4"],
+        "timeout_seconds": 3000,
     }
     fallback_lib = SongLibrary(store, compute=None)
     assert fallback_lib.learn_gpu_policy() == {
         "default_gpu": "L4",
-        "fallback_gpus": ["T4"],
-        "allowed_gpus": ["L4", "T4", "A100", "H100"],
-        "timeout_seconds": 2400,
+        "fallback_gpus": ["A100", "G4", "H100", "T4"],
+        "allowed_gpus": ["L4", "A100", "G4", "H100", "T4"],
+        "timeout_seconds": 3000,
     }
 
     # 4) Early GPU validation blocks Drive upload and remote song_finder before any I/O
@@ -1326,7 +1326,7 @@ async def test_song_studio_gpu_policy_registration_early_reject_and_command_erro
     mod.songs.drive = drive_stub
     mod.songs.plugin_bus = bus_stub
 
-    for bad_gpu in ("G4", "g4", "  g4 ", "RTX4090", 42):
+    for bad_gpu in ("V100", "v100", "  v100 ", "RTX4090", 42):
         with pytest.raises(Rejected, match="colab_gpu_not_allowed"):
             await mod.songs.request_learn_song(
                 "晴天",
@@ -1335,7 +1335,7 @@ async def test_song_studio_gpu_policy_registration_early_reject_and_command_erro
                 gpu=bad_gpu,  # type: ignore[arg-type]
             )
     with pytest.raises(Rejected, match="colab_gpu_not_allowed"):
-        await mod.songs.request_learn_song("晴天", auto_search=True, gpu="G4")
+        await mod.songs.request_learn_song("晴天", auto_search=True, gpu="RTX4090")
     assert drive_stub.uploads == []
     assert bus_stub.calls == 0
     assert compute.submitted == []
@@ -1346,9 +1346,10 @@ async def test_song_studio_gpu_policy_registration_early_reject_and_command_erro
         ("", None),
         ("   ", None),
         ("l4", "L4"),
-        (" t4 ", "T4"),
         ("a100", "A100"),
+        (" g4 ", "G4"),
         ("H100", "H100"),
+        (" t4 ", "T4"),
     ):
         job = await mod.songs.request_learn_song(
             "晴天",
@@ -1404,9 +1405,9 @@ async def test_song_studio_real_colab_hub_registration_and_admin_learn_gpu_e2e(
             "job_type": "rvc_cover",
             "owner_module": "song_studio",
             "default_gpu": "L4",
-            "fallback_gpus": ["T4"],
-            "allowed_gpus": ["L4", "T4", "A100", "H100"],
-            "timeout_seconds": 2400,
+            "fallback_gpus": ["A100", "G4", "H100", "T4"],
+            "allowed_gpus": ["L4", "A100", "G4", "H100", "T4"],
+            "timeout_seconds": 3000,
         }
         assert hub.get_job_type_spec("rvc_train") == {
             "job_type": "rvc_train",
@@ -1433,9 +1434,9 @@ async def test_song_studio_real_colab_hub_registration_and_admin_learn_gpu_e2e(
             assert songs_resp.status_code == 200
             assert songs_resp.json()["learn_gpu_policy"] == {
                 "default_gpu": "L4",
-                "fallback_gpus": ["T4"],
-                "allowed_gpus": ["L4", "T4", "A100", "H100"],
-                "timeout_seconds": 2400,
+                "fallback_gpus": ["A100", "G4", "H100", "T4"],
+                "allowed_gpus": ["L4", "A100", "G4", "H100", "T4"],
+                "timeout_seconds": 3000,
             }
 
             default_learn = await client.post(
@@ -1444,7 +1445,7 @@ async def test_song_studio_real_colab_hub_registration_and_admin_learn_gpu_e2e(
             )
             assert default_learn.status_code == 200
             assert default_learn.json()["preferred_gpu"] == "L4"
-            assert default_learn.json()["fallback_gpus"] == ["T4"]
+            assert default_learn.json()["fallback_gpus"] == ["A100", "G4", "H100", "T4"]
 
             override_learn = await client.post(
                 "/admin/api/songs/learn",
@@ -1457,7 +1458,20 @@ async def test_song_studio_real_colab_hub_registration_and_admin_learn_gpu_e2e(
             )
             assert override_learn.status_code == 200
             assert override_learn.json()["preferred_gpu"] == "A100"
-            assert override_learn.json()["fallback_gpus"] == ["L4", "T4"]
+            assert override_learn.json()["fallback_gpus"] == ["L4", "G4", "H100", "T4"]
+
+            g4_learn = await client.post(
+                "/admin/api/songs/learn",
+                json={
+                    "title": "稻香",
+                    "inbox_filename": "daoxiang.flac",
+                    "auto_search": False,
+                    "gpu": "G4",
+                },
+            )
+            assert g4_learn.status_code == 200
+            assert g4_learn.json()["preferred_gpu"] == "G4"
+            assert g4_learn.json()["fallback_gpus"] == ["L4", "A100", "H100", "T4"]
 
             rejected_learn = await client.post(
                 "/admin/api/songs/learn",
@@ -1465,7 +1479,7 @@ async def test_song_studio_real_colab_hub_registration_and_admin_learn_gpu_e2e(
                     "title": "稻香",
                     "inbox_filename": "daoxiang.flac",
                     "auto_search": False,
-                    "gpu": "G4",
+                    "gpu": "RTX4090",
                 },
             )
             assert rejected_learn.status_code == 400

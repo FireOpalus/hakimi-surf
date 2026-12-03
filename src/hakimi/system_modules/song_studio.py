@@ -329,7 +329,7 @@ class Module(SystemModule):
         weight_cache_mode = "cover" if engine == "rvc" else "svc"
         weight_cache_fallback = "" if engine == "rvc" else "cover"
         token_info, inbox_meta, voice_tuple, cache_tuple = await asyncio.gather(
-            drive.get_short_lived_token(min_ttl_seconds=1800),
+            drive.get_short_lived_token(min_ttl_seconds=3100),
             drive.resolve_inbox_file(file_id=req_inbox_id, filename=req_inbox_name),
             _resolve_voice_asset(),
             self._resolve_weight_cache(

@@ -8,6 +8,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -672,3 +673,227 @@ def test_colab_jobs_rvc_refactored_helpers_and_train_handler(tmp_path: Path) -> 
     assert res_fb["drive_pth_id"] == "up_1"
     assert res_fb["drive_index_id"] == "up_2"
     assert res_fb["pth_sha256"] == hashlib.sha256(b"PTH").hexdigest()
+
+
+def test_action_cover_skips_whisper_without_anchor_and_preserves_primary_on_tight_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty chorus_anchor skips faster-whisper; tight dual-engine budget delivers first engine."""
+    monkeypatch.setattr(colab_remote, "DEFAULT_WORK_DIR", tmp_path / "work")
+    out_dir = tmp_path / "out"
+    chunks_dir = tmp_path / "chunks"
+    source = tmp_path / "src.m4a"
+    ref = tmp_path / "ref.wav"
+    source.write_bytes(b"SRC")
+    ref.write_bytes(b"REF")
+
+    def fake_run(cmd: list[str], **_kw):
+        if cmd and cmd[0] == "ffmpeg":
+            out_path = Path(cmd[-1])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"WAV")
+        return subprocess.CompletedProcess(cmd, 0, stdout="280.0\n", stderr="")
+
+    monkeypatch.setattr(colab_remote, "_run", fake_run)
+    monkeypatch.setattr(colab_remote, "_probe_duration_sec", lambda _p: 280.0)
+    monkeypatch.setattr(colab_remote, "_detect_mean_volume_db", lambda _p: -18.0)
+
+    def fake_sep(_sep_py, _src, work_cover, **_kw):
+        voc = work_cover / "vocals.wav"
+        inst = work_cover / "inst.wav"
+        voc.write_bytes(b"V")
+        inst.write_bytes(b"I")
+        return voc, inst, None
+
+    monkeypatch.setattr(colab_remote, "_separate_clean_lead_vocals", fake_sep)
+    whisper_calls: list[Path] = []
+    monkeypatch.setattr(
+        colab_remote,
+        "_transcribe_for_chorus",
+        lambda _py, wav: (
+            whisper_calls.append(wav) or [{"start": 60.0, "end": 70.0, "text": "晴天"}]
+        ),
+    )
+    monkeypatch.setattr(
+        colab_remote, "find_chorus_start_sec", lambda *_a, **_kw: (120.0, "dsp_vocal_rms")
+    )
+
+    eng_calls: list[str] = []
+
+    def fake_ying(_py, *, work_dir, **_kw):
+        eng_calls.append("yingmusic_svc")
+        p = work_dir / "ying.wav"
+        p.write_bytes(b"YING")
+        return p
+
+    def fake_seed(_py, *, work_dir, **_kw):
+        eng_calls.append("seed_vc")
+        p = work_dir / "seed.wav"
+        p.write_bytes(b"SEED")
+        return p
+
+    def fake_mix(*, engine_key, out_dir, **_kw):
+        full_p = out_dir / f"cover_{engine_key}_full.mp3"
+        chor_p = out_dir / f"cover_{engine_key}_chorus.mp3"
+        full_p.write_bytes(b"FULL")
+        chor_p.write_bytes(b"CHOR")
+        return full_p, chor_p, -2.0, {"vocal_mean_db": -18.0}
+
+    monkeypatch.setattr(colab_remote, "_run_yingmusic_svc_inference", fake_ying)
+    monkeypatch.setattr(colab_remote, "_run_seed_vc_inference", fake_seed)
+    monkeypatch.setattr(colab_remote, "_mix_and_slice_candidate", fake_mix)
+
+    # 1) Empty chorus_anchor skips Whisper; tight 200s budget skips Seed-VC after YingMusic finishes
+    meta = colab_remote.action_cover(
+        source_audio=source,
+        ref_audio=ref,
+        engine="dual",
+        start_sec="auto",
+        chorus_anchor="",
+        out_dir=out_dir,
+        chunks_dir=chunks_dir,
+        skip_chunk_split=True,
+        time_budget_sec=200.0,
+    )
+    assert whisper_calls == []
+    assert eng_calls == ["yingmusic_svc"]
+    assert meta["engine_used"] == "yingmusic_svc"
+    by_eng = {c["engine"]: c for c in meta["candidates"]}
+    assert by_eng["yingmusic_svc"]["status"] == "succeeded"
+    assert by_eng["seed_vc"]["status"] == "failed"
+    assert by_eng["seed_vc"]["error_code"] == "time_budget_exceeded"
+
+    # Weight cache writeback is skipped when dual mode tripped time_budget_exceeded
+    wb_calls: list[str] = []
+    monkeypatch.setenv("HAKIMI_CACHE_FOLDER_ID", "cf1")
+    monkeypatch.setenv("HAKIMI_CACHE_WRITEBACK", "1")
+    monkeypatch.setenv("HAKIMI_CACHE_WEIGHTS_WRITEBACK_AFTER_COVER", "1")
+    monkeypatch.setattr(
+        colab_remote,
+        "_writeback_drive_cache",
+        lambda cache_type, **_kw: wb_calls.append(cache_type) or True,
+    )
+    colab_remote._maybe_writeback_cover_weight_cache("ya29.tok", meta, "dual")
+    assert wb_calls == []
+
+    # 2) Non-empty chorus_anchor DOES invoke Whisper, and ample budget runs both engines
+    eng_calls.clear()
+    meta2 = colab_remote.action_cover(
+        source_audio=source,
+        ref_audio=ref,
+        engine="dual",
+        start_sec="auto",
+        chorus_anchor="故事的小黄花",
+        out_dir=out_dir,
+        chunks_dir=chunks_dir,
+        skip_chunk_split=True,
+        time_budget_sec=2400.0,
+    )
+    assert len(whisper_calls) == 1
+    assert eng_calls == ["yingmusic_svc", "seed_vc"]
+    assert all(c["status"] == "succeeded" for c in meta2["candidates"])
+
+
+def test_blackwell_svc_setup_and_cuda12_whisper_ld_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blackwell sm_120 installs cu128 PyTorch 2.8.0; Whisper discovers sibling CUDA 12 libs."""
+    svc_venv = tmp_path / "svc-venv"
+    (svc_venv / "bin").mkdir(parents=True)
+    (svc_venv / "bin" / "python").write_text("", encoding="utf-8")
+    seed_dir = tmp_path / "seed-vc"
+    ying_dir = tmp_path / "YingMusic-SVC"
+    seed_dir.mkdir()
+    ying_dir.mkdir()
+    (seed_dir / "inference.py").write_text("", encoding="utf-8")
+    (ying_dir / "my_inference.py").write_text("", encoding="utf-8")
+
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(colab_remote, "_ensure_svc_system_deps", lambda: None)
+    monkeypatch.setattr(
+        colab_remote,
+        "_run",
+        lambda cmd, **_kw: cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+
+    # Blackwell G4 (compute_cap 12.0)
+    monkeypatch.setattr(colab_remote, "_detect_gpu_compute_cap", lambda: (12, 0))
+    colab_remote._setup_svc_runtime(
+        "/usr/local/bin/uv",
+        svc_venv=svc_venv,
+        seed_vc_dir=seed_dir,
+        yingmusic_dir=ying_dir,
+        svc_hf_cache=tmp_path / "hf",
+    )
+    assert any(
+        "--index-url" in c
+        and colab_remote.SVC_BLACKWELL_TORCH_INDEX_URL in c
+        and "torch==2.8.0" in c
+        for c in cmds
+    )
+    assert any("torch.zeros(4, device='cuda')" in " ".join(c) for c in cmds)
+
+    # Standard L4 (compute_cap 8.9) keeps pinned torch==2.5.1
+    cmds.clear()
+    monkeypatch.setattr(colab_remote, "_detect_gpu_compute_cap", lambda: (8, 9))
+    colab_remote._setup_svc_runtime(
+        "/usr/local/bin/uv",
+        svc_venv=svc_venv,
+        seed_vc_dir=seed_dir,
+        yingmusic_dir=ying_dir,
+        svc_hf_cache=tmp_path / "hf",
+    )
+    assert any("torch==2.5.1" in c for c in cmds)
+    assert not any(colab_remote.SVC_BLACKWELL_TORCH_INDEX_URL in c for c in cmds)
+
+    # CUDA 12 lib discovery across sibling svc-venv for faster-whisper
+    cublas_dir = svc_venv / "lib" / "python3.12" / "site-packages" / "nvidia" / "cublas" / "lib"
+    cublas_dir.mkdir(parents=True)
+    (cublas_dir / "libcublas.so.12").write_bytes(b"ELF")
+    discovered = colab_remote._collect_cuda12_lib_dirs(tmp_path / "sep-venv", svc_venv)
+    assert str(cublas_dir.resolve()) in discovered
+
+    captured_env: dict[str, str] = {}
+    monkeypatch.setattr(colab_remote, "DEFAULT_SVC_VENV", svc_venv)
+    monkeypatch.setattr(colab_remote, "DEFAULT_SEP_VENV", tmp_path / "sep-venv")
+    monkeypatch.setattr(colab_remote, "DEFAULT_RVC_VENV", tmp_path / "rvc-venv")
+
+    def fake_whisper_run(cmd, *, env=None, **_kw):
+        if env:
+            captured_env.update(env)
+        return subprocess.CompletedProcess(cmd, 0, stdout="__WHISPER_SEGS__=[]\n", stderr="")
+
+    monkeypatch.setattr(colab_remote, "_run", fake_whisper_run)
+    assert colab_remote._transcribe_for_chorus("python", tmp_path / "vocals.wav") == []
+    assert str(cublas_dir.resolve()) in captured_env.get("LD_LIBRARY_PATH", "")
+
+
+def test_stop_session_deduplicates_concurrent_and_handles_not_found(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Concurrent stop_session calls do not overlap and 404 Not Found logs cleanly."""
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[list[str]] = []
+
+    def fake_run_colab(args, **_kw):
+        calls.append(list(args))
+        started.set()
+        release.wait(timeout=2.0)
+        return 1, "ColabRequestError: POST unassign/gpu-t4: Not Found"
+
+    monkeypatch.setattr(colab_rvc, "_run_colab", fake_run_colab)
+    t1 = threading.Thread(target=colab_rvc.stop_session, args=("sess-dup",))
+    t1.start()
+    assert started.wait(timeout=2.0)
+    colab_rvc.stop_session("sess-dup")
+    release.set()
+    t1.join(timeout=2.0)
+
+    assert len(calls) == 1
+    out = capsys.readouterr().out
+    assert "skipping duplicate" in out
+    assert "already terminated" in out
+    assert "Traceback" not in out

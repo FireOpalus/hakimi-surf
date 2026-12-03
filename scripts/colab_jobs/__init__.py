@@ -815,11 +815,19 @@ class WorkerJobContext:
     clock: Callable[[], float] = time.time
     overrides: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event | None = field(default=None, repr=False)
+    timeout_seconds: int | None = None
+    started_monotonic: float | None = None
     _is_cancelled_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _can_keep_warm_fn: Callable[[str], bool] | None = field(default=None, repr=False)
     _claim_warm_fn: Callable[[], WarmSessionClaim] | None = field(default=None, repr=False)
     _park_warm_fn: Callable[[str, Any | None], None] | None = field(default=None, repr=False)
     _drain_warm_fn: Callable[[], None] | None = field(default=None, repr=False)
+
+    def deadline_monotonic(self) -> float | None:
+        if self.timeout_seconds is None or self.timeout_seconds <= 0:
+            return None
+        base = time.monotonic() if self.started_monotonic is None else self.started_monotonic
+        return base + float(self.timeout_seconds)
 
     def is_cancelled(self) -> bool:
         if self.cancel_event is not None and self.cancel_event.is_set():

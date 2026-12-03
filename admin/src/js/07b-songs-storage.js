@@ -260,7 +260,7 @@ function renderSongVoices(data,errMsg=''){
     modelSel.value=mOpts.some(o=>o.value===prevModel)?prevModel:mOpts[0].value;
   }
 }
-const defaultLearnGpuPolicy={default_gpu:'L4',fallback_gpus:['T4'],allowed_gpus:['L4','T4','A100','H100']};
+const defaultLearnGpuPolicy={default_gpu:'L4',fallback_gpus:['A100','G4','H100','T4'],allowed_gpus:['L4','A100','G4','H100','T4']};
 function renderSongLearnGpuPolicy(policy){
   const sel=$('song-learn-gpu');
   if(!sel)return;

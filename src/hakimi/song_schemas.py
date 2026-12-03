@@ -64,9 +64,9 @@ RVC_DEFAULT_PARAMS: dict[str, Any] = {
     "f0_method": "rmvpe",
 }
 RVC_COVER_DEFAULT_GPU = "L4"
-RVC_COVER_FALLBACK_GPUS: tuple[str, ...] = ("T4",)
-RVC_COVER_ALLOWED_GPUS: tuple[str, ...] = ("L4", "T4", "A100", "H100")
-RVC_COVER_TIMEOUT_SECONDS = 2400
+RVC_COVER_FALLBACK_GPUS: tuple[str, ...] = ("A100", "G4", "H100", "T4")
+RVC_COVER_ALLOWED_GPUS: tuple[str, ...] = ("L4", "A100", "G4", "H100", "T4")
+RVC_COVER_TIMEOUT_SECONDS = 3000
 RVC_TRAIN_DEFAULT_GPU = "H100"
 RVC_TRAIN_FALLBACK_GPUS: tuple[str, ...] = ("A100",)
 RVC_TRAIN_ALLOWED_GPUS: tuple[str, ...] = ("H100", "A100")

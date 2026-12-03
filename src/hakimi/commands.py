@@ -514,7 +514,7 @@ async def handle_learn_song_command(service: Any, message: Message, raw_args: st
     if not stripped:
         return (
             "用法：/学歌 <歌名> [engine=dual|yingmusic_svc|seed_vc|rvc] [ref=干声文件名] "
-            "[pitch=-24..24] [artist=原唱] [tags=标签] [inbox=文件名] [gpu=L4|T4|A100|H100] "
+            "[pitch=-24..24] [artist=原唱] [tags=标签] [inbox=文件名] [gpu=L4|A100|G4|H100|T4] "
             "[--no-search]；可附带音频文件（.mp3/.wav/.flac/.m4a/.ogg/.opus）。"
         )
     try:
@@ -576,7 +576,7 @@ async def handle_learn_song_command(service: Any, message: Message, raw_args: st
             model_name = tok.split("=", 1)[1].strip()
         elif low in {"--gpu", "-g"}:
             if idx + 1 >= len(tokens):
-                return "用法：--gpu <L4|T4|A100|H100>"
+                return "用法：--gpu <L4|A100|G4|H100|T4>"
             idx += 1
             gpu = tokens[idx].strip()
         elif low.startswith(("gpu=", "--gpu=")):

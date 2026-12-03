@@ -1329,14 +1329,36 @@ def provision_gpu(
     raise RuntimeError(f"Could not provision Colab GPU ({candidates}): {last_err}")
 
 
+_STOP_SESSION_LOCK = threading.Lock()
+_STOPPING_SESSIONS: set[str] = set()
+
+
 def stop_session(session: str) -> None:
-    log(f"Stopping Colab session '{session}'...")
+    clean_session = str(session or "").strip()
+    if not clean_session:
+        return
+    with _STOP_SESSION_LOCK:
+        if clean_session in _STOPPING_SESSIONS:
+            log(
+                f"Stop already in progress for Colab session '{clean_session}'; skipping duplicate."
+            )
+            return
+        _STOPPING_SESSIONS.add(clean_session)
+    log(f"Stopping Colab session '{clean_session}'...")
     try:
-        rc, output = _run_colab(["stop", "-s", session], check=False, idle_timeout=90.0)
+        rc, output = _run_colab(["stop", "-s", clean_session], check=False, idle_timeout=90.0)
         if rc != 0:
-            log(f"Warning: colab stop returned {rc}: {output.strip()}")
+            low = output.lower()
+            if "not found" in low or "no active session" in low:
+                log(f"Colab session '{clean_session}' already terminated.")
+            else:
+                tail = output.strip().splitlines()[-1] if output.strip() else f"exit={rc}"
+                log(f"Warning: colab stop returned {rc}: {tail[:240]}")
     except Exception as exc:
         log(f"Warning: colab stop failed ({exc})")
+    finally:
+        with _STOP_SESSION_LOCK:
+            _STOPPING_SESSIONS.discard(clean_session)
 
 
 def parse_colab_usage() -> dict[str, Any]:
@@ -1899,6 +1921,7 @@ def _build_cover_env(
     cache_writeback: bool,
     warm_reused: bool,
     cache: _SetupCacheOutcome,
+    time_budget_sec: float | None = None,
 ) -> dict[str, str]:
     cover_env: dict[str, str] = {
         "HAKIMI_COVER_ENGINE": effective_engine,
@@ -1918,6 +1941,8 @@ def _build_cover_env(
     }
     if validated_steps is not None:
         cover_env["HAKIMI_SVC_STEPS"] = str(validated_steps)
+    if time_budget_sec is not None and math.isfinite(time_budget_sec) and time_budget_sec > 0:
+        cover_env["HAKIMI_COVER_TIME_BUDGET_SEC"] = f"{time_budget_sec:.0f}"
     if plan.is_rvc:
         cover_env["HAKIMI_PTH_PATH"] = plan.remote_pth
         cover_env["HAKIMI_INDEX_PATH"] = plan.remote_idx
@@ -2128,6 +2153,7 @@ def run_cover_pipeline(
     reused_rvc_ready: bool | None = None,
     keep_session_on_success: bool = False,
     cancel_event: threading.Event | None = None,
+    deadline_monotonic: float | None = None,
 ) -> dict[str, Any]:
     """Run Colab SVC/RVC cover with Drive direct transfer, warm session reuse, and weight cache."""
     _check_cancelled(cancel_event)
@@ -2209,6 +2235,11 @@ def run_cover_pipeline(
             drive_songs_folder_id=drive_songs_folder_id,
             cancel_event=cancel_event,
         )
+        cover_time_budget_sec = (
+            max(60.0, deadline_monotonic - time.monotonic())
+            if deadline_monotonic is not None
+            else None
+        )
         cover_env = _build_cover_env(
             effective_engine=effective_engine,
             plan=plan,
@@ -2237,6 +2268,7 @@ def run_cover_pipeline(
             cache_writeback=cache_writeback,
             warm_reused=warm_reused,
             cache=cache,
+            time_budget_sec=cover_time_budget_sec,
         )
 
         _check_cancelled(cancel_event)

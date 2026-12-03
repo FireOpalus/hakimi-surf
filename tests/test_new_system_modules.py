@@ -168,9 +168,9 @@ async def test_new_system_modules_topology_isolation_and_reserved_ids(settings):
                 "job_type": "rvc_cover",
                 "owner_module": "song_studio",
                 "default_gpu": "L4",
-                "fallback_gpus": ["T4"],
-                "allowed_gpus": ["L4", "T4", "A100", "H100"],
-                "timeout_seconds": 2400,
+                "fallback_gpus": ["A100", "G4", "H100", "T4"],
+                "allowed_gpus": ["L4", "A100", "G4", "H100", "T4"],
+                "timeout_seconds": 3000,
             }
             assert job_specs["rvc_train"] == {
                 "job_type": "rvc_train",

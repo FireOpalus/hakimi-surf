@@ -739,6 +739,7 @@ class RvcCoverHandler(JobHandler):
             "reused_rvc_ready": warm_claim.rvc_ready if warm_claim.reused else None,
             "keep_session_on_success": want_keep_warm,
             "cancel_event": ctx.cancel_event,
+            "deadline_monotonic": ctx.deadline_monotonic(),
         }
 
     @staticmethod
