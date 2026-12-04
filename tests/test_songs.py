@@ -751,7 +751,7 @@ async def test_sing_song_cross_platform_plugin_ogg_opus(settings, fake_ffmpeg_pa
                 token=token,
                 display_name="Telegram Song",
                 scopes=("chat",),
-                chat_platforms=("telegram",),
+                chat_platforms=("discord", "telegram"),
                 capabilities=("voice",),
                 voice_format="ogg_opus",
             ),
@@ -781,6 +781,43 @@ async def test_sing_song_cross_platform_plugin_ogg_opus(settings, fake_ffmpeg_pa
         try:
             async with asyncio.timeout(2.0):
                 await connected.wait()
+            # 1) Generic cross-platform plugin with voice_format="ogg_opus" receives ogg_opus
+            discord_msg = Message(
+                platform="discord",
+                bot_id="dc-bot",
+                event_id="dc-sing-1",
+                user_id="dc-u1",
+                kind="private",
+                conversation_id="dc-u1",
+                text="唱一首小星星",
+                addressed=True,
+                created_at=time.time(),
+            )
+            await svc.store.enqueue_reply(
+                "job-dc-song",
+                discord_msg,
+                "",
+                session_epoch=0,
+                actions={
+                    "abstain": False,
+                    "bubbles": [""],
+                    "anchor": {"reply_id": None, "mentions": []},
+                    "sticker": {"label": None, "timing": "after_text"},
+                    "image_digest": None,
+                    "watermark": 0,
+                    "public": False,
+                    "sing_song": "小星星",
+                    "explicit_voice": True,
+                },
+            )
+            assert await deliver_actions(svc, await svc.store.claim_reply())
+            assert len(delivered_voices) == 1
+            assert delivered_voices[0]["format"] == "ogg_opus"
+            assert delivered_voices[0]["mime_type"] == "audio/ogg"
+            assert delivered_voices[0]["duration_ms"] == 9000
+            assert base64.b64decode(delivered_voices[0]["audio_b64"]).startswith(b"OggS")
+
+            # 2) Telegram prefers native MP3 for songs (sendAudio seekbar, no lossy re-encode)
             tg_msg = Message(
                 platform="telegram",
                 bot_id="tg-bot",
@@ -810,11 +847,10 @@ async def test_sing_song_cross_platform_plugin_ogg_opus(settings, fake_ffmpeg_pa
                 },
             )
             assert await deliver_actions(svc, await svc.store.claim_reply())
-            assert len(delivered_voices) == 1
-            assert delivered_voices[0]["format"] == "ogg_opus"
-            assert delivered_voices[0]["mime_type"] == "audio/ogg"
-            assert delivered_voices[0]["duration_ms"] == 9000
-            assert base64.b64decode(delivered_voices[0]["audio_b64"]).startswith(b"OggS")
+            assert len(delivered_voices) == 2
+            assert delivered_voices[1]["format"] == "mp3"
+            assert delivered_voices[1]["mime_type"] == "audio/mpeg"
+            assert delivered_voices[1]["duration_ms"] == 9000
         finally:
             await client.stop()
             server_task.cancel()

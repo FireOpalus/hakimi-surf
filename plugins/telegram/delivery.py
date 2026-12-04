@@ -8,6 +8,7 @@ import contextlib
 import logging
 import mimetypes
 import re
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from hakimi_plugin_sdk import BlobResult, PluginRpcError
@@ -30,6 +31,11 @@ if TYPE_CHECKING:
     from .plugin_main import TelegramPlugin
 
 log = logging.getLogger("hakimi_plugin_telegram")
+
+_MAX_OUTBOUND_VOICE_BYTES = 2 * 1024 * 1024
+_MAX_OUTBOUND_SONG_BYTES = 25 * 1024 * 1024
+_MAX_OUTBOUND_VOICE_B64_CHARS = ((_MAX_OUTBOUND_VOICE_BYTES + 2) // 3) * 4 + 64
+_MAX_OUTBOUND_SONG_B64_CHARS = ((_MAX_OUTBOUND_SONG_BYTES + 2) // 3) * 4 + 64
 
 
 def validate_config_id_list(raw: Any, *, field_name: str) -> set[str]:
@@ -65,21 +71,33 @@ async def handle_chat_delivery(plugin: TelegramPlugin, params: dict[str, Any]) -
 
 async def handle_voice_delivery(plugin: TelegramPlugin, params: dict[str, Any]) -> dict[str, Any]:
     _kind, chat_id = plugin._delivery_allowed(params)
+    title = str(params.get("title") or "").strip() or None
+    kind_hint = str(params.get("kind_hint") or "").strip().lower()
+    is_song = kind_hint == "song" or title is not None
+    max_audio_bytes = _MAX_OUTBOUND_SONG_BYTES if is_song else _MAX_OUTBOUND_VOICE_BYTES
+    max_b64_chars = _MAX_OUTBOUND_SONG_B64_CHARS if is_song else _MAX_OUTBOUND_VOICE_B64_CHARS
+
     raw_audio: bytes | None = None
     if isinstance(params.get("blob"), (bytes, bytearray)):
         raw_audio = bytes(params["blob"])
     elif isinstance(params.get("audio_b64"), str) and params["audio_b64"]:
+        raw_b64 = params["audio_b64"]
+        if len(raw_b64) > max_b64_chars:
+            raise PluginRpcError("voice_payload_too_large", "audio exceeds outbound limit")
         try:
-            raw_audio = base64.b64decode(params["audio_b64"], validate=True)
+            raw_audio = base64.b64decode(raw_b64, validate=True)
         except (ValueError, binascii.Error):
             raise PluginRpcError("invalid_voice_audio", "invalid base64 audio") from None
     if not raw_audio:
         raise PluginRpcError("invalid_voice_audio", "empty audio payload")
+    if len(raw_audio) > max_audio_bytes:
+        raise PluginRpcError("voice_payload_too_large", "audio exceeds outbound limit")
 
     fmt = str(params.get("format") or "ogg_opus").strip()
-    mime_type = str(
-        params.get("mime_type") or ("audio/ogg" if fmt == "ogg_opus" else f"audio/{fmt}")
-    ).strip()
+    default_mime = (
+        "audio/ogg" if fmt == "ogg_opus" else ("audio/mpeg" if fmt == "mp3" else f"audio/{fmt}")
+    )
+    mime_type = str(params.get("mime_type") or default_mime).strip()
     ext = re.sub(r"[^a-z0-9]", "", ("ogg" if fmt == "ogg_opus" else fmt).lower()) or "ogg"
     raw_dur_ms = params.get("duration_ms")
     duration_sec = (
@@ -90,9 +108,6 @@ async def handle_voice_delivery(plugin: TelegramPlugin, params: dict[str, Any]) 
         else None
     )
     reply_to = _parse_reply_id(params.get("reply_to"))
-    title = str(params.get("title") or "").strip() or None
-    kind_hint = str(params.get("kind_hint") or "").strip().lower()
-    is_song = kind_hint == "song" or title is not None
     blob_meta = params.get("blob_meta")
     blob_meta_fname = blob_meta.get("filename") if isinstance(blob_meta, dict) else None
     raw_blob_fname = blob_meta_fname or params.get("blob_filename")
@@ -100,11 +115,14 @@ async def handle_voice_delivery(plugin: TelegramPlugin, params: dict[str, Any]) 
     try:
         if is_song:
             safe_stem = _sanitize_filename_stem(title, default="song")
-            fname = (
-                _sanitize_media_filename(raw_blob_fname, default_stem=safe_stem, ext=ext)
-                if str(raw_blob_fname or "").strip()
-                else f"{safe_stem}.{ext}"
-            )
+            if str(raw_blob_fname or "").strip():
+                candidate = _sanitize_media_filename(
+                    raw_blob_fname, default_stem=safe_stem, ext=ext
+                )
+                cand_stem = PurePosixPath(candidate).stem
+                fname = f"{_sanitize_filename_stem(cand_stem, default=safe_stem)}.{ext}"
+            else:
+                fname = f"{safe_stem}.{ext}"
             msg_id = await plugin.api.send_audio(
                 chat_id,
                 raw_audio,

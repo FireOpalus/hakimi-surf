@@ -199,6 +199,7 @@ class ChatActions(BaseModel):
     trigger_action: ChatActionTrigger | None = None
     voice_text: str | None = None
     sing_song: str | None = None
+    sing_segment: str | None = None
     audio_gist: str | None = None
     search_query: str | None = None
     bili_lookup: BiliLookup | None = None
@@ -209,6 +210,7 @@ MAX_IMAGE_DIGEST_CHARS = 120
 MAX_AUDIO_GIST_CHARS = 80
 MAX_SEARCH_QUERY_CHARS = 120
 MAX_BILI_LOOKUP_QUERY_CHARS = 80
+MAX_SING_SEGMENT_CHARS = 40
 
 
 def require_all_schema_fields(node: Any) -> Any:
@@ -506,6 +508,21 @@ def parse_actions(
                 (t for t in song_titles if t == raw_song), None
             ) or title_lookup.get(raw_song.casefold())
     actions.sing_song = normalized_song
+    normalized_segment: str | None = None
+    if (
+        allow_sing_song
+        and not actions.abstain
+        and actions.sing_song is not None
+        and isinstance(actions.sing_segment, str)
+    ):
+        secrets = configured_secrets(settings) if settings else []
+        raw_seg = actions.sing_segment
+        cleaned_seg = " ".join(clean_text(raw_seg).split()).strip()
+        if cleaned_seg and not any(
+            s and len(s) >= 8 and (s in raw_seg or s in cleaned_seg) for s in secrets
+        ):
+            normalized_segment = cleaned_seg[:MAX_SING_SEGMENT_CHARS].strip() or None
+    actions.sing_segment = normalized_segment
 
     if allow_voice and not actions.abstain and actions.voice_text and actions.sing_song is None:
         max_voice_chars = (

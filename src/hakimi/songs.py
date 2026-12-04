@@ -23,6 +23,8 @@ from .song_media import (
     _is_valid_mp3_bytes,
     _run_subprocess,
     normalize_song_audio,
+    probe_audio_duration_ms,
+    slice_song_clip,
     transcode_mp3_to_ogg_opus,
     validate_downloaded_mp3,
 )
@@ -47,18 +49,25 @@ from .song_schemas import (
     CACHE_EVICT_INTERVAL_SECONDS,
     DEFAULT_BACKING_GAIN_DB,
     DEFAULT_COVER_ENGINE,
+    DEFAULT_FULL_SONG_CACHE_MAX_BYTES,
     DEFAULT_SONG_CACHE_MAX_BYTES,
     DRIVE_PROBE_CACHE_TTL_SECONDS,
     EXPLICIT_SONG_REQUEST_RE,
     LAST_USED_PERSIST_INTERVAL_SECONDS,
     MAX_BACKING_GAIN_DB,
+    MAX_FULL_SLICE_DURATION_SECONDS,
+    MAX_FULL_SONG_BYTES,
+    MAX_FULL_SONG_DURATION_MS,
     MAX_LEARN_UPLOAD_BYTES,
     MAX_PROMPT_SONGS,
     MAX_REF_VOICE_UPLOAD_BYTES,
     MAX_REVIEW_NOTE_LEN,
+    MAX_SECTION_NAME_CHARS,
+    MAX_SLICE_DURATION_SECONDS,
     MAX_SONG_DURATION_SECONDS,
     MAX_SONG_LIBRARY_BYTES,
     MAX_SONG_PITCH,
+    MAX_SONG_SECTIONS,
     MAX_SONG_TAKES,
     MAX_SONG_TITLE_LEN,
     MAX_SONG_UPLOAD_BYTES,
@@ -66,6 +75,7 @@ from .song_schemas import (
     MAX_STORED_SONG_BYTES,
     MIME_BY_SONG_EXTENSION,
     MIN_BACKING_GAIN_DB,
+    MIN_SECTION_SPAN_SECONDS,
     MIN_SONG_DURATION_MS,
     MIN_SONG_PITCH,
     RVC_COVER_ALLOWED_GPUS,
@@ -109,14 +119,20 @@ from .song_schemas import (
     explicit_song_request,
     format_public_song,
     format_public_take,
+    format_section_compact,
+    format_timestamp_mmss,
     hydrate_song_row,
     is_valid_song_entry,
     is_valid_song_title,
+    match_song_section,
     normalize_cover_engine,
+    normalize_song_sections,
     normalize_song_takes,
     normalize_take_key,
     parse_learn_song_params,
     parse_learn_song_source,
+    parse_sing_segment,
+    resolve_active_drive_full_id,
     sanitize_acoustic_metrics,
     sanitize_audition_meta,
     sanitize_review_note,
@@ -142,18 +158,25 @@ __all__ = [
     "CoverEngine",
     "DEFAULT_BACKING_GAIN_DB",
     "DEFAULT_COVER_ENGINE",
+    "DEFAULT_FULL_SONG_CACHE_MAX_BYTES",
     "DEFAULT_SONG_CACHE_MAX_BYTES",
     "DRIVE_PROBE_CACHE_TTL_SECONDS",
     "EXPLICIT_SONG_REQUEST_RE",
     "LAST_USED_PERSIST_INTERVAL_SECONDS",
     "MAX_BACKING_GAIN_DB",
+    "MAX_FULL_SLICE_DURATION_SECONDS",
+    "MAX_FULL_SONG_BYTES",
+    "MAX_FULL_SONG_DURATION_MS",
     "MAX_LEARN_UPLOAD_BYTES",
     "MAX_PROMPT_SONGS",
     "MAX_REF_VOICE_UPLOAD_BYTES",
     "MAX_REVIEW_NOTE_LEN",
+    "MAX_SECTION_NAME_CHARS",
+    "MAX_SLICE_DURATION_SECONDS",
     "MAX_SONG_DURATION_SECONDS",
     "MAX_SONG_LIBRARY_BYTES",
     "MAX_SONG_PITCH",
+    "MAX_SONG_SECTIONS",
     "MAX_SONG_TAKES",
     "MAX_SONG_TITLE_LEN",
     "MAX_SONG_UPLOAD_BYTES",
@@ -161,6 +184,7 @@ __all__ = [
     "MAX_STORED_SONG_BYTES",
     "MIME_BY_SONG_EXTENSION",
     "MIN_BACKING_GAIN_DB",
+    "MIN_SECTION_SPAN_SECONDS",
     "MIN_SONG_DURATION_MS",
     "MIN_SONG_PITCH",
     "NormalizedSong",
@@ -217,14 +241,22 @@ __all__ = [
     "_sha256_hex",
     "_take_is_playable",
     "explicit_song_request",
+    "format_section_compact",
+    "format_timestamp_mmss",
     "is_valid_song_title",
+    "match_song_section",
     "normalize_cover_engine",
     "normalize_song_audio",
+    "normalize_song_sections",
     "normalize_song_takes",
     "normalize_take_key",
+    "parse_sing_segment",
+    "probe_audio_duration_ms",
+    "resolve_active_drive_full_id",
     "sanitize_acoustic_metrics",
     "sanitize_audition_meta",
     "sanitize_review_note",
+    "slice_song_clip",
     "transcode_mp3_to_ogg_opus",
     "validate_clip_window",
     "validate_rvc_cover_payload",
@@ -254,6 +286,7 @@ class SongLibrary:
         self.settings = settings if settings is not None else getattr(store, "s", None)
         data_dir = Path(getattr(self.settings, "data_dir", None) or store.s.data_dir)
         self.root = data_dir / "songs"
+        self.full_cache_root = self.root / "full_cache"
         self.ffmpeg_bin = ffmpeg_bin
         self.ffprobe_bin = ffprobe_bin
         self.compute = compute
@@ -266,6 +299,10 @@ class SongLibrary:
         self.initialized = False
         self._entries: dict[str, dict[str, Any]] = {}
         self._download_locks: dict[str, asyncio.Lock] = {}
+        self._full_download_locks: dict[str, asyncio.Lock] = {}
+        self._full_cache_access: dict[str, int] = {}
+        self._full_cache_seq: int = 0
+        self._full_cache_sizes: dict[str, int] = {}
         self._take_preview_cache: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
         self._take_preview_cache_bytes: int = 0
         self.titles: tuple[str, ...] = ()
@@ -330,8 +367,8 @@ class SongLibrary:
             stream_threshold_bytes=_INBOX_STREAM_THRESHOLD_BYTES,
         )
 
-    async def _download_drive_song(self, file_id: str) -> bytes:
-        return await _remote.download_drive_song(self, file_id)
+    async def _download_drive_song(self, file_id: str, *, max_bytes: int | None = None) -> bytes:
+        return await _remote.download_drive_song(self, file_id, max_bytes=max_bytes)
 
     async def list_inbox(self, *, force_refresh: bool = False) -> dict[str, Any]:
         """List pending original tracks in `Hakimi_Songs/inbox/` directly via SongDriveStore."""
@@ -504,6 +541,207 @@ class SongLibrary:
             return raw
         return DEFAULT_SONG_CACHE_MAX_BYTES
 
+    def _full_cache_max_bytes(self) -> int:
+        raw = getattr(self.settings, "song_full_cache_max_bytes", None)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+        return DEFAULT_FULL_SONG_CACHE_MAX_BYTES
+
+    @staticmethod
+    def _full_cache_filename(song_id: str, drive_full_id: str) -> str:
+        key_hash = hashlib.sha256(drive_full_id.encode("utf-8")).hexdigest()[:16]
+        return f"{song_id}_{key_hash}.mp3"
+
+    @contextmanager
+    def _full_cache_directory(self):
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        self.full_cache_root.mkdir(mode=0o700, exist_ok=True)
+        fd = os.open(self.full_cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, 0o700)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def _read_full_cache(self, cache_name: str) -> bytes:
+        with self._full_cache_directory() as directory:
+            fd = os.open(
+                cache_name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory,
+            )
+            with os.fdopen(fd, "rb") as source:
+                info = os.fstat(source.fileno())
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or info.st_size <= 0
+                    or info.st_size > MAX_FULL_SONG_BYTES
+                ):
+                    raise Rejected("song_full_unavailable")
+                raw = source.read(MAX_FULL_SONG_BYTES + 1)
+            try:
+                os.utime(cache_name, None, dir_fd=directory)
+            except OSError:
+                pass
+        if len(raw) != info.st_size or not _is_valid_mp3_bytes(raw):
+            raise Rejected("song_full_unavailable")
+        return raw
+
+    def _write_full_cache_atomic(self, cache_name: str, raw: bytes) -> None:
+        tmp_name = f".tmp-{uuid.uuid4().hex}"
+        with self._full_cache_directory() as directory:
+            fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=directory,
+            )
+            try:
+                with os.fdopen(fd, "wb") as output:
+                    output.write(raw)
+                    output.flush()
+                    os.fsync(output.fileno())
+                os.replace(tmp_name, cache_name, src_dir_fd=directory, dst_dir_fd=directory)
+                os.fsync(directory)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+                raise
+
+    def _unlink_full_cache(self, cache_name: str) -> bool:
+        if not self.full_cache_root.exists():
+            return False
+        with self._full_cache_directory() as directory:
+            try:
+                os.unlink(cache_name, dir_fd=directory)
+                os.fsync(directory)
+                return True
+            except FileNotFoundError:
+                return False
+
+    def _purge_full_cache_for_song_sync(self, song_id: str) -> list[str]:
+        if not self.full_cache_root.exists():
+            return []
+        prefix = f"{song_id}_"
+        removed: list[str] = []
+        with self._full_cache_directory() as directory:
+            for name in os.listdir(directory):
+                if not name.startswith(prefix) or not name.endswith(".mp3"):
+                    continue
+                try:
+                    os.unlink(name, dir_fd=directory)
+                    removed.append(name)
+                except FileNotFoundError:
+                    pass
+            if removed:
+                os.fsync(directory)
+        return removed
+
+    def _scan_full_cache_sync(self) -> dict[str, int]:
+        if not self.full_cache_root.exists():
+            return {}
+        sizes: dict[str, int] = {}
+        with self._full_cache_directory() as directory:
+            for name in os.listdir(directory):
+                if not name.endswith(".mp3") or name.startswith("."):
+                    continue
+                try:
+                    info = os.lstat(name, dir_fd=directory)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    sizes[name] = int(info.st_size)
+        return sizes
+
+    def _evict_full_cache_sync(
+        self,
+        limit: int,
+        keep_names: set[str],
+        access_order: dict[str, int],
+    ) -> tuple[dict[str, int], list[str], int]:
+        if not self.full_cache_root.exists():
+            return {}, [], 0
+        items: list[tuple[str, int, int]] = []
+        with self._full_cache_directory() as directory:
+            for name in os.listdir(directory):
+                if not name.endswith(".mp3") or name.startswith("."):
+                    continue
+                try:
+                    info = os.lstat(name, dir_fd=directory)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    items.append((name, int(info.st_size), int(info.st_mtime_ns)))
+
+            total_bytes = sum(size for _, size, _ in items)
+            evicted: list[str] = []
+            freed_bytes = 0
+            remaining: dict[str, int] = {name: size for name, size, _ in items}
+            if total_bytes > limit:
+                candidates = sorted(
+                    (it for it in items if it[0] not in keep_names),
+                    key=lambda it: (
+                        1 if it[0] in access_order else 0,
+                        access_order.get(it[0], 0),
+                        it[2],
+                        it[0],
+                    ),
+                )
+                for name, size, _ in candidates:
+                    if total_bytes <= limit:
+                        break
+                    try:
+                        os.unlink(name, dir_fd=directory)
+                        freed_bytes += size
+                    except FileNotFoundError:
+                        pass
+                    remaining.pop(name, None)
+                    evicted.append(name)
+                    total_bytes -= size
+                if evicted:
+                    os.fsync(directory)
+        return remaining, evicted, freed_bytes
+
+    def _touch_full_cache_locked(self, cache_name: str, byte_size: int) -> None:
+        self._full_cache_seq += 1
+        self._full_cache_access[cache_name] = self._full_cache_seq
+        self._full_cache_sizes[cache_name] = byte_size
+
+    async def _evict_full_cache_locked(
+        self,
+        *,
+        target_bytes: int | None = None,
+        keep_names: set[str] | None = None,
+    ) -> dict[str, Any]:
+        limit = self._full_cache_max_bytes() if target_bytes is None else max(0, int(target_bytes))
+        remaining, evicted, freed_bytes = await asyncio.to_thread(
+            self._evict_full_cache_sync,
+            limit,
+            set(keep_names or ()),
+            dict(self._full_cache_access),
+        )
+        self._full_cache_sizes = remaining
+        for name in evicted:
+            self._full_cache_access.pop(name, None)
+        return {
+            "evicted_count": len(evicted),
+            "freed_bytes": freed_bytes,
+            "full_cache_bytes": sum(remaining.values()),
+            "full_cache_max_bytes": self._full_cache_max_bytes(),
+        }
+
+    async def _purge_full_cache_for_song_locked(self, song_id: str) -> None:
+        removed = await asyncio.to_thread(self._purge_full_cache_for_song_sync, song_id)
+        for name in removed:
+            self._full_cache_access.pop(name, None)
+            self._full_cache_sizes.pop(name, None)
+        prefix = f"{song_id}:"
+        for key in [k for k in self._full_download_locks if k.startswith(prefix)]:
+            self._full_download_locks.pop(key, None)
+
     @staticmethod
     def _valid_entry(row: dict[str, Any]) -> bool:
         return is_valid_song_entry(row)
@@ -600,6 +838,8 @@ class SongLibrary:
             "cache_bytes": sum(int(e["byte_size"]) for e in cached_drive),
             "cache_max_bytes": self._cache_max_bytes(),
             "cached_count": len(cached_drive),
+            "full_cache_bytes": sum(self._full_cache_sizes.values()),
+            "full_cache_max_bytes": self._full_cache_max_bytes(),
             "drive_backed_count": len(drive_entries),
             "drive_configured": self._drive_configured(),
             "colab_configured": self._compute_configured(),
@@ -671,6 +911,8 @@ class SongLibrary:
         while True:
             try:
                 await self.evict_cache()
+                async with self.lock:
+                    await self._evict_full_cache_locked()
                 await asyncio.sleep(interval_seconds)
             except asyncio.CancelledError:
                 raise
@@ -737,6 +979,7 @@ class SongLibrary:
                             "DELETE FROM song_library WHERE id=?", (bad_id,)
                         )
             self._entries = valid
+            self._full_cache_sizes = await asyncio.to_thread(self._scan_full_cache_sync)
             self._refresh_titles()
             self.initialized = True
 
@@ -752,6 +995,16 @@ class SongLibrary:
                 row["artist"] = entry["artist"]
             if entry["tags"]:
                 row["tags"] = entry["tags"]
+            has_full = bool(resolve_active_drive_full_id(entry))
+            if has_full:
+                row["full_available"] = True
+                full_dur_ms = int(entry.get("full_duration_ms") or 0)
+                row["full_duration_sec"] = (
+                    int(round(full_dur_ms / 1000.0)) if full_dur_ms > 0 else None
+                )
+            sections = entry.get("sections") if isinstance(entry.get("sections"), list) else []
+            if sections:
+                row["sections"] = [format_section_compact(sec) for sec in sections]
             items.append(row)
             if len(items) >= MAX_PROMPT_SONGS:
                 break
@@ -801,13 +1054,16 @@ class SongLibrary:
     async def _insert_entry_tx(self, entry: dict[str, Any]) -> None:
         takes_json = json.dumps(entry.get("takes") or [], ensure_ascii=False)
         meta_json = json.dumps(entry.get("audition_meta") or {}, ensure_ascii=False)
+        sections_json = json.dumps(entry.get("sections") or [], ensure_ascii=False)
+        full_duration_ms = max(0, int(entry.get("full_duration_ms") or 0))
         await self.store.db.execute(
             "INSERT INTO song_library ("
             "id, title, artist, tags, filename, mime_type, digest, byte_size, "
             "duration_ms, created, drive_chorus_id, drive_full_id, "
             "source_origin, last_used_at, active_engine, active_take, takes_json, "
-            "audition_status, review_note, audition_meta_json"
-            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "audition_status, review_note, audition_meta_json, "
+            "sections_json, full_duration_ms"
+            ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 entry["id"],
                 entry["title"],
@@ -829,6 +1085,8 @@ class SongLibrary:
                 str(entry.get("audition_status") or "none"),
                 str(entry.get("review_note") or ""),
                 meta_json,
+                sections_json,
+                full_duration_ms,
             ),
         )
 
@@ -904,6 +1162,8 @@ class SongLibrary:
                 "audition_status": "none",
                 "review_note": "",
                 "audition_meta": {},
+                "sections": [],
+                "full_duration_ms": 0,
             }
             await asyncio.to_thread(self._write, stored_filename, normalized.data)
             try:
@@ -997,6 +1257,8 @@ class SongLibrary:
                 "audition_status": v.audition_status,
                 "review_note": v.review_note,
                 "audition_meta": v.audition_meta,
+                "sections": [],
+                "full_duration_ms": 0,
             }
 
             if v.chorus_bytes is not None:
@@ -1018,6 +1280,7 @@ class SongLibrary:
                 self._entries.pop(existing["id"], None)
                 self._download_locks.pop(existing["id"], None)
                 self._evict_take_preview_for_song(existing["id"])
+                await self._purge_full_cache_for_song_locked(existing["id"])
                 await asyncio.to_thread(self._unlink, existing["filename"])
 
             self._entries[song_id] = entry
@@ -1346,13 +1609,228 @@ class SongLibrary:
             self.invalidate_drive_probe_cache("storage")
             return self._public(entry)
 
+    async def _persist_full_duration_ms(self, song_id: str, duration_ms: int) -> None:
+        async with self.store.transaction():
+            await self.store.db.execute(
+                "UPDATE song_library SET full_duration_ms=? WHERE id=?",
+                (duration_ms, song_id),
+            )
+
+    async def _maybe_probe_and_persist_full_duration(
+        self, song_id: str, raw: bytes, current_full_ms: int
+    ) -> int:
+        if current_full_ms > 0:
+            return current_full_ms
+        try:
+            probed_ms = await probe_audio_duration_ms(
+                raw, ext_hint="mp3", ffprobe_bin=self.ffprobe_bin
+            )
+        except asyncio.CancelledError:
+            raise
+        except Rejected:
+            return 0
+        if probed_ms <= 0:
+            return 0
+        async with self.lock:
+            entry = self._entries.get(song_id)
+            if entry is not None and int(entry.get("full_duration_ms") or 0) <= 0:
+                await self._persist_full_duration_ms(song_id, probed_ms)
+                entry["full_duration_ms"] = probed_ms
+                return probed_ms
+            if entry is not None:
+                return int(entry.get("full_duration_ms") or 0)
+        return probed_ms
+
+    async def load_full_audio(self, song_id: str) -> tuple[bytes, dict[str, Any]]:
+        """Load the full-length MP3 track via bounded `full_cache/` + singleflight Drive fetch."""
+        await self.initialize()
+        if not isinstance(song_id, str) or not SONG_ID_RE.fullmatch(song_id):
+            raise Rejected("song_full_unavailable")
+
+        async with self.lock:
+            entry = self._entries.get(song_id)
+            if entry is None:
+                raise Rejected("song_full_unavailable")
+            drive_full_id = resolve_active_drive_full_id(entry)
+            if not drive_full_id:
+                raise Rejected("song_full_unavailable")
+            cache_name = self._full_cache_filename(song_id, drive_full_id)
+            cached_raw: bytes | None = None
+            try:
+                cached_raw = await asyncio.to_thread(self._read_full_cache, cache_name)
+            except (OSError, Rejected):
+                cached_raw = None
+            if cached_raw is not None:
+                self._touch_full_cache_locked(cache_name, len(cached_raw))
+                current_full_ms = int(entry.get("full_duration_ms") or 0)
+                public_entry = self._public(entry)
+            else:
+                if not self._can_download_drive_song():
+                    raise Rejected("song_full_unavailable")
+                sf_key = f"{song_id}:{drive_full_id}"
+                dl_lock = self._full_download_locks.setdefault(sf_key, asyncio.Lock())
+
+        if cached_raw is not None:
+            if current_full_ms <= 0:
+                probed_ms = await self._maybe_probe_and_persist_full_duration(
+                    song_id, cached_raw, current_full_ms
+                )
+                if probed_ms > 0:
+                    async with self.lock:
+                        cur = self._entries.get(song_id)
+                        if cur is not None:
+                            public_entry = self._public(cur)
+                        else:
+                            public_entry["full_duration_ms"] = probed_ms
+            return cached_raw, public_entry
+
+        async with dl_lock:
+            async with self.lock:
+                entry = self._entries.get(song_id)
+                if entry is None:
+                    raise Rejected("song_full_unavailable")
+                cur_full_id = resolve_active_drive_full_id(entry)
+                if cur_full_id != drive_full_id:
+                    raise Rejected("song_full_unavailable")
+                cached_raw = None
+                try:
+                    cached_raw = await asyncio.to_thread(self._read_full_cache, cache_name)
+                except (OSError, Rejected):
+                    cached_raw = None
+                if cached_raw is not None:
+                    self._touch_full_cache_locked(cache_name, len(cached_raw))
+                    current_full_ms = int(entry.get("full_duration_ms") or 0)
+                    public_entry = self._public(entry)
+
+            if cached_raw is not None:
+                if current_full_ms <= 0:
+                    probed_ms = await self._maybe_probe_and_persist_full_duration(
+                        song_id, cached_raw, current_full_ms
+                    )
+                    if probed_ms > 0:
+                        async with self.lock:
+                            cur = self._entries.get(song_id)
+                            if cur is not None:
+                                public_entry = self._public(cur)
+                            else:
+                                public_entry["full_duration_ms"] = probed_ms
+                return cached_raw, public_entry
+
+            # Download from Google Drive outside self.lock.
+            try:
+                downloaded = await self._download_drive_song(
+                    drive_full_id, max_bytes=MAX_FULL_SONG_BYTES
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                raise Rejected("song_full_unavailable") from None
+
+            if not isinstance(downloaded, (bytes, bytearray)):
+                raise Rejected("song_full_unavailable")
+            raw = downloaded if isinstance(downloaded, bytes) else bytes(downloaded)
+            if not raw or len(raw) > MAX_FULL_SONG_BYTES or not _is_valid_mp3_bytes(raw):
+                raise Rejected("song_full_unavailable")
+
+            probed_ms = 0
+            try:
+                probed_ms = await probe_audio_duration_ms(
+                    raw, ext_hint="mp3", ffprobe_bin=self.ffprobe_bin
+                )
+            except asyncio.CancelledError:
+                raise
+            except Rejected:
+                probed_ms = 0
+
+            async with self.lock:
+                entry = self._entries.get(song_id)
+                if entry is None or resolve_active_drive_full_id(entry) != drive_full_id:
+                    raise Rejected("song_full_unavailable")
+                await asyncio.to_thread(self._write_full_cache_atomic, cache_name, raw)
+                self._touch_full_cache_locked(cache_name, len(raw))
+                await self._evict_full_cache_locked(keep_names={cache_name})
+                if probed_ms > 0 and int(entry.get("full_duration_ms") or 0) <= 0:
+                    await self._persist_full_duration_ms(song_id, probed_ms)
+                    entry["full_duration_ms"] = probed_ms
+                public_entry = self._public(entry)
+            return raw, public_entry
+
+    async def update_sections(
+        self,
+        song_id: str,
+        sections: list[dict[str, Any]],
+        *,
+        full_duration_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Validate and persist song section timestamp markers (+ optional full duration)."""
+        await self.initialize()
+        if not isinstance(song_id, str) or not SONG_ID_RE.fullmatch(song_id):
+            raise Rejected("song_not_found")
+        if not isinstance(sections, list):
+            raise Rejected("invalid_song_sections")
+        if full_duration_ms is not None and (
+            isinstance(full_duration_ms, bool)
+            or not isinstance(full_duration_ms, int)
+            or full_duration_ms < 0
+            or full_duration_ms > MAX_FULL_SONG_DURATION_MS
+        ):
+            raise Rejected("invalid_song_duration")
+
+        async with self.lock:
+            entry = self._entries.get(song_id)
+            if entry is None:
+                raise Rejected("song_not_found")
+            effective_full_ms = (
+                full_duration_ms
+                if full_duration_ms is not None
+                else int(entry.get("full_duration_ms") or 0)
+            )
+            max_dur_sec = (
+                min(900.0, (effective_full_ms / 1000.0) + 1.0) if effective_full_ms > 0 else 900.0
+            )
+            normalized = normalize_song_sections(sections, max_duration_sec=max_dur_sec)
+            if sections and not normalized:
+                raise Rejected("invalid_song_sections")
+            sections_json = json.dumps(normalized, ensure_ascii=False)
+            async with self.store.transaction():
+                if full_duration_ms is not None:
+                    await self.store.db.execute(
+                        "UPDATE song_library SET sections_json=?, full_duration_ms=? WHERE id=?",
+                        (sections_json, full_duration_ms, song_id),
+                    )
+                else:
+                    await self.store.db.execute(
+                        "UPDATE song_library SET sections_json=? WHERE id=?",
+                        (sections_json, song_id),
+                    )
+            entry["sections"] = normalized
+            entry["sections_json"] = sections_json
+            if full_duration_ms is not None:
+                entry["full_duration_ms"] = full_duration_ms
+            return self._public(entry)
+
+    async def _deliver_chorus_clip(
+        self, entry_id: str, *, preferred_fmt: str
+    ) -> tuple[bytes, str, str, int, str]:
+        mp3_raw, loaded = await self._load_entry_audio(entry_id)
+        duration_ms = int(loaded["duration_ms"])
+        canonical_title = str(loaded["title"])
+        fmt = (preferred_fmt or "mp3").strip().lower()
+        if fmt == "ogg_opus":
+            async with self.decode_slots:
+                ogg = await transcode_mp3_to_ogg_opus(mp3_raw, ffmpeg_bin=self.ffmpeg_bin)
+            return ogg, "ogg_opus", "audio/ogg", duration_ms, canonical_title
+        return mp3_raw, "mp3", "audio/mpeg", duration_ms, canonical_title
+
     async def load_for_delivery(
         self,
         title: str,
         *,
         preferred_fmt: str = "mp3",
+        segment: str | None = None,
+        allow_full: bool = False,
     ) -> tuple[bytes, str, str, int, str]:
-        """Load song audio bytes transcoded to the target platform format."""
+        """Load song audio bytes (chorus, full track, or sliced section/range) for delivery."""
         await self.initialize()
         async with self.lock:
             canonical = self.resolve_title(title)
@@ -1365,17 +1843,130 @@ class SongLibrary:
             if entry is None:
                 raise Rejected("song_unavailable")
             entry_id = entry["id"]
+            canonical_title = str(entry["title"])
+            drive_full_id = resolve_active_drive_full_id(entry)
 
-        mp3_raw, loaded = await self._load_entry_audio(entry_id)
-        duration_ms = int(loaded["duration_ms"])
-        canonical_title = str(loaded["title"])
+        parsed = parse_sing_segment(segment)
+        kind = parsed["kind"]
+        if kind == "chorus":
+            return await self._deliver_chorus_clip(entry_id, preferred_fmt=preferred_fmt)
 
+        if kind == "full":
+            if not allow_full or not drive_full_id:
+                return await self._deliver_chorus_clip(entry_id, preferred_fmt=preferred_fmt)
+            try:
+                full_mp3, full_entry = await self.load_full_audio(entry_id)
+            except Rejected:
+                return await self._deliver_chorus_clip(entry_id, preferred_fmt=preferred_fmt)
+            full_dur_ms = int(full_entry.get("full_duration_ms") or 0)
+            if full_dur_ms <= 0:
+                full_dur_ms = await self._maybe_probe_and_persist_full_duration(
+                    entry_id, full_mp3, full_dur_ms
+                )
+            if full_dur_ms <= 0:
+                full_dur_ms = int(full_entry.get("duration_ms") or 0)
+            return (
+                full_mp3,
+                "mp3",
+                "audio/mpeg",
+                full_dur_ms,
+                f"{canonical_title}（完整版）",
+            )
+
+        # kind in {"range", "section"}
+        if not drive_full_id:
+            return await self._deliver_chorus_clip(entry_id, preferred_fmt=preferred_fmt)
+        try:
+            full_mp3, full_entry = await self.load_full_audio(entry_id)
+        except Rejected:
+            return await self._deliver_chorus_clip(entry_id, preferred_fmt=preferred_fmt)
+
+        full_dur_ms = int(full_entry.get("full_duration_ms") or 0)
+        if full_dur_ms <= 0:
+            full_dur_ms = await self._maybe_probe_and_persist_full_duration(
+                entry_id, full_mp3, full_dur_ms
+            )
+        total_sec = (full_dur_ms / 1000.0) if full_dur_ms > 0 else None
+        max_slice = MAX_FULL_SLICE_DURATION_SECONDS if allow_full else MAX_SLICE_DURATION_SECONDS
+
+        start_sec: float
+        dur: float
+        label: str
+        if kind == "section":
+            query = str(parsed.get("query") or "").strip()
+            sections = (
+                full_entry.get("sections") if isinstance(full_entry.get("sections"), list) else []
+            )
+            matched = match_song_section(sections, query)
+            if matched is not None:
+                start_sec = float(matched["start_sec"])
+                dur = min(float(matched["end_sec"]) - start_sec, max_slice)
+                label = str(matched["name"])
+            else:
+                q_low = query.casefold()
+                if q_low in {"开头", "intro", "主歌", "verse", "前奏"}:
+                    start_sec = 0.0
+                    dur = min(50.0, max_slice)
+                    label = query
+                elif q_low in {"尾声", "outro", "结尾"}:
+                    if total_sec is None or total_sec < MIN_SECTION_SPAN_SECONDS:
+                        return await self._deliver_chorus_clip(
+                            entry_id, preferred_fmt=preferred_fmt
+                        )
+                    dur = min(50.0, max_slice, total_sec)
+                    start_sec = max(0.0, total_sec - dur)
+                    label = query
+                else:
+                    return await self._deliver_chorus_clip(entry_id, preferred_fmt=preferred_fmt)
+        else:
+            start_sec = float(parsed["start_sec"])
+            req_end = parsed.get("end_sec")
+            if req_end is not None:
+                dur = min(float(req_end) - start_sec, max_slice)
+            else:
+                dur = min(50.0, max_slice)
+            label = str(parsed.get("label") or format_timestamp_mmss(start_sec))
+
+        if total_sec is not None:
+            if start_sec >= total_sec - 1.0:
+                return await self._deliver_chorus_clip(entry_id, preferred_fmt=preferred_fmt)
+            remaining = total_sec - start_sec
+            dur = min(dur, remaining, max_slice)
+
+        if dur < MIN_SECTION_SPAN_SECONDS:
+            return await self._deliver_chorus_clip(entry_id, preferred_fmt=preferred_fmt)
+
+        if (
+            kind == "range"
+            and parsed.get("end_sec") is not None
+            and dur < (float(parsed["end_sec"]) - start_sec) - 0.5
+        ):
+            label = f"{format_timestamp_mmss(start_sec)}-{format_timestamp_mmss(start_sec + dur)}"
+
+        try:
+            async with self.decode_slots:
+                clip_mp3, clip_dur_ms = await slice_song_clip(
+                    full_mp3,
+                    start_sec=start_sec,
+                    duration_sec=dur,
+                    max_duration_sec=max_slice,
+                    ffmpeg_bin=self.ffmpeg_bin,
+                    ffprobe_bin=self.ffprobe_bin,
+                )
+        except Rejected:
+            return await self._deliver_chorus_clip(entry_id, preferred_fmt=preferred_fmt)
+
+        display_title = f"{canonical_title}（{label}）"
         fmt = (preferred_fmt or "mp3").strip().lower()
         if fmt == "ogg_opus":
             async with self.decode_slots:
-                ogg = await transcode_mp3_to_ogg_opus(mp3_raw, ffmpeg_bin=self.ffmpeg_bin)
-            return ogg, "ogg_opus", "audio/ogg", duration_ms, canonical_title
-        return mp3_raw, "mp3", "audio/mpeg", duration_ms, canonical_title
+                ogg = await transcode_mp3_to_ogg_opus(
+                    clip_mp3,
+                    ffmpeg_bin=self.ffmpeg_bin,
+                    max_bytes=MAX_FULL_SONG_BYTES if allow_full else MAX_STORED_SONG_BYTES,
+                )
+            return ogg, "ogg_opus", "audio/ogg", clip_dur_ms, display_title
+        return clip_mp3, "mp3", "audio/mpeg", clip_dur_ms, display_title
 
     async def delete(self, song_id: str) -> None:
         await self.initialize()
@@ -1390,6 +1981,7 @@ class SongLibrary:
             del self._entries[song_id]
             self._download_locks.pop(song_id, None)
             self._evict_take_preview_for_song(song_id)
+            await self._purge_full_cache_for_song_locked(song_id)
             self._refresh_titles()
             await asyncio.to_thread(self._unlink, entry["filename"])
             self.invalidate_drive_probe_cache("storage")

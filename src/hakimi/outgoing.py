@@ -67,7 +67,15 @@ PRE_DISPATCH_REJECTED = frozenset(
 _VOICE_PRE_DISPATCH_FALLBACK = frozenset(
     {"voice_payload_too_large", "voice_not_supported", "invalid_voice_audio"}
 )
-_SONG_FALLBACK_ERRORS = frozenset({"song_unavailable", "song_not_found", "song_transcode_failed"})
+_SONG_FALLBACK_ERRORS = frozenset(
+    {
+        "song_unavailable",
+        "song_not_found",
+        "song_transcode_failed",
+        "song_full_unavailable",
+        "invalid_song_clip",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +163,11 @@ def platform_supports_typing(service: RuntimeServices | Any, message: Message) -
 
 def platform_supports_quick_ack(service: RuntimeServices | Any, message: Message) -> bool:
     return platform_supports(service, message, "quick_ack")
+
+
+def platform_supports_full_song(message: Message) -> bool:
+    """Return True when the platform supports full-length audio delivery (Telegram sendAudio)."""
+    return message.platform == "telegram"
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +526,8 @@ async def _deliver_audio_or_fallback(
 
     voice_client = service_voice_reply(service)
     supported, preferred_fmt = _resolve_platform_voice_capability(service, message)
+    if is_song and message.platform == "telegram":
+        preferred_fmt = "mp3"
     scope = service.store.session_scope(message)
     allowed = bool(
         voice_client is not None
@@ -625,6 +640,7 @@ async def _deliver_song(
     message: Message,
     song_title: str,
     *,
+    sing_segment: str | None = None,
     anchor: dict,
     include_anchor: bool,
     targets,
@@ -638,13 +654,20 @@ async def _deliver_song(
     apply_output: bool = True,
 ) -> None:
     song_lib = service_songs(service)
+    allow_full = platform_supports_full_song(message)
 
     async def load_song(_voice_client: Any, preferred_fmt: str):
         if song_lib is None:
             return None
+        load_fn = song_lib.load_for_delivery
+        load_kwargs: dict[str, Any] = {"preferred_fmt": preferred_fmt}
+        if supports_kwarg(load_fn, "segment"):
+            load_kwargs["segment"] = sing_segment
+        if supports_kwarg(load_fn, "allow_full"):
+            load_kwargs["allow_full"] = allow_full
         try:
-            audio_bytes, fmt, mime_type, duration_ms, canonical = await song_lib.load_for_delivery(
-                song_title, preferred_fmt=preferred_fmt
+            audio_bytes, fmt, mime_type, duration_ms, display_title = await load_fn(
+                song_title, **load_kwargs
             )
         except Rejected as exc:
             if str(exc) in _SONG_FALLBACK_ERRORS:
@@ -655,8 +678,8 @@ async def _deliver_song(
             fmt,
             mime_type,
             duration_ms,
-            f"[唱歌：《{canonical}》]",
-            canonical,
+            f"[唱歌：《{display_title}》]",
+            display_title,
         )
 
     await _deliver_audio_or_fallback(
@@ -958,7 +981,11 @@ async def _deliver_text_bubbles(ctx: _DeliveryContext, bubbles: list[str]) -> No
 
 
 async def _deliver_audio_attachment(
-    ctx: _DeliveryContext, *, sing_song: str | None, voice_text: str | None
+    ctx: _DeliveryContext,
+    *,
+    sing_song: str | None,
+    sing_segment: str | None = None,
+    voice_text: str | None,
 ) -> None:
     had_confirmed = bool(ctx.confirmed)
     shared = dict(
@@ -975,7 +1002,12 @@ async def _deliver_audio_attachment(
     )
     if sing_song:
         await _deliver_song(
-            ctx.service, ctx.message, sing_song, has_confirmed_before=had_confirmed, **shared
+            ctx.service,
+            ctx.message,
+            sing_song,
+            sing_segment=sing_segment,
+            has_confirmed_before=had_confirmed,
+            **shared,
         )
     elif voice_text:
         await _deliver_voice_or_fallback(ctx.service, ctx.message, voice_text, **shared)
@@ -1152,6 +1184,12 @@ async def _deliver_action_body(
     raw_bubbles = [b for b in actions.get("bubbles", [])[:3] if b.strip()]
     voice_text = str(actions.get("voice_text") or "").strip()
     sing_song = str(actions.get("sing_song") or "").strip()
+    raw_sing_segment = actions.get("sing_segment")
+    sing_segment = (
+        str(raw_sing_segment).strip()
+        if isinstance(raw_sing_segment, str) and raw_sing_segment.strip()
+        else None
+    )
     has_reply_body = bool(raw_bubbles or voice_text or sing_song)
     sticker_choice = await _reserve_delivery_sticker(
         ctx.service, ctx.message, members, reply_id, actions, has_reply_body=has_reply_body
@@ -1189,7 +1227,9 @@ async def _deliver_action_body(
         )
         await _deliver_text_bubbles(ctx, text_bubbles)
 
-    await _deliver_audio_attachment(ctx, sing_song=sing_song, voice_text=voice_text)
+    await _deliver_audio_attachment(
+        ctx, sing_song=sing_song, sing_segment=sing_segment, voice_text=voice_text
+    )
 
     if actions["sticker"].get("timing") != "before_text" and sticker_choice:
         if ctx.confirmed:
@@ -1341,6 +1381,7 @@ class _ProactiveDeliveryPlan:
     bubbles: list[str]
     voice_text: str | None
     sing_song: str | None
+    sing_segment: str | None
     emoji_like: str | None
     poke_qq: str | None
     reaction_target_id: str | None
@@ -1392,7 +1433,7 @@ def _parse_proactive_jit_plan(
     )
 
     abstain, emoji_like, poke_qq = False, None, None
-    voice_text, sing_song = None, None
+    voice_text, sing_song, sing_segment = None, None, None
     anchor_dict: dict[str, Any] = {"reply_id": None, "mentions": []}
     bubbles: list[str] = []
 
@@ -1415,6 +1456,7 @@ def _parse_proactive_jit_plan(
         emoji_like, poke_qq = actions.emoji_like, actions.poke_qq
         voice_text = actions.voice_text if not abstain else None
         sing_song = actions.sing_song if not abstain else None
+        sing_segment = actions.sing_segment if (not abstain and sing_song) else None
         anchor_dict = {"reply_id": None, "mentions": list(actions.anchor.mentions)}
         if not abstain:
             for item in actions.bubbles[:3]:
@@ -1431,6 +1473,7 @@ def _parse_proactive_jit_plan(
         bubbles=bubbles,
         voice_text=voice_text,
         sing_song=sing_song,
+        sing_segment=sing_segment,
         emoji_like=emoji_like,
         poke_qq=poke_qq,
         reaction_target_id=reaction_target_id,
@@ -1563,7 +1606,12 @@ async def deliver_proactive_jit(
 
     try:
         await _deliver_text_bubbles(ctx, plan.bubbles[:3])
-        await _deliver_audio_attachment(ctx, sing_song=plan.sing_song, voice_text=plan.voice_text)
+        await _deliver_audio_attachment(
+            ctx,
+            sing_song=plan.sing_song,
+            sing_segment=plan.sing_segment,
+            voice_text=plan.voice_text,
+        )
         did_reaction = await _deliver_reactions_and_poke(
             service,
             message,

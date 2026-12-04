@@ -127,12 +127,16 @@ async def upload_inbox_bytes(
     raise Rejected("song_drive_not_configured")
 
 
-async def download_drive_song(library: Any, file_id: str) -> bytes:
-    """Download an archived chorus audio file from Google Drive."""
+async def download_drive_song(library: Any, file_id: str, *, max_bytes: int | None = None) -> bytes:
+    """Download an archived chorus or full audio file from Google Drive."""
     if library._use_direct_drive("download_drive_song"):
+        if max_bytes is not None and _accepts_kwarg(library.drive.download_song, "max_bytes"):
+            return await library.drive.download_song(file_id, max_bytes=max_bytes)
         return await library.drive.download_song(file_id)
     legacy_fn = getattr(library.compute, "download_drive_song", None)
     if library._compute_configured() and callable(legacy_fn):
+        if max_bytes is not None and _accepts_kwarg(legacy_fn, "max_bytes"):
+            return await legacy_fn(file_id, max_bytes=max_bytes)
         return await legacy_fn(file_id)
     raise Rejected("song_unavailable")
 

@@ -381,7 +381,7 @@ class TelegramBotApi:
             "sendAudio",
             data=data,
             files={"audio": (filename, audio_bytes, mime_type)},
-            timeout=60.0,
+            timeout=120.0,
         )
         return str(res["message_id"])
 

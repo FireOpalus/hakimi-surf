@@ -39,7 +39,6 @@ from .protocol import (
     _CODE_RE,
     _CUSTOM_RPC_RE,
     _MAX_MEDIA_IMAGE_BYTES,
-    _MAX_PLUGIN_AUDIO_BLOB_BYTES,
     _MAX_VOICE_AUDIO_BYTES,
     _RESERVED_CONTROL_RPCS,
     _SENSOR_RPC_TIMEOUT_SECONDS,
@@ -55,6 +54,14 @@ if TYPE_CHECKING:
     from .bus import PluginBus
 
 _RESERVED_DELIVERY_RPCS = _RESERVED_CONTROL_RPCS
+_MAX_PLUGIN_SONG_BLOB_BYTES = 25 * 1024 * 1024
+
+
+def _sanitize_song_filename_stem(raw: str, *, default: str = "song") -> str:
+    cleaned = re.sub(r"[\r\n\x00-\x1f/\\\"<>:|?*]+", "_", raw).strip(" ._")
+    cleaned = re.sub(r"\.{2,}", ".", cleaned).strip(" ._")[:100]
+    return cleaned or default
+
 
 _GOAL_ENVELOPE_KEYS = frozenset(
     {
@@ -742,6 +749,7 @@ class RemoteModuleProxy(BaseModule):
         blob_mime_type: str,
         blob_filename: str,
         blob_req_cap: int,
+        blob_timeout: float | None = None,
         before_send: Any = None,
     ) -> str:
         max_frame_bytes = self._bus._max_frame_bytes()
@@ -774,7 +782,12 @@ class RemoteModuleProxy(BaseModule):
         if not self._session.ready or self._session.closed:
             raise Rejected("plugin_disconnected")
 
-        upload_timeout = max(self._bus.rpc_timeout, 60.0 if len(raw_bytes) > 512_000 else 30.0)
+        upload_timeout = max(
+            self._bus.rpc_timeout,
+            blob_timeout
+            if blob_timeout is not None
+            else (60.0 if len(raw_bytes) > 512_000 else 30.0),
+        )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + upload_timeout
         blob_desc, uploaded_transfer_id = await self._bus._prepare_request_blob(
@@ -848,38 +861,44 @@ class RemoteModuleProxy(BaseModule):
         ):
             raise Rejected("invalid_voice_audio")
         raw_audio = bytes(audio_bytes)
-        if len(raw_audio) > _MAX_PLUGIN_AUDIO_BLOB_BYTES:
-            raise Rejected("voice_payload_too_large")
-
         clean_title = (
             sanitize_sensor_text(str(title), self.settings, max_tokens=24)[:120].strip()
             if isinstance(title, str) and title.strip()
             else None
         )
+        is_song = clean_title is not None
+        max_audio_bytes = _MAX_PLUGIN_SONG_BLOB_BYTES if is_song else _MAX_VOICE_AUDIO_BYTES
+        if len(raw_audio) > max_audio_bytes:
+            raise Rejected("voice_payload_too_large")
+
         base_payload: dict[str, Any] = {
             **self._base_delivery_target(message, reply_to=reply_to),
             "format": fmt,
             "mime_type": mime_type,
             "duration_ms": duration_ms,
-            "kind_hint": "song" if clean_title is not None else "voice",
+            "kind_hint": "song" if is_song else "voice",
         }
         if clean_title is not None:
             base_payload["title"] = clean_title
 
         ext = "ogg" if fmt == "ogg_opus" else fmt
-        blob_filename = f"{clean_title}.{ext}" if clean_title else f"voice.{ext}"
+        blob_filename = (
+            f"{_sanitize_song_filename_stem(clean_title)}.{ext}" if clean_title else f"voice.{ext}"
+        )
+        blob_timeout = (150.0 if len(raw_audio) > 4 * 1024 * 1024 else 90.0) if is_song else 45.0
         return await self._deliver_binary_payload(
             method="delivery.send_voice",
             base_payload=base_payload,
             raw_bytes=raw_audio,
             inline_field="audio_b64",
             inline_hard_cap=_MAX_VOICE_AUDIO_BYTES,
-            inline_timeout=max(self._bus.rpc_timeout, 60.0 if clean_title is not None else 30.0),
+            inline_timeout=max(self._bus.rpc_timeout, 60.0 if is_song else 30.0),
             supports_blob=self.supports_voice_blob,
             too_large_error="voice_payload_too_large",
             blob_mime_type=mime_type,
             blob_filename=blob_filename,
-            blob_req_cap=_MAX_PLUGIN_AUDIO_BLOB_BYTES,
+            blob_req_cap=max_audio_bytes,
+            blob_timeout=blob_timeout,
             before_send=before_send,
         )
 
