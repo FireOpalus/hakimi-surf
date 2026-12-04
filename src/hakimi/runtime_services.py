@@ -84,7 +84,12 @@ class SongLibraryProtocol(Protocol):
     titles: Sequence[str]
 
     async def load_for_delivery(
-        self, title: str, *, preferred_fmt: str = "mp3"
+        self,
+        title: str,
+        *,
+        preferred_fmt: str = "mp3",
+        segment: str | None = None,
+        allow_full: bool = False,
     ) -> tuple[bytes, str, str, int, str]: ...
 
 

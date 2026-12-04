@@ -371,6 +371,7 @@ def _attach_capability_hints(
     *,
     current_batch,
     batch_affection,
+    platform: str = "onebot",
 ) -> None:
     if isinstance(current_batch, list) and isinstance(batch_affection, dict):
         distinct_speakers = {
@@ -419,13 +420,35 @@ def _attach_capability_hints(
             )
     if payload.get("song_catalog"):
         metadata["song_catalog"] = list(payload["song_catalog"])
+        song_full_supported = (
+            bool(payload["song_full_supported"])
+            if "song_full_supported" in payload
+            else platform == "telegram"
+        )
+        metadata["song_full_supported"] = song_full_supported
+        if song_full_supported:
+            full_hint = (
+                '对方明确要听完整版/全曲且该曲目标注 full_available=true 时填 "full"；'
+                "若该曲目未标注 full_available，可自然说明目前只有精选高潮段。"
+            )
+        else:
+            full_hint = (
+                "当前平台（QQ语音条）单条上限约60秒，不支持整首完整版"
+                '（song_full_supported=false，切勿填 "full"）；'
+                "若对方要求听完整版，请自然说明 QQ 语音条单条最长约 60 秒唱不下整首，"
+                "并主动提议改唱其中一段（如 主歌1 / 副歌1 / 桥段 / 尾声 或指定时间段）。"
+            )
         metadata["sing_song_hint"] = (
             "你有一个专属翻唱歌单（song_catalog）。仅当对方点歌、让你唱歌，或"
             "在特别开心/适合献唱的时刻，可在 sing_song 填歌单里完全一致的 title"
             "（只能选 song_catalog 中已有的歌，绝不编造歌名；"
             "可配 1 条简短报幕文字气泡，填了 sing_song 时 voice_text 填 null）；"
-            "平时不唱歌时 sing_song 必须填 null。若对方点的歌不在歌单里，"
-            "自然说明还没学会/还没录这首，可顺便推荐歌单里会唱的歌。"
+            "sing_segment（可选选段）：默认唱精选高潮段（约50秒）填 null；"
+            + full_hint
+            + "若对方点名想听某一段，可从该曲目 sections 里填对应段落名"
+            '（如 "主歌1"、"副歌1"、"桥段"、"尾声"）或时间范围（如 "1:13-2:03"、"1:13"）。'
+            "平时不唱歌时 sing_song 与 sing_segment 都必须填 null。"
+            "若对方点的歌不在歌单里，自然说明还没学会/还没录这首，可顺便推荐歌单里会唱的歌。"
         )
     if payload.get("web_search_available"):
         ws_hint = (
@@ -757,7 +780,7 @@ def _build_trim_pipeline(
         lambda: _pop_meta_keys(meta, "jit_proactive_intent"),
         lambda: _pop_meta_keys(meta, "voice_reply_hint"),
         lambda: _pop_meta_keys(meta, "audio_gist_hint"),
-        lambda: _pop_meta_keys(meta, "sing_song_hint", "song_catalog"),
+        lambda: _pop_meta_keys(meta, "sing_song_hint", "song_catalog", "song_full_supported"),
         lambda: _trim_drop_owner_actions(state),
     ]
 
@@ -889,6 +912,7 @@ def assemble_chat_input(
             context,
             current_batch=current_batch,
             batch_affection=batch_affection,
+            platform=platform,
         )
 
     summary, background, dual = _collect_memory_blocks(

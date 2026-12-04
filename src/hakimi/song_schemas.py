@@ -28,6 +28,14 @@ MAX_REVIEW_NOTE_LEN = 300
 MAX_SONG_LIBRARY_BYTES = 500 * 1024 * 1024
 MAX_PROMPT_SONGS = 40
 DEFAULT_SONG_CACHE_MAX_BYTES = 30 * 1024 * 1024
+DEFAULT_FULL_SONG_CACHE_MAX_BYTES = 64 * 1024 * 1024
+MAX_SONG_SECTIONS = 16
+MAX_SECTION_NAME_CHARS = 24
+MAX_FULL_SONG_BYTES = 25 * 1024 * 1024
+MAX_FULL_SONG_DURATION_MS = 900_000
+MAX_SLICE_DURATION_SECONDS = 56.0
+MAX_FULL_SLICE_DURATION_SECONDS = 180.0
+MIN_SECTION_SPAN_SECONDS = 3.0
 CACHE_EVICT_INTERVAL_SECONDS = 1800.0
 LAST_USED_PERSIST_INTERVAL_SECONDS = 300.0
 DRIVE_PROBE_CACHE_TTL_SECONDS = 45.0
@@ -154,7 +162,9 @@ CREATE TABLE IF NOT EXISTS song_library (
   takes_json TEXT NOT NULL DEFAULT '[]',
   audition_status TEXT NOT NULL DEFAULT 'none',
   review_note TEXT NOT NULL DEFAULT '',
-  audition_meta_json TEXT NOT NULL DEFAULT '{}'
+  audition_meta_json TEXT NOT NULL DEFAULT '{}',
+  sections_json TEXT NOT NULL DEFAULT '[]',
+  full_duration_ms INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -169,6 +179,8 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("audition_status", "TEXT NOT NULL DEFAULT 'none'"),
     ("review_note", "TEXT NOT NULL DEFAULT ''"),
     ("audition_meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("sections_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("full_duration_ms", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _ENGINE_ALIASES: dict[str, str] = {
@@ -190,6 +202,38 @@ _TAKE_ALIASES: dict[str, str] = {
     "seedvc": "seed_vc",
     "seed-vc": "seed_vc",
 }
+
+_CHORUS_SEGMENT_ALIASES: frozenset[str] = frozenset(
+    {"chorus", "default", "高潮", "默认", "默认高潮", "高潮版", "高潮段"}
+)
+_FULL_SEGMENT_ALIASES: frozenset[str] = frozenset(
+    {"full", "完整", "完整版", "全曲", "整首", "整首歌"}
+)
+_TS_RANGE_RE = re.compile(
+    r"^(\d+(?:[:：]\d+)?(?:\.\d+)?\s*(?:s|sec|秒)?)\s*"
+    r"(?:[-~～—–]|到|至)\s*"
+    r"(\d+(?:[:：]\d+)?(?:\.\d+)?\s*(?:s|sec|秒)?)\Z",
+    re.IGNORECASE,
+)
+_TS_SINGLE_RE = re.compile(
+    r"^(\d+(?:[:：]\d+)?(?:\.\d+)?\s*(?:s|sec|秒)?)\s*起?\Z",
+    re.IGNORECASE,
+)
+_TS_MMSS_RE = re.compile(r"^(\d{1,2})[:：]([0-5]\d(?:\.\d{1,2})?)\Z")
+_TS_SECONDS_RE = re.compile(r"^(\d{1,4}(?:\.\d{1,2})?)\s*(?:s|sec|秒)?\Z", re.IGNORECASE)
+_NO_LETTER_JUNK_RE = re.compile(r"^[\d\s.:：\-+~～—–/]+\Z")
+_BROKEN_COLON_RE = re.compile(r"\d[:：]\d")
+_COMPACT_SEP_RE = re.compile(r"[\s_\-]+")
+# Ordered so longer/more-specific prefixes (e.g. prechorus / 预副歌) match before chorus / 副歌.
+_SECTION_FAMILY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("prechorus", ("预副歌", "导歌", "prechorus")),
+    ("verse", ("主歌", "verse")),
+    ("chorus", ("副歌", "高潮", "chorus", "hook")),
+    ("bridge", ("桥段", "bridge")),
+    ("interlude", ("间奏", "interlude", "instrumental", "solo")),
+    ("outro", ("尾声", "结尾", "尾奏", "outro", "ending")),
+    ("intro", ("前奏", "开头", "开场", "引子", "intro", "opening")),
+)
 
 
 def _sha256_hex(data: bytes | bytearray | memoryview) -> str:
@@ -507,6 +551,221 @@ def normalize_song_takes(raw_takes: Any) -> list[dict[str, Any]]:
     return out
 
 
+def format_timestamp_mmss(seconds: float) -> str:
+    """Format a non-negative timestamp in seconds as compact `m:ss` (e.g. `0:04`, `1:13`)."""
+    total = max(0, int(round(float(seconds))))
+    mins, secs = divmod(total, 60)
+    return f"{mins}:{secs:02d}"
+
+
+def format_section_compact(section: dict[str, Any]) -> str:
+    """Format one normalized section entry as compact prompt text (`主歌1 0:04-0:44`)."""
+    name = str(section.get("name") or "").strip()
+    start = format_timestamp_mmss(float(section.get("start_sec") or 0.0))
+    end = format_timestamp_mmss(float(section.get("end_sec") or 0.0))
+    return f"{name} {start}-{end}"
+
+
+def normalize_song_sections(raw: Any, *, max_duration_sec: float = 900.0) -> list[dict[str, Any]]:
+    """Validate, sanitize, sort, and bound song section timestamp annotations."""
+    if isinstance(max_duration_sec, bool) or not isinstance(max_duration_sec, (int, float)):
+        return []
+    max_dur = float(max_duration_sec)
+    if not math.isfinite(max_dur) or max_dur <= 0.0:
+        return []
+    if not isinstance(raw, list):
+        return []
+    cleaned_items: list[dict[str, Any]] = []
+    for item in raw[:64]:
+        if not isinstance(item, dict):
+            continue
+        raw_name = item.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        name = " ".join(clean_text(raw_name).split()).strip()[:MAX_SECTION_NAME_CHARS].strip()
+        if not name:
+            continue
+        raw_start = item.get("start_sec")
+        raw_end = item.get("end_sec")
+        if (
+            isinstance(raw_start, bool)
+            or isinstance(raw_end, bool)
+            or not isinstance(raw_start, (int, float))
+            or not isinstance(raw_end, (int, float))
+        ):
+            continue
+        start = float(raw_start)
+        end = float(raw_end)
+        if not (math.isfinite(start) and math.isfinite(end)):
+            continue
+        if start < 0.0 or end <= start or end > max_dur:
+            continue
+        if (end - start) < MIN_SECTION_SPAN_SECONDS:
+            continue
+        start_r = round(start, 3)
+        end_r = min(round(end, 3), round(max_dur, 3))
+        if (end_r - start_r) < MIN_SECTION_SPAN_SECONDS:
+            continue
+        cleaned_items.append({"name": name, "start_sec": start_r, "end_sec": end_r})
+    cleaned_items.sort(key=lambda s: (s["start_sec"], s["end_sec"], s["name"]))
+    return cleaned_items[:MAX_SONG_SECTIONS]
+
+
+def _parse_timestamp_atom(token: str) -> float | None:
+    cleaned = token.strip()
+    if not cleaned:
+        return None
+    m_mmss = _TS_MMSS_RE.fullmatch(cleaned)
+    if m_mmss:
+        mins = int(m_mmss.group(1))
+        secs = float(m_mmss.group(2))
+        total = mins * 60.0 + secs
+        return round(total, 3) if 0.0 <= total <= 900.0 else None
+    m_sec = _TS_SECONDS_RE.fullmatch(cleaned)
+    if m_sec:
+        total = float(m_sec.group(1))
+        return round(total, 3) if 0.0 <= total <= 900.0 else None
+    return None
+
+
+def parse_sing_segment(raw: str | None) -> dict[str, Any]:
+    """Parse an optional singing segment selector into chorus / full / range / section."""
+    if raw is None or not isinstance(raw, str):
+        return {"kind": "chorus"}
+    cleaned = " ".join(clean_text(raw).split()).strip()[:40].strip()
+    if not cleaned:
+        return {"kind": "chorus"}
+    folded = cleaned.casefold()
+    if folded in _CHORUS_SEGMENT_ALIASES:
+        return {"kind": "chorus"}
+    if folded in _FULL_SEGMENT_ALIASES:
+        return {"kind": "full"}
+    if cleaned.startswith(("-", "+")):
+        return {"kind": "chorus"}
+
+    m_range = _TS_RANGE_RE.fullmatch(cleaned)
+    if m_range:
+        start_sec = _parse_timestamp_atom(m_range.group(1))
+        end_sec = _parse_timestamp_atom(m_range.group(2))
+        if (
+            start_sec is None
+            or end_sec is None
+            or end_sec <= start_sec
+            or (end_sec - start_sec) < MIN_SECTION_SPAN_SECONDS
+        ):
+            return {"kind": "chorus"}
+        return {
+            "kind": "range",
+            "start_sec": start_sec,
+            "end_sec": end_sec,
+            "label": f"{format_timestamp_mmss(start_sec)}-{format_timestamp_mmss(end_sec)}",
+        }
+
+    m_single = _TS_SINGLE_RE.fullmatch(cleaned)
+    if m_single:
+        start_sec = _parse_timestamp_atom(m_single.group(1))
+        if start_sec is None:
+            return {"kind": "chorus"}
+        return {
+            "kind": "range",
+            "start_sec": start_sec,
+            "end_sec": None,
+            "label": f"{format_timestamp_mmss(start_sec)}起",
+        }
+
+    if _NO_LETTER_JUNK_RE.fullmatch(cleaned) or _BROKEN_COLON_RE.search(cleaned):
+        return {"kind": "chorus"}
+    if not any(unicodedata.category(ch).startswith("L") for ch in cleaned):
+        return {"kind": "chorus"}
+
+    query = cleaned[:MAX_SECTION_NAME_CHARS].strip()
+    if not query:
+        return {"kind": "chorus"}
+    return {"kind": "section", "query": query}
+
+
+def _section_family_and_index(text: str) -> tuple[str | None, str]:
+    compact = _COMPACT_SEP_RE.sub("", text.casefold())
+    for family, aliases in _SECTION_FAMILY_ALIASES:
+        for alias in aliases:
+            if compact.startswith(alias):
+                rest = compact[len(alias) :]
+                if not rest or rest.isdigit():
+                    return family, rest
+    return None, ""
+
+
+def match_song_section(sections: list[dict[str, Any]], query: str) -> dict[str, Any] | None:
+    """Match a named section request against a song's normalized section list."""
+    if not isinstance(sections, list) or not sections or not isinstance(query, str):
+        return None
+    cleaned = " ".join(clean_text(query).split()).strip()
+    if not cleaned:
+        return None
+    q_fold = cleaned.casefold()
+    q_compact = _COMPACT_SEP_RE.sub("", q_fold)
+
+    valid_sections = [
+        sec for sec in sections if isinstance(sec, dict) and isinstance(sec.get("name"), str)
+    ]
+    if not valid_sections:
+        return None
+
+    # 1) Case-insensitive exact match, then whitespace/separator-insensitive exact match.
+    for sec in valid_sections:
+        if sec["name"].casefold() == q_fold:
+            return sec
+    for sec in valid_sections:
+        if _COMPACT_SEP_RE.sub("", sec["name"].casefold()) == q_compact:
+            return sec
+
+    # 2) Semantic family / alias match (supporting Chinese & English aliases + numbers).
+    q_family, q_num = _section_family_and_index(cleaned)
+    if q_family is not None:
+        family_matches: list[tuple[dict[str, Any], str]] = []
+        for sec in valid_sections:
+            sec_family, sec_num = _section_family_and_index(sec["name"])
+            if sec_family == q_family:
+                family_matches.append((sec, sec_num))
+        if q_num:
+            for sec, sec_num in family_matches:
+                if sec_num == q_num:
+                    return sec
+            try:
+                idx = int(q_num) - 1
+            except ValueError:
+                idx = -1
+            if 0 <= idx < len(family_matches):
+                return family_matches[idx][0]
+            return None
+        if family_matches:
+            if q_family == "outro":
+                return family_matches[-1][0]
+            return family_matches[0][0]
+        if q_family == "intro" and q_compact in {"开头", "intro", "opening", "开场"}:
+            return valid_sections[0]
+
+    # 3) Prefix match fallback.
+    for sec in valid_sections:
+        if sec["name"].casefold().startswith(q_fold):
+            return sec
+    return None
+
+
+def resolve_active_drive_full_id(entry: dict[str, Any]) -> str:
+    """Return the active take's `drive_full_id`, falling back to the entry's `drive_full_id`."""
+    active_take = str(entry.get("active_take") or "").strip()
+    takes = entry.get("takes")
+    if active_take and isinstance(takes, list):
+        for take in takes:
+            if isinstance(take, dict) and take.get("key") == active_take:
+                take_full = str(take.get("drive_full_id") or "").strip()
+                if take_full:
+                    return take_full
+                break
+    return str(entry.get("drive_full_id") or "").strip()
+
+
 def sanitize_audition_meta(raw: Any) -> dict[str, Any]:
     """Keep only bounded non-sensitive audition metadata for SQLite storage."""
     if not isinstance(raw, dict):
@@ -602,6 +861,8 @@ def hydrate_song_row(row: Any) -> dict[str, Any]:
     item["audition_meta"] = sanitize_audition_meta(
         _load_json_field(item.get("audition_meta_json"), {})
     )
+    item["full_duration_ms"] = _safe_nonneg_int(item.get("full_duration_ms"))
+    item["sections"] = normalize_song_sections(_load_json_field(item.get("sections_json"), []))
     return item
 
 
@@ -636,6 +897,9 @@ def format_public_song(entry: dict[str, Any]) -> dict[str, Any]:
     audition_status = str(entry.get("audition_status") or "none").strip()
     if audition_status not in AUDITION_STATUSES:
         audition_status = "none"
+    has_full = bool(resolve_active_drive_full_id(entry))
+    sections = entry.get("sections") if isinstance(entry.get("sections"), list) else []
+    full_duration_ms = _safe_nonneg_int(entry.get("full_duration_ms"))
     return {
         "id": entry["id"],
         "title": entry["title"],
@@ -646,7 +910,10 @@ def format_public_song(entry: dict[str, Any]) -> dict[str, Any]:
         "created": entry["created"],
         "cached_local": bool(entry.get("cached_local", False)),
         "drive_backed": bool(entry.get("drive_chorus_id")),
-        "drive_full_backed": bool(entry.get("drive_full_id")),
+        "drive_full_backed": has_full,
+        "full_backed": has_full,
+        "full_duration_ms": full_duration_ms,
+        "sections": [dict(sec) for sec in sections],
         "source_origin": source_origin,
         "active_engine": active_engine,
         "active_take": active_take,

@@ -32,6 +32,7 @@ from .affection_rules import (
 from .attention import can_watch_video
 from .audio_media import is_direct_audio
 from .bot_server import is_persona_owner
+from .commands import SingCommandReply
 from .gateway import redact_excerpt
 from .generation_policy import Scenario
 from .group_pipeline import other_mentions, record_line
@@ -47,6 +48,7 @@ from .outbound_actions import (
 )
 from .outgoing import (
     platform_supports_emoji_like,
+    platform_supports_full_song,
     platform_supports_quick_ack,
     platform_supports_sticker,
     platform_supports_typing,
@@ -699,6 +701,42 @@ class _ServiceTurnMixin:
         )
         fixed = None if has_direct_audio else await self.command(message)
         if fixed is not None:
+            if isinstance(fixed, SingCommandReply):
+                epoch = await session_epoch(self.sessions, message)
+                public = not (message.kind == "private" and is_persona_owner(message, self.s))
+                reply_id_anchor = (
+                    message.event_id
+                    if message.kind == "group" and re.fullmatch(r"-?[0-9]{1,30}", message.event_id)
+                    else None
+                )
+                await self.store.enqueue_reply(
+                    job["id"],
+                    message,
+                    "\n".join(fixed.bubbles),
+                    session_epoch=epoch,
+                    participants=members,
+                    allowed_at_qqs=set(),
+                    actions={
+                        "abstain": False,
+                        "bubbles": list(fixed.bubbles),
+                        "anchor": {"reply_id": reply_id_anchor, "mentions": []},
+                        "sticker": {"label": None, "timing": "after_text"},
+                        "image_digest": None,
+                        "emoji_like": None,
+                        "poke_qq": None,
+                        "save_meme_label": None,
+                        "set_longnick": None,
+                        "folded": None,
+                        "watermark": watermark,
+                        "source_ids": [m.event_id for m in members],
+                        "public": public,
+                        "allow_text_card": False,
+                        "sing_song": fixed.sing_song,
+                        "sing_segment": fixed.sing_segment,
+                        "explicit_voice": fixed.explicit_voice,
+                    },
+                )
+                return None
             await self.store.enqueue_reply(job["id"], message, self.output(fixed))
             return None
         direct = message.command_text if message.command_text is not None else message.text
@@ -1581,6 +1619,7 @@ class _ServiceTurnMixin:
             ctx.payload["voice_reply_available"] = True
         if ctx.allow_sing_song:
             ctx.payload["song_catalog"] = self.songs.catalog_entries()
+            ctx.payload["song_full_supported"] = platform_supports_full_song(message)
 
     def _compute_allowed_at(self, ctx: TurnContext) -> None:
         message = ctx.message
@@ -2711,6 +2750,7 @@ class _ServiceTurnMixin:
                 actions.poke_qq = None
                 actions.voice_text = None
                 actions.sing_song = None
+                actions.sing_segment = None
                 folded = None
         return farewell_bypass, farewell_bypass_user_ids, folded
 
@@ -2843,11 +2883,17 @@ class _ServiceTurnMixin:
                     )
                 }
             )
+        song_recap = ""
+        if actions.sing_song:
+            seg = getattr(actions, "sing_segment", None)
+            song_recap = (
+                f"[唱歌] {actions.sing_song}（{seg}）" if seg else f"[唱歌] {actions.sing_song}"
+            )
         reply_text = (
             " ".join(b.strip() for b in actions.bubbles if b.strip())
             or (folded or "")
             or (actions.voice_text or "")
-            or (f"[唱歌] {actions.sing_song}" if actions.sing_song else "")
+            or song_recap
         )
         self._record_owner_turn_recap(recap_message, reply_text)
 

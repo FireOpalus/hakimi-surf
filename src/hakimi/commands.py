@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -21,6 +21,8 @@ from .bili_drafts import DRAFT_ID_RE, MAX_DRAFT_IMAGES, MAX_DRAFT_INPUT_IMAGE_BY
 from .bot_server import is_persona_owner
 from .memes import MAX_UPLOAD_BYTES, validate_meme_label
 from .models import Message
+from .outbound_actions import MAX_SING_SEGMENT_CHARS
+from .outgoing import platform_supports_full_song, resolve_platform_voice_capability
 from .roaming_logger import redact_public_summary
 from .security import CREDENTIAL_RE, Rejected, clean_text, safe_output
 from .songs import DEFAULT_COVER_ENGINE, normalize_cover_engine, normalize_take_key
@@ -37,6 +39,8 @@ HELP = """哈基米在这里。私聊可直接提问或发 B 站视频；群聊�
 /b站搜索 <关键词>（或 /bili-search）：站内搜索公开 B 站视频（加 user: 可搜 UP 主）
 /b站热门 [分区]（或 /bili-hot）：查看 B 站热门或指定分区排行榜
 /watch-video（随 B 站链接或引用视频发送）：请求原片画面/音频分析（默认优先读字幕与热评摘要）
+/歌单（或 /songs）：查看哈基米已学会的翻唱歌单与段落目录
+/唱 <歌名> [完整版|段落名|起始-结束]（或 /sing、/点歌）：点唱歌曲或指定段落（Telegram 支持完整版）
 /哈基米 记忆 开：为当前私聊或本群启用短期与双轨记忆
 /哈基米 记忆 关 或 /哈基米 清空：关闭并删除当前会话记忆
 外部 Bot 默认按阈值限流；群内记忆与策略由配置中的主人管理，私聊记忆绝不进入群聊。
@@ -506,6 +510,265 @@ _SWITCH_KNOWN_TAKES = frozenset(
         "rvc",
     }
 )
+_SING_FULL_KEYWORDS = frozenset({"full", "完整", "完整版", "全曲", "整首", "整首歌"})
+_SING_SEGMENT_HINT_RE = re.compile(
+    r"^(?:"
+    r"full|chorus|verse\d*|chorus\d*|bridge\d*|intro|outro|pre[-_]?chorus\d*"
+    r"|完整版?|全曲|整首歌?|高潮段?|默认|开头|前奏|尾声|结尾|尾奏|桥段|间奏\d*|主歌\d*|预副歌\d*|副歌\d*"
+    r"|\d+(?:[:：]\d{1,2})?(?:s|sec|秒)?(?:(?:[-~～—–]|到|至)\d+(?:[:：]\d{1,2})?(?:s|sec|秒)?)?起?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+class SingCommandReply(str):
+    """Structured string reply instructing the turn pipeline to queue a song delivery."""
+
+    sing_song: str
+    sing_segment: str | None
+    allow_full: bool
+    bubbles: tuple[str, ...]
+    explicit_voice: bool
+
+    def __new__(
+        cls,
+        text: str,
+        *,
+        sing_song: str,
+        sing_segment: str | None = None,
+        allow_full: bool = False,
+        bubbles: tuple[str, ...] = ("",),
+        explicit_voice: bool = False,
+    ) -> SingCommandReply:
+        obj = super().__new__(cls, text)
+        obj.sing_song = sing_song
+        obj.sing_segment = sing_segment
+        obj.allow_full = allow_full
+        obj.bubbles = bubbles
+        obj.explicit_voice = explicit_voice
+        return obj
+
+
+def _format_duration_mmss(seconds: float | int) -> str:
+    total = max(0, int(round(float(seconds))))
+    mins, secs = divmod(total, 60)
+    return f"{mins}:{secs:02d}" if mins else f"{secs}s"
+
+
+def _parse_sing_command_args(raw_args: str, known_titles: Iterable[str]) -> tuple[str, str | None]:
+    stripped = raw_args.strip()
+    if not stripped:
+        return "", None
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        tokens = stripped.split()
+
+    title_parts: list[str] = []
+    explicit_segment: str | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        low = tok.lower()
+        if low in {"--segment", "--seg", "-s"}:
+            if idx + 1 < len(tokens):
+                idx += 1
+                explicit_segment = tokens[idx].strip()
+        elif low.startswith(("segment=", "--segment=", "seg=", "段=", "段落=")):
+            explicit_segment = tok.split("=", 1)[1].strip()
+        else:
+            title_parts.append(tok)
+        idx += 1
+
+    exact_titles = [t for t in known_titles if isinstance(t, str) and t]
+    exact_set = set(exact_titles)
+    fold_lookup: dict[str, str] = {}
+    for title in exact_titles:
+        fold_lookup.setdefault(title.casefold(), title)
+
+    def _match_title(candidate: str) -> str | None:
+        cleaned = candidate.strip().strip("《》\"'").strip()
+        if not cleaned:
+            return None
+        if cleaned in exact_set:
+            return cleaned
+        return fold_lookup.get(cleaned.casefold())
+
+    def _clean_segment(raw_seg: str | None) -> str | None:
+        if not isinstance(raw_seg, str):
+            return None
+        cleaned = " ".join(clean_text(raw_seg).split()).strip()
+        return cleaned[:MAX_SING_SEGMENT_CHARS].strip() or None
+
+    if not title_parts:
+        return "", _clean_segment(explicit_segment)
+
+    if explicit_segment is not None:
+        joined = " ".join(title_parts).strip().strip("《》\"'").strip()
+        matched = _match_title(joined)
+        return matched or joined, _clean_segment(explicit_segment)
+
+    joined_all = " ".join(title_parts)
+    matched_all = _match_title(joined_all)
+    if matched_all is not None:
+        return matched_all, None
+
+    if len(title_parts) >= 2:
+        for split_at in range(len(title_parts) - 1, 0, -1):
+            matched_prefix = _match_title(" ".join(title_parts[:split_at]))
+            if matched_prefix is not None:
+                seg = _clean_segment(" ".join(title_parts[split_at:]))
+                return matched_prefix, seg
+        if _SING_SEGMENT_HINT_RE.fullmatch(title_parts[-1].strip()):
+            raw_title = " ".join(title_parts[:-1]).strip().strip("《》\"'").strip()
+            return raw_title, _clean_segment(title_parts[-1])
+
+    raw_title = joined_all.strip().strip("《》\"'").strip()
+    return raw_title, None
+
+
+async def handle_song_list_command(service: Any, message: Message, _raw_args: str) -> str:
+    songs = getattr(service, "songs", None)
+    if songs is None:
+        return "歌单工坊模块尚未就绪，请稍后再试。"
+    entries = (
+        list(songs.catalog_entries())
+        if hasattr(songs, "catalog_entries")
+        else [{"title": t} for t in (getattr(songs, "titles", ()) or ())]
+    )
+    if not entries:
+        return "歌单里目前还没有学会的歌呢~"
+    allow_full = platform_supports_full_song(message)
+    lines = [f"哈基米会唱的歌（共 {len(entries)} 首）："]
+    for idx, item in enumerate(entries[:30], 1):
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        artist = str(item.get("artist") or "").strip()
+        head = f"{idx}. 《{title}》" + (f" - {artist}" if artist else "")
+        meta: list[str] = []
+        if item.get("full_available"):
+            full_dur = item.get("full_duration_sec")
+            if (
+                isinstance(full_dur, int | float)
+                and not isinstance(full_dur, bool)
+                and full_dur > 0
+            ):
+                meta.append(f"完整版 {_format_duration_mmss(full_dur)}")
+            else:
+                meta.append("支持完整版")
+        elif (
+            isinstance(item.get("duration_sec"), int | float)
+            and not isinstance(item.get("duration_sec"), bool)
+            and item["duration_sec"] > 0
+        ):
+            meta.append(f"约 {int(round(float(item['duration_sec'])))}s")
+        sections = item.get("sections")
+        if isinstance(sections, list) and sections:
+            sec_preview = "、".join(str(s) for s in sections[:5])
+            if len(sections) > 5:
+                sec_preview += "…"
+            meta.append(f"段落：{sec_preview}")
+        lines.append(head + (f"（{'｜'.join(meta)}）" if meta else ""))
+    if len(entries) > 30:
+        lines.append(f"…还有 {len(entries) - 30} 首")
+    if allow_full:
+        lines.append("发送 /唱 <歌名> [完整版|段落名|起始-结束] 即可点唱~")
+    else:
+        lines.append("发送 /唱 <歌名> [段落名|起始-结束] 即可点唱（QQ 语音条单条上限约 60 秒）~")
+    secrets = list(getattr(service, "secrets", ()) or ())
+    return safe_output("\n".join(lines), secrets, limit=service.s.send_max_chars)
+
+
+async def handle_sing_command(service: Any, message: Message, raw_args: str) -> str:
+    songs = getattr(service, "songs", None)
+    if songs is None or not hasattr(songs, "load_for_delivery"):
+        return "歌单工坊模块尚未就绪，请稍后再试。"
+    titles = tuple(getattr(songs, "titles", ()) or ())
+    raw_title, segment = _parse_sing_command_args(raw_args, titles)
+    secrets = list(getattr(service, "secrets", ()) or ())
+    if segment and any(s and len(s) >= 8 and s in segment for s in secrets):
+        segment = None
+
+    allow_full = platform_supports_full_song(message)
+    if not raw_title:
+        tip = (
+            "Telegram 支持「完整版」、段落名或时间段。"
+            if allow_full
+            else (
+                "QQ 语音条单条上限约 60 秒，支持点选段落名"
+                "（如 主歌1 / 副歌1 / 桥段 / 尾声）或时间段。"
+            )
+        )
+        return (
+            "用法：/唱 <歌名> [完整版|段落名|起始-结束]\n"
+            f"示例：/唱 晴天 副歌1 或 /唱 晴天 1:13-2:03（{tip}发送 /歌单 可查看全部歌曲）"
+        )
+    if not titles:
+        return "歌单里目前还没有学会的歌呢~"
+    canonical = next((t for t in titles if t == raw_title), None) or next(
+        (t for t in titles if t.casefold() == raw_title.casefold()), None
+    )
+    if canonical is None:
+        return f"歌单里还没找到《{raw_title}》呢~ 发送 /歌单 可查看已学会的歌曲。"
+
+    voice_supported, _ = resolve_platform_voice_capability(service, message)
+    if not voice_supported:
+        return "当前平台暂不支持发送语音歌曲哦~"
+    voice_client = getattr(service, "voice_reply", None)
+    if voice_client is None or not voice_client.allowed_for_song(message):
+        return "当前会话暂未开启语音唱歌功能哦~"
+
+    aff = getattr(getattr(getattr(service, "store", None), "runtime", None), "affection", None)
+    if (
+        aff is not None
+        and getattr(getattr(aff, "config", None), "enabled", False)
+        and not is_persona_owner(message, service.s)
+    ):
+        caps = await aff.capabilities_for(message)
+        if not getattr(caps, "allow_sticker", True):
+            return "我现在不太想唱歌呢。"
+
+    explicit_bypass = message.kind == "private" or is_persona_owner(message, service.s)
+    scope = service.store.session_scope(message)
+    can_send, reason = voice_client.can_send_now(
+        scope, explicit=explicit_bypass, is_group=(message.kind == "group")
+    )
+    if not can_send:
+        if reason == "daily_limit":
+            return "今天唱太多歌啦，嗓子先歇一会，明天再唱给你听~"
+        return "刚唱完不久，让我喘口气再唱下一首吧~"
+
+    is_full_req = bool(segment and segment.strip().casefold() in _SING_FULL_KEYWORDS)
+    notice = ""
+    if is_full_req and not allow_full:
+        notice = (
+            f"QQ 语音条单条上限约 60 秒唱不下整首，先给你唱《{canonical}》的精选高潮段；"
+            "想听其他部分也可以点段落名（如 主歌1 / 副歌1 / 桥段 / 尾声）或时间段哦~"
+        )
+    elif is_full_req and allow_full and hasattr(songs, "get_entry_by_title"):
+        entry = await songs.get_entry_by_title(canonical)
+        if isinstance(entry, dict) and (
+            entry.get("full_backed") is False
+            or entry.get("drive_full_backed") is False
+            or ("full_available" in entry and entry.get("full_available") is False)
+        ):
+            notice = f"《{canonical}》目前还没存完整版，先给你唱精选高潮段~"
+
+    summary = notice or (
+        f"这就给你唱《{canonical}》（{segment}）~" if segment else f"这就给你唱《{canonical}》~"
+    )
+    bubbles = (notice,) if notice else ("",)
+    return SingCommandReply(
+        summary,
+        sing_song=canonical,
+        sing_segment=segment,
+        allow_full=allow_full,
+        bubbles=bubbles,
+        explicit_voice=explicit_bypass,
+    )
 
 
 async def handle_learn_song_command(service: Any, message: Message, raw_args: str) -> str:
@@ -1239,6 +1502,24 @@ def build_default_command_registry() -> CommandRegistry:
         handle_bind_command,
         permission="public",
         description="跨平台账号绑定",
+    )
+    registry.register(
+        "/歌单",
+        handle_song_list_command,
+        aliases=("/songs", "/song-list"),
+        prefix_aliases=("歌单",),
+        dotall=False,
+        permission="public",
+        description="查看哈基米已学会的翻唱歌单",
+    )
+    registry.register(
+        "/唱",
+        handle_sing_command,
+        aliases=("/sing", "/点歌"),
+        prefix_aliases=("唱", "点歌"),
+        dotall=False,
+        permission="public",
+        description="点唱翻唱歌曲（支持完整版、段落名或时间范围）",
     )
     registry.register(
         "/学歌",

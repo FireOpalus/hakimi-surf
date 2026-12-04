@@ -8,7 +8,7 @@ import time
 from urllib.parse import unquote
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .admin_common import (
     body,
@@ -17,9 +17,13 @@ from .admin_common import (
     service,
     stream_binary_upload_to_file,
 )
-from .security import Rejected
+from .security import Rejected, clean_text
 from .song_schemas import (
     _SONG_FINDER_CANDIDATE_ID_RE,
+    MAX_SECTION_NAME_CHARS,
+    MAX_SONG_SECTIONS,
+    MIN_SECTION_SPAN_SECONDS,
+    SONG_ID_RE,
     _sanitize_drive_id,
     parse_learn_song_params,
     parse_learn_song_source,
@@ -65,6 +69,8 @@ _BAD_REQUEST_CODES = frozenset(
         "invalid_song_audio",
         "invalid_song_clip",
         "invalid_song_duration",
+        "invalid_song_sections",
+        "audio_duration_invalid",
         "invalid_drive_file_id",
         "song_source_required",
         "colab_invalid_job",
@@ -86,12 +92,14 @@ _PAYLOAD_TOO_LARGE_CODES = frozenset(
         "song_ref_voice_too_large",
         "colab_inbox_upload_too_large",
         "download_too_large",
+        "audio_too_large",
     }
 )
 _NOT_FOUND_CODES = frozenset(
     {
         "song_not_found",
         "song_take_not_found",
+        "song_full_unavailable",
         "ref_voice_not_found",
         "model_not_found",
         "song_drive_not_found",
@@ -140,6 +148,11 @@ _UNAVAILABLE_CODES = frozenset(
         "song_finder_remote_unavailable",
         "all_providers_in_cooldown",
         "transcode_failed",
+        "invalid_sections_output",
+        "sections_gateway_unavailable",
+        "audio_transcoder_unavailable",
+        "song_studio_unavailable",
+        "gateway_unavailable",
     }
 )
 
@@ -198,6 +211,29 @@ class FetchToInboxBody(BaseModel):
     strategy: str = Field(default="auto", max_length=32)
 
 
+class SongSectionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: str = Field(min_length=1, max_length=64)
+    start_sec: float | int = Field(ge=0.0, le=900.0, allow_inf_nan=False)
+    end_sec: float | int = Field(gt=0.0, le=900.0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _validate_section(self) -> SongSectionInput:
+        cleaned = " ".join(clean_text(self.name).split()).strip()
+        if not cleaned or len(cleaned) > MAX_SECTION_NAME_CHARS:
+            raise ValueError("invalid section name")
+        if float(self.end_sec) - float(self.start_sec) < MIN_SECTION_SPAN_SECONDS:
+            raise ValueError("section span too short")
+        return self
+
+
+class SongSectionsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    sections: list[SongSectionInput] = Field(max_length=MAX_SONG_SECTIONS)
+
+
 def _map_song_rejected(exc: Rejected) -> HTTPException:
     code = str(exc)
     if code in _BAD_REQUEST_CODES:
@@ -212,6 +248,7 @@ def _map_song_rejected(exc: Rejected) -> HTTPException:
         "song_upload_timeout",
         "song_inbox_upload_timeout",
         "song_ref_voice_upload_timeout",
+        "audio_transcode_timeout",
     }:
         return HTTPException(408, code)
     if code in _UNAVAILABLE_CODES:
@@ -225,6 +262,16 @@ def library(request: Request):
     svc = service(request)
     lib = getattr(svc, "songs", None) or getattr(svc.store.runtime, "songs", None)
     return require_component(lib, "song_studio_unavailable")
+
+
+def _song_studio_module(request: Request):
+    svc = service(request)
+    modules = getattr(svc, "modules", None)
+    systems = getattr(modules, "systems", None) if modules is not None else None
+    mod = systems.get("song_studio") if isinstance(systems, dict) else None
+    if mod is None:
+        mod = getattr(svc, "song_studio", None)
+    return require_component(mod, "song_studio_unavailable")
 
 
 def _decode_header(request: Request, name: str, *, error_code: str) -> str:
@@ -737,8 +784,54 @@ async def activate_take(request: Request, song_id: str, take_key: str):
             raise _map_song_rejected(exc) from None
 
 
+@router.put("/{song_id}/sections")
+async def update_sections(request: Request, song_id: str):
+    payload = await body(request, SongSectionsBody)
+    raw_sections = [item.model_dump() for item in payload.sections]
+    async with domain_lock(request, "songs"):
+        try:
+            return await library(request).update_sections(song_id, raw_sections)
+        except Rejected as exc:
+            raise _map_song_rejected(exc) from None
+
+
+@router.post("/{song_id}/analyze-sections")
+async def analyze_sections(request: Request, song_id: str):
+    mod = _song_studio_module(request)
+    analyze_fn = getattr(mod, "analyze_song_sections", None)
+    if not callable(analyze_fn):
+        raise HTTPException(503, "song_studio_unavailable")
+    if not SONG_ID_RE.fullmatch(song_id):
+        raise HTTPException(404, "song_not_found")
+    request.app.state.admin_auth.costly(bucket="songs_analyze", limit=20, window=60.0)
+    try:
+        return await analyze_fn(song_id)
+    except Rejected as exc:
+        raise _map_song_rejected(exc) from None
+
+
+@router.get("/{song_id}/audio/full")
+async def preview_full(request: Request, song_id: str):
+    try:
+        raw, _entry = await library(request).load_full_audio(song_id)
+    except Rejected as exc:
+        raise _map_song_rejected(exc) from None
+    return Response(raw, media_type="audio/mpeg")
+
+
 @router.get("/{song_id}/audio")
 async def preview(request: Request, song_id: str):
+    mode = (
+        request.headers.get("x-song-mode") or request.query_params.get("mode") or "chorus"
+    ).strip().lower() or "chorus"
+    if mode not in {"chorus", "full"}:
+        raise HTTPException(400, "invalid_admin_input")
+    if mode == "full":
+        try:
+            raw, _entry = await library(request).load_full_audio(song_id)
+        except Rejected as exc:
+            raise _map_song_rejected(exc) from None
+        return Response(raw, media_type="audio/mpeg")
     try:
         raw, mime = await library(request).audio_bytes(song_id)
     except Rejected:
