@@ -103,6 +103,7 @@ class BilibiliPublicProvider:
     _NAV_URL = f"{API_ORIGIN}/x/web-interface/nav"
     _SEARCH_URL = f"{API_ORIGIN}/x/web-interface/wbi/search/type"
     _VIEW_URL = f"{API_ORIGIN}/x/web-interface/view"
+    _PAGELIST_URL = f"{API_ORIGIN}/x/player/pagelist"
     _PLAYURL_URL = f"{API_ORIGIN}/x/player/wbi/playurl"
     _ANON_BUVID_TTL_SEC = 21600.0
 
@@ -363,6 +364,45 @@ class BilibiliPublicProvider:
             raise SongFinderError("duration_out_of_range", provider=self.provider_id)
         return cid
 
+    def _extract_pagelist_cid_and_check_duration(
+        self, pages: Any, *, min_d: float, max_d: float
+    ) -> int:
+        if not isinstance(pages, list) or not pages or not isinstance(pages[0], dict):
+            raise SongFinderError("source_not_found", provider=self.provider_id)
+        first = pages[0]
+        cid = first.get("cid")
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0:
+            raise SongFinderError("source_not_found", provider=self.provider_id)
+        dur = parse_duration_seconds(first.get("duration"))
+        if dur is not None and (dur < min_d or dur > max_d):
+            raise SongFinderError("duration_out_of_range", provider=self.provider_id)
+        return cid
+
+    async def _resolve_cid(
+        self,
+        bvid: str,
+        *,
+        referer: str,
+        min_d: float,
+        max_d: float,
+    ) -> int:
+        try:
+            view_data = await self._get_json(self._VIEW_URL, params={"bvid": bvid}, referer=referer)
+        except SongFinderError as exc:
+            if exc.code != "download_too_large":
+                raise
+            pl_data = await self._get_json(
+                self._PAGELIST_URL, params={"bvid": bvid}, referer=referer
+            )
+            if pl_data.get("code") != 0:
+                raise SongFinderError("source_not_found", provider=self.provider_id) from None
+            return self._extract_pagelist_cid_and_check_duration(
+                pl_data.get("data"), min_d=min_d, max_d=max_d
+            )
+        if view_data.get("code") != 0 or not isinstance(view_data.get("data"), dict):
+            raise SongFinderError("source_not_found", provider=self.provider_id)
+        return self._extract_cid_and_check_duration(view_data["data"], min_d=min_d, max_d=max_d)
+
     async def _resolve_audio_urls(
         self,
         bvid: str,
@@ -376,10 +416,7 @@ class BilibiliPublicProvider:
         max_d = self.max_duration_sec if max_duration_sec is None else float(max_duration_sec)
         await self._ensure_anon_buvid()
         referer = f"https://www.bilibili.com/video/{bvid}"
-        view_data = await self._get_json(self._VIEW_URL, params={"bvid": bvid}, referer=referer)
-        if view_data.get("code") != 0 or not isinstance(view_data.get("data"), dict):
-            raise SongFinderError("source_not_found", provider=self.provider_id)
-        cid = self._extract_cid_and_check_duration(view_data["data"], min_d=min_d, max_d=max_d)
+        cid = await self._resolve_cid(bvid, referer=referer, min_d=min_d, max_d=max_d)
 
         keys = await self._ensure_wbi_keys()
         play_params = self._sign_wbi(
