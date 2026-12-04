@@ -587,3 +587,120 @@ def test_colab_rvc_find_local_ref_voice_priority(tmp_path: Path) -> None:
 
     # 9) Explicit ref_voice still selects the requested file
     assert find_ref(model_dir, "hakimi_ref.wav", "hakimi") == ref_exact
+
+
+async def test_song_remote_artist_to_pure_title_fallback(store) -> None:
+    """When `title + artist` yields source_not_found / empty results, retry once with pure title."""
+
+    class _FallbackBus:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self.fetch_mode = "artist_miss"
+            self.search_mode = "artist_miss"
+
+        def has_tool(
+            self, plugin_id: str, action_name: str, *, require_enabled: bool = True
+        ) -> bool:
+            del require_enabled
+            return plugin_id == "song_finder" and action_name in {
+                "song_finder.fetch_source",
+                "song_finder.search",
+            }
+
+        async def invoke_tool(
+            self,
+            plugin_id: str,
+            action_name: str,
+            args: dict[str, Any],
+            **_kwargs: Any,
+        ) -> ToolCallResult:
+            del plugin_id
+            self.calls.append((action_name, dict(args)))
+            if action_name == "song_finder.fetch_source":
+                if self.fetch_mode == "cooldown":
+                    raise Rejected("all_providers_in_cooldown")
+                if self.fetch_mode == "artist_miss" and args.get("artist"):
+                    raise Rejected("source_not_found")
+                raw = b"PURE_TITLE_AUDIO"
+                return ToolCallResult(
+                    data={
+                        "provider": "bilibili_public",
+                        "sha256": hashlib.sha256(raw).hexdigest(),
+                        "filename": "枝垂樱.m4a",
+                    },
+                    blob=raw,
+                    blob_mime_type="audio/mp4",
+                    blob_filename="枝垂樱.m4a",
+                )
+            if action_name == "song_finder.search":
+                if self.search_mode == "already_tried":
+                    return ToolCallResult(
+                        data={
+                            "candidates": [],
+                            "provider_used": "",
+                            "skipped_providers": {"bilibili_public": "no_clean_candidates"},
+                            "fallback_attempted": True,
+                        }
+                    )
+                if self.search_mode == "artist_miss" and args.get("artist"):
+                    return ToolCallResult(
+                        data={
+                            "candidates": [],
+                            "provider_used": "",
+                            "skipped_providers": {"bilibili_public": "no_clean_candidates"},
+                        }
+                    )
+                return ToolCallResult(
+                    data={
+                        "candidates": [
+                            {
+                                "candidate_id": "bilibili_public:BV1cZRXBdERz",
+                                "provider": "bilibili_public",
+                                "title": "Anna《枝垂桜》Hi-Res无损音质双语字幕MV",
+                                "uploader": "MusicUp",
+                                "duration_sec": 211.0,
+                                "url": "https://www.bilibili.com/video/BV1cZRXBdERz",
+                                "score": 4.0,
+                            }
+                        ],
+                        "provider_used": "bilibili_public",
+                        "skipped_providers": {},
+                    }
+                )
+            raise AssertionError(f"unexpected action: {action_name}")
+
+    compute = _FakeColabCompute(is_configured=True)
+    bus = _FallbackBus()
+    lib = SongLibrary(store, compute=compute, plugin_bus=bus)
+    await lib.initialize()
+
+    # 1) fetch_source: artist+title fails with source_not_found -> retries pure title with artist=""
+    job = await lib.request_learn_song("枝垂樱", artist="Anna", auto_search=True)
+    assert job["status"] == "queued"
+    assert len(bus.calls) == 2
+    assert bus.calls[0][1]["artist"] == "Anna"
+    assert bus.calls[1][1]["artist"] == ""
+    assert bus.calls[1][1]["query"] == "枝垂樱"
+
+    # 2) fetch_source: cooldown error does NOT retry
+    bus.calls.clear()
+    bus.fetch_mode = "cooldown"
+    with pytest.raises(Rejected, match="all_providers_in_cooldown"):
+        await lib.request_learn_song("枝垂樱", artist="Anna", auto_search=True)
+    assert len(bus.calls) == 1
+
+    # 3) search: empty candidates with artist -> retries pure title once
+    bus.calls.clear()
+    res = await lib.search_remote_sources("枝垂樱", title="枝垂樱", artist="Anna")
+    assert len(bus.calls) == 2
+    assert bus.calls[0][1]["artist"] == "Anna"
+    assert bus.calls[1][1]["artist"] == ""
+    assert bus.calls[1][1]["query"] == "枝垂樱"
+    assert res["candidates"][0]["candidate_id"] == "bilibili_public:BV1cZRXBdERz"
+
+    # 4) search: if remote plugin already reported fallback_attempted=True, do NOT double retry
+    bus.calls.clear()
+    bus.search_mode = "already_tried"
+    res2 = await lib.search_remote_sources("冷门曲", title="冷门曲", artist="某歌手")
+    assert len(bus.calls) == 1
+    assert res2["candidates"] == []

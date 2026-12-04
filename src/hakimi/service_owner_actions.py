@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import uuid
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -320,7 +321,7 @@ class _ServiceOwnerActionsMixin:
             alert_fn = getattr(proactive, "alert", None) if proactive is not None else None
             if notice_text and callable(alert_fn):
                 try:
-                    await alert_fn(f"song_prep_{reason}", notice_text)
+                    await alert_fn(f"song_prep_{reason}_{uuid.uuid4().hex[:10]}", notice_text)
                 except Exception:
                     pass
             return

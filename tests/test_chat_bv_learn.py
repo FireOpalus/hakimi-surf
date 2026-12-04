@@ -229,7 +229,7 @@ async def test_owner_chat_action_schema_explicit_source_fallback_and_notices(
             ),
             context_message=_owner_dm("学一下"),
         )
-        assert alerts[-1][0] == "song_prep_invalid_song_source"
+        assert alerts[-1][0].startswith("song_prep_invalid_song_source_")
         assert "BV" in alerts[-1][1] and "无效" in alerts[-1][1]
 
         spy.reject_with = "source_not_found"
@@ -240,8 +240,22 @@ async def test_owner_chat_action_schema_explicit_source_fallback_and_notices(
             ),
             context_message=_owner_dm("帮我找这首"),
         )
-        assert alerts[-1][0] == "song_prep_source_not_found"
+        first_not_found_key = alerts[-1][0]
+        assert first_not_found_key.startswith("song_prep_source_not_found_")
         assert "可以把原曲音频或 B 站 BV 号直接发给我，或传到云盘 inbox/ 再开练喵~" in alerts[-1][1]
+
+        # Back-to-back source_not_found failures for another song (or retry) use unique alert keys
+        await svc._run_owner_chat_action(
+            ChatActionTrigger(
+                action_name="song_studio.learn_song",
+                arguments_json=json.dumps({"title": "枝垂樱", "artist": "Anna"}),
+            ),
+            context_message=_owner_dm("再学一首枝垂樱"),
+        )
+        second_not_found_key = alerts[-1][0]
+        assert second_not_found_key.startswith("song_prep_source_not_found_")
+        assert second_not_found_key != first_not_found_key
+        assert "枝垂樱" in alerts[-1][1]
 
         # 8) Non-owner is strictly blocked even with source_bvid
         before = len(spy.calls)
@@ -490,5 +504,55 @@ async def test_chat_and_slash_bv_learn_e2e_with_real_song_library(
         assert len(submitted_jobs) == 2
         assert submitted_jobs[-1][2] == "owner_chat"
         assert submitted_jobs[-1][1]["inbox_file_id"] == "inbox-bv-2"
+    finally:
+        await svc.stop()
+
+
+async def test_consecutive_song_prep_failures_not_swallowed_by_alert_cooldown(
+    settings, store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two source_not_found failures within the 6h cooldown both enqueue owner DM alerts."""
+    s = _colab_settings(settings).model_copy(
+        update={
+            "bot_qq_id": "10000",
+            "owner_qq_id": "20000",
+            "proactive_dm_enabled": True,
+            "proactive_alert_cooldown_seconds": 21600,
+        }
+    )
+    svc = Service(s, store, FakeGateway(), FakeBili(), FakeSender())
+    try:
+        await svc.world_state.initialize()
+        await svc.life_engine.initialize()
+        await svc.songs.initialize()
+        spy = _SpySongs(reject_with="source_not_found")
+        monkeypatch.setattr(svc, "songs", spy)
+        assert svc.proactive.configured and svc.proactive.delivery_enabled
+
+        await svc._run_owner_chat_action(
+            ChatActionTrigger(
+                action_name="song_studio.learn_song",
+                arguments_json=json.dumps({"title": "日落大道", "artist": "梁博"}),
+            ),
+            context_message=_owner_dm("帮我学日落大道"),
+        )
+        await svc._run_owner_chat_action(
+            ChatActionTrigger(
+                action_name="song_studio.learn_song",
+                arguments_json=json.dumps({"title": "枝垂樱", "artist": "Anna"}),
+            ),
+            context_message=_owner_dm("帮我学枝垂樱"),
+        )
+
+        rows = await svc.store.all(
+            "SELECT alert_key FROM alert_cooldown WHERE alert_key LIKE ? ORDER BY queued_at",
+            ("%:song_prep_source_not_found_%",),
+        )
+        assert len(rows) == 2
+        assert rows[0][0] != rows[1][0]
+        pending = await svc.store.all(
+            "SELECT id FROM pending_owner_dms WHERE kind='alert' AND status='pending'"
+        )
+        assert len(pending) == 2
     finally:
         await svc.stop()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -34,6 +35,39 @@ from .common import (
 from .media import transcode_clean_audio
 from .provider_bilibili import BilibiliPublicProvider
 from .provider_youtube import YouTubeProvider
+
+
+def _pure_title_fallback_query(
+    clean_query: str,
+    *,
+    query: str,
+    title: str,
+    artist: str,
+) -> str:
+    """Return a pure-title fallback query when `artist` narrowed the primary query."""
+    clean_a = _validate_query_fragment(artist, allow_empty=True)
+    if not clean_a:
+        return ""
+    clean_t = _validate_query_fragment(title, allow_empty=True)
+    clean_q = _validate_query_fragment(query, allow_empty=True)
+    clean_a_low = clean_a.lower()
+    clean_query_low = clean_query.lower()
+    for candidate in (clean_t, clean_q):
+        if (
+            candidate
+            and candidate.lower() != clean_query_low
+            and clean_a_low not in candidate.lower()
+        ):
+            return candidate
+    stripped = re.sub(
+        rf"(?i)(?:^|\s+){re.escape(clean_a)}(?:\s+|$)",
+        " ",
+        clean_query,
+    )
+    stripped = " ".join(stripped.split()).strip()
+    if stripped and stripped.lower() != clean_query_low and not stripped.startswith("-"):
+        return stripped
+    return ""
 
 
 class SongFinderEngine:
@@ -119,6 +153,8 @@ class SongFinderEngine:
         skipped: dict[str, str] = {}
         all_candidates: list[SongCandidate] = []
         provider_used = ""
+        empty_providers: list[str] = []
+        fallback_attempted = False
 
         for prov_name in chain:
             if self.circuit_breaker.is_open(prov_name):
@@ -145,6 +181,7 @@ class SongFinderEngine:
             self.circuit_breaker.record_success(prov_name)
             if not found:
                 skipped[prov_name] = "no_clean_candidates"
+                empty_providers.append(prov_name)
                 continue
             if not provider_used:
                 provider_used = prov_name
@@ -152,11 +189,51 @@ class SongFinderEngine:
             if strategy == "auto":
                 break
 
+        if not all_candidates and empty_providers:
+            fallback_query = _pure_title_fallback_query(
+                clean_query, query=query, title=title, artist=artist
+            )
+            if fallback_query:
+                fallback_attempted = True
+                for prov_name in empty_providers:
+                    if self.circuit_breaker.is_open(prov_name):
+                        rem = int(math.ceil(self.circuit_breaker.remaining_cooldown(prov_name)))
+                        skipped[prov_name] = f"cooldown:{rem}s"
+                        continue
+                    prov = self.providers[prov_name]
+                    await self.circuit_breaker.pace(prov_name)
+                    try:
+                        found = await prov.search(
+                            fallback_query,
+                            title_hint=title or fallback_query,
+                            artist=artist,
+                            limit=limit,
+                        )
+                    except ProviderRiskControlError as exc:
+                        self.circuit_breaker.trip(prov_name, exc.code)
+                        skipped[prov_name] = f"risk_control:{exc.code}"
+                        continue
+                    except SongFinderError as exc:
+                        skipped[prov_name] = exc.code
+                        continue
+
+                    self.circuit_breaker.record_success(prov_name)
+                    if not found:
+                        skipped[prov_name] = "no_clean_candidates"
+                        continue
+                    skipped.pop(prov_name, None)
+                    if not provider_used:
+                        provider_used = prov_name
+                    all_candidates.extend(found)
+                    if strategy == "auto":
+                        break
+
         all_candidates.sort(key=lambda c: c.score, reverse=True)
         return {
             "candidates": [c.to_public_dict() for c in all_candidates[:limit]],
             "provider_used": provider_used,
             "skipped_providers": skipped,
+            "fallback_attempted": fallback_attempted,
         }
 
     def _resolve_output_cap(self, max_bytes: int | None) -> int:
@@ -348,6 +425,7 @@ class SongFinderEngine:
         skipped: dict[str, str] = {}
         cooldown_providers = 0
         specific_errors: list[str] = []
+        empty_providers: list[str] = []
 
         for prov_name in chain:
             if self.circuit_breaker.is_open(prov_name):
@@ -379,6 +457,7 @@ class SongFinderEngine:
 
             if not candidates:
                 skipped[prov_name] = "no_clean_candidates"
+                empty_providers.append(prov_name)
                 continue
 
             fetched, tripped, last_dl_err = await self._try_provider_candidates(
@@ -401,6 +480,66 @@ class SongFinderEngine:
                 skipped[prov_name] = last_dl_err
                 if last_dl_err in _PROPAGATABLE_FETCH_ERRORS:
                     specific_errors.append(last_dl_err)
+
+        if empty_providers:
+            fallback_query = _pure_title_fallback_query(
+                clean_query, query=query, title=title, artist=artist
+            )
+            if fallback_query:
+                for prov_name in empty_providers:
+                    if self.circuit_breaker.is_open(prov_name):
+                        rem = int(math.ceil(self.circuit_breaker.remaining_cooldown(prov_name)))
+                        skipped[prov_name] = f"cooldown:{rem}s"
+                        cooldown_providers += 1
+                        continue
+                    prov = self.providers[prov_name]
+                    await self.circuit_breaker.pace(prov_name)
+                    try:
+                        candidates = await prov.search(
+                            fallback_query,
+                            title_hint=title or fallback_query,
+                            artist=artist,
+                            limit=3,
+                            min_duration_sec=min_d,
+                            max_duration_sec=max_d,
+                        )
+                    except ProviderRiskControlError as exc:
+                        self.circuit_breaker.trip(prov_name, exc.code)
+                        skipped[prov_name] = f"risk_control:{exc.code}"
+                        cooldown_providers += 1
+                        continue
+                    except SongFinderError as exc:
+                        skipped[prov_name] = exc.code
+                        if exc.code in _PROPAGATABLE_FETCH_ERRORS:
+                            specific_errors.append(exc.code)
+                        continue
+
+                    if not candidates:
+                        skipped[prov_name] = "no_clean_candidates"
+                        continue
+
+                    fb_skipped = {k: v for k, v in skipped.items() if k != prov_name}
+                    fetched, tripped, last_dl_err = await self._try_provider_candidates(
+                        prov_name,
+                        prov,
+                        candidates,
+                        title=title,
+                        query=query,
+                        fmt=fmt,
+                        min_d=min_d,
+                        max_d=max_d,
+                        cap=cap,
+                        skipped=fb_skipped,
+                    )
+                    if fetched is not None:
+                        return fetched
+                    if tripped:
+                        skipped[prov_name] = fb_skipped.get(prov_name, "risk_control")
+                        cooldown_providers += 1
+                    else:
+                        skipped[prov_name] = last_dl_err
+                        if last_dl_err in _PROPAGATABLE_FETCH_ERRORS:
+                            specific_errors.append(last_dl_err)
 
         if cooldown_providers == len(chain) and cooldown_providers > 0:
             raise SongFinderError("all_providers_in_cooldown")

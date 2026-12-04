@@ -108,11 +108,26 @@ _ASCII_NOISY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"\bmedley\b",
         r"\b1\s*hour\b",
         r"\bloop\b",
+        r"[【\[\(（]\s*ai(?:\s|[\u4e00-\u9fff]|[\]】\)）])",
+        r"\bai\s*(?:cover|ver\.?|version|voice|vocal|singer|svc|rvc)\b",
+        r"\b(?:so-?vits|diff-?svc|rvc)\b",
     )
+)
+
+_CASE_SENSITIVE_NOISY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Catch uppercase "AI suis" / "AI孙燕姿" / "AI_xxx" covers without rejecting
+    # romaji "Ai no Uta", "Aimer", "AIR", "GAI", or artist credits like "AI - Story".
+    re.compile(r"(?<![A-Za-z0-9])AI(?=\s+[^\s-]|[\u4e00-\u9fff]|[_·])"),
 )
 
 _CJK_NOISY_KEYWORDS: tuple[str, ...] = (
     "翻唱",
+    "ai翻唱",
+    "ai版",
+    "ai演唱",
+    "ai歌手",
+    "ai合成",
+    "ai调教",
     "伴奏",
     "消音",
     "纯音乐",
@@ -498,9 +513,12 @@ def is_clean_source_candidate(
     dur = parse_duration_seconds(info.get("duration"))
     if dur is None or dur < min_duration_sec or dur > max_duration_sec:
         return False
-    title = _strip_html(info.get("title") or "").lower()
-    if not title:
+    raw_title = _strip_html(info.get("title") or "")
+    if not raw_title:
         return False
+    if any(pat.search(raw_title) for pat in _CASE_SENSITIVE_NOISY_PATTERNS):
+        return False
+    title = raw_title.lower()
     webpage_url = str(info.get("webpage_url") or info.get("url") or "").lower()
     if "/shorts/" in webpage_url:
         return False
