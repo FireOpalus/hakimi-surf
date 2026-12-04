@@ -54,8 +54,8 @@ HELP = """哈基米在这里。私聊可直接提问或发 B 站视频；群聊�
 /mute-approve <编号> 或 /mute-reject <编号>：批准或驳回屏蔽申请
 （仅 QQ（OneBot）账号支持在 /mute 或 /mute-approve 末尾加 --delete-friend 同时删除好友）
 /affection [QQ] [分数]（或 /好感度）：查看或调整指定用户好感度档案（仅主人私聊）
-/学歌 <歌名> [engine=dual|yingmusic_svc|seed_vc|rvc] [ref=干声] [pitch=-24..24]（或 /learn-song）：
-  提交 Colab 学歌任务（可附带音频）
+/学歌 <歌名> [BV号|视频链接] [engine=dual|yingmusic_svc|seed_vc|rvc] [ref=干声] [pitch=-24..24]：
+  （或 /learn-song）提交 Colab 学歌任务（支持 B 站 BV 号、B 站/YouTube 视频链接或附带音频）
 /换歌版本 <歌名> [版本名]（或 /switch-song、/切歌版本）：查看候选版本与点评，或切换默认版本
 /动态草稿 [列出|文本] / /动态批准 <ID> / /动态驳回 <ID> [原因]：管理待审批 B 站动态草稿
 /哈基米 订阅 <UP主UID> / /哈基米 退订 <UP主UID>：UP 更新私聊提醒（直播开播监控可在 /admin 添加）
@@ -771,12 +771,44 @@ async def handle_sing_command(service: Any, message: Message, raw_args: str) -> 
     )
 
 
+_LEARN_BVID_FULL_RE = re.compile(r"^BV[1-9A-HJ-NP-Za-km-z]{10}\Z")
+_LEARN_CANDIDATE_ID_RE = re.compile(r"^(?:bilibili_public|youtube):[A-Za-z0-9_-]{4,32}\Z")
+_LEARN_HTTP_URL_RE = re.compile(r"^https?://\S+\Z", re.IGNORECASE)
+_LEARN_BARE_HOST_URL_RE = re.compile(
+    r"^(?:www\.|m\.|music\.)?(?:bilibili\.com|youtube\.com|youtu\.be)/\S+\Z",
+    re.IGNORECASE,
+)
+
+
+def _extract_learn_song_source_token(token: str) -> str | None:
+    """Recognize a bare BV number, Bilibili/YouTube URL, or candidate_id token."""
+    unwrapped = token.strip().rstrip("，。！？、;；")
+    if not unwrapped:
+        return None
+    for left, right in (("<", ">"), ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】")):
+        if len(unwrapped) > 2 and unwrapped.startswith(left) and unwrapped.endswith(right):
+            unwrapped = unwrapped[1:-1].strip()
+    unwrapped = unwrapped.rstrip("，。！？、;；")
+    if not unwrapped:
+        return None
+    if _LEARN_BVID_FULL_RE.fullmatch(unwrapped):
+        return unwrapped
+    if _LEARN_CANDIDATE_ID_RE.fullmatch(unwrapped):
+        return unwrapped
+    if _LEARN_HTTP_URL_RE.fullmatch(unwrapped):
+        return unwrapped
+    if _LEARN_BARE_HOST_URL_RE.fullmatch(unwrapped):
+        return f"https://{unwrapped}"
+    return None
+
+
 async def handle_learn_song_command(service: Any, message: Message, raw_args: str) -> str:
     _enforce_permission(service, message, "owner_private")
     stripped = raw_args.strip()
     if not stripped:
         return (
-            "用法：/学歌 <歌名> [engine=dual|yingmusic_svc|seed_vc|rvc] [ref=干声文件名] "
+            "用法：/学歌 <歌名> [BV号|B站/YouTube链接|bv=...] "
+            "[engine=dual|yingmusic_svc|seed_vc|rvc] [ref=干声文件名] "
             "[pitch=-24..24] [artist=原唱] [tags=标签] [inbox=文件名] [gpu=L4|A100|G4|H100|T4] "
             "[--no-search]；可附带音频文件（.mp3/.wav/.flac/.m4a/.ogg/.opus）。"
         )
@@ -789,6 +821,7 @@ async def handle_learn_song_command(service: Any, message: Message, raw_args: st
     artist = ""
     tags = ""
     inbox_filename = ""
+    candidate_id = ""
     engine = DEFAULT_COVER_ENGINE
     ref_voice = ""
     model_name = "hakimi"
@@ -879,15 +912,54 @@ async def handle_learn_song_command(service: Any, message: Message, raw_args: st
             inbox_filename = tokens[idx].strip()
         elif low.startswith(("inbox=", "--inbox=")):
             inbox_filename = tok.split("=", 1)[1].strip()
+        elif low in {"--bv", "--bvid", "--source", "--candidate", "--candidate-id"}:
+            if idx + 1 >= len(tokens):
+                return "用法：--bv <B站BV号或B站/YouTube视频链接>"
+            if candidate_id:
+                return "一次只能指定一个原曲来源（BV 号或视频链接）。"
+            idx += 1
+            val = tokens[idx].strip()
+            if not val:
+                return "用法：--bv <B站BV号或B站/YouTube视频链接>"
+            candidate_id = val
+        elif low.startswith(
+            (
+                "bv=",
+                "--bv=",
+                "bvid=",
+                "--bvid=",
+                "source=",
+                "--source=",
+                "candidate=",
+                "--candidate=",
+                "candidate_id=",
+                "--candidate-id=",
+                "url=",
+                "--url=",
+                "来源=",
+            )
+        ):
+            if candidate_id:
+                return "一次只能指定一个原曲来源（BV 号或视频链接）。"
+            val = tok.split("=", 1)[1].strip()
+            if not val:
+                return "用法：bv=<B站BV号或B站/YouTube视频链接>"
+            candidate_id = val
         else:
-            title_parts.append(tok)
+            detected_source = _extract_learn_song_source_token(tok)
+            if detected_source is not None:
+                if candidate_id:
+                    return "一次只能指定一个原曲来源（BV 号或视频链接）。"
+                candidate_id = detected_source
+            else:
+                title_parts.append(tok)
         idx += 1
 
     if not -24 <= pitch <= 24:
         return "pitch 范围需在 -24 到 24 之间。"
     raw_title = " ".join(title_parts).strip().strip("《》\"'").strip()
     if not raw_title:
-        return "请提供歌名，例如：/学歌 晴天 pitch=-2"
+        return "请提供歌名，例如：/学歌 晴天 pitch=-2 或 /学歌 日落大道 BV1oG4y1U77G"
 
     if (
         message.platform == "onebot"
@@ -931,6 +1003,8 @@ async def handle_learn_song_command(service: Any, message: Message, raw_args: st
         "auto_search": auto_search,
         "requester": "owner",
     }
+    if candidate_id:
+        req_kwargs["candidate_id"] = candidate_id
     if ref_voice:
         req_kwargs["ref_voice"] = ref_voice
     if model_name and model_name != "hakimi":
@@ -978,9 +1052,14 @@ async def handle_learn_song_command(service: Any, message: Message, raw_args: st
                 "未在云盘 Hakimi_Songs/models/ 中找到指定的参考干声文件（未创建 Colab 作业）。"
             ),
             "model_not_found": "未找到指定的 RVC 音色模型权重文件（未创建 Colab 作业）。",
+            "invalid_song_source": (
+                "指定的原曲来源格式无效（未创建 Colab 作业），"
+                "支持 B 站 BV 号（如 BV1oG4y1U77G）、B 站/YouTube 视频链接或 candidate_id。"
+            ),
             "source_not_found": (
                 f"独立找歌未检索到《{raw_title}》的干净原版（未创建 Colab 作业），"
-                "可手动上传原曲到 Drive inbox/ 或私聊附带音频重试。"
+                "可直接附上 B 站 BV 号（如 /学歌 歌名 BV1...）、"
+                "私聊附带音频或上传到 Drive inbox/ 重试。"
             ),
             "song_finder_remote_unavailable": (
                 "独立音源检索插件（song_finder）当前离线或不可用（未创建 Colab 作业），"
@@ -1005,7 +1084,10 @@ async def handle_learn_song_command(service: Any, message: Message, raw_args: st
             "invalid_song_audio": "音频格式不支持或文件已损坏。",
             "invalid_drive_file_id": "云盘文件标识无效，请重试。",
             "song_upload_too_large": "音频超过体积上限，请先压缩或截取后再试。",
-            "song_source_required": "未附音频且已关闭自动搜歌，请附带音频或开启自动搜索。",
+            "song_source_required": (
+                "未附音频或指定视频来源且已关闭自动搜歌，"
+                "请附带音频、提供 B 站 BV 号/视频链接或开启自动搜索。"
+            ),
             "song_title_exists": f"歌单里已经有《{raw_title}》啦，换一首或先在后台删除旧版吧。",
             "song_library_full": "歌单已满（最多 300 首），去后台清理几首再来学吧。",
         }
@@ -1018,6 +1100,8 @@ async def handle_learn_song_command(service: Any, message: Message, raw_args: st
         source_note = "（已使用附带音频）"
     elif inbox_filename:
         source_note = "（云盘原曲）"
+    elif candidate_id:
+        source_note = "（指定视频音源）"
     else:
         source_note = "（自动检索原曲）"
     return (

@@ -230,13 +230,19 @@ def is_ref_voice_filename(name: Any) -> bool:
 
 def _ref_voice_priority(name: str) -> int:
     low = name.strip().lower()
-    if low == "hakimi_ref.wav":
+    if low == "hakimi_sing.wav":
         return 0
-    if low.startswith("hakimi_ref") and low.endswith(".wav"):
+    if low.startswith("hakimi_sing") and low.endswith(".wav"):
         return 1
-    if low.startswith("hakimi_ref"):
+    if low.startswith("hakimi_sing"):
         return 2
-    return 3
+    if low == "hakimi_ref.wav":
+        return 3
+    if low.startswith("hakimi_ref") and low.endswith(".wav"):
+        return 4
+    if low.startswith("hakimi_ref"):
+        return 5
+    return 6
 
 
 def _escape_drive_query_literal(value: str) -> str:

@@ -34,6 +34,7 @@ from .song_schemas import (
     _safe_learn_upload_name,
     _sanitize_drive_id,
     _sha256_hex,
+    normalize_song_source_candidate,
     validate_song_meta,
     validate_song_title,
 )
@@ -680,6 +681,7 @@ async def prepare_learn_source(
     inbox_filename: str,
     inbox_file_id: str,
     payload: dict[str, Any],
+    candidate_id: str = "",
 ) -> None:
     """Resolve or upload the original source track into Drive `inbox/` for a Colab cover job."""
     if prepared_upload is not None:
@@ -716,13 +718,27 @@ async def prepare_learn_source(
         payload["auto_search"] = False
         return
 
-    (
-        raw_source,
-        safe_name,
-        mime_type,
-        source_provider,
-        _meta_dict,
-    ) = await library._fetch_remote_song_source(clean_title, clean_artist)
+    clean_candidate = normalize_song_source_candidate(candidate_id)
+    if clean_candidate:
+        (
+            raw_source,
+            safe_name,
+            mime_type,
+            source_provider,
+            _meta_dict,
+        ) = await library._fetch_remote_song_source(
+            clean_title,
+            clean_artist,
+            candidate_id=clean_candidate,
+        )
+    else:
+        (
+            raw_source,
+            safe_name,
+            mime_type,
+            source_provider,
+            _meta_dict,
+        ) = await library._fetch_remote_song_source(clean_title, clean_artist)
     uploaded = await library._upload_inbox_bytes(safe_name, raw_source, mime_type=mime_type)
     raw_file_id = uploaded.get("file_id") if isinstance(uploaded, dict) else ""
     file_id = _sanitize_drive_id(raw_file_id)
@@ -732,7 +748,8 @@ async def prepare_learn_source(
     payload["inbox_filename"] = str(uploaded.get("name") or safe_name)
     payload["auto_search"] = False
     log.info(
-        "event=song_learn_source_resolved source=song_finder provider=%s bytes=%d",
+        "event=song_learn_source_resolved source=song_finder provider=%s bytes=%d candidate=%s",
         source_provider,
         len(raw_source),
+        bool(clean_candidate),
     )

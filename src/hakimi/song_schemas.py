@@ -11,6 +11,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -85,6 +86,22 @@ SONG_FINDER_FETCH_ACTION = "song_finder.fetch_source"
 SONG_FINDER_SEARCH_TIMEOUT_SECONDS = 75.0
 SONG_FINDER_VALID_STRATEGIES: frozenset[str] = frozenset({"auto", "bilibili_public", "youtube"})
 _SONG_FINDER_CANDIDATE_ID_RE = re.compile(r"^(youtube|bilibili_public):[A-Za-z0-9_-]{4,32}\Z")
+_SONG_SOURCE_MAX_LEN = 240
+_BVID_PATTERN = r"BV[1-9A-HJ-NP-Za-km-z]{10}"
+_YT_ID_PATTERN = r"[A-Za-z0-9_-]{11}"
+_EXACT_SONG_CANDIDATE_RE = re.compile(
+    rf"^(?:bilibili_public:{_BVID_PATTERN}|youtube:{_YT_ID_PATTERN})\Z"
+)
+_BARE_BVID_RE = re.compile(rf"^({_BVID_PATTERN})\Z")
+_YOUTUBE_ID_RE = re.compile(rf"^{_YT_ID_PATTERN}\Z")
+_BILI_VIDEO_PATH_RE = re.compile(rf"^/video/({_BVID_PATTERN})(?:/[^\s]*)?\Z")
+_YOUTU_BE_PATH_RE = re.compile(rf"^/({_YT_ID_PATTERN})/?\Z")
+_BILI_ALLOWED_HOSTS: frozenset[str] = frozenset(
+    {"bilibili.com", "www.bilibili.com", "m.bilibili.com"}
+)
+_YT_WATCH_ALLOWED_HOSTS: frozenset[str] = frozenset(
+    {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
+)
 SONG_FINDER_MAX_AUDIO_BYTES = 40 * 1024 * 1024
 SONG_FINDER_TIMEOUT_SECONDS = 240.0
 _SONG_FINDER_UNAVAILABLE_ERRORS = frozenset(
@@ -347,6 +364,59 @@ def normalize_take_key(raw: Any, *, allow_aliases: bool = False) -> str:
     if not cleaned or not TAKE_KEY_RE.fullmatch(cleaned):
         raise Rejected("invalid_song_take")
     return cleaned
+
+
+def normalize_song_source_candidate(raw: str | None) -> str:
+    """Normalize a BVID, Bilibili/YouTube URL, or exact candidate_id into `<provider>:<id>`."""
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise Rejected("invalid_song_source")
+    if len(raw) > _SONG_SOURCE_MAX_LEN:
+        raise Rejected("invalid_song_source")
+    if any(
+        ord(ch) < 32 or ord(ch) == 127 or ch in "\u2028\u2029" or unicodedata.category(ch) == "Cc"
+        for ch in raw
+    ):
+        raise Rejected("invalid_song_source")
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() for ch in cleaned):
+        raise Rejected("invalid_song_source")
+
+    if _EXACT_SONG_CANDIDATE_RE.fullmatch(cleaned):
+        return cleaned
+
+    bare_bvid = _BARE_BVID_RE.fullmatch(cleaned)
+    if bare_bvid:
+        return f"bilibili_public:{bare_bvid.group(1)}"
+
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        raise Rejected("invalid_song_source") from None
+
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise Rejected("invalid_song_source")
+    host = parsed.netloc.lower()
+    if host in _BILI_ALLOWED_HOSTS:
+        bili_match = _BILI_VIDEO_PATH_RE.fullmatch(parsed.path)
+        if bili_match:
+            return f"bilibili_public:{bili_match.group(1)}"
+        raise Rejected("invalid_song_source")
+    if host in _YT_WATCH_ALLOWED_HOSTS and parsed.path == "/watch":
+        v_vals = [val for key, val in parse_qsl(parsed.query, keep_blank_values=True) if key == "v"]
+        if len(v_vals) == 1 and _YOUTUBE_ID_RE.fullmatch(v_vals[0]):
+            return f"youtube:{v_vals[0]}"
+        raise Rejected("invalid_song_source")
+    if host == "youtu.be":
+        yt_match = _YOUTU_BE_PATH_RE.fullmatch(parsed.path)
+        if yt_match:
+            return f"youtube:{yt_match.group(1)}"
+        raise Rejected("invalid_song_source")
+
+    raise Rejected("invalid_song_source")
 
 
 def _sanitize_ref_voice(raw: Any) -> str:
@@ -1229,6 +1299,7 @@ class ParsedLearnSource:
     prepared_upload: tuple[bytes | bytearray | memoryview, str, str] | None
     inbox_filename: str
     inbox_file_id: str
+    candidate_id: str = ""
 
 
 def _parse_optional_learn_floats(
@@ -1383,8 +1454,10 @@ def parse_learn_song_source(
     inbox_file_id: str,
     auto_search: bool,
     max_learn_upload_bytes: int,
+    candidate_id: str = "",
 ) -> ParsedLearnSource:
-    """Validate audio upload or Drive inbox source parameters for learn-song."""
+    """Validate audio upload, Drive inbox, or direct candidate source parameters for learn-song."""
+    clean_candidate = normalize_song_source_candidate(candidate_id)
     if audio_bytes is not None:
         if not isinstance(audio_bytes, (bytes, bytearray, memoryview)) or not audio_bytes:
             raise Rejected("invalid_song_audio")
@@ -1395,13 +1468,15 @@ def parse_learn_song_source(
             prepared_upload=(audio_bytes, safe_name, mime_type),
             inbox_filename="",
             inbox_file_id="",
+            candidate_id="",
         )
     clean_inbox_name = _sanitize_inbox_filename(inbox_filename)
     clean_inbox_id = _sanitize_drive_id(inbox_file_id)
-    if not clean_inbox_name and not clean_inbox_id and not auto_search:
+    if not clean_inbox_name and not clean_inbox_id and not clean_candidate and not auto_search:
         raise Rejected("song_source_required")
     return ParsedLearnSource(
         prepared_upload=None,
         inbox_filename=clean_inbox_name,
         inbox_file_id=clean_inbox_id,
+        candidate_id=clean_candidate,
     )
