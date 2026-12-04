@@ -1798,3 +1798,34 @@ async def test_bilibili_provider_buvid4_slash_and_v_voucher_risk_control() -> No
         assert exc_info.value.code == "v_voucher"
         assert prov._buvid_cookie == ""
     assert any("buvid3=" in ck and "buvid4=ABCD/EFGH+1234==" in ck for ck in seen_cookies)
+
+
+def test_score_candidate_penalizes_unrelated_artist_only_matches() -> None:
+    """Unrelated videos matching only the artist name never outrank actual song title matches."""
+    from plugins.song_finder.common import score_candidate
+
+    tarot_score = score_candidate(
+        title="Anna塔罗—这个行动迟缓的人，对你的感情是认真的！",
+        uploader="Anna塔罗",
+        duration_sec=573.0,
+        query="Anna 枝垂樱",
+        title_hint="枝垂樱",
+        artist="Anna",
+    )
+    kanji_song_score = score_candidate(
+        title="枝垂桜 - Anna",
+        uploader="环球音乐中国",
+        duration_sec=220.0,
+        query="Anna 枝垂樱",
+        title_hint="枝垂樱",
+        artist="Anna",
+    )
+    hires_song_score = score_candidate(
+        title="Anna《枝垂桜》Hi-Res无损音质双语字幕MV",
+        uploader="hires_up",
+        duration_sec=211.0,
+        query="Anna 枝垂樱",
+        title_hint="枝垂樱",
+        artist="Anna",
+    )
+    assert hires_song_score > kanji_song_score > tarot_score

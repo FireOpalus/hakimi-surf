@@ -527,6 +527,25 @@ def is_clean_source_candidate(
     return not any(pat.search(title) for pat in _ASCII_NOISY_PATTERNS)
 
 
+def _title_overlap_bonus(title_low: str, target_low: str) -> float:
+    """Measure exact or partial CJK/word overlap between song title target and candidate title."""
+    if not target_low:
+        return 0.0
+    if target_low in title_low:
+        return 3.0
+    cjk_unique = {ch for ch in target_low if "\u4e00" <= ch <= "\u9fff"}
+    if len(cjk_unique) >= 2:
+        matched = sum(1 for ch in cjk_unique if ch in title_low)
+        if matched >= max(2, (len(cjk_unique) + 1) // 2):
+            return 1.5
+    words = {w for w in re.findall(r"[a-z0-9]{3,}", target_low)}
+    if words:
+        matched_w = sum(1 for w in words if w in title_low)
+        if matched_w >= max(1, (len(words) + 1) // 2):
+            return 1.5
+    return 0.0
+
+
 def score_candidate(
     *,
     title: str,
@@ -544,10 +563,24 @@ def score_candidate(
     hint_low = title_hint.strip().lower()
     artist_low = artist.strip().lower()
 
-    if query_low and query_low in title_low:
-        score += 3.0
-    if hint_low and hint_low != query_low and hint_low in title_low:
-        score += 2.0
+    title_target = hint_low
+    if not title_target:
+        if artist_low and artist_low in query_low:
+            stripped = re.sub(
+                rf"(?i)(?:^|\s+){re.escape(artist_low)}(?:\s+|$)",
+                " ",
+                query_low,
+            )
+            title_target = " ".join(stripped.split()).strip() or query_low
+        else:
+            title_target = query_low
+
+    title_bonus = _title_overlap_bonus(title_low, title_target)
+    score += title_bonus
+    if query_low and query_low != title_target and query_low in title_low:
+        score += 1.5
+    if title_target and title_bonus == 0.0:
+        score -= 3.5
     if artist_low:
         if artist_low in title_low:
             score += 2.0
