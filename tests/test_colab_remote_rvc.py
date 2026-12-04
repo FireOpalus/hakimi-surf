@@ -1019,3 +1019,26 @@ def test_sep_cache_hit_skips_svc_writeback_and_provision_uses_fast_fallback_time
         ("A100", colab_rvc.PROVISION_FALLBACK_IDLE_TIMEOUT_SEC),
         ("T4", colab_rvc.PROVISION_FINAL_IDLE_TIMEOUT_SEC),
     ]
+
+
+def test_dsp_vocal_rms_avoids_loud_outro_on_full_length_track(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full-length tracks (>=180s) skip the final ~22% outro choir when selecting chorus start."""
+    # 280s track: real main chorus at 72..122s (rms=700),
+    # loud wordless outro at 220..265s (rms=950).
+    bins = [200.0] * 280
+    for i in range(72, 122):
+        bins[i] = 700.0
+    for i in range(220, 265):
+        bins[i] = 950.0
+    dummy_wav = tmp_path / "vocals.wav"
+    dummy_wav.write_bytes(b"RIFF")
+    monkeypatch.setattr(
+        colab_remote,
+        "compute_wav_rms_envelope",
+        lambda _p, bin_sec=1.0: (bins, 280.0),
+    )
+    start = colab_remote.detect_vocal_energy_chorus_start(dummy_wav, 280.0, 50.0)
+    assert start is not None
+    assert 70.0 <= start <= 75.0
