@@ -6,6 +6,7 @@ import asyncio
 import copy
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -372,6 +373,32 @@ async def _invoke_song_finder(
         raise Rejected("song_finder_remote_unavailable") from None
 
 
+def _pure_title_fallback_query(query: str, title: str, artist: str) -> str:
+    """Return a pure-title search query when `artist` was supplied alongside the title."""
+    clean_a = " ".join(str(artist or "").split()).strip()
+    if not clean_a:
+        return ""
+    clean_t = " ".join(str(title or "").split()).strip()
+    clean_q = " ".join(str(query or "").split()).strip()
+    clean_a_low = clean_a.lower()
+    for candidate in (clean_t, clean_q):
+        if candidate and clean_a_low not in candidate.lower():
+            return candidate
+    stripped = re.sub(
+        rf"(?i)(?:^|\s+){re.escape(clean_a)}(?:\s+|$)",
+        " ",
+        clean_q or clean_t,
+    )
+    stripped = " ".join(stripped.split()).strip()
+    if (
+        stripped
+        and stripped.lower() != (clean_q or clean_t).lower()
+        and not stripped.startswith("-")
+    ):
+        return stripped
+    return ""
+
+
 def _parse_search_candidates(raw_cands: Any) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     if not isinstance(raw_cands, list):
@@ -441,10 +468,47 @@ async def search_remote_sources(
         for k, v in raw_skipped.items():
             if isinstance(k, str) and k in {"bilibili_public", "youtube"}:
                 skipped[k] = str(v or "")[:80]
+    candidates = _parse_search_candidates(data.get("candidates"))
+    provider_used = str(data.get("provider_used") or "")[:32]
+    all_risk_or_cooldown = bool(skipped) and all(
+        reason.startswith(("cooldown:", "risk_control:")) for reason in skipped.values()
+    )
+    if (
+        not candidates
+        and clean_artist
+        and not bool(data.get("fallback_attempted"))
+        and not all_risk_or_cooldown
+    ):
+        fallback_query = _pure_title_fallback_query(clean_query, clean_title, clean_artist)
+        if fallback_query:
+            log.info("event=song_finder_artist_fallback action=%s", SONG_FINDER_SEARCH_ACTION)
+            fb_res = await _invoke_song_finder(
+                library,
+                action=SONG_FINDER_SEARCH_ACTION,
+                args={
+                    "query": fallback_query,
+                    "title": clean_title or fallback_query[:80],
+                    "artist": "",
+                    "strategy": clean_strategy,
+                    "limit": limit,
+                },
+                max_response_blob_bytes=0,
+                timeout_sec=SONG_FINDER_SEARCH_TIMEOUT_SECONDS,
+            )
+            fb_data = getattr(fb_res, "data", None)
+            if isinstance(fb_data, dict):
+                candidates = _parse_search_candidates(fb_data.get("candidates"))
+                provider_used = str(fb_data.get("provider_used") or "")[:32]
+                raw_fb_skipped = fb_data.get("skipped_providers")
+                skipped = {}
+                if isinstance(raw_fb_skipped, dict):
+                    for k, v in raw_fb_skipped.items():
+                        if isinstance(k, str) and k in {"bilibili_public", "youtube"}:
+                            skipped[k] = str(v or "")[:80]
     return {
         "query": clean_query,
-        "candidates": _parse_search_candidates(data.get("candidates")),
-        "provider_used": str(data.get("provider_used") or "")[:32],
+        "candidates": candidates,
+        "provider_used": provider_used,
         "skipped_providers": skipped,
         "song_finder": library.song_finder_status(),
     }
@@ -525,13 +589,34 @@ async def fetch_remote_song_source(
     if clean_candidate:
         args["candidate_id"] = clean_candidate
 
-    tool_res = await _invoke_song_finder(
-        library,
-        action=SONG_FINDER_FETCH_ACTION,
-        args=args,
-        max_response_blob_bytes=SONG_FINDER_MAX_AUDIO_BYTES,
-        timeout_sec=SONG_FINDER_TIMEOUT_SECONDS,
-    )
+    try:
+        tool_res = await _invoke_song_finder(
+            library,
+            action=SONG_FINDER_FETCH_ACTION,
+            args=args,
+            max_response_blob_bytes=SONG_FINDER_MAX_AUDIO_BYTES,
+            timeout_sec=SONG_FINDER_TIMEOUT_SECONDS,
+        )
+    except Rejected as exc:
+        if str(exc) != "source_not_found" or clean_candidate or not clean_artist:
+            raise
+        fallback_query = _pure_title_fallback_query(effective_query, clean_title, clean_artist)
+        if not fallback_query:
+            raise
+        log.info("event=song_finder_artist_fallback action=%s", SONG_FINDER_FETCH_ACTION)
+        fallback_args = {
+            **args,
+            "query": fallback_query,
+            "title": clean_title or fallback_query[:80],
+            "artist": "",
+        }
+        tool_res = await _invoke_song_finder(
+            library,
+            action=SONG_FINDER_FETCH_ACTION,
+            args=fallback_args,
+            max_response_blob_bytes=SONG_FINDER_MAX_AUDIO_BYTES,
+            timeout_sec=SONG_FINDER_TIMEOUT_SECONDS,
+        )
     return await _unpack_fetched_song_blob(
         tool_res,
         clean_title=clean_title,

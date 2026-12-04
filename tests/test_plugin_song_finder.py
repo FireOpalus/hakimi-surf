@@ -640,6 +640,19 @@ def test_url_allowlists_and_clean_candidate_filters():
     assert is_clean_source_candidate(
         {"title": "晴天 - 周杰伦 原版", "duration": 269, "webpage_url": "https://youtu.be/2"}
     )
+    for clean_ai_edge in (
+        {"title": "Anna《枝垂桜》Hi-Res无损音质双语字幕MV", "duration": 211},
+        {"title": "枝垂桜 - Anna", "duration": 220},
+        {"title": "Ai no Uta - Koda Kumi", "duration": 235},
+        {"title": "AI - Story (Official Audio)", "duration": 288},
+        {"title": "Story - AI", "duration": 288},
+        {"title": "Aimer - Ref:rain", "duration": 290},
+        {"title": "AIR - 鸟之诗", "duration": 360},
+        {"title": "GAI周延 - 华夏", "duration": 210},
+    ):
+        assert is_clean_source_candidate(clean_ai_edge), (
+            f"Should accept legitimate title: {clean_ai_edge}"
+        )
     # Dirty / out-of-range candidates rejected
     for dirty in (
         {"title": "晴天 翻唱", "duration": 240},
@@ -647,6 +660,16 @@ def test_url_allowlists_and_clean_candidate_filters():
         {"title": "Song Name Live Concert", "duration": 240},
         {"title": "Song Name Karaoke 伴奏", "duration": 240},
         {"title": "Song Name Nightcore Remix", "duration": 240},
+        {"title": "【AI suis】枝垂樱", "duration": 215},
+        {"title": "AI suis - 枝垂樱", "duration": 215},
+        {"title": "[ai suis] 枝垂樱", "duration": 215},
+        {"title": "AI孙燕姿 晴天", "duration": 240},
+        {"title": "枝垂樱 AI翻唱", "duration": 215},
+        {"title": "枝垂樱 AI版", "duration": 215},
+        {"title": "枝垂樱（AI演唱）", "duration": 215},
+        {"title": "晴天 (AI)", "duration": 240},
+        {"title": "晴天 RVC", "duration": 240},
+        {"title": "晴天 So-VITS", "duration": 240},
         {"title": "晴天", "duration": 45},
         {"title": "晴天", "duration": 650},
         {"title": "晴天", "duration": 240, "is_live": True},
@@ -1634,3 +1657,93 @@ async def test_bilibili_public_large_ugc_season_view_and_pagelist_fallback() -> 
                 await prov.download(cand, Path(td))
             assert exc_dur.value.code == "duration_out_of_range"
     assert "/x/player/pagelist" in seen_dur
+
+
+async def test_song_finder_engine_artist_fallback_preserves_artist_ranking(
+    fake_media_bins,
+) -> None:
+    """When `artist + title` yields no clean candidates, fallback searches pure title
+    while retaining `artist` for ranking and filtering AI covers."""
+    from plugins.song_finder.common import SongCandidate, score_candidate
+
+    seen_queries: list[tuple[str, str]] = []
+
+    class _MockBiliProvider:
+        provider_id = "bilibili_public"
+
+        async def search(
+            self,
+            clean_query: str,
+            *,
+            title_hint: str = "",
+            artist: str = "",
+            limit: int = 5,
+            min_duration_sec: float | None = None,
+            max_duration_sec: float | None = None,
+        ) -> list[SongCandidate]:
+            del limit, min_duration_sec, max_duration_sec
+            seen_queries.append((clean_query, artist))
+            if "anna" in clean_query.lower():
+                return []
+            rows = [
+                ("BV1aiCover001", "【AI suis】枝垂樱", "ai_up", 215.0),
+                ("BV1generic002", "枝垂樱", "random_up", 215.0),
+                ("BV1cZRXBdERz", "Anna《枝垂桜》Hi-Res无损音质双语字幕MV", "hires_up", 211.0),
+            ]
+            out: list[SongCandidate] = []
+            for bvid, title, uploader, dur in rows:
+                if not is_clean_source_candidate({"title": title, "duration": dur}):
+                    continue
+                out.append(
+                    SongCandidate(
+                        provider="bilibili_public",
+                        source_id=bvid,
+                        title=title,
+                        uploader=uploader,
+                        duration_sec=dur,
+                        url=f"https://www.bilibili.com/video/{bvid}",
+                        score=score_candidate(
+                            title=title,
+                            uploader=uploader,
+                            duration_sec=dur,
+                            query=clean_query,
+                            title_hint=title_hint,
+                            artist=artist,
+                        ),
+                    )
+                )
+            out.sort(key=lambda c: c.score, reverse=True)
+            return out
+
+        async def download(self, cand: SongCandidate, work_dir: Path, **_kw: Any) -> Path:
+            out = work_dir / f"{cand.source_id}.m4a"
+            out.write_bytes(b"MOCK_AUDIO_BYTES" * 1024)
+            return out
+
+        async def close(self) -> None:
+            return None
+
+    engine = SongFinderEngine(
+        bilibili_public=_MockBiliProvider(),  # type: ignore[arg-type]
+        provider_order=("bilibili_public",),
+        circuit_breaker=ProviderCircuitBreaker(min_interval_seconds=0.0),
+        ffmpeg_bin=fake_media_bins["ffmpeg"],
+        ffprobe_bin=fake_media_bins["ffprobe"],
+    )
+
+    # 1) search() falls back to pure "枝垂樱", filters out AI suis, and ranks Anna Hi-Res #1!
+    res = await engine.search("枝垂樱", title="枝垂樱", artist="Anna", limit=5)
+    assert seen_queries == [("Anna 枝垂樱", "Anna"), ("枝垂樱", "Anna")]
+    assert res["fallback_attempted"] is True
+    assert res["provider_used"] == "bilibili_public"
+    assert res["skipped_providers"] == {}
+    cids = [c["candidate_id"] for c in res["candidates"]]
+    assert "bilibili_public:BV1aiCover001" not in cids
+    assert cids[0] == "bilibili_public:BV1cZRXBdERz"
+
+    # 2) fetch_source() also falls back cleanly and downloads the #1 Anna Hi-Res track
+    seen_queries.clear()
+    fetched = await engine.fetch_source("枝垂樱", title="枝垂樱", artist="Anna")
+    assert seen_queries == [("Anna 枝垂樱", "Anna"), ("枝垂樱", "Anna")]
+    assert fetched.source_id == "BV1cZRXBdERz"
+    assert fetched.skipped_providers == {}
