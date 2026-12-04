@@ -1486,3 +1486,151 @@ def test_song_finder_split_container_isolation_and_sdk_wbi_reuse() -> None:
     keys = ("a" * 32, "b" * 32)
     params = {"search_type": "video", "keyword": "test!()*"}
     assert prov._sign_wbi(params, keys) == wbi_sign(params, keys, 1_760_000_000.0)
+
+
+async def test_bilibili_public_large_ugc_season_view_and_pagelist_fallback() -> None:
+    """Large >512 KiB ugc_season /view succeeds; >4 MiB /view falls back to /x/player/pagelist."""
+    from plugins.song_finder.common import MAX_HTTP_JSON_BYTES, SongCandidate
+
+    assert MAX_HTTP_JSON_BYTES == 4 * 1024 * 1024
+
+    primary = "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/sunset.m4s"
+    cand = SongCandidate(
+        provider="bilibili_public",
+        source_id="BV1oG4y1U77G",
+        title="日落大道",
+        uploader="JLRS-LeoFM",
+        duration_sec=280.0,
+        url="https://www.bilibili.com/video/BV1oG4y1U77G",
+    )
+
+    def _make_transport(
+        *,
+        view_pad_bytes: int,
+        pagelist_duration: int = 280,
+        pagelist_code: int = 0,
+        seen_paths: list[str],
+    ) -> httpx.MockTransport:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            url_str = str(request.url)
+            seen_paths.append(request.url.path)
+            if "/x/frontend/finger/spi" in url_str:
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "data": {"b_3": "ABC123infoc", "b_4": "XYZ789"}},
+                )
+            if "/x/web-interface/nav" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "isLogin": False,
+                            "wbi_img": {
+                                "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                                "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+                            },
+                        },
+                    },
+                )
+            if "/x/web-interface/view" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "bvid": "BV1oG4y1U77G",
+                            "cid": 994457163,
+                            "duration": 280,
+                            "ugc_season": {"pad": "x" * view_pad_bytes},
+                        },
+                    },
+                )
+            if "/x/player/pagelist" in url_str:
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": pagelist_code,
+                        "data": [
+                            {
+                                "cid": 994457163,
+                                "page": 1,
+                                "part": "日落大道",
+                                "duration": pagelist_duration,
+                            }
+                        ],
+                    },
+                )
+            if "/x/player/wbi/playurl" in url_str:
+                assert request.url.params.get("cid") == "994457163"
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": 0,
+                        "data": {
+                            "dash": {
+                                "audio": [
+                                    {
+                                        "id": 30280,
+                                        "bandwidth": 192000,
+                                        "baseUrl": primary,
+                                        "backupUrl": [],
+                                    }
+                                ]
+                            }
+                        },
+                    },
+                )
+            payload = b"AUDIO_DATA_" + (b"S" * 16_384)
+            return httpx.Response(
+                206,
+                headers={"Content-Length": str(len(payload))},
+                content=payload,
+            )
+
+        return httpx.MockTransport(_handler)
+
+    # 1) ~1.8 MiB ugc_season /view (> old 512 KiB limit, < new 4 MiB limit) succeeds directly
+    seen_large: list[str] = []
+    async with httpx.AsyncClient(
+        transport=_make_transport(view_pad_bytes=1_800_000, seen_paths=seen_large),
+        follow_redirects=False,
+    ) as http:
+        prov = BilibiliPublicProvider(http=http)
+        with tempfile.TemporaryDirectory(prefix="hakimi-sf-large-view-") as td:
+            out_path = await prov.download(cand, Path(td))
+            assert out_path.is_file() and out_path.stat().st_size > 8192
+    assert "/x/web-interface/view" in seen_large
+    assert "/x/player/pagelist" not in seen_large
+
+    # 2) > 4 MiB /view falls back cleanly to /x/player/pagelist and downloads successfully
+    seen_fallback: list[str] = []
+    async with httpx.AsyncClient(
+        transport=_make_transport(
+            view_pad_bytes=MAX_HTTP_JSON_BYTES + 4096, seen_paths=seen_fallback
+        ),
+        follow_redirects=False,
+    ) as http:
+        prov = BilibiliPublicProvider(http=http)
+        with tempfile.TemporaryDirectory(prefix="hakimi-sf-pagelist-") as td:
+            out_path = await prov.download(cand, Path(td))
+            assert out_path.is_file() and out_path.stat().st_size > 8192
+    assert "/x/web-interface/view" in seen_fallback
+    assert "/x/player/pagelist" in seen_fallback
+
+    # 3) Pagelist fallback still enforces duration bounds
+    seen_dur: list[str] = []
+    async with httpx.AsyncClient(
+        transport=_make_transport(
+            view_pad_bytes=MAX_HTTP_JSON_BYTES + 4096,
+            pagelist_duration=9999,
+            seen_paths=seen_dur,
+        ),
+        follow_redirects=False,
+    ) as http:
+        prov = BilibiliPublicProvider(http=http)
+        with tempfile.TemporaryDirectory(prefix="hakimi-sf-pagelist-dur-") as td:
+            with pytest.raises(SongFinderError) as exc_dur:
+                await prov.download(cand, Path(td))
+            assert exc_dur.value.code == "duration_out_of_range"
+    assert "/x/player/pagelist" in seen_dur
