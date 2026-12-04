@@ -7,7 +7,6 @@ inside the minimal `plugins/song_finder/Dockerfile` container.
 from __future__ import annotations
 
 import asyncio
-import html
 import math
 import os
 import re
@@ -17,8 +16,51 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-MIN_SOURCE_DURATION_SEC = 60
-MAX_SOURCE_DURATION_SEC = 600
+from hakimi_plugin_sdk.song_matching import (
+    _ASCII_NOISY_PATTERNS as _ASCII_NOISY_PATTERNS,
+)
+from hakimi_plugin_sdk.song_matching import (
+    _BVID_RE as _BVID_RE,
+)
+from hakimi_plugin_sdk.song_matching import (
+    _CASE_SENSITIVE_NOISY_PATTERNS as _CASE_SENSITIVE_NOISY_PATTERNS,
+)
+from hakimi_plugin_sdk.song_matching import (
+    _CJK_NOISY_KEYWORDS as _CJK_NOISY_KEYWORDS,
+)
+from hakimi_plugin_sdk.song_matching import (
+    _HTML_TAG_RE as _HTML_TAG_RE,
+)
+from hakimi_plugin_sdk.song_matching import (
+    _POSITIVE_TITLE_MARKERS as _POSITIVE_TITLE_MARKERS,
+)
+from hakimi_plugin_sdk.song_matching import (
+    MAX_SOURCE_DURATION_SEC as MAX_SOURCE_DURATION_SEC,
+)
+from hakimi_plugin_sdk.song_matching import (
+    MIN_SOURCE_DURATION_SEC as MIN_SOURCE_DURATION_SEC,
+)
+from hakimi_plugin_sdk.song_matching import (
+    is_clean_source_candidate as is_clean_source_candidate,
+)
+from hakimi_plugin_sdk.song_matching import (
+    parse_duration_seconds as parse_duration_seconds,
+)
+from hakimi_plugin_sdk.song_matching import (
+    pure_title_fallback_query as pure_title_fallback_query,
+)
+from hakimi_plugin_sdk.song_matching import (
+    rank_bilibili_search_items as rank_bilibili_search_items,
+)
+from hakimi_plugin_sdk.song_matching import (
+    score_candidate as score_candidate,
+)
+from hakimi_plugin_sdk.song_matching import (
+    strip_html_tags as strip_html_tags,
+)
+
+_strip_html = strip_html_tags
+
 HARD_MIN_DURATION_SEC = 15
 HARD_MAX_DURATION_SEC = 900
 DEFAULT_MAX_DOWNLOAD_BYTES = 40 * 1024 * 1024
@@ -63,8 +105,6 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _SCHEME_RE = re.compile(r"(?i)(?:://|\b(?:file|ftp|data|javascript|php|gopher|dict):)")
 _LOCAL_PATH_RE = re.compile(r"(?:^|\s)(?:[/\\~]|\.{1,2}[/\\]|[A-Za-z]:[/\\])")
 _TRAVERSAL_RE = re.compile(r"(?:^|[/\\])\.\.(?:[/\\]|$)")
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
-_BVID_RE = re.compile(r"^BV[1-9A-HJ-NP-Za-km-z]{10}\Z")
 _YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}\Z")
 _CANDIDATE_ID_RE = re.compile(r"^(youtube|bilibili_public):([A-Za-z0-9_-]{4,32})\Z")
 _ANON_BUVID_VAL_RE = re.compile(r"^[A-Za-z0-9_.%+/=-]{8,160}\Z")
@@ -81,88 +121,6 @@ _DNS_LABEL_HOST_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
 _AKAMAI_UPOS_RE = re.compile(r"^upos-[a-z0-9-]+\.akamaized\.net\Z")
-
-_ASCII_NOISY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
-    re.compile(pat, re.IGNORECASE)
-    for pat in (
-        r"\bcover\b",
-        r"\bremix\b",
-        r"\bnightcore\b",
-        r"\b8d\b",
-        r"\bdj\b",
-        r"\bkaraoke\b",
-        r"\bktv\b",
-        r"\binstrumental\b",
-        r"\bacapella\b",
-        r"\blive\b",
-        r"\bconcert\b",
-        r"\breaction\b",
-        r"#?shorts\b",
-        r"\bslowed\b",
-        r"\breverb\b",
-        r"\bspeed\s*up\b",
-        r"\bsped\s*up\b",
-        r"\btutorial\b",
-        r"\bpiano\s*ver\b",
-        r"\bmashup\b",
-        r"\bmedley\b",
-        r"\b1\s*hour\b",
-        r"\bloop\b",
-        r"[【\[\(（]\s*ai(?:\s|[\u4e00-\u9fff]|[\]】\)）])",
-        r"\bai\s*(?:cover|ver\.?|version|voice|vocal|singer|svc|rvc)\b",
-        r"\b(?:so-?vits|diff-?svc|rvc)\b",
-    )
-)
-
-_CASE_SENSITIVE_NOISY_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Catch uppercase "AI suis" / "AI孙燕姿" / "AI_xxx" covers without rejecting
-    # romaji "Ai no Uta", "Aimer", "AIR", "GAI", or artist credits like "AI - Story".
-    re.compile(r"(?<![A-Za-z0-9])AI(?=\s+[^\s-]|[\u4e00-\u9fff]|[_·])"),
-)
-
-_CJK_NOISY_KEYWORDS: tuple[str, ...] = (
-    "翻唱",
-    "ai翻唱",
-    "ai版",
-    "ai演唱",
-    "ai歌手",
-    "ai合成",
-    "ai调教",
-    "伴奏",
-    "消音",
-    "纯音乐",
-    "现场",
-    "演唱会",
-    "反应",
-    "升调",
-    "降调",
-    "教学",
-    "吉他弹唱",
-    "钢琴版",
-    "翻自",
-    "合唱版",
-    "串烧",
-    "合集",
-    "联唱",
-    "混剪",
-    "鬼畜",
-    "循环",
-    "1小时",
-    "一小时",
-    "人声消除",
-)
-
-_POSITIVE_TITLE_MARKERS: tuple[str, ...] = (
-    "official audio",
-    "official music video",
-    "official mv",
-    "官方",
-    "原版",
-    "无损",
-    "高音质",
-    "hi-res",
-    "flac",
-)
 
 _RISK_STDERR_MARKERS: tuple[str, ...] = (
     "http error 429",
@@ -453,148 +411,6 @@ def validate_duration_bounds(
     ):
         raise SongFinderError("invalid_query", "duration bounds out of range")
     return lo_f, hi_f
-
-
-def _strip_html(raw: Any) -> str:
-    text = html.unescape(str(raw or ""))
-    return " ".join(_HTML_TAG_RE.sub("", text).split()).strip()
-
-
-def _parse_clock_duration(cleaned: str) -> float | None:
-    parts = cleaned.split(":")
-    if len(parts) not in (2, 3):
-        return None
-    try:
-        nums = [int(p) for p in parts]
-    except ValueError:
-        return None
-    if any(n < 0 for n in nums):
-        return None
-    if len(nums) == 2:
-        return float(nums[0] * 60 + nums[1])
-    return float(nums[0] * 3600 + nums[1] * 60 + nums[2])
-
-
-def parse_duration_seconds(raw: Any) -> float | None:
-    """Parse numeric seconds or 'mm:ss'/'hh:mm:ss' duration strings safely."""
-    if isinstance(raw, bool) or raw is None:
-        return None
-    if isinstance(raw, int | float):
-        val = float(raw)
-        return val if math.isfinite(val) and val > 0 else None
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if ":" in cleaned:
-        return _parse_clock_duration(cleaned)
-    try:
-        val = float(cleaned)
-        return val if math.isfinite(val) and val > 0 else None
-    except ValueError:
-        return None
-
-
-def is_clean_source_candidate(
-    info: dict[str, Any],
-    *,
-    min_duration_sec: float = float(MIN_SOURCE_DURATION_SEC),
-    max_duration_sec: float = float(MAX_SOURCE_DURATION_SEC),
-) -> bool:
-    """Filter candidate metadata to reject covers, live clips, DJ remixes, shorts, and medleys."""
-    if not isinstance(info, dict):
-        return False
-    if info.get("is_live") or info.get("was_live"):
-        return False
-    age_limit = info.get("age_limit")
-    if isinstance(age_limit, int | float) and not isinstance(age_limit, bool) and age_limit >= 18:
-        return False
-    dur = parse_duration_seconds(info.get("duration"))
-    if dur is None or dur < min_duration_sec or dur > max_duration_sec:
-        return False
-    raw_title = _strip_html(info.get("title") or "")
-    if not raw_title:
-        return False
-    if any(pat.search(raw_title) for pat in _CASE_SENSITIVE_NOISY_PATTERNS):
-        return False
-    title = raw_title.lower()
-    webpage_url = str(info.get("webpage_url") or info.get("url") or "").lower()
-    if "/shorts/" in webpage_url:
-        return False
-    if any(bad in title for bad in _CJK_NOISY_KEYWORDS):
-        return False
-    return not any(pat.search(title) for pat in _ASCII_NOISY_PATTERNS)
-
-
-def _title_overlap_bonus(title_low: str, target_low: str) -> float:
-    """Measure exact or partial CJK/word overlap between song title target and candidate title."""
-    if not target_low:
-        return 0.0
-    if target_low in title_low:
-        return 3.0
-    cjk_unique = {ch for ch in target_low if "\u4e00" <= ch <= "\u9fff"}
-    if len(cjk_unique) >= 2:
-        matched = sum(1 for ch in cjk_unique if ch in title_low)
-        if matched >= max(2, (len(cjk_unique) + 1) // 2):
-            return 1.5
-    words = {w for w in re.findall(r"[a-z0-9]{3,}", target_low)}
-    if words:
-        matched_w = sum(1 for w in words if w in title_low)
-        if matched_w >= max(1, (len(words) + 1) // 2):
-            return 1.5
-    return 0.0
-
-
-def score_candidate(
-    *,
-    title: str,
-    uploader: str,
-    duration_sec: float,
-    query: str,
-    title_hint: str = "",
-    artist: str = "",
-) -> float:
-    """Rank clean candidates preferring official/original studio audio matching query and artist."""
-    score = 0.0
-    title_low = title.lower()
-    uploader_low = uploader.lower()
-    query_low = query.strip().lower()
-    hint_low = title_hint.strip().lower()
-    artist_low = artist.strip().lower()
-
-    title_target = hint_low
-    if not title_target:
-        if artist_low and artist_low in query_low:
-            stripped = re.sub(
-                rf"(?i)(?:^|\s+){re.escape(artist_low)}(?:\s+|$)",
-                " ",
-                query_low,
-            )
-            title_target = " ".join(stripped.split()).strip() or query_low
-        else:
-            title_target = query_low
-
-    title_bonus = _title_overlap_bonus(title_low, title_target)
-    score += title_bonus
-    if query_low and query_low != title_target and query_low in title_low:
-        score += 1.5
-    if title_target and title_bonus == 0.0:
-        score -= 3.5
-    if artist_low:
-        if artist_low in title_low:
-            score += 2.0
-        if artist_low in uploader_low:
-            score += 2.5
-    if uploader_low.endswith("- topic") or "vevo" in uploader_low:
-        score += 3.0
-    for marker in _POSITIVE_TITLE_MARKERS:
-        if marker in title_low:
-            score += 1.5
-            break
-    if 150.0 <= duration_sec <= 320.0:
-        score += 0.5
-    return score
 
 
 def safe_audio_filename(title: str, audio_format: str) -> str:

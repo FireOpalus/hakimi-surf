@@ -588,8 +588,9 @@ class BilibiliPlugin:
             else 1
         )
         raw_limit = params.get("limit", 10)
+        max_limit = 12 if search_type.strip() == "video" else 10
         limit = (
-            int(raw_limit)
+            min(int(raw_limit), max_limit)
             if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and raw_limit >= 1
             else 10
         )

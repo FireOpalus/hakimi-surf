@@ -11,6 +11,11 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from hakimi_plugin_sdk.song_matching import (
+    pure_title_fallback_query,
+    rank_bilibili_search_items,
+)
+
 from .security import Rejected
 from .song_schemas import (
     _INBOX_STREAM_CHUNK_BYTES,
@@ -41,6 +46,22 @@ from .song_schemas import (
 )
 
 log = logging.getLogger("hakimi")
+
+_BILI_SEARCH_PLUGIN_ID = "bilibili_surf"
+_BILI_SEARCH_RPC_METHOD = "bili.search"
+_BILI_SEARCH_FETCH_LIMIT = 12
+_BILI_SEARCH_KEYWORD_MAX_LEN = 80
+_SAFE_REASON_CODE_RE = re.compile(r"^[a-z0-9_.-]{1,48}\Z")
+_BILI_FETCH_STOP_ERRORS = frozenset({"all_providers_in_cooldown", "song_finder_remote_unavailable"})
+_BILI_FETCH_CANDIDATE_RETRY_ERRORS = frozenset(
+    {
+        "source_not_found",
+        "duration_out_of_range",
+        "download_too_large",
+        "transcode_failed",
+        "ssrf_blocked",
+    }
+)
 
 
 def probe_cache_context(library: Any) -> tuple[Any, ...]:
@@ -423,6 +444,249 @@ def _parse_search_candidates(raw_cands: Any) -> list[dict[str, Any]]:
     return candidates
 
 
+def _sanitize_bili_rpc_reason(exc: Exception) -> str:
+    if isinstance(exc, Rejected):
+        raw = str(exc).strip().lower()
+        if raw and _SAFE_REASON_CODE_RE.fullmatch(raw):
+            return raw
+        return "rpc_rejected"
+    if isinstance(exc, TimeoutError):
+        return "timeout"
+    return "rpc_error"
+
+
+def _invoke_with_optional_timeout(
+    fn: Callable[..., Awaitable[Any]],
+    *args: Any,
+    timeout_sec: float,
+) -> Awaitable[Any]:
+    if _accepts_kwarg(fn, "timeout"):
+        return fn(*args, timeout=timeout_sec)
+    return fn(*args)
+
+
+def _resolve_bili_rpc_caller(
+    bus: Any,
+) -> Callable[[str, dict[str, Any], float], Awaitable[Any]] | None:
+    """Resolve an online, enabled `bilibili_surf` read-only RPC caller via `PluginBus`."""
+    if bus is None:
+        return None
+    is_online_fn = getattr(bus, "is_plugin_online", None)
+    if callable(is_online_fn):
+        try:
+            online = bool(is_online_fn(_BILI_SEARCH_PLUGIN_ID, require_enabled=True))
+        except TypeError:
+            online = bool(is_online_fn(_BILI_SEARCH_PLUGIN_ID))
+        if not online:
+            return None
+
+    sessions = getattr(bus, "_sessions", None)
+    if isinstance(sessions, dict):
+        sess = sessions.get(_BILI_SEARCH_PLUGIN_ID)
+        if (
+            sess is not None
+            and getattr(sess, "ready", False)
+            and not getattr(sess, "closed", False)
+        ):
+            proxy = getattr(sess, "proxy", None)
+            if proxy is not None and getattr(proxy, "enabled", True):
+                rpc_fn = getattr(proxy, "call_raw_rpc", None) or getattr(
+                    proxy, "call_custom_rpc", None
+                )
+                if callable(rpc_fn):
+
+                    async def _call_session_proxy(
+                        method: str, params: dict[str, Any], timeout_sec: float
+                    ) -> Any:
+                        return await _invoke_with_optional_timeout(
+                            rpc_fn, method, params, timeout_sec=timeout_sec
+                        )
+
+                    return _call_session_proxy
+
+    service = getattr(bus, "service", None)
+    modules = getattr(service, "modules", None) if service is not None else None
+    get_mod = getattr(modules, "get", None) if modules is not None else None
+    if callable(get_mod):
+        mod = get_mod(_BILI_SEARCH_PLUGIN_ID)
+        if mod is not None and getattr(mod, "enabled", False):
+            mod_sess = getattr(mod, "_session", None)
+            if mod_sess is None or (
+                getattr(mod_sess, "ready", False) and not getattr(mod_sess, "closed", False)
+            ):
+                rpc_fn = getattr(mod, "call_raw_rpc", None) or getattr(mod, "call_custom_rpc", None)
+                if callable(rpc_fn):
+
+                    async def _call_module_proxy(
+                        method: str, params: dict[str, Any], timeout_sec: float
+                    ) -> Any:
+                        return await _invoke_with_optional_timeout(
+                            rpc_fn, method, params, timeout_sec=timeout_sec
+                        )
+
+                    return _call_module_proxy
+
+    for attr in ("call_plugin_rpc", "call_rpc"):
+        direct_fn = getattr(bus, attr, None)
+        if callable(direct_fn):
+
+            async def _call_bus_direct(
+                method: str,
+                params: dict[str, Any],
+                timeout_sec: float,
+                _fn: Callable[..., Awaitable[Any]] = direct_fn,
+            ) -> Any:
+                return await _invoke_with_optional_timeout(
+                    _fn, _BILI_SEARCH_PLUGIN_ID, method, params, timeout_sec=timeout_sec
+                )
+
+            return _call_bus_direct
+    return None
+
+
+def _has_non_bilibili_song_finder_provider(library: Any) -> bool:
+    """Return True when `song_finder` can still try a non-Bilibili provider (e.g. YouTube)."""
+    status_fn = getattr(library, "song_finder_status", None)
+    status = status_fn() if callable(status_fn) else None
+    if not isinstance(status, dict) or not status.get("online", False):
+        return False
+    raw_order = status.get("provider_order")
+    if isinstance(raw_order, (list, tuple)) and raw_order:
+        return any(
+            isinstance(p, str) and p.strip() and p.strip() != "bilibili_public" for p in raw_order
+        )
+    return True
+
+
+def _allows_bilibili_search(library: Any, clean_strategy: str) -> bool:
+    """Return True when Bilibili search is permitted for the requested strategy/provider order."""
+    if clean_strategy == "bilibili_public":
+        return True
+    if clean_strategy != "auto":
+        return False
+    status_fn = getattr(library, "song_finder_status", None)
+    status = status_fn() if callable(status_fn) else None
+    if isinstance(status, dict):
+        raw_order = status.get("provider_order")
+        if isinstance(raw_order, (list, tuple)) and raw_order:
+            return any(isinstance(p, str) and p.strip() == "bilibili_public" for p in raw_order)
+    return True
+
+
+async def _search_via_bilibili_rpc(
+    library: Any,
+    *,
+    query: str,
+    title: str,
+    artist: str,
+    limit: int,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """Search Bilibili via read-only `bilibili_surf` plugin-bus RPC (`bili.search`).
+
+    Returns `(rpc_succeeded, ranked_candidates, fallback_reason)`.
+    When `rpc_succeeded` is False, callers transparently fall back to `song_finder`.
+    """
+    settings = getattr(library, "settings", None)
+    if settings is not None and not bool(getattr(settings, "bilibili_enabled", True)):
+        return False, [], "bilibili_disabled"
+    bus = getattr(library, "plugin_bus", None)
+    rpc_caller = _resolve_bili_rpc_caller(bus)
+    if rpc_caller is None:
+        return False, [], "offline"
+
+    clean_q = " ".join(str(query or "").split()).strip()
+    clean_t = " ".join(str(title or "").split()).strip()
+    clean_a = " ".join(str(artist or "").split()).strip()
+    base_q = clean_q or clean_t
+    if not base_q:
+        return False, [], "invalid_query"
+    if clean_a and clean_a.lower() not in base_q.lower():
+        raw_primary = f"{clean_a} {base_q}"
+    else:
+        raw_primary = base_q
+    primary_kw = " ".join(raw_primary.split()).strip()[:_BILI_SEARCH_KEYWORD_MAX_LEN].strip()
+    if not primary_kw or primary_kw.startswith("-") or "://" in primary_kw:
+        return False, [], "invalid_query"
+
+    if clean_t:
+        primary_title_hint = clean_t
+    elif clean_a and clean_a.lower() in clean_q.lower():
+        primary_title_hint = pure_title_fallback_query(clean_q, title="", artist=clean_a)
+    else:
+        primary_title_hint = clean_q
+
+    timeout_sec = float(SONG_FINDER_SEARCH_TIMEOUT_SECONDS)
+
+    async def _run_bili_search(keyword: str) -> list[dict[str, Any]]:
+        res = await rpc_caller(
+            _BILI_SEARCH_RPC_METHOD,
+            {
+                "keyword": keyword,
+                "search_type": "video",
+                "page": 1,
+                "limit": _BILI_SEARCH_FETCH_LIMIT,
+            },
+            timeout_sec,
+        )
+        if not isinstance(res, dict) or not isinstance(res.get("items"), list):
+            raise Rejected("invalid_response")
+        return res["items"]
+
+    try:
+        items = await _run_bili_search(primary_kw)
+        ranked = rank_bilibili_search_items(
+            items,
+            query=primary_kw,
+            title_hint=primary_title_hint,
+            artist=clean_a,
+            limit=limit,
+        )
+        candidates = _parse_search_candidates(ranked)[:limit]
+
+        if clean_a and (not candidates or candidates[0]["score"] <= 0.0):
+            fb_raw = pure_title_fallback_query(primary_kw, title=clean_t, artist=clean_a)
+            fb_kw = (
+                " ".join(str(fb_raw or "").split()).strip()[:_BILI_SEARCH_KEYWORD_MAX_LEN].strip()
+            )
+            if (
+                fb_kw
+                and fb_kw.lower() != primary_kw.lower()
+                and not fb_kw.startswith("-")
+                and "://" not in fb_kw
+            ):
+                fb_items = await _run_bili_search(fb_kw)
+                fb_ranked = rank_bilibili_search_items(
+                    fb_items,
+                    query=fb_kw,
+                    title_hint=clean_t or fb_kw,
+                    artist=clean_a,
+                    limit=limit,
+                )
+                fb_candidates = _parse_search_candidates(fb_ranked)[:limit]
+                if not candidates:
+                    candidates = fb_candidates
+                elif fb_candidates:
+                    merged: dict[str, dict[str, Any]] = {
+                        cand["candidate_id"]: cand for cand in candidates
+                    }
+                    for cand in fb_candidates:
+                        cid = cand["candidate_id"]
+                        prev = merged.get(cid)
+                        if prev is None or cand["score"] > prev["score"]:
+                            merged[cid] = cand
+                    candidates = sorted(merged.values(), key=lambda c: c["score"], reverse=True)[
+                        :limit
+                    ]
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        reason = _sanitize_bili_rpc_reason(exc)
+        log.warning("event=song_search_bili_rpc_fallback reason=%s", reason)
+        return False, [], reason
+
+    return True, candidates, ""
+
+
 async def search_remote_sources(
     library: Any,
     query: str,
@@ -432,7 +696,7 @@ async def search_remote_sources(
     strategy: str = "auto",
     limit: int = 6,
 ) -> dict[str, Any]:
-    """Search clean original candidates via isolated `song_finder.search` (0 Colab GPU)."""
+    """Search clean original candidates via `bilibili_surf` RPC with `song_finder` fallback."""
     clean_query = " ".join(str(query or "").split()).strip()
     if not clean_query or len(clean_query) > 160:
         raise Rejected("invalid_query")
@@ -443,6 +707,34 @@ async def search_remote_sources(
         raise Rejected("invalid_query")
     if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 10):
         raise Rejected("invalid_query")
+
+    if _allows_bilibili_search(library, clean_strategy):
+        bili_ok, bili_candidates, _reason = await _search_via_bilibili_rpc(
+            library,
+            query=clean_query,
+            title=clean_title,
+            artist=clean_artist,
+            limit=limit,
+        )
+        if bili_ok:
+            if bili_candidates:
+                return {
+                    "query": clean_query,
+                    "candidates": bili_candidates,
+                    "provider_used": "bilibili_public",
+                    "skipped_providers": {},
+                    "song_finder": library.song_finder_status(),
+                }
+            if clean_strategy == "bilibili_public" or not _has_non_bilibili_song_finder_provider(
+                library
+            ):
+                return {
+                    "query": clean_query,
+                    "candidates": [],
+                    "provider_used": "",
+                    "skipped_providers": {"bilibili_public": "no_clean_candidates"},
+                    "song_finder": library.song_finder_status(),
+                }
 
     args = {
         "query": clean_query,
@@ -588,6 +880,61 @@ async def fetch_remote_song_source(
     }
     if clean_candidate:
         args["candidate_id"] = clean_candidate
+    elif _allows_bilibili_search(library, clean_strategy):
+        bili_ok, bili_candidates, _reason = await _search_via_bilibili_rpc(
+            library,
+            query=effective_query,
+            title=clean_title,
+            artist=clean_artist,
+            limit=3,
+        )
+        if bili_ok:
+            if bili_candidates:
+                last_err: Rejected | None = None
+                for cand in bili_candidates[:3]:
+                    cid = str(cand.get("candidate_id") or "").strip()
+                    if not cid:
+                        continue
+                    try:
+                        tool_res = await _invoke_song_finder(
+                            library,
+                            action=SONG_FINDER_FETCH_ACTION,
+                            args={**args, "candidate_id": cid},
+                            max_response_blob_bytes=SONG_FINDER_MAX_AUDIO_BYTES,
+                            timeout_sec=SONG_FINDER_TIMEOUT_SECONDS,
+                        )
+                        (
+                            raw_bytes,
+                            safe_name,
+                            mime_type,
+                            provider_name,
+                            meta_dict,
+                        ) = await _unpack_fetched_song_blob(
+                            tool_res,
+                            clean_title=clean_title,
+                            effective_query=effective_query,
+                            max_learn_upload_bytes=max_learn_upload_bytes,
+                        )
+                    except Rejected as exc:
+                        code = str(exc) or "source_not_found"
+                        if code in _BILI_FETCH_STOP_ERRORS:
+                            raise
+                        if code in _BILI_FETCH_CANDIDATE_RETRY_ERRORS:
+                            last_err = exc
+                            continue
+                        raise
+                    if not meta_dict.get("uploader") and cand.get("uploader"):
+                        meta_dict = {**meta_dict, "uploader": cand["uploader"]}
+                    if not meta_dict.get("title") and cand.get("title"):
+                        meta_dict = {**meta_dict, "title": cand["title"]}
+                    return raw_bytes, safe_name, mime_type, provider_name, meta_dict
+                if last_err is not None:
+                    raise last_err
+                raise Rejected("source_not_found")
+            if clean_strategy == "bilibili_public" or not _has_non_bilibili_song_finder_provider(
+                library
+            ):
+                raise Rejected("source_not_found")
 
     try:
         tool_res = await _invoke_song_finder(

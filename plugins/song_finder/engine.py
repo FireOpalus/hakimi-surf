@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
-import re
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+from hakimi_plugin_sdk.song_matching import pure_title_fallback_query
 
 from .common import (
     _PROPAGATABLE_FETCH_ERRORS,
@@ -51,23 +52,12 @@ def _pure_title_fallback_query(
     clean_t = _validate_query_fragment(title, allow_empty=True)
     clean_q = _validate_query_fragment(query, allow_empty=True)
     clean_a_low = clean_a.lower()
-    clean_query_low = clean_query.lower()
-    for candidate in (clean_t, clean_q):
-        if (
-            candidate
-            and candidate.lower() != clean_query_low
-            and clean_a_low not in candidate.lower()
-        ):
-            return candidate
-    stripped = re.sub(
-        rf"(?i)(?:^|\s+){re.escape(clean_a)}(?:\s+|$)",
-        " ",
-        clean_query,
+    fallback_title = (
+        clean_t
+        if (clean_t and clean_a_low not in clean_t.lower())
+        else (clean_q if (clean_q and clean_a_low not in clean_q.lower()) else "")
     )
-    stripped = " ".join(stripped.split()).strip()
-    if stripped and stripped.lower() != clean_query_low and not stripped.startswith("-"):
-        return stripped
-    return ""
+    return pure_title_fallback_query(clean_query, title=fallback_title, artist=clean_a)
 
 
 class SongFinderEngine:
