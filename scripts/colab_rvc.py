@@ -36,6 +36,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 COLAB_VENV_DIR = REPO_ROOT / ".colab-venv"
 COLAB_BIN = COLAB_VENV_DIR / "bin" / "colab"
 COLAB_PYTHON = COLAB_VENV_DIR / "bin" / "python"
+COLAB_NET_SHIM_DIR = Path(__file__).resolve().parent / "colab_net_shim"
 COLAB_ADC_PATH = REPO_ROOT / "secrets" / "colab-adc.json"
 COLAB_OAUTH_PENDING_PATH = REPO_ROOT / "secrets" / ".colab_oauth_pending.json"
 VOICE_ENV_PATH = REPO_ROOT / "secrets" / "voice-gateway.env"
@@ -654,6 +655,13 @@ def _colab_base_env() -> dict[str, str]:
     env = os.environ.copy()
     env["GOOGLE_APPLICATION_CREDENTIALS"] = str(COLAB_ADC_PATH)
     env["PYTHONWARNINGS"] = "ignore"
+    prefer_ipv4 = env.setdefault("HAKIMI_COLAB_PREFER_IPV4", "1")
+    if prefer_ipv4.strip() != "0" and COLAB_NET_SHIM_DIR.is_dir():
+        shim = str(COLAB_NET_SHIM_DIR)
+        existing_py = env.get("PYTHONPATH", "").strip()
+        parts = [p for p in existing_py.split(os.pathsep) if p] if existing_py else []
+        if shim not in parts:
+            env["PYTHONPATH"] = os.pathsep.join([shim, *parts])
     return env
 
 
@@ -828,7 +836,12 @@ def _run_colab(
         cancel_event=cancel_event,
     )
     if check and rc != 0:
-        raise RuntimeError(f"colab {_redact_cmd(args, *redact_secrets)} failed (exit {rc})")
+        detail = ""
+        if output and not stream:
+            lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+            if lines:
+                detail = f": {_redact_text(lines[-1], *redact_secrets)[:240]}"
+        raise RuntimeError(f"colab {_redact_cmd(args, *redact_secrets)} failed (exit {rc}){detail}")
     return rc, output
 
 

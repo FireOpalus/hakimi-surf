@@ -1042,3 +1042,70 @@ def test_dsp_vocal_rms_avoids_loud_outro_on_full_length_track(
     start = colab_remote.detect_vocal_energy_chorus_start(dummy_wav, 280.0, 50.0)
     assert start is not None
     assert 70.0 <= start <= 75.0
+
+
+def test_colab_ipv4_first_shim_and_run_colab_error_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Colab net shim sorts AF_INET before AF_INET6; _run_colab surfaces redacted error tail."""
+    import importlib.util
+    import os
+    import socket
+
+    # 1) _colab_base_env injects scripts/colab_net_shim into PYTHONPATH unless disabled.
+    monkeypatch.delenv("HAKIMI_COLAB_PREFER_IPV4", raising=False)
+    env_default = colab_rvc._colab_base_env()
+    assert env_default["HAKIMI_COLAB_PREFER_IPV4"] == "1"
+    py_parts = env_default["PYTHONPATH"].split(os.pathsep)
+    assert str(colab_rvc.COLAB_NET_SHIM_DIR) == py_parts[0]
+
+    monkeypatch.setenv("HAKIMI_COLAB_PREFER_IPV4", "0")
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    env_off = colab_rvc._colab_base_env()
+    assert str(colab_rvc.COLAB_NET_SHIM_DIR) not in env_off.get("PYTHONPATH", "")
+
+    # 2) sitecustomize.install_ipv4_first sorts AF_INET ahead of AF_INET6 for AF_UNSPEC.
+    shim_path = colab_rvc.COLAB_NET_SHIM_DIR / "sitecustomize.py"
+    assert shim_path.is_file()
+    fake_entries = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2600:1901:0:c7::", 443, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.232.93.200", 443)),
+    ]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_kw: list(fake_entries))
+    monkeypatch.setenv("HAKIMI_COLAB_PREFER_IPV4", "1")
+    spec = importlib.util.spec_from_file_location("_test_colab_sitecustomize", shim_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    ordered = socket.getaddrinfo("example.colab.dev", 443)
+    assert [e[0] for e in ordered] == [socket.AF_INET, socket.AF_INET6]
+    # Explicit AF_INET6 lookup is left untouched.
+    v6_only = socket.getaddrinfo("example.colab.dev", 443, socket.AF_INET6)
+    assert [e[0] for e in v6_only] == [socket.AF_INET6, socket.AF_INET]
+
+    # 3) _run_colab surfaces redacted tail when stream=False and rc != 0.
+    fake_adc = tmp_path / "adc.json"
+    fake_adc.write_text("{}\n", encoding="utf-8")
+    fake_bin = tmp_path / "colab"
+    fake_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(colab_rvc, "COLAB_BIN", fake_bin)
+    monkeypatch.setattr(colab_rvc, "COLAB_PYTHON", fake_bin)
+    monkeypatch.setattr(colab_rvc, "COLAB_ADC_PATH", fake_adc)
+    monkeypatch.setattr(
+        colab_rvc,
+        "_stream_process_with_watchdog",
+        lambda *_a, **_kw: (
+            1,
+            "trace\nWebSocketConnectionClosedException: ya29.supersecret123 closed\n",
+        ),
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        colab_rvc._run_colab(
+            ["exec", "-s", "s1"],
+            stream=False,
+            redact_secrets=("ya29.supersecret123",),
+        )
+    msg = str(exc_info.value)
+    assert "WebSocketConnectionClosedException" in msg
+    assert "ya29.supersecret123" not in msg
