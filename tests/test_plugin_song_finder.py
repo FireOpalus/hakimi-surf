@@ -58,6 +58,14 @@ FORBIDDEN_DECOUPLING_TOKENS = (
     "BILI_COOKIE",
     "SESSDATA",
 )
+FORBIDDEN_CORE_DECOUPLING_TOKENS = (
+    "plugins.bilibili",
+    "bili_watcher",
+    "bili_bridge",
+    "bili_client",
+    "BILI_COOKIE",
+    "SESSDATA",
+)
 
 
 class _DuplexWsEndpoint:
@@ -449,20 +457,29 @@ def _make_bili_mock_transport(
 
 
 def test_strict_static_ast_and_text_decoupling_from_bilibili_patrol():
-    target_files = [
-        *sorted((REPO_ROOT / "plugins" / "song_finder").rglob("*.py")),
+    plugin_files = sorted((REPO_ROOT / "plugins" / "song_finder").rglob("*.py"))
+    sdk_matching_file = REPO_ROOT / "src" / "hakimi_plugin_sdk" / "song_matching.py"
+    strict_files = [*plugin_files, sdk_matching_file]
+    core_files = [
         REPO_ROOT / "src" / "hakimi" / "songs.py",
+        REPO_ROOT / "src" / "hakimi" / "song_remote.py",
         REPO_ROOT / "src" / "hakimi" / "system_modules" / "song_studio.py",
     ]
-    assert len(target_files) >= 4
+    assert len(plugin_files) >= 3
+    assert sdk_matching_file.is_file()
 
-    for path in target_files:
+    for path in [*strict_files, *core_files]:
         source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
         is_plugin_file = (REPO_ROOT / "plugins" / "song_finder") in path.parents
+        is_strict_file = path in strict_files
+        text_tokens = (
+            FORBIDDEN_DECOUPLING_TOKENS if is_strict_file else FORBIDDEN_CORE_DECOUPLING_TOKENS
+        )
 
-        # Zero raw text references to forbidden patrol modules or account cookie env vars
-        for forbidden in FORBIDDEN_DECOUPLING_TOKENS:
+        # Plugin container & shared SDK matcher forbid all 7 tokens; core song files forbid all
+        # 6 direct patrol/cookie tokens while allowing read-only plugin-bus RPC to "bilibili_surf".
+        for forbidden in text_tokens:
             assert forbidden not in source, f"Forbidden reference {forbidden!r} in {path}"
 
         for node in ast.walk(tree):
@@ -472,26 +489,26 @@ def test_strict_static_ast_and_text_decoupling_from_bilibili_patrol():
                         assert forbidden not in alias.name, (
                             f"Forbidden import {alias.name} in {path}"
                         )
-                    if is_plugin_file:
+                    if is_strict_file:
                         assert not alias.name.startswith("hakimi."), (
-                            f"Plugin must not import engine internals: {alias.name} in {path}"
+                            f"Isolated file must not import engine internals: {alias.name} ({path})"
                         )
                         assert not alias.name.startswith("scripts."), (
-                            f"Plugin must not import host scripts: {alias.name} in {path}"
+                            f"Isolated file must not import host scripts: {alias.name} ({path})"
                         )
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 for forbidden in FORBIDDEN_DECOUPLING_TOKENS:
                     assert forbidden not in mod, f"Forbidden from-import {mod} in {path}"
-                if is_plugin_file:
+                if is_strict_file:
                     assert not mod.startswith("hakimi."), (
-                        f"Plugin must not import engine internals: {mod} in {path}"
+                        f"Isolated module must not import engine internals: {mod} in {path}"
                     )
                     assert not mod.startswith("scripts."), (
-                        f"Plugin must not import host scripts: {mod} in {path}"
+                        f"Isolated module must not import host scripts: {mod} in {path}"
                     )
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                for forbidden in FORBIDDEN_DECOUPLING_TOKENS:
+                for forbidden in text_tokens:
                     assert forbidden not in node.value, (
                         f"Forbidden constant {forbidden!r} in {path}"
                     )
@@ -1829,3 +1846,301 @@ def test_score_candidate_penalizes_unrelated_artist_only_matches() -> None:
         artist="Anna",
     )
     assert hires_song_score > kanji_song_score > tarot_score
+
+
+def test_song_matching_views_ranking_boost_and_bounds() -> None:
+    """`score_candidate` adds bounded views boost without overriding title mismatches."""
+    from hakimi_plugin_sdk.song_matching import score_candidate
+
+    base_kwargs: dict[str, Any] = {
+        "title": "晴天 - 周杰伦",
+        "uploader": "音乐搬运",
+        "duration_sec": 269.0,
+        "query": "周杰伦 晴天",
+        "title_hint": "晴天",
+        "artist": "周杰伦",
+    }
+    base = score_candidate(**base_kwargs)
+    assert score_candidate(**base_kwargs, views=None) == base
+    assert score_candidate(**base_kwargs, views=9_999) == base
+    assert score_candidate(**base_kwargs, views=10_000) == pytest.approx(base + 0.5)
+    assert score_candidate(**base_kwargs, views=99_999) == pytest.approx(base + 0.5)
+    assert score_candidate(**base_kwargs, views=100_000) == pytest.approx(base + 1.0)
+    assert score_candidate(**base_kwargs, views=999_999) == pytest.approx(base + 1.0)
+    assert score_candidate(**base_kwargs, views=1_000_000) == pytest.approx(base + 1.5)
+    assert score_candidate(**base_kwargs, views=50_000_000) == pytest.approx(base + 1.5)
+    assert score_candidate(**base_kwargs, views=-50) == base
+    assert score_candidate(**base_kwargs, views=True) == base  # type: ignore[arg-type]
+
+    # Viral unrelated artist-only video still loses to zero-view title-matched song
+    viral_tarot = score_candidate(
+        title="Anna塔罗—这个行动迟缓的人，对你的感情是认真的！",
+        uploader="Anna塔罗",
+        duration_sec=260.0,
+        query="Anna 枝垂樱",
+        title_hint="枝垂樱",
+        artist="Anna",
+        views=5_000_000,
+    )
+    matched_song = score_candidate(
+        title="枝垂桜 - Anna",
+        uploader="普通UP",
+        duration_sec=220.0,
+        query="Anna 枝垂樱",
+        title_hint="枝垂樱",
+        artist="Anna",
+        views=0,
+    )
+    assert matched_song > viral_tarot
+
+
+def test_song_matching_pure_title_fallback_query() -> None:
+    """`pure_title_fallback_query` strips artist cleanly and rejects leading option flags."""
+    from hakimi_plugin_sdk.song_matching import pure_title_fallback_query
+
+    assert pure_title_fallback_query("Anna 枝垂樱", title="枝垂樱", artist="Anna") == "枝垂樱"
+    assert pure_title_fallback_query("Anna 枝垂樱", artist="Anna") == "枝垂樱"
+    assert pure_title_fallback_query("周杰伦 晴天", title="周杰伦 晴天", artist="周杰伦") == "晴天"
+    assert pure_title_fallback_query("Anna - 枝垂樱", artist="Anna") == ""
+    assert pure_title_fallback_query("Anna - 枝垂樱", title="-枝垂樱", artist="Anna") == ""
+    assert pure_title_fallback_query("Anna - 枝垂樱", title="枝垂樱", artist="Anna") == "枝垂樱"
+    assert pure_title_fallback_query("枝垂樱", title="枝垂樱", artist="Anna") == ""
+    assert pure_title_fallback_query("枝垂樱", title="枝垂樱", artist="") == ""
+    assert pure_title_fallback_query("Anna", artist="Anna") == ""
+
+
+def test_song_matching_rank_bilibili_search_items() -> None:
+    """`rank_bilibili_search_items` filters dirty rows, validates BVIDs, and ranks by views."""
+    from hakimi_plugin_sdk.song_matching import rank_bilibili_search_items
+
+    items = [
+        {
+            "bvid": "NOT_A_BVID",
+            "title": "晴天 - 周杰伦",
+            "author": "BAD",
+            "duration": "4:29",
+            "views": 9_999_999,
+        },
+        {
+            "bvid": "BV1xx411c7mD",
+            "title": "【AI孙燕姿】晴天 翻唱",
+            "author": "AI翻唱",
+            "duration": "4:29",
+            "views": 5_000_000,
+        },
+        {
+            "bvid": "BV1ab411c7mD",
+            "title": "晴天 - 周杰伦",
+            "author": "ShortClip",
+            "duration": "0:45",
+            "views": 2_000_000,
+        },
+        {
+            "bvid": "BV1Q541167Qg",
+            "title": '<em class="keyword">晴天</em> - 周杰伦',
+            "author": "音乐存档",
+            "duration": "4:29",
+            "views": 3_200,
+        },
+        {
+            "bvid": "BV1H541167Qg",
+            "title": '<em class="keyword">晴天</em> - 周杰伦',
+            "author": "音乐存档",
+            "duration": "4:29",
+            "views": 1_800_000,
+        },
+        {
+            "bvid": "BV1H541167Qg",
+            "title": "晴天 - 周杰伦 duplicate",
+            "author": "dup",
+            "duration": "4:29",
+            "views": 5_000_000,
+        },
+    ]
+    ranked = rank_bilibili_search_items(
+        items,
+        query="周杰伦 晴天",
+        title_hint="晴天",
+        artist="周杰伦",
+        limit=6,
+    )
+    assert len(ranked) == 2
+    assert ranked[0] == {
+        "candidate_id": "bilibili_public:BV1H541167Qg",
+        "provider": "bilibili_public",
+        "title": "晴天 - 周杰伦",
+        "uploader": "音乐存档",
+        "duration_sec": 269.0,
+        "url": "https://www.bilibili.com/video/BV1H541167Qg",
+        "score": round(ranked[0]["score"], 2),
+    }
+    assert ranked[1]["candidate_id"] == "bilibili_public:BV1Q541167Qg"
+    assert ranked[0]["score"] == pytest.approx(ranked[1]["score"] + 1.5)
+
+    top_one = rank_bilibili_search_items(
+        items, query="周杰伦 晴天", title_hint="晴天", artist="周杰伦", limit=1
+    )
+    assert len(top_one) == 1
+    assert top_one[0]["candidate_id"] == "bilibili_public:BV1H541167Qg"
+
+
+async def test_bilibili_public_provider_passes_play_views_to_scoring() -> None:
+    """`BilibiliPublicProvider.search` passes numeric `play` counts into `score_candidate`."""
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/x/frontend/finger/spi" in url:
+            return httpx.Response(200, json={"code": 0, "data": {}})
+        if "/x/web-interface/nav" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "wbi_img": {
+                            "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                            "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+                        }
+                    },
+                },
+            )
+        if "/x/web-interface/wbi/search/type" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "result": [
+                            {
+                                "bvid": "BV1aa41167Qg",
+                                "title": "晴天 - 周杰伦",
+                                "author": "UP主A",
+                                "duration": "4:29",
+                                "play": 500,
+                            },
+                            {
+                                "bvid": "BV1bb41167Qg",
+                                "title": "晴天 - 周杰伦",
+                                "author": "UP主B",
+                                "duration": "4:29",
+                                "play": 1_200_000,
+                            },
+                            {
+                                "bvid": "BV1cc41167Qg",
+                                "title": "晴天 - 周杰伦",
+                                "author": "UP主C",
+                                "duration": "4:29",
+                                "play": "--",
+                            },
+                        ]
+                    },
+                },
+            )
+        raise AssertionError(f"unexpected URL: {url}")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        follow_redirects=False,
+    ) as http:
+        prov = BilibiliPublicProvider(http=http)
+        cands = await prov.search("周杰伦 晴天", title_hint="晴天", artist="周杰伦", limit=5)
+    assert len(cands) == 3
+    assert cands[0].source_id == "BV1bb41167Qg"
+    assert cands[0].score == pytest.approx(cands[1].score + 1.5)
+
+
+async def test_bili_search_video_limit_12_and_rpc_cap() -> None:
+    """`bili.search` allows video `limit` up to 12 while keeping default 10 and user cap 10."""
+    from hakimi_plugin_sdk import PluginRuntimeConfig, bili_http
+    from plugins.bilibili.plugin_main import BilibiliPlugin
+
+    bvid_suffixes = "123456789ABCDEF"
+    video_rows = [
+        {
+            "bvid": f"BV1xx411c7m{suffix}",
+            "title": f"歌曲候选 {i}",
+            "author": f"UP{i}",
+            "mid": 1000 + i,
+            "duration": "4:00",
+            "play": 10_000 * (i + 1),
+        }
+        for i, suffix in enumerate(bvid_suffixes)
+    ]
+    user_rows = [
+        {
+            "mid": 2000 + i,
+            "uname": f"音乐人{i}",
+            "usign": "bio",
+            "fans": 1000,
+            "videos": 10,
+            "level": 6,
+        }
+        for i in range(15)
+    ]
+
+    assert len(bili_http.parse_search_results({"result": video_rows}, search_type="video")) == 10
+    assert (
+        len(bili_http.parse_search_results({"result": video_rows}, search_type="video", limit=12))
+        == 12
+    )
+    assert (
+        len(bili_http.parse_search_results({"result": video_rows}, search_type="video", limit=20))
+        == 12
+    )
+    assert (
+        len(
+            bili_http.parse_search_results({"result": user_rows}, search_type="bili_user", limit=12)
+        )
+        == 10
+    )
+
+    plugin = BilibiliPlugin(
+        PluginRuntimeConfig(
+            ws_url="ws://127.0.0.1:12141/ws/plugins",
+            plugin_id="bilibili_surf",
+            token="test-token",
+            display_name="B站冲浪",
+        )
+    )
+    # Verify real BiliAccountBase.search enforces 12 for video and 10 for bili_user
+    plugin.engine.policy = plugin.engine.policy.model_copy(update={"allow_search": True})
+    plugin.engine.keys = ("7cd084941338484aae1ad9425b84077c", "4932caff0ff746eab6f01bf08b70ac45")
+
+    async def _fake_request(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        del path
+        st = (params or {}).get("search_type")
+        return {"result": user_rows if st == "bili_user" else video_rows}
+
+    plugin.engine._request = _fake_request  # type: ignore[method-assign]
+    try:
+        res_default = await plugin.engine.search("晴天", search_type="video")
+        res_12 = await plugin.engine.search("晴天", search_type="video", limit=12)
+        res_20 = await plugin.engine.search("晴天", search_type="video", limit=20)
+        res_user_12 = await plugin.engine.search("周杰伦", search_type="bili_user", limit=12)
+        assert len(res_default["items"]) == 10
+        assert len(res_12["items"]) == 12
+        assert len(res_20["items"]) == 12
+        assert len(res_user_12["items"]) == 10
+
+        seen_calls: list[tuple[str, str, int, int]] = []
+
+        async def _fake_search(
+            keyword: str, *, search_type: str = "video", page: int = 1, limit: int = 10
+        ) -> dict[str, Any]:
+            seen_calls.append((keyword, search_type, page, limit))
+            return {"keyword": keyword, "search_type": search_type, "page": page, "items": []}
+
+        plugin.engine.search = _fake_search  # type: ignore[method-assign]
+        await plugin._rpc_search({"keyword": "晴天", "search_type": "video"})
+        await plugin._rpc_search({"keyword": "晴天", "search_type": "video", "limit": 12})
+        await plugin._rpc_search({"keyword": "晴天", "search_type": "video", "limit": 99})
+        await plugin._rpc_search({"keyword": "周杰伦", "search_type": "bili_user", "limit": 12})
+    finally:
+        await plugin.close()
+
+    assert seen_calls == [
+        ("晴天", "video", 1, 10),
+        ("晴天", "video", 1, 12),
+        ("晴天", "video", 1, 12),
+        ("周杰伦", "bili_user", 1, 10),
+    ]

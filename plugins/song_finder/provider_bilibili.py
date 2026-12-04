@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -27,6 +28,14 @@ from hakimi_plugin_sdk.bili_wbi import (
 from hakimi_plugin_sdk.bili_wbi import (
     wbi_sign as sdk_wbi_sign,
 )
+from hakimi_plugin_sdk.song_matching import (
+    MAX_SOURCE_DURATION_SEC,
+    MIN_SOURCE_DURATION_SEC,
+    is_clean_source_candidate,
+    parse_duration_seconds,
+    score_candidate,
+    strip_html_tags,
+)
 
 from .common import (
     _ANON_BUVID_VAL_RE,
@@ -37,17 +46,11 @@ from .common import (
     DEFAULT_MAX_DOWNLOAD_BYTES,
     MAX_HTTP_JSON_BYTES,
     MAX_SEARCH_LIMIT,
-    MAX_SOURCE_DURATION_SEC,
     MIN_DOWNLOAD_BYTES,
     MIN_OUTPUT_BYTES_LIMIT,
-    MIN_SOURCE_DURATION_SEC,
     ProviderRiskControlError,
     SongCandidate,
     SongFinderError,
-    _strip_html,
-    is_clean_source_candidate,
-    parse_duration_seconds,
-    score_candidate,
     validate_bili_cdn_url,
 )
 from .media import _AsyncBufferedFileWriter
@@ -315,8 +318,8 @@ class BilibiliPublicProvider:
             bvid = str(row.get("bvid") or "").strip()
             if not _BVID_RE.fullmatch(bvid):
                 continue
-            title = _strip_html(row.get("title") or "")
-            uploader = _strip_html(row.get("author") or "")
+            title = strip_html_tags(row.get("title") or "")
+            uploader = strip_html_tags(row.get("author") or "")
             dur = parse_duration_seconds(row.get("duration"))
             if dur is None:
                 continue
@@ -329,6 +332,17 @@ class BilibiliPublicProvider:
                 candidate_info, min_duration_sec=min_d, max_duration_sec=max_d
             ):
                 continue
+            raw_play = row.get("play")
+            views: int | None = None
+            if (
+                isinstance(raw_play, int | float)
+                and not isinstance(raw_play, bool)
+                and math.isfinite(raw_play)
+                and raw_play >= 0
+            ):
+                views = int(raw_play)
+            elif isinstance(raw_play, str) and raw_play.strip().isdigit():
+                views = int(raw_play.strip())
             candidates.append(
                 SongCandidate(
                     provider=self.provider_id,
@@ -344,6 +358,7 @@ class BilibiliPublicProvider:
                         query=clean_query,
                         title_hint=title_hint,
                         artist=artist,
+                        views=views,
                     ),
                 )
             )

@@ -919,7 +919,8 @@ def parse_search_results(
     data: dict[str, Any], *, search_type: str = "video", limit: int = 10
 ) -> list[dict[str, Any]]:
     """Parse WBI ``/x/web-interface/wbi/search/type`` results (``video`` or ``bili_user``)."""
-    cap = max(1, min(int(limit), 10))
+    max_limit = 12 if search_type == "video" else 10
+    cap = max(1, min(int(limit), max_limit))
     raw_list = data.get("result")
     if not isinstance(raw_list, list):
         return []
@@ -2685,8 +2686,9 @@ class BiliAccountProtocolMixin:
         if st not in {"video", "bili_user"}:
             raise self._error_cls("invalid_search_type")
         p = max(1, min(int(page), 5)) if isinstance(page, int) and not isinstance(page, bool) else 1
+        max_limit = 12 if st == "video" else 10
         cap = (
-            max(1, min(int(limit), 10))
+            max(1, min(int(limit), max_limit))
             if isinstance(limit, int) and not isinstance(limit, bool)
             else 10
         )
