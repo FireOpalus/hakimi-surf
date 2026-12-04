@@ -67,7 +67,7 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _BVID_RE = re.compile(r"^BV[1-9A-HJ-NP-Za-km-z]{10}\Z")
 _YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}\Z")
 _CANDIDATE_ID_RE = re.compile(r"^(youtube|bilibili_public):([A-Za-z0-9_-]{4,32})\Z")
-_ANON_BUVID_VAL_RE = re.compile(r"^[A-Za-z0-9_.%=-]{8,160}\Z")
+_ANON_BUVID_VAL_RE = re.compile(r"^[A-Za-z0-9_.%+/=-]{8,160}\Z")
 _YOUTUBE_HOSTS = frozenset(
     {
         "youtube.com",
