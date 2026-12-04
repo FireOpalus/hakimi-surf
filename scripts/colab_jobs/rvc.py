@@ -140,37 +140,38 @@ def _find_local_ref_voice(
                     return stem_match
         return None
 
-    for base in search_dirs:
+    def _priority(name: str) -> int:
+        low = name.strip().lower()
+        if low == "hakimi_sing.wav":
+            return 0
+        if low.startswith("hakimi_sing") and low.endswith(".wav"):
+            return 1
+        if low.startswith("hakimi_sing"):
+            return 2
+        if low == "hakimi_ref.wav":
+            return 3
+        if low.startswith("hakimi_ref") and low.endswith(".wav"):
+            return 4
+        if low.startswith("hakimi_ref"):
+            return 5
+        return 6
+
+    candidates: list[tuple[int, int, float, str, Path]] = []
+    for dir_idx, base in enumerate(search_dirs):
         if not base.is_dir():
             continue
-        exact_default = base / "hakimi_ref.wav"
-        if exact_default.is_file():
-            return exact_default
-        prefixed = sorted(
-            (
-                p
-                for p in base.iterdir()
-                if p.is_file()
-                and p.name.lower().startswith("hakimi_ref")
-                and p.suffix.lower() in _SUPPORTED_REF_AUDIO_EXTS
-            ),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if prefixed:
-            return prefixed[0]
-        any_audio = sorted(
-            (
-                p
-                for p in base.iterdir()
-                if p.is_file() and p.suffix.lower() in _SUPPORTED_REF_AUDIO_EXTS
-            ),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if any_audio:
-            return any_audio[0]
-    return None
+        for p in base.iterdir():
+            if not p.is_file() or p.suffix.lower() not in _SUPPORTED_REF_AUDIO_EXTS:
+                continue
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            candidates.append((_priority(p.name), dir_idx, -mtime, p.name.lower(), p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[:4])
+    return candidates[0][4]
 
 
 def _normalize_candidate_entry(raw: dict[str, Any]) -> dict[str, Any]:

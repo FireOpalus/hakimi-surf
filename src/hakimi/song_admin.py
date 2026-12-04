@@ -70,6 +70,7 @@ _BAD_REQUEST_CODES = frozenset(
         "invalid_song_clip",
         "invalid_song_duration",
         "invalid_song_sections",
+        "invalid_song_source",
         "audio_duration_invalid",
         "invalid_drive_file_id",
         "song_source_required",
@@ -182,6 +183,8 @@ class LearnSongBody(BaseModel):
     skip_dereverb: bool | None = None
     inbox_filename: str = Field(default="", max_length=200)
     inbox_file_id: str = Field(default="", max_length=256)
+    candidate_id: str = Field(default="", max_length=240)
+    source_bvid: str = Field(default="", max_length=240)
     auto_search: bool = True
     gpu: str | None = Field(default=None, max_length=16)
 
@@ -711,12 +714,18 @@ async def learn(request: Request):
             )
             if hasattr(lib, "_compute_configured") and not lib._compute_configured():
                 raise Rejected("colab_unconfigured")
+            raw_candidate = (
+                payload.candidate_id
+                if payload.candidate_id.strip()
+                else (payload.source_bvid or payload.candidate_id)
+            )
             parse_learn_song_source(
                 clean_title=params.title,
                 audio_bytes=None,
                 audio_filename="",
                 inbox_filename=payload.inbox_filename,
                 inbox_file_id=payload.inbox_file_id,
+                candidate_id=raw_candidate,
                 auto_search=payload.auto_search,
                 max_learn_upload_bytes=MAX_LEARN_UPLOAD_BYTES,
             )
@@ -747,6 +756,7 @@ async def learn(request: Request):
                 skip_dereverb=payload.skip_dereverb,
                 inbox_filename=payload.inbox_filename,
                 inbox_file_id=payload.inbox_file_id,
+                candidate_id=raw_candidate,
                 auto_search=payload.auto_search,
                 gpu=payload.gpu,
                 requester="admin",

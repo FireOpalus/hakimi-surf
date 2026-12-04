@@ -20,6 +20,8 @@ log = logging.getLogger("hakimi")
 
 _LEARN_SONG_ACTION_NAME = "song_studio.learn_song"
 _SWITCH_SONG_VERSION_ACTION_NAME = "song_studio.switch_version"
+_CONTEXT_BVID_RE = re.compile(r"(?<![A-Za-z0-9_])(BV[1-9A-HJ-NP-Za-km-z]{10})(?![A-Za-z0-9_])")
+_EXACT_BVID_RE = re.compile(r"^BV[1-9A-HJ-NP-Za-km-z]{10}\Z")
 
 
 class _LearnSongArgs(BaseModel):
@@ -28,13 +30,24 @@ class _LearnSongArgs(BaseModel):
     title: str = Field(min_length=1, max_length=60, description="歌曲名称")
     artist: str = Field(default="", max_length=40, description="原唱歌手（可选）")
     tags: str = Field(default="", max_length=80, description="风格标签（可选）")
+    source_bvid: str = Field(
+        default="",
+        max_length=240,
+        description=(
+            "可选：B站 BV 号（如 BV1oG4y1U77G）、B站/YouTube 视频链接或 candidate_id；"
+            "主人直接给出原曲 BV 号或链接时必填，后台将定向抓取该视频音频开练"
+        ),
+    )
     engine: Literal["dual", "yingmusic_svc", "seed_vc", "rvc"] = Field(
         default="dual",
         description="翻唱引擎：dual（默认双引擎猫猫亲挑）/ yingmusic_svc / seed_vc / rvc",
     )
     ref_voice: str = Field(default="", max_length=160, description="参考干声文件名（可选）")
     pitch: int = Field(default=0, ge=-24, le=24, description="升降调半音数（-24..24，默认0）")
-    auto_search: bool = Field(default=True, description="未附带音频时是否自动检索原版伴奏/原唱")
+    auto_search: bool = Field(
+        default=True,
+        description="未附带音频或 BV 号时是否自动检索原版伴奏/原唱",
+    )
 
 
 class _SwitchSongVersionArgs(BaseModel):
@@ -104,7 +117,8 @@ class _ServiceOwnerActionsMixin:
                     "action_name": _LEARN_SONG_ACTION_NAME,
                     "description": (
                         "用 Colab 学唱一首新歌并加入歌单"
-                        "（默认双引擎亲听自选，支持附带音频或自动检索原曲）"
+                        "（默认双引擎亲听自选；支持附带音频、直接填入主人给出的 B 站 BV 号或 "
+                        "B 站/YouTube 视频链接 `source_bvid` 定向抓取原曲，或自动检索原曲）"
                     ),
                     "arguments": schema.get("properties", {}),
                     "required": list(schema.get("required", ())),
@@ -234,6 +248,20 @@ class _ServiceOwnerActionsMixin:
                     )
                     return
 
+        raw_source = args.source_bvid.strip()
+        if not raw_source and audio_bytes is None and context_message is not None:
+            msg_text = getattr(context_message, "text", "") or ""
+            bv_match = _CONTEXT_BVID_RE.search(msg_text)
+            if bv_match:
+                raw_source = bv_match.group(1)
+            else:
+                for vid in getattr(context_message, "video_ids", ()) or ():
+                    if isinstance(vid, str):
+                        cand = vid.strip()
+                        if _EXACT_BVID_RE.fullmatch(cand):
+                            raw_source = cand
+                            break
+
         try:
             req_kwargs: dict[str, Any] = {
                 "artist": args.artist.strip(),
@@ -245,6 +273,8 @@ class _ServiceOwnerActionsMixin:
                 "auto_search": args.auto_search,
                 "requester": "owner_chat",
             }
+            if raw_source:
+                req_kwargs["candidate_id"] = raw_source
             if args.ref_voice.strip():
                 req_kwargs["ref_voice"] = args.ref_voice.strip()
             await songs.request_learn_song(title, **req_kwargs)
@@ -256,9 +286,14 @@ class _ServiceOwnerActionsMixin:
                 reason,
             )
             prep_notices = {
+                "invalid_song_source": (
+                    f"准备学《{title}》时发现指定的原曲 BV 号或视频链接格式无效"
+                    "（未创建 Colab 作业），请核对 B 站 BV 号（如 BV1oG4y1U77G）或 "
+                    "B 站/YouTube 视频链接后再发给我喵~"
+                ),
                 "source_not_found": (
                     f"刚刚帮 BOISER 找《{title}》的原曲没找到干净原版（未创建 Colab 作业），"
-                    "可以把原曲直接发给我或传到云盘 inbox/ 再开练喵~"
+                    "可以把原曲音频或 B 站 BV 号直接发给我，或传到云盘 inbox/ 再开练喵~"
                 ),
                 "song_finder_remote_unavailable": (
                     f"独立找歌插件（song_finder）当前离线或不可用，暂时没法自动搜《{title}》"

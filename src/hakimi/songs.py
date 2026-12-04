@@ -127,6 +127,7 @@ from .song_schemas import (
     match_song_section,
     normalize_cover_engine,
     normalize_song_sections,
+    normalize_song_source_candidate,
     normalize_song_takes,
     normalize_take_key,
     parse_learn_song_params,
@@ -248,6 +249,7 @@ __all__ = [
     "normalize_cover_engine",
     "normalize_song_audio",
     "normalize_song_sections",
+    "normalize_song_source_candidate",
     "normalize_song_takes",
     "normalize_take_key",
     "parse_sing_segment",
@@ -1309,6 +1311,7 @@ class SongLibrary:
         audio_filename: str = "",
         inbox_filename: str = "",
         inbox_file_id: str = "",
+        candidate_id: str = "",
         auto_search: bool = True,
         backing_gain_db: float | None = None,
         skip_backing: bool | None = None,
@@ -1316,7 +1319,7 @@ class SongLibrary:
         gpu: str | None = None,
         requester: str = "owner",
     ) -> dict[str, Any]:
-        """Submit an asynchronous Colab SVC/RVC cover job via upload, inbox, or auto-search."""
+        """Submit an async Colab SVC/RVC cover job via upload, inbox, candidate, or search."""
         params = parse_learn_song_params(
             title=title,
             artist=artist,
@@ -1335,6 +1338,7 @@ class SongLibrary:
             skip_dereverb=skip_dereverb,
             gpu=gpu,
         )
+        clean_candidate = normalize_song_source_candidate(candidate_id)
         if not self._compute_configured():
             raise Rejected("colab_unconfigured")
         await self.initialize()
@@ -1345,6 +1349,7 @@ class SongLibrary:
             audio_filename=audio_filename,
             inbox_filename=inbox_filename,
             inbox_file_id=inbox_file_id,
+            candidate_id=clean_candidate,
             auto_search=auto_search,
             max_learn_upload_bytes=MAX_LEARN_UPLOAD_BYTES,
         )
@@ -1364,6 +1369,7 @@ class SongLibrary:
             prepared_upload=source.prepared_upload,
             inbox_filename=source.inbox_filename,
             inbox_file_id=source.inbox_file_id,
+            candidate_id=source.candidate_id,
             payload=payload,
         )
 
