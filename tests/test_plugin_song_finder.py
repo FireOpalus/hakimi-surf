@@ -1747,3 +1747,54 @@ async def test_song_finder_engine_artist_fallback_preserves_artist_ranking(
     assert seen_queries == [("Anna 枝垂樱", "Anna"), ("枝垂樱", "Anna")]
     assert fetched.source_id == "BV1cZRXBdERz"
     assert fetched.skipped_providers == {}
+
+
+async def test_bilibili_provider_buvid4_slash_and_v_voucher_risk_control() -> None:
+    """Anonymous spi `b_4` containing `/` is preserved and `v_voucher` trips risk control."""
+    seen_cookies: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/x/frontend/finger/spi" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "b_3": "ABC12345-6789-0DEF-1234-567890ABCDEF12345infoc",
+                        "b_4": "ABCD/EFGH+1234==5678.90-XYZ_99999999999999999999",
+                    },
+                },
+            )
+        if "/x/web-interface/nav" in url:
+            seen_cookies.append(request.headers.get("cookie", ""))
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "wbi_img": {
+                            "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                            "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png",
+                        }
+                    },
+                },
+            )
+        if "/x/web-interface/wbi/search/type" in url:
+            seen_cookies.append(request.headers.get("cookie", ""))
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {"v_voucher": "voucher_test_token"}},
+            )
+        raise AssertionError(f"unexpected URL: {url}")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        follow_redirects=False,
+    ) as http:
+        prov = BilibiliPublicProvider(http=http)
+        with pytest.raises(ProviderRiskControlError) as exc_info:
+            await prov.search("枝垂樱")
+        assert exc_info.value.code == "v_voucher"
+        assert prov._buvid_cookie == ""
+    assert any("buvid3=" in ck and "buvid4=ABCD/EFGH+1234==" in ck for ck in seen_cookies)

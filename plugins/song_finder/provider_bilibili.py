@@ -299,11 +299,12 @@ class BilibiliPublicProvider:
         if payload.get("code") != 0:
             raise SongFinderError("source_not_found", provider=self.provider_id)
 
-        rows = (
-            (payload.get("data") or {}).get("result")
-            if isinstance(payload.get("data"), dict)
-            else None
-        )
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else None
+        if isinstance(data, dict) and data.get("v_voucher"):
+            self._buvid_cookie = ""
+            self._buvid_expires_at = 0.0
+            raise ProviderRiskControlError(self.provider_id, "v_voucher")
+        rows = data.get("result") if isinstance(data, dict) else None
         if not isinstance(rows, list):
             return []
 
