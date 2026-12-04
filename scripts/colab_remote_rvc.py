@@ -520,6 +520,8 @@ def detect_vocal_energy_chorus_start(
     clip_duration_sec: float,
     *,
     intro_skip_ratio: float = 0.12,
+    outro_skip_ratio: float = 0.22,
+    outro_min_total_sec: float = 180.0,
 ) -> float | None:
     """Locate the highest sustained vocal RMS energy window as a DSP chorus fallback."""
     try:
@@ -543,13 +545,22 @@ def detect_vocal_energy_chorus_start(
     if max_idx <= 4:
         min_idx = 0
 
+    # On full-length tracks (>= 3 min), avoid selecting loud wordless choir/ad-lib outros
+    # in the final ~22% of the song when a chorus window fits earlier.
+    search_max_idx = max_idx
+    if outro_skip_ratio > 0.0 and effective_total >= outro_min_total_sec:
+        capped_end = int(round(len(bins) * max(0.5, 1.0 - outro_skip_ratio)))
+        candidate_max_idx = capped_end - win_bins
+        if candidate_max_idx >= min_idx:
+            search_max_idx = min(max_idx, candidate_max_idx)
+
     prefix = [0.0] * (len(bins) + 1)
     for idx, val in enumerate(bins):
         prefix[idx + 1] = prefix[idx] + val
 
     best_idx = min_idx
     best_score = -1.0
-    for start_idx in range(min_idx, max_idx + 1):
+    for start_idx in range(min_idx, search_max_idx + 1):
         score = prefix[start_idx + win_bins] - prefix[start_idx]
         if score > best_score:
             best_score = score
@@ -559,7 +570,7 @@ def detect_vocal_energy_chorus_start(
     win_peak = max(bins[best_idx : best_idx + win_bins])
     onset_thresh = win_peak * 0.35
     chosen_idx = best_idx
-    for offset in range(min(5, max_idx - best_idx + 1)):
+    for offset in range(min(5, search_max_idx - best_idx + 1)):
         if bins[best_idx + offset] >= onset_thresh:
             chosen_idx = best_idx + offset
             break
