@@ -445,6 +445,7 @@ class GroupPipeline:
                     "forward_ids": unique("forward_ids", 4),
                     "video_ids": unique("video_ids", 5),
                     "short_urls": unique("short_urls", 5),
+                    "card_urls": unique("card_urls", 4),
                     "context_status": unique("context_status", 5),
                 }
             )

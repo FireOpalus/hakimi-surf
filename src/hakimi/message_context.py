@@ -25,7 +25,19 @@ def sender_id(value) -> str:
 
 def annotate_images(images, uid, name, origin):
     return [
-        ref.model_copy(update={"sender_id": uid, "sender_nickname": name, "origin": origin})
+        ref.model_copy(
+            update={
+                "sender_id": uid,
+                "sender_nickname": name,
+                "origin": (
+                    "分享卡片封面"
+                    if getattr(ref, "is_card_preview", False) and origin == "当前消息"
+                    else f"{origin}·分享卡片封面"
+                    if getattr(ref, "is_card_preview", False)
+                    else origin
+                ),
+            }
+        )
         for ref in images
     ]
 
@@ -93,6 +105,7 @@ class MessageContextResolver:
                 "audios": rich.audios,
                 "video_ids": rich.video_ids,
                 "short_urls": rich.short_urls,
+                "card_urls": rich.card_urls,
                 "forward_ids": rich.forward_ids,
             }
         )
@@ -119,7 +132,12 @@ class MessageContextResolver:
         audios = annotate_audios(
             message.audios, message.user_id, message.sender_nickname, "当前消息"
         )
-        videos, shorts, forwards = list(message.video_ids), list(message.short_urls), []
+        videos, shorts, card_urls, forwards = (
+            list(message.video_ids),
+            list(message.short_urls),
+            list(message.card_urls),
+            [],
+        )
 
         def append_text(block):
             nonlocal text
@@ -136,6 +154,7 @@ class MessageContextResolver:
                 (audios, rich.audios, 64, lambda x: x.identity),
                 (videos, rich.video_ids, 5, lambda x: x),
                 (shorts, rich.short_urls, 5, lambda x: x),
+                (card_urls, rich.card_urls, 4, lambda x: x),
             ):
                 for value in values:
                     if len(target) < cap and key(value) not in [key(old) for old in target]:
@@ -165,6 +184,7 @@ class MessageContextResolver:
                         audios=annotate_audios(original.audios, original.user_id, name, "引用消息"),
                         video_ids=original.video_ids,
                         short_urls=original.short_urls,
+                        card_urls=original.card_urls,
                     )
                 )
                 forwards.extend(original.forward_ids)
@@ -191,6 +211,7 @@ class MessageContextResolver:
                 "audios": audios[:64],
                 "video_ids": videos[:5],
                 "short_urls": shorts[:5],
+                "card_urls": card_urls[:4],
                 "forward_ids": [],
                 "context_expanded": True,
                 "context_status": sorted(statuses),

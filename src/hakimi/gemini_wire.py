@@ -393,8 +393,18 @@ def _extract_usage_fields(result: Any) -> tuple[Any, Any, Any, Any, Any] | None:
         )
     um = getattr(result, "usage_metadata", None)
     if um is not None:
+        prompt_tokens = getattr(um, "prompt_token_count", None)
+        tool_prompt_tokens = getattr(um, "tool_use_prompt_token_count", None)
+        if (
+            isinstance(prompt_tokens, int)
+            and not isinstance(prompt_tokens, bool)
+            and isinstance(tool_prompt_tokens, int)
+            and not isinstance(tool_prompt_tokens, bool)
+            and tool_prompt_tokens > 0
+        ):
+            prompt_tokens += tool_prompt_tokens
         return (
-            getattr(um, "prompt_token_count", None),
+            prompt_tokens,
             getattr(um, "candidates_token_count", None),
             getattr(um, "thoughts_token_count", None),
             getattr(um, "cached_content_token_count", None),

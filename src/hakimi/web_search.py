@@ -36,6 +36,7 @@ log = logging.getLogger("hakimi")
 WEB_TOOLS_PLUGIN_ID = "web_tools"
 WEB_TOOLS_SEARCH_ACTION = "web_tools.search"
 _REMOTE_SEARCH_PROVIDERS = frozenset({"deepseek", "searxng", "tavily", "brave", "duckduckgo"})
+_ALLOWED_ATTEMPT_OVERRIDE_PROVIDERS = _REMOTE_SEARCH_PROVIDERS | {"remote", "url_context"}
 _REMOTE_CONNECTIVITY_ERRORS = frozenset(
     {
         "plugin_offline",
@@ -957,7 +958,7 @@ class WebSearch:
                 clean_override = str(provider_override).strip().lower()
                 provider = (
                     clean_override
-                    if clean_override in _REMOTE_SEARCH_PROVIDERS or clean_override == "remote"
+                    if clean_override in _ALLOWED_ATTEMPT_OVERRIDE_PROVIDERS
                     else "remote"
                 )
             else:
@@ -1014,7 +1015,7 @@ class WebSearch:
         clean_provider = (
             str(provider_override).strip().lower()
             if provider_override is not None
-            and str(provider_override).strip().lower() in (_REMOTE_SEARCH_PROVIDERS | {"remote"})
+            and str(provider_override).strip().lower() in _ALLOWED_ATTEMPT_OVERRIDE_PROVIDERS
             else None
         )
         async with self.store.transaction():

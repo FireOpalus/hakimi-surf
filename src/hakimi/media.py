@@ -20,6 +20,7 @@ from .media_fetch_base import (
     MediaFetchBase,
     MediaHTTPFailure,
     check_declared_byte_size,
+    create_pinned_media_session,
     decode_bounded_base64_payload,
     fetch_bounded_http_media,
 )
@@ -31,10 +32,15 @@ from .net_safety import validate_public_url
 from .security import Rejected
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_CARD_PREVIEW_IMAGE_BYTES = 5 * 1024 * 1024
 HTTP_IMAGE_TIMEOUT = 12
+CARD_PREVIEW_IMAGE_TIMEOUT = 6
+MIN_CARD_PREVIEW_LONG_EDGE = 120
+MIN_CARD_PREVIEW_SHORT_EDGE = 64
 MAX_ENCODED_JPEG_BYTES = 800 * 1024
 HTTP_FALLBACK_HOSTS = {"multimedia.nt.qq.com.cn", "gchat.qpic.cn"}
 _ALLOWED_IMAGE_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
+_ALLOWED_CARD_PREVIEW_CONTENT_TYPES = _ALLOWED_IMAGE_CONTENT_TYPES | {"image/jpg"}
 
 
 def _allowed_image_host(scheme: str, host: str, *, allow_http: bool) -> bool:
@@ -57,6 +63,21 @@ def validate_image_url(url: str, *, allow_http: bool = False) -> str:
         host_validator=lambda scheme, host: _allowed_image_host(
             scheme, host, allow_http=allow_http
         ),
+    )
+    if checked is None:
+        raise Rejected("image_origin_forbidden")
+    return checked
+
+
+def validate_public_image_url(url: str) -> str:
+    """Validate a public HTTPS/HTTP share-card cover image URL with strict SSRF guards."""
+    checked = validate_public_url(
+        url,
+        schemes=("https", "http"),
+        max_length=2048,
+        allow_fragment=False,
+        allow_ip_literal=False,
+        require_dotted_domain=True,
     )
     if checked is None:
         raise Rejected("image_origin_forbidden")
@@ -160,6 +181,8 @@ def normalize_image(
     *,
     standard_max_edge: int = 1600,
     tall_max_edge: int = 2560,
+    min_long_edge: int = 0,
+    min_short_edge: int = 0,
 ) -> ModelImage:
     try:
         with warnings.catch_warnings():
@@ -174,6 +197,11 @@ def normalize_image(
                     raise Rejected("image_format_or_size")
                 orig_raw_w, orig_raw_h = source.width, source.height
                 raw_long = max(orig_raw_w, orig_raw_h)
+                raw_short = min(orig_raw_w, orig_raw_h)
+                if (min_long_edge > 0 and raw_long < min_long_edge) or (
+                    min_short_edge > 0 and raw_short < min_short_edge
+                ):
+                    raise Rejected("card_preview_too_small")
                 raw_aspect = raw_long / max(1, min(orig_raw_w, orig_raw_h))
                 animated = bool(getattr(source, "is_animated", False))
                 if (
@@ -346,9 +374,40 @@ class ImageLoader(MediaFetchBase):
             require_non_empty=False,
         )
 
+    def _card_preview_client(self):
+        return create_pinned_media_session(
+            total_timeout=CARD_PREVIEW_IMAGE_TIMEOUT,
+            legacy_tls=False,
+        )
+
+    async def _http_card_preview(self, url: str, *, maximum: int) -> bytes:
+        card_max = min(maximum, MAX_CARD_PREVIEW_IMAGE_BYTES)
+        async with self._card_preview_client() as preview_client:
+            return await fetch_bounded_http_media(
+                preview_client,
+                url,
+                url_validator=validate_public_image_url,
+                max_bytes=card_max,
+                timeout_seconds=CARD_PREVIEW_IMAGE_TIMEOUT,
+                accept="image/jpeg,image/png,image/webp,image/gif",
+                http_error_factory=ImageHTTPFailure,
+                download_failed_code="image_download_failed",
+                too_large_code="image_too_large",
+                allowed_content_types=_ALLOWED_CARD_PREVIEW_CONTENT_TYPES,
+                max_redirects=2,
+                require_non_empty=True,
+            )
+
     async def _fetch_raw_with_client(self, client, ref, *, maximum: int) -> bytes:
         if ref.file_size and ref.file_size > maximum:
             raise Rejected("image_too_large")
+        if getattr(ref, "is_card_preview", False):
+            if not ref.url:
+                raise Rejected("image_url_unavailable")
+            raw = await self._http_card_preview(ref.url, maximum=maximum)
+            if len(raw) > min(maximum, MAX_CARD_PREVIEW_IMAGE_BYTES):
+                raise Rejected("image_too_large")
+            return raw
         if ref.file.startswith("plugin_media:"):
             return await self._fetch_plugin_media(
                 ref.file,
@@ -391,9 +450,15 @@ class ImageLoader(MediaFetchBase):
     async def _one(self, client, ref):
         maximum = min(self.s.image_max_bytes, MAX_IMAGE_BYTES)
         raw = await self._fetch_raw_with_client(client, ref, maximum=maximum)
+        if getattr(ref, "is_card_preview", False):
+            return await self.normalize(
+                raw,
+                min_long_edge=MIN_CARD_PREVIEW_LONG_EDGE,
+                min_short_edge=MIN_CARD_PREVIEW_SHORT_EDGE,
+            )
         return await self.normalize(raw)
 
-    async def normalize(self, raw):
+    async def normalize(self, raw, *, min_long_edge: int = 0, min_short_edge: int = 0):
         async with self.decode_slots:
             return await asyncio.to_thread(
                 normalize_image,
@@ -401,6 +466,8 @@ class ImageLoader(MediaFetchBase):
                 self.s.image_max_pixels,
                 standard_max_edge=self.s.image_standard_max_edge,
                 tall_max_edge=self.s.image_tall_max_edge,
+                min_long_edge=min_long_edge,
+                min_short_edge=min_short_edge,
             )
 
     def _current_edges(self):

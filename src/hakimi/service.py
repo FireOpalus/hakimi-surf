@@ -636,10 +636,11 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             _, links = await asyncio.gather(
                 hydrate(),
                 preview_links(
-                    message.command_text or message.text,
+                    message.text,
                     self.preview_slots,
                     budget_seconds=1.8,
                     plugin_bus=self.plugin_bus,
+                    extra_urls=message.card_urls,
                 ),
             )
             return links
@@ -843,7 +844,9 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 result = await self.store.admit(message)
             if (
                 result == "accepted"
-                and (message.images or message.audios or "http" in message.text)
+                and (
+                    message.images or message.audios or message.card_urls or "http" in message.text
+                )
                 and len(self.background_tasks) < 32
             ):
                 if len(self.enrichments) >= 256:

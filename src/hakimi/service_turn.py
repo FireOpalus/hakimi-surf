@@ -60,6 +60,7 @@ from .security import Rejected, authorize, clean_text, configured_secrets, owner
 from .session_manager import apply_audio_memory_tags, session_epoch
 from .social import owner_target_scope
 from .streaming import cancellable
+from .url_context import extract_readable_urls
 from .vector_codec import supports_kwarg
 from .voice_reply import explicit_voice_request
 from .web_search import (
@@ -551,6 +552,7 @@ class _ServiceTurnMixin:
                 "forward_ids": _unique("forward_ids", 4),
                 "video_ids": _unique("video_ids", 5),
                 "short_urls": _unique("short_urls", 5),
+                "card_urls": _unique("card_urls", 4),
                 "context_status": _unique("context_status", 5),
             }
         )
@@ -1767,6 +1769,87 @@ class _ServiceTurnMixin:
             )
         await self._message_guard(ctx)
 
+    async def _execute_url_context(
+        self, ctx: TurnContext, urls: list[str], *, context_hint: str = ""
+    ) -> None:
+        message = ctx.message
+        controller = self.store.runtime.web_search
+        self.store.groups.phase(message, "generating")
+        active_batch = self.store.groups.active.get(self.store.session_scope(message))
+        ctx.payload["url_context_status"] = "unavailable"
+        read_trace: dict[str, Any] = {}
+        try:
+            read_kwargs: dict[str, Any] = {
+                "context_hint": context_hint,
+                "before_call": ctx.guard,
+                "cancel_event": active_batch.cancel if active_batch else None,
+            }
+            if _callable_supports_kwarg(self.ai.read_urls, "read_trace"):
+                read_kwargs["read_trace"] = read_trace
+            findings = await self.ai.read_urls(
+                urls,
+                ctx.job["subject"],
+                **read_kwargs,
+            )
+            if findings and findings.strip() and controller.config.enabled:
+                ctx.payload["url_context_findings"] = findings
+                ctx.payload["url_context_status"] = "grounded"
+                await self.store.runtime.filters.record_generation(
+                    ctx.audit_id,
+                    diagnostics=read_trace.get("provider_diagnostics"),
+                    web_search=_build_web_search_audit("grounded", "url_context", read_trace),
+                )
+            else:
+                if not controller.config.enabled:
+                    ctx.payload["url_context_status"] = "disabled"
+                else:
+                    ctx.payload["url_context_status"] = "unreadable"
+                self.record("url_context_empty")
+                await self.store.runtime.filters.record_generation(
+                    ctx.audit_id,
+                    diagnostics=read_trace.get("provider_diagnostics"),
+                    web_search=_build_web_search_audit(
+                        "disabled" if not controller.config.enabled else "unavailable",
+                        "url_context",
+                        read_trace,
+                        reason="url_context_empty",
+                    ),
+                )
+        except Rejected as exc:
+            if str(exc) in _SEARCH_RETHROW_ERRORS:
+                raise
+            code = str(exc)
+            if code == "web_search_disabled":
+                ctx.payload["url_context_status"] = "disabled"
+                audit_status = "disabled"
+            elif code in {
+                "url_context_unreadable",
+                "url_context_retrieval_failed",
+                "url_context_not_invoked",
+            }:
+                ctx.payload["url_context_status"] = "unreadable"
+                audit_status = "unavailable"
+            else:
+                ctx.payload["url_context_status"] = "unavailable"
+                audit_status = "unavailable"
+            diagnostics = exc.provider_diagnostics or read_trace.get("provider_diagnostics")
+            self.record("url_context_failed", emit_audit=not diagnostics)
+            if diagnostics:
+                await self.store.runtime.event(
+                    "url_context_failed", "production", diagnostics=diagnostics
+                )
+            await self.store.runtime.filters.record_generation(
+                ctx.audit_id,
+                diagnostics=diagnostics,
+                web_search=_build_web_search_audit(
+                    audit_status,
+                    "url_context",
+                    read_trace,
+                    reason=code,
+                ),
+            )
+        await self._message_guard(ctx)
+
     def _bili_lookup_capability(
         self, ctx: TurnContext, *, allow_lookup: bool
     ) -> tuple[bool, bool, bool]:
@@ -2062,6 +2145,7 @@ class _ServiceTurnMixin:
         ctx.web_search_model_available = False
 
         query_name = getattr(ctx.intent, "module_query", None)
+        turn_urls = extract_readable_urls([*ctx.members, message], settings=self.s, limit=2)
         if allow_lookup and query_name in ctx.module_queries and not explicit_web:
             await self._message_guard(ctx)
             outcome = await self.life_engine.query(query_name)
@@ -2083,6 +2167,23 @@ class _ServiceTurnMixin:
                 ctx.payload["bili_lookup_owner_browse"] = True
             if can_bili_watch:
                 ctx.payload["bili_watch_available"] = True
+        elif (
+            turn_urls
+            and allow_lookup
+            and (not ctx.aff_active or ctx.caps.allow_search)
+            and not explicit_web
+            and hasattr(self.ai, "read_urls")
+        ):
+            if not controller.config.enabled:
+                ctx.payload["url_context_status"] = "disabled"
+            else:
+                preview_titles = [
+                    str(p.get("title", "")).strip()
+                    for p in ctx.previews
+                    if isinstance(p, dict) and str(p.get("title", "")).strip()
+                ]
+                hint = " / ".join(preview_titles[:2]) or raw_turn_text[:160]
+                await self._execute_url_context(ctx, turn_urls, context_hint=hint)
         elif (
             allow_lookup
             and (not ctx.aff_active or ctx.caps.allow_search)
@@ -2166,6 +2267,7 @@ class _ServiceTurnMixin:
         tier = getattr(ctx.intent, "tier", 2)
         if (
             ctx.payload.get("web_search_findings")
+            or ctx.payload.get("url_context_findings")
             or ctx.file_attachments
             or ctx.late_images
             or any(i.resolution == "high" for i in ctx.images)

@@ -1136,6 +1136,7 @@ class RuntimeState:
                 "forward_ids": [],
                 "video_ids": [],
                 "short_urls": [],
+                "card_urls": [],
                 "mentioned_ids": [],
                 "user_id": message.conversation_id if message.kind == "private" else "0",
             }

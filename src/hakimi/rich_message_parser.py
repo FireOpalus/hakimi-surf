@@ -11,6 +11,7 @@ from hakimi_plugin_sdk.bili_common import BV_RE, extract_url_bvid
 
 from .audio_media import valid_record_file_id, validate_audio_url
 from .models import AudioRef, FileRef, ImageRef
+from .net_safety import validate_public_url
 from .security import Rejected, clean_text
 
 BV = BV_RE
@@ -18,6 +19,26 @@ URL = re.compile(r"https?://[^\s\"'<>\\，。！？）]+")
 CQ = re.compile(r"\[CQ:([a-z_]+)((?:,[^\]]*)?)\]")
 MAX_FORWARD_NODES = 40
 MAX_FORWARD_CHARS = 20000
+_CARD_PRIMARY_URL_KEYS = frozenset({"jumpurl", "qqdocurl", "docurl", "targeturl", "weburl"})
+_CARD_SECONDARY_URL_KEYS = frozenset({"link", "url"})
+_CARD_IMAGE_KEYS = frozenset(
+    {
+        "preview",
+        "picurl",
+        "pic_url",
+        "cover",
+        "coverurl",
+        "cover_url",
+        "thumburl",
+        "thumb_url",
+        "imgurl",
+        "img_url",
+    }
+)
+_CARD_URL_FORBID_RE = re.compile(r"[\s<>\[\]\"'\\\x00-\x1f]")
+_CARD_HOST_PATH_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+/\S+$", re.I)
+_CARD_NON_PHOTO_EXT_RE = re.compile(r"\.(?:ico|svg)$", re.I)
+_CARD_IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|webp|gif|bmp|ico|svg)$", re.I)
 _LOCAL_FS_PREFIXES = (
     "/etc/",
     "/proc/",
@@ -129,6 +150,7 @@ class RichMessage:
     audios: list[AudioRef] = field(default_factory=list)
     video_ids: list[str] = field(default_factory=list)
     short_urls: list[str] = field(default_factory=list)
+    card_urls: list[str] = field(default_factory=list)
     forward_ids: list[str] = field(default_factory=list)
     truncated: bool = False
 
@@ -154,6 +176,60 @@ def cq_segments(raw: str) -> list[dict]:
 
 
 _extract_bili_url_bvid = extract_url_bvid
+
+
+def normalize_public_card_url(raw: str) -> str:
+    """Validate and normalize a non-Bilibili-video public URL extracted from a share card."""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    candidate = html.unescape(raw).strip().rstrip("。，）)】]》")
+    if not candidate:
+        return ""
+    if candidate.startswith("//"):
+        candidate = "https:" + candidate
+    checked = validate_public_url(
+        candidate,
+        schemes=("https", "http"),
+        max_length=2048,
+        allow_fragment=True,
+        allow_ip_literal=False,
+        require_dotted_domain=True,
+        forbid_chars_re=_CARD_URL_FORBID_RE,
+    )
+    if not checked:
+        return ""
+    parsed = urlsplit(checked)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host == "b23.tv" or _extract_bili_url_bvid(checked):
+        return ""
+    return checked
+
+
+def normalize_public_card_image_url(raw: str) -> str:
+    """Validate and normalize a public cover/thumbnail image URL from a share card."""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    candidate = html.unescape(raw).strip()
+    if not candidate:
+        return ""
+    if candidate.startswith("//"):
+        candidate = "https:" + candidate
+    elif "://" not in candidate and _CARD_HOST_PATH_RE.fullmatch(candidate):
+        candidate = "https://" + candidate
+    checked = validate_public_url(
+        candidate,
+        schemes=("https", "http"),
+        max_length=2048,
+        allow_fragment=False,
+        allow_ip_literal=False,
+        require_dotted_domain=True,
+        forbid_chars_re=_CARD_URL_FORBID_RE,
+    )
+    if not checked:
+        return ""
+    if _CARD_NON_PHOTO_EXT_RE.search(urlsplit(checked).path or ""):
+        return ""
+    return checked
 
 
 def extract_bili_links(value: str, *, limit: int = 5) -> tuple[list[str], list[str]]:
@@ -198,6 +274,7 @@ def extract_bili_links(value: str, *, limit: int = 5) -> tuple[list[str], list[s
 def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) -> RichMessage:
     result = RichMessage()
     pieces, direct = [], []
+    card_preview_images: list[ImageRef] = []
     remaining = 300
 
     def links(value: str):
@@ -209,6 +286,10 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
             if url not in result.short_urls and len(result.short_urls) < 5:
                 result.short_urls.append(url)
 
+    def add_card_url(url: str):
+        if url and url not in result.card_urls and len(result.card_urls) < 4:
+            result.card_urls.append(url)
+
     def add(value: str):
         if not isinstance(value, str):
             raise Rejected("invalid_segment")
@@ -217,23 +298,55 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
         if sum(map(len, pieces)) > max_chars:
             raise Rejected("message_too_large")
 
-    def card(value, depth=0):
+    def card(
+        value,
+        depth=0,
+        *,
+        primary_urls: list[str] | None = None,
+        secondary_urls: list[str] | None = None,
+        preview_imgs: list[str] | None = None,
+    ):
         nonlocal remaining
         remaining -= 1
         if depth > 8 or remaining < 0:
             raise Rejected("message_too_complex")
         if isinstance(value, dict):
             for key, child in value.items():
+                key_l = str(key).lower()
                 if isinstance(child, str):
                     links(child)
                     # Preserve instructions hidden in card titles/descriptions for the safety gate.
-                    if key.lower() in {"title", "desc", "description", "prompt", "content", "text"}:
+                    if key_l in {"title", "desc", "description", "prompt", "content", "text"}:
                         add(child)
+                    elif primary_urls is not None and key_l in _CARD_PRIMARY_URL_KEYS:
+                        if norm := normalize_public_card_url(child):
+                            if norm not in primary_urls:
+                                primary_urls.append(norm)
+                    elif secondary_urls is not None and key_l in _CARD_SECONDARY_URL_KEYS:
+                        if norm := normalize_public_card_url(child):
+                            if norm not in secondary_urls:
+                                secondary_urls.append(norm)
+                    elif preview_imgs is not None and key_l in _CARD_IMAGE_KEYS:
+                        if img_url := normalize_public_card_image_url(child):
+                            if img_url not in preview_imgs:
+                                preview_imgs.append(img_url)
                 elif isinstance(child, (dict, list)):
-                    card(child, depth + 1)
+                    card(
+                        child,
+                        depth + 1,
+                        primary_urls=primary_urls,
+                        secondary_urls=secondary_urls,
+                        preview_imgs=preview_imgs,
+                    )
         elif isinstance(value, list):
             for child in value:
-                card(child, depth + 1)
+                card(
+                    child,
+                    depth + 1,
+                    primary_urls=primary_urls,
+                    secondary_urls=secondary_urls,
+                    preview_imgs=preview_imgs,
+                )
         elif isinstance(value, str):
             links(value)
 
@@ -336,7 +449,61 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
                     except (ValueError, RecursionError):
                         raise Rejected("invalid_card") from None
                 add("[分享卡片]")
-                card(content)
+                before_bvids = len(result.video_ids)
+                before_shorts = len(result.short_urls)
+                primary_urls: list[str] = []
+                secondary_urls: list[str] = []
+                preview_imgs: list[str] = []
+                card(
+                    content,
+                    primary_urls=primary_urls,
+                    secondary_urls=secondary_urls,
+                    preview_imgs=preview_imgs,
+                )
+                page_urls = primary_urls or [
+                    u
+                    for u in secondary_urls
+                    if not _CARD_IMAGE_EXT_RE.search(urlsplit(u).path or "")
+                ]
+                for url in page_urls[:2]:
+                    add_card_url(url)
+                is_bili_video_card = (
+                    len(result.video_ids) > before_bvids or len(result.short_urls) > before_shorts
+                )
+                if not is_bili_video_card and preview_imgs:
+                    card_preview_images.append(
+                        ImageRef(
+                            url=preview_imgs[0],
+                            is_card_preview=True,
+                            origin="分享卡片封面",
+                        )
+                    )
+            elif kind == "share":
+                add("[分享卡片]")
+                before_bvids = len(result.video_ids)
+                before_shorts = len(result.short_urls)
+                for text_key in ("title", "content"):
+                    val = data.get(text_key)
+                    if isinstance(val, str) and val.strip():
+                        add(val)
+                raw_url = data.get("url")
+                if isinstance(raw_url, str) and raw_url.strip():
+                    links(raw_url)
+                    if norm := normalize_public_card_url(raw_url):
+                        add_card_url(norm)
+                is_bili_video_card = (
+                    len(result.video_ids) > before_bvids or len(result.short_urls) > before_shorts
+                )
+                raw_img = data.get("image")
+                if not is_bili_video_card and isinstance(raw_img, str):
+                    if img_url := normalize_public_card_image_url(raw_img):
+                        card_preview_images.append(
+                            ImageRef(
+                                url=img_url,
+                                is_card_preview=True,
+                                origin="分享卡片封面",
+                            )
+                        )
             elif kind == "forward":
                 ref = str(data.get("id", ""))
                 if re.fullmatch(r"[A-Za-z0-9_.=+\-]{1,256}", ref) and len(result.forward_ids) < 4:
@@ -373,6 +540,13 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
                 add("[其他消息段]")
 
     walk(message)
+    existing_image_ids = {img.identity for img in result.images}
+    for preview_ref in card_preview_images:
+        if len(result.images) >= 2:
+            break
+        if preview_ref.identity and preview_ref.identity not in existing_image_ids:
+            result.images.append(preview_ref)
+            existing_image_ids.add(preview_ref.identity)
     result.text = clean_text("\n".join(pieces))
     result.command_text = clean_text("".join(direct))
     return result
@@ -444,12 +618,13 @@ def parse_forward(data: dict, bot_id: str, *, include_authors: bool = False) -> 
                         result.truncated = True
             if rich.truncated:
                 result.truncated = True
-            for dest, values in (
-                (result.video_ids, rich.video_ids),
-                (result.short_urls, rich.short_urls),
+            for dest, values, cap in (
+                (result.video_ids, rich.video_ids, 5),
+                (result.short_urls, rich.short_urls, 5),
+                (result.card_urls, rich.card_urls, 4),
             ):
                 for value in values:
-                    if len(dest) < 5 and value not in dest:
+                    if len(dest) < cap and value not in dest:
                         dest.append(value)
             if sum(map(len, lines)) > MAX_FORWARD_CHARS - 500:
                 result.truncated = True
