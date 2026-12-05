@@ -161,8 +161,17 @@ async def preview_links(
     budget_seconds: float = 0.8,
     plugin_bus: Any = None,
     remote_only: bool | None = None,
+    extra_urls: list[str] | tuple[str, ...] | None = None,
 ):
-    urls = _extract_urls(text)
+    combined: list[str] = []
+    if extra_urls:
+        for item in extra_urls:
+            if isinstance(item, str) and (cleaned := item.strip()) and cleaned not in combined:
+                combined.append(cleaned)
+    for item in _extract_urls(text or ""):
+        if item not in combined:
+            combined.append(item)
+    urls = combined[:2]
     if not urls:
         return []
 

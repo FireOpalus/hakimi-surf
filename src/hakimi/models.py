@@ -15,6 +15,7 @@ class ImageRef(BaseModel):
     sender_nickname: str = Field(default="", max_length=80)
     origin: str = Field(default="", max_length=40)
     is_sticker: bool = False
+    is_card_preview: bool = False
 
     @property
     def identity(self) -> str:
@@ -86,6 +87,7 @@ class Message(BaseModel):
     forward_ids: list[str] = Field(default_factory=list, max_length=4)
     video_ids: list[str] = Field(default_factory=list, max_length=5)
     short_urls: list[str] = Field(default_factory=list, max_length=5)
+    card_urls: list[str] = Field(default_factory=list, max_length=4)
 
     @property
     def has_possible_alias(self) -> bool:

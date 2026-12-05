@@ -89,8 +89,17 @@ def _safe_detail(detail: str) -> str:
 
 
 _WEB_SEARCH_STATUSES = {"grounded", "unavailable", "disabled", "skipped_query"}
-_WEB_SEARCH_TRIGGERS = {"explicit", "gate", "model"}
-_WEB_SEARCH_PROVIDERS = {"google", "deepseek", "remote", "searxng", "tavily", "brave", "duckduckgo"}
+_WEB_SEARCH_TRIGGERS = {"explicit", "gate", "model", "url_context"}
+_WEB_SEARCH_PROVIDERS = {
+    "google",
+    "deepseek",
+    "remote",
+    "searxng",
+    "tavily",
+    "brave",
+    "duckduckgo",
+    "url_context",
+}
 _WEB_SEARCH_FALLBACKS = {"deepseek", "google"}
 
 

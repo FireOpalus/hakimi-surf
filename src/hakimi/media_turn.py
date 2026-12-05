@@ -103,6 +103,7 @@ async def load_message_images(
         if ref.identity not in seen and ref.identity not in blocked:
             selected.append((ref, message, "转发材料，原始作者未核实"))
             seen.add(ref.identity)
+    selected.sort(key=lambda entry: bool(getattr(entry[0], "is_card_preview", False)))
     omitted = max(0, len(selected) - limit)
     selected = selected[:limit]
     if not selected:
@@ -130,6 +131,8 @@ async def load_message_images(
             "origin": origin if ref.origin in {"", "当前消息"} else origin + " / " + ref.origin,
         }
         if loaded is None:
+            if getattr(ref, "is_card_preview", False):
+                continue
             data["status"] = (
                 service.images.failure_status(ref)
                 if hasattr(service.images, "failure_status")
@@ -340,7 +343,11 @@ async def expand_forwards(service: Any, message: Message) -> Message:
     seen_file_ids = {f.identity for f in files}
     audios = list(message.audios)
     seen_audio_ids = {a.identity for a in audios}
-    videos, shorts = list(message.video_ids), list(message.short_urls)
+    videos, shorts, card_urls = (
+        list(message.video_ids),
+        list(message.short_urls),
+        list(message.card_urls),
+    )
     statuses = set(message.context_status)
     for forward_id in message.forward_ids:
         rich = parse_forward(await service.sender.forward(forward_id), message.bot_id)
@@ -361,6 +368,7 @@ async def expand_forwards(service: Any, message: Message) -> Message:
                 seen_audio_ids.add(aref.identity)
         videos.extend(v for v in rich.video_ids if v not in videos)
         shorts.extend(u for u in rich.short_urls if u not in shorts)
+        card_urls.extend(u for u in rich.card_urls if u not in card_urls)
         # No recursive get_forward_msg calls: a quoted reference cannot fan out requests.
     text = "\n".join(texts)
     if len(text) > 24000:
@@ -384,6 +392,7 @@ async def expand_forwards(service: Any, message: Message) -> Message:
             "audios": audios,
             "video_ids": videos[:5],
             "short_urls": shorts[:5],
+            "card_urls": card_urls[:4],
             "forward_ids": [],
             "context_expanded": True,
             "context_status": sorted(statuses),
@@ -402,6 +411,7 @@ async def auto_save_meme(
             for item in reversed(candidates)
             if not _is_known_bot(service, item) and not _is_muted_sender(service, item)
             for img in reversed(item.images)
+            if not getattr(img, "is_card_preview", False)
         ),
         None,
     )
@@ -420,8 +430,16 @@ async def auto_save_meme(
                     and not _is_known_bot(service, replied)
                     and not _is_muted_sender(service, replied)
                 ):
-                    ref = replied.images[-1]
-                    break
+                    ref = next(
+                        (
+                            img
+                            for img in reversed(replied.images)
+                            if not getattr(img, "is_card_preview", False)
+                        ),
+                        None,
+                    )
+                    if ref is not None:
+                        break
         if ref is None:
             return False
         raw = await service.images.fetch_raw(ref, max_bytes=MAX_UPLOAD_BYTES)

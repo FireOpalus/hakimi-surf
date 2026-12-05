@@ -9,6 +9,8 @@ import re
 from decimal import Decimal
 from typing import Any
 
+from google.genai import types
+
 from hakimi_plugin_sdk.bili_common import extract_bvid
 
 from .attention import can_watch_video
@@ -17,7 +19,13 @@ from .bot_server import escape_data, prompt_context, untrusted_input
 from .context_budget import estimate_tokens
 from .decision_templates import DecisionTemplate, get_decision_template, parse_template_answers
 from .gateway import redact_excerpt
-from .gemini_wire import _FreeTierFallback, _validate_audios, probability, questions
+from .gemini_wire import (
+    VERTEX_STANDARD_PAYGO_HEADERS,
+    _FreeTierFallback,
+    _validate_audios,
+    probability,
+    questions,
+)
 from .media import ModelImage
 from .models import Message
 from .provider_diagnostics import (
@@ -35,6 +43,12 @@ from .security import Rejected
 from .store import DigestReviewCredit
 from .streaming import cancellable
 from .thinking_policy import preferences, supported_level
+from .url_context import (
+    URL_CONTEXT_INSTRUCTION,
+    build_url_context_prompt,
+    normalize_readable_url,
+    parse_url_context_result,
+)
 from .video_files import ModelVideo, run_guard
 from .web_search import (
     SEARCH_INSTRUCTION,
@@ -336,6 +350,284 @@ class _GeminiSearchScreenMixin:
                 )
             else:
                 await asyncio.shield(controller.finish(attempt, result))
+
+    async def read_urls(
+        self,
+        urls: list[str],
+        subject: str,
+        *,
+        context_hint: str = "",
+        before_call=None,
+        cancel_event=None,
+        read_trace: dict | None = None,
+    ) -> str:
+        """Read up to 2 public URLs via Gemini `url_context` in an isolated `store=False` call."""
+        clean_urls: list[str] = []
+        for raw in urls or []:
+            clean = normalize_readable_url(raw)
+            if clean and clean not in clean_urls:
+                clean_urls.append(clean)
+                if len(clean_urls) >= 2:
+                    break
+        if not clean_urls:
+            raise Rejected("url_context_no_urls")
+
+        controller = self.store.runtime.web_search
+
+        async def guard():
+            if not controller.config.enabled:
+                raise Rejected("web_search_disabled")
+            await run_guard(before_call)
+
+        await guard()
+        if hasattr(self, "_ensure_routing_ready"):
+            await self._ensure_routing_ready()
+        attempt = await controller.claim(provider_override="url_context")
+        attempts: list[dict] = []
+        retried = False
+        succeeded = False
+        try:
+            policy = preferences(self.s)
+            model_name = "gemini-4-" + policy.primary_model
+            read_level = supported_level(policy.primary_model, "low")
+            prompt_text = build_url_context_prompt(clean_urls, context_hint=context_hint)
+            timeout_sec = min(45, self.s.generation_timeout)
+
+            use_vertex = (
+                hasattr(self, "_should_use_vertex")
+                and self._should_use_vertex()
+                and getattr(self, "vertex_chat_client", None) is not None
+            )
+            vertex_circuit_state = "closed"
+            vertex_circuit_epoch = 0
+            vertex_probe_token = None
+            if use_vertex and hasattr(self, "_acquire_vertex_circuit"):
+                (
+                    vertex_circuit_state,
+                    _cooldown_left,
+                    vertex_circuit_epoch,
+                    vertex_probe_token,
+                ) = self._acquire_vertex_circuit(policy.primary_model)
+                if vertex_circuit_state == "open":
+                    if (
+                        hasattr(self, "_vertex_fallback_available")
+                        and self._vertex_fallback_available()
+                    ):
+                        use_vertex = False
+                    else:
+                        raise Rejected("vertex_unavailable")
+
+            result = None
+            raw_gc_response = None
+            used_backend = "gemini_paid"
+
+            async def run_vertex_once():
+                call_state = {"dispatched": False}
+                raw_holder: dict[str, Any] = {}
+                gc_thinking = "high" if read_level == "xhigh" else read_level
+                gc_config = types.GenerateContentConfig(
+                    system_instruction=URL_CONTEXT_INSTRUCTION,
+                    max_output_tokens=1536,
+                    automatic_continuation=False,
+                    thinking_config=types.ThinkingConfig(thinking_level=gc_thinking),
+                    tools=[types.Tool(url_context=types.UrlContext())],
+                    http_options=types.HttpOptions(
+                        timeout=int(timeout_sec * 1000),
+                        retry_options=types.HttpRetryOptions(attempts=1),
+                        headers=dict(VERTEX_STANDARD_PAYGO_HEADERS),
+                    ),
+                )
+
+                async def send_vertex():
+                    call_state["dispatched"] = True
+                    resp = await self.vertex_chat_client.aio.models.generate_content(
+                        model=model_name,
+                        contents=prompt_text,
+                        config=gc_config,
+                    )
+                    raw_holder["resp"] = resp
+                    return self._normalize_generate_content([resp])
+
+                async def operation():
+                    return await cancellable(send_vertex, cancel_event)
+
+                normalized = await self._call(
+                    subject,
+                    "search",
+                    policy.primary_model,
+                    {"system": URL_CONTEXT_INSTRUCTION, "urls": clean_urls},
+                    1536,
+                    timeout_sec,
+                    operation,
+                    provider="vertex_paid",
+                    audit_stage="search",
+                    attempts=attempts,
+                    before_call=guard,
+                    image_tokens=8000,
+                    additional_reserve=Decimal(0),
+                    additional_actual=None,
+                    fallback_media_tokens=2048,
+                    fallback_additional=Decimal(0),
+                    call_state=call_state,
+                    thinking_level=read_level,
+                    vertex_fallback_eligible=bool(
+                        hasattr(self, "_vertex_fallback_available")
+                        and self._vertex_fallback_available()
+                    ),
+                )
+                return normalized, raw_holder.get("resp")
+
+            async def run_developer_once():
+                call_state = {"dispatched": False}
+
+                async def send_dev():
+                    call_state["dispatched"] = True
+                    return await self.chat_client.aio.interactions.create(
+                        model=model_name,
+                        store=False,
+                        stream=False,
+                        background=False,
+                        automatic_continuation=False,
+                        system_instruction=URL_CONTEXT_INSTRUCTION,
+                        input=prompt_text,
+                        tools=[{"type": "url_context"}],
+                        generation_config={
+                            "thinking_level": read_level,
+                            "max_output_tokens": 1536,
+                            "tool_choice": "auto",
+                            "thinking_summaries": "none",
+                        },
+                    )
+
+                async def operation():
+                    return await cancellable(send_dev, cancel_event)
+
+                return await self._call(
+                    subject,
+                    "search",
+                    policy.primary_model,
+                    {"system": URL_CONTEXT_INSTRUCTION, "urls": clean_urls},
+                    1536,
+                    timeout_sec,
+                    operation,
+                    provider="gemini_paid",
+                    audit_stage="search",
+                    attempts=attempts,
+                    before_call=guard,
+                    image_tokens=8000,
+                    additional_reserve=Decimal(0),
+                    additional_actual=None,
+                    fallback_media_tokens=2048,
+                    fallback_additional=Decimal(0),
+                    call_state=call_state,
+                    thinking_level=read_level,
+                )
+
+            if use_vertex:
+                try:
+                    result, raw_gc_response = await run_vertex_once()
+                    used_backend = "vertex_paid"
+                    if hasattr(self, "_record_vertex_success"):
+                        self._record_vertex_success(
+                            policy.primary_model,
+                            expected_epoch=vertex_circuit_epoch,
+                            probe_token=vertex_probe_token,
+                        )
+                except Rejected as v_exc:
+                    if (
+                        attempts
+                        and attempts[-1].get("http_status") == 429
+                        and hasattr(self, "_trip_vertex_circuit")
+                    ):
+                        self._trip_vertex_circuit(
+                            policy.primary_model,
+                            expected_epoch=vertex_circuit_epoch,
+                            probe_token=vertex_probe_token,
+                        )
+                    can_fallback_dev = (
+                        str(v_exc) in {"gemini_unavailable", "vertex_unavailable"}
+                        and hasattr(self, "_vertex_fallback_available")
+                        and self._vertex_fallback_available()
+                        and (cancel_event is None or not cancel_event.is_set())
+                    )
+                    if not can_fallback_dev:
+                        if attempts:
+                            v_exc.provider_diagnostics = list(attempts)
+                        if read_trace is not None:
+                            read_trace["provider"] = "url_context"
+                            if attempts:
+                                read_trace["provider_diagnostics"] = list(attempts)
+                        raise
+                    await guard()
+                    result = None
+                    raw_gc_response = None
+
+            if result is None:
+                dev_exc: Rejected | None = None
+                for attempt_idx in range(2):
+                    try:
+                        result = await run_developer_once()
+                        used_backend = "gemini_paid"
+                        dev_exc = None
+                        break
+                    except Rejected as exc:
+                        dev_exc = exc
+                        if attempt_idx == 0 and self._is_transient_search_retryable(exc, attempts):
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise asyncio.CancelledError from None
+                            backoff = float(getattr(self, "_search_retry_backoff", 0.6))
+                            if backoff > 0:
+                                await cancellable(
+                                    lambda delay=backoff: asyncio.sleep(delay), cancel_event
+                                )
+                            await guard()
+                            retried = True
+                            continue
+                        break
+                if dev_exc is not None:
+                    if attempts:
+                        dev_exc.provider_diagnostics = list(attempts)
+                    if read_trace is not None:
+                        read_trace["provider"] = "url_context"
+                        if retried:
+                            read_trace["retried"] = True
+                        if attempts:
+                            read_trace["provider_diagnostics"] = list(attempts)
+                    raise dev_exc
+
+            if read_trace is not None:
+                read_trace["provider"] = "url_context"
+                read_trace["backend"] = used_backend
+                if retried:
+                    read_trace["retried"] = True
+                if attempts:
+                    read_trace["provider_diagnostics"] = list(attempts)
+
+            parsed = parse_url_context_result(
+                result,
+                raw_gc_response=raw_gc_response,
+                requested_urls=clean_urls,
+            )
+            rendered = parsed.render(self.s)
+            await self.screen(
+                {"untrusted_url_context_result": rendered},
+                subject,
+                purpose="source",
+                budget_lane="search",
+                before_call=guard,
+            )
+            await guard()
+            succeeded = True
+            return rendered
+        finally:
+            await asyncio.shield(
+                controller.finish(
+                    attempt,
+                    {"completed": True} if succeeded else None,
+                    query_count_override=len(clean_urls) if succeeded else None,
+                    provider_override="url_context",
+                )
+            )
 
     async def screen(
         self,
