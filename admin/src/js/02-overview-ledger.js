@@ -895,7 +895,13 @@ function resolveBudgetStopReasons(d,budget,balance){
   const dailyLimit=budget?.daily_limit!=null?Number(budget.daily_limit):(Number(d?.daily_limit_usd||0)*1e6);
   const monthly=Number(budget?.monthly??0);
   const monthlyLimit=budget?.monthly_limit!=null?Number(budget.monthly_limit):null;
-  if(d?.budget_circuit_open||budget?.circuit)reasons.push('手动熔断');
+  if(d?.budget_circuit_open||budget?.circuit){
+    const cd=budget?.circuit_detail;
+    const extra=(cd&&cd.overrun!=null&&Number(cd.overrun)>0)
+      ?('（实付 '+usd(Number(cd.amount||0)/1e6,4)+' > 预扣 '+usd(Number(cd.reserved||0)/1e6,4)+'）')
+      :'';
+    reasons.push('预扣超支熔断'+extra);
+  }
   if(dailyLimit===0)reasons.push('日上限为 $0');
   else if(dailyLimit>0&&daily>=dailyLimit)reasons.push('达到日上限');
   if(monthlyLimit===0)reasons.push('月上限为 $0');
@@ -1016,6 +1022,8 @@ async function dashboard(initial,{lightweight=false}={}){
   if(balance.mode!=='none')budgetNotes.push('统一可用余额 '+usd(balance.unifiedRem));
   text('budget-label',budgetNotes.join(' · '));
   $('budget-label').hidden=budgetNotes.length===0;
+  const ovCircuitActions=$('overview-budget-circuit-actions');
+  if(ovCircuitActions)ovCircuitActions.hidden=!Boolean(d.budget_circuit_open||budget.circuit);
   text('budget-left',usd(Math.max(0,limit-spent)));
   const monthText=(monthSpent!=null&&monthLimit!=null)
     ?(usd(monthSpent,monthSpent>=1?2:4)+' / '+usd(monthLimit,monthLimit>0&&monthLimit<0.01?4:2)+(monthLimit>0?'（'+percent.format(monthSpent/monthLimit)+'）':''))
@@ -1372,6 +1380,8 @@ async function ledger({forceColabRefresh=false,refreshColab=true,forceForms=fals
     ?('当前暂停付费工作'+(stopReasons.length?'（'+stopReasons.join('、')+'）':''))
     :'当前允许按额度调用';
   text('budget-source','配置来自 '+policy.source+' · '+stopDesc+((b.daily_calendar_carry||b.monthly_calendar_carry)?' · 历史时区迁移保守占用（日/月）：'+money(b.daily_calendar_carry||0)+' / '+money(b.monthly_calendar_carry||0)+'，不代表新增真实花销':''));
+  const resetCircuitBtn=$('reset-budget-circuit');
+  if(resetCircuitBtn)resetCircuitBtn.hidden=!Boolean(d.budget_circuit_open||b.circuit);
   renderUnifiedBalance(balVal,gcpVal,b.gcp_billing,{forceBalanceForm:forceForms||forceBalanceForm});
   const fracs=elapsedPeriodFractions(tz);
   table('budget-periods',['范围','账单扣账额','上限','占比 / 预计'],[
@@ -1397,6 +1407,17 @@ $('reset-budget').addEventListener('click',e=>busy(e.target,async()=>{
   notice('已恢复 .env 全局与分项预算');
   await ledger({refreshColab:false,forceBudgetForm:true});
 }));
+async function resetBudgetCircuitAction(btn){
+  await busy(btn,async()=>{
+    if(!(await confirmDialog('确认解除当前单笔预扣超支触发的预算熔断锁？解除后将立即恢复付费调用（日/月及账户余额上限仍正常生效）。',{danger:true,confirmLabel:'解除预算熔断'})))return;
+    const res=await api('budget/circuit','DELETE');
+    notice(res?.cleared?'已解除预算熔断锁，付费调用已恢复':'当前未处于预算熔断状态');
+    await dashboard(undefined,{lightweight:true});
+    if(App.core.activeTab==='ledger')await ledger({refreshColab:false});
+  });
+}
+if($('reset-budget-circuit'))$('reset-budget-circuit').addEventListener('click',e=>resetBudgetCircuitAction(e.target));
+if($('overview-reset-budget-circuit'))$('overview-reset-budget-circuit').addEventListener('click',e=>resetBudgetCircuitAction(e.target));
 bindFormSubmit('balance-form','save-balance',async()=>{
   const val=Number($('balance-input').value);
   if(!Number.isFinite(val)||val<0||val>100000)throw Error('请输入 0–100000 之间的余额数字');
@@ -1451,6 +1472,8 @@ onLogout(()=>{
   for(const id of ['overview-day','budget-limit','budget-label','budget-percent','rate-label','overview-gcp-note','overview-colab-sync-note','cloud-colab-sync-note','unified-balance-note','balance-status','gcp-bq-status','gcp-bq-lag-info','gcp-sa-status','gcp-mon-status','budget-source','ledger-coverage','cache-alert','cloud-gcp-sync-meta','cloud-cu-chart-note','cloud-accel-note','colab-cu-chart-note','colab-accel-note'])text(id,'');
   $('overview-colab-sync-note').hidden=true;
   $('cloud-colab-sync-note').hidden=true;
+  if($('overview-budget-circuit-actions'))$('overview-budget-circuit-actions').hidden=true;
+  if($('reset-budget-circuit'))$('reset-budget-circuit').hidden=true;
   for(const id of ['cloud-trend-readout','colab-trend-readout'])text(id,'悬停或选中柱条查看单日明细');
   text('cloud-gcp-credit-label','等待同步');
   $('cloud-gcp-credit-bar').value=0;

@@ -363,6 +363,9 @@ class Store:
     async def clear_account_balance(self) -> dict:
         return await self.budget.clear_account_balance()
 
+    async def clear_budget_circuit(self) -> dict[str, Any]:
+        return await self.budget.clear_budget_circuit()
+
     async def _charge_aggregates(self, day: str, delta: int, calls: int = 0) -> None:
         await self.budget._charge_aggregates(day, delta, calls)
 

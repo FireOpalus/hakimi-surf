@@ -234,7 +234,7 @@
         <label for="budget-proactive">世界引擎与主动生成每日预算（USD） <input id="budget-proactive" type="number" min="0" max="100" step="0.01" required></label>
         <label for="budget-admin">管理沙盒／筛查每日上限（USD） <input id="budget-admin" type="number" min="0" max="100" step="0.01" required></label>
       </div>
-      <div class="row"><button type="submit" class="primary">保存预算并立即生效</button><button id="reset-budget" type="button" class="secondary">恢复 .env 预算</button></div>
+      <div class="row"><button type="submit" class="primary">保存预算并立即生效</button><button id="reset-budget" type="button" class="secondary">恢复 .env 预算</button><button id="reset-budget-circuit" type="button" class="danger" hidden>解除预算熔断</button></div>
     </form>
     <h3>当前账单扣账用量</h3>
     <div id="budget-periods" class="table"></div>

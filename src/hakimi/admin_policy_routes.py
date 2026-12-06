@@ -121,6 +121,12 @@ async def budget_reset(request: Request):
         return await service(request).store.set_budget_config(None)
 
 
+@router.delete("/budget/circuit")
+async def budget_circuit_reset(request: Request):
+    async with domain_lock(request, "budget"):
+        return await service(request).store.clear_budget_circuit()
+
+
 @router.get("/account-balance")
 async def account_balance_status(request: Request):
     return await service(request).store.account_balance_status()

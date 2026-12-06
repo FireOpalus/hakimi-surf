@@ -54,6 +54,7 @@ class CallSpec:
     attempts: list[dict] | None = None
     free_fallback_eligible: bool = False
     vertex_fallback_eligible: bool = False
+    chain_input_floor: int = 0
 
     def keyword_args(self) -> dict[str, Any]:
         """Build keyword arguments matching `GeminiGateway._call` for transparent forwarding."""
@@ -82,6 +83,8 @@ class CallSpec:
         }
         if self.digest_review is not None:
             kwargs["digest_review"] = self.digest_review
+        if self.chain_input_floor > 0:
+            kwargs["chain_input_floor"] = self.chain_input_floor
         return kwargs
 
     async def dispatch_via(self, call_fn: Callable[..., Awaitable[Any]]) -> Any:
@@ -203,8 +206,14 @@ class _BudgetLease:
             self.base_rates[0] * self.effective_multiplier,
             self.base_rates[1] * self.effective_multiplier,
         )
+        base_input_tokens = self.byte_count + 2048
+        input_tokens_reserve = (
+            max(base_input_tokens, spec.chain_input_floor)
+            if spec.chain_input_floor > 0
+            else base_input_tokens
+        )
         self.reserve_usd = (
-            (self.byte_count + 2048 + spec.image_tokens) * self.rates[0]
+            (input_tokens_reserve + spec.image_tokens) * self.rates[0]
             + spec.output_cap * self.rates[1]
         ) / 1_000_000 + spec.additional_reserve
 

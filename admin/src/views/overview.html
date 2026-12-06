@@ -12,6 +12,9 @@
       <div class="budget-numbers"><strong id="budget-spend">—</strong><span id="budget-limit"></span></div>
       <div id="budget-meter" class="budget-meter"><progress id="budget" max="100" value="0" aria-label="今日预算使用比例"></progress><output id="budget-percent" for="budget">—</output></div>
       <p id="budget-label" hidden></p>
+      <div id="overview-budget-circuit-actions" class="row" hidden>
+        <button id="overview-reset-budget-circuit" type="button" class="danger">解除预算熔断</button>
+      </div>
       <div class="budget-foot">
         <div><span>日预算余量</span><strong id="budget-left">—</strong></div>
         <div><span>本月用量 / 月上限</span><strong id="budget-month">—</strong></div>

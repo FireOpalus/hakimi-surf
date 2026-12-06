@@ -22,6 +22,7 @@ ROUTES = [
     ("GET", "/admin/api/budget"),
     ("PUT", "/admin/api/budget"),
     ("DELETE", "/admin/api/budget"),
+    ("DELETE", "/admin/api/budget/circuit"),
     ("GET", "/admin/api/rate-limits"),
     ("PUT", "/admin/api/rate-limits"),
     ("DELETE", "/admin/api/rate-limits"),
