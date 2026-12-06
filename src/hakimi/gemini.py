@@ -1069,6 +1069,7 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         attempts: list[dict] | None = None,
         free_fallback_eligible: bool = False,
         vertex_fallback_eligible: bool = False,
+        chain_input_floor: int = 0,
     ) -> Any:
         spec = CallSpec(
             subject=subject,
@@ -1100,5 +1101,6 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
             attempts=attempts,
             free_fallback_eligible=free_fallback_eligible,
             vertex_fallback_eligible=vertex_fallback_eligible,
+            chain_input_floor=chain_input_floor,
         )
         return await self._execute_call(spec)

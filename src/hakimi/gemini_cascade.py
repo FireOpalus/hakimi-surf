@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -20,6 +21,7 @@ from .gemini_wire import (
     VERTEX_PRIORITY_PRICE_MULTIPLIER,
     VERTEX_STANDARD_PAYGO_HEADERS,
     GenerationTimeout,
+    _extract_usage_fields,
 )
 from .generation_policy import GenerationPlan, Scenario
 from .provider_diagnostics import MAX_ATTEMPTS, SAFETY_UPSTREAM_CODES
@@ -51,6 +53,33 @@ class _WirePayload:
     wire_state: dict[str, Any]
     model_input: Any
     cached_prefix: int
+    chain_input_floor: int = 0
+    chain_media_tokens: int = 0
+    prior_chain_media_tokens: int = 0
+
+
+def _safe_nonneg_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _extract_chain_tokens(result: Any) -> int:
+    fields = _extract_usage_fields(result)
+    if fields is None:
+        return 0
+    incoming, outgoing, thoughts, _, total = fields
+    if any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in (incoming, outgoing)):
+        return 0
+    return max(incoming + outgoing + _safe_nonneg_int(thoughts), _safe_nonneg_int(total))
+
+
+def _turn_media_tokens(gateway: Any, prepared: Any) -> int:
+    return (
+        len(prepared.images) * gateway.s.image_token_reserve
+        + prepared.audio_token_reserve
+        + (prepared.video.tokens if prepared.video else 0)
+    )
 
 
 @dataclass
@@ -229,6 +258,25 @@ def resolve_chain_wire_payload(
     cached_prefix = (
         max(0, estimate_tokens(reserve_data) - estimate_tokens(wire_data)) if prev_id else 0
     )
+    turn_media_tokens = _turn_media_tokens(gateway, prepared)
+    chain_input_floor = 0
+    prior_chain_media_tokens = 0
+    chain_media_tokens = turn_media_tokens
+    if prev_id and isinstance(chain, dict):
+        prev_chain_tokens = _safe_nonneg_int(chain.get("chain_tokens"))
+        prev_chain_media = _safe_nonneg_int(chain.get("chain_media_tokens"))
+        chain_media_tokens = prev_chain_media + turn_media_tokens
+        if prev_chain_tokens > 0:
+            schema_bytes = (
+                len(json.dumps(prepared.active_response_schema, ensure_ascii=False).encode("utf-8"))
+                if prepared.active_response_schema is not None
+                else 0
+            )
+            chain_input_floor = (
+                prev_chain_tokens + len(wire_data.encode("utf-8")) + schema_bytes + 4096
+            )
+        else:
+            prior_chain_media_tokens = prev_chain_media
     return _WirePayload(
         prev_id=prev_id,
         turns=turns,
@@ -237,6 +285,9 @@ def resolve_chain_wire_payload(
         wire_state=wire_state,
         model_input=model_input,
         cached_prefix=cached_prefix,
+        chain_input_floor=chain_input_floor,
+        chain_media_tokens=chain_media_tokens,
+        prior_chain_media_tokens=prior_chain_media_tokens,
     )
 
 
@@ -245,7 +296,7 @@ def build_chain_commit(
 ) -> dict[str, Any]:
     """Build the interaction-chain commit metadata for `generation_trace`."""
     covered_seq = max((int(r.get("seq", 0)) for r in executor.used_rows), default=0)
-    return {
+    commit: dict[str, Any] = {
         "lane": executor.used_lane,
         "interaction_id": result.id,
         "epoch": prepared.epoch,
@@ -256,6 +307,13 @@ def build_chain_commit(
         "context_digests": executor.used_wire_state.get("context_digests"),
         "seen_nearby": executor.used_wire_state.get("seen_nearby"),
     }
+    chain_tokens = _extract_chain_tokens(result)
+    if chain_tokens > 0:
+        commit["chain_tokens"] = chain_tokens
+    used_chain_media = _safe_nonneg_int(getattr(executor, "used_chain_media_tokens", 0))
+    if used_chain_media > 0:
+        commit["chain_media_tokens"] = used_chain_media
+    return commit
 
 
 @dataclass
@@ -268,6 +326,7 @@ class ProviderCascadeExecutor:
     used_lane: str = ""
     used_rows: list[dict] = field(default_factory=list)
     used_turns: int = 1
+    used_chain_media_tokens: int = 0
     used_wire_state: dict[str, Any] = field(default_factory=dict)
     used_system_digest: str = ""
     used_provider: str = "gemini_paid"
@@ -558,9 +617,7 @@ class ProviderCascadeExecutor:
             work_kind="world.plan" if req.life_plan else str(prepared.scenario),
             digest_review=prepared.review,
             stream_retryable=prepared.use_stream,
-            image_tokens=len(prepared.images) * self.gateway.s.image_token_reserve
-            + prepared.audio_token_reserve
-            + (prepared.video.tokens if prepared.video else 0),
+            image_tokens=_turn_media_tokens(self.gateway, prepared) + wire.prior_chain_media_tokens,
             before_call=req.before_call,
             context_limit=context_limit,
             fallback_media_tokens=(
@@ -569,6 +626,7 @@ class ProviderCascadeExecutor:
                 + (prepared.video.tokens if prepared.video else 0)
             ),
             cached_prefix_tokens=wire.cached_prefix,
+            chain_input_floor=wire.chain_input_floor,
             stream_progress=progress,
             call_state=call_state,
             thinking_level=active_plan.thinking_level,
@@ -708,6 +766,7 @@ class ProviderCascadeExecutor:
             try_interactions=target.try_interactions,
         )
         self.used_turns = wire.turns
+        self.used_chain_media_tokens = wire.chain_media_tokens
         if prepared.chat:
             self.used_wire_state = wire.wire_state
 

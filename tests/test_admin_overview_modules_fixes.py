@@ -791,7 +791,25 @@ def test_overview_health_budget_reasons_polling_and_gcp_forms():
         {{ daily: 0, daily_limit: 5e6, monthly: 0, monthly_limit: 5e7 }},
         noBal
       );
-      assert(rManual.includes('手动熔断'), 'manual circuit reason missing');
+      assert(rManual.includes('预扣超支熔断'), 'circuit overrun reason missing');
+      const rDetail = resolveBudgetStopReasons(
+        {{ budget_circuit_open: true }},
+        {{
+          daily: 0,
+          daily_limit: 5e6,
+          monthly: 0,
+          monthly_limit: 5e7,
+          circuit: true,
+          circuit_detail: {{ reserved: 10000, amount: 20000, overrun: 10000 }}
+        }},
+        noBal
+      );
+      assert(
+        rDetail.some(
+          s => s.includes('预扣超支熔断') && s.includes('$0.0200') && s.includes('$0.0100')
+        ),
+        'circuit detail reason missing: ' + JSON.stringify(rDetail)
+      );
       const rDay = resolveBudgetStopReasons(
         {{}}, {{ daily: 5e6, daily_limit: 5e6, monthly: 5e6, monthly_limit: 5e7 }}, noBal
       );
@@ -818,9 +836,13 @@ def test_overview_health_budget_reasons_polling_and_gcp_forms():
       await dashboard(stoppedDash, {{ lightweight: true }});
       assert(cloudFold.open === true, 'hard_stop must auto-open cloud details fold');
       assert(
-        $('budget-label').textContent.includes('手动熔断')
+        $('budget-label').textContent.includes('预扣超支熔断')
           && $('budget-label').textContent.includes('达到日上限'),
         'budget-label must include specific stop reasons: ' + $('budget-label').textContent
+      );
+      assert(
+        $('overview-budget-circuit-actions').hidden === false,
+        'overview circuit reset actions must become visible when circuit is open'
       );
 
       // 3. C5: ledger() budget-periods includes percentage & end-of-day projection

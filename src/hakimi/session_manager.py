@@ -1605,6 +1605,8 @@ class SessionManager:
         turns: int = 1,
         context_digests: dict[str, str] | None = None,
         seen_nearby: list[str] | None = None,
+        chain_tokens: int = 0,
+        chain_media_tokens: int = 0,
     ) -> bool:
         if not interaction_id or not self.s.interaction_store_enabled:
             return False
@@ -1632,23 +1634,33 @@ class SessionManager:
                         break
             ttl = min(self.s.interaction_chain_ttl_seconds, self.s.memory_ttl_seconds)
             expires = time.time() + ttl
+            chain_payload = {
+                "interaction_id": interaction_id,
+                "epoch": expected_epoch,
+                "trim_version": trim_version,
+                "system_digest": system_digest,
+                "covered_seq": final_covered_seq,
+                "turns": int(turns),
+                "context_digests": dict(context_digests or {}),
+                "seen_nearby": list(seen_nearby or [])[:16],
+            }
+            if (
+                isinstance(chain_tokens, int)
+                and not isinstance(chain_tokens, bool)
+                and chain_tokens > 0
+            ):
+                chain_payload["chain_tokens"] = chain_tokens
+            if (
+                isinstance(chain_media_tokens, int)
+                and not isinstance(chain_media_tokens, bool)
+                and chain_media_tokens > 0
+            ):
+                chain_payload["chain_media_tokens"] = chain_media_tokens
             await db.execute(
                 "INSERT OR REPLACE INTO interaction_chains(lane,payload,expires) VALUES (?,?,?)",
                 (
                     lane,
-                    self.vault.seal(
-                        f"{key}:chain:{lane}",
-                        {
-                            "interaction_id": interaction_id,
-                            "epoch": expected_epoch,
-                            "trim_version": trim_version,
-                            "system_digest": system_digest,
-                            "covered_seq": final_covered_seq,
-                            "turns": int(turns),
-                            "context_digests": dict(context_digests or {}),
-                            "seen_nearby": list(seen_nearby or [])[:16],
-                        },
-                    ),
+                    self.vault.seal(f"{key}:chain:{lane}", chain_payload),
                     expires,
                 ),
             )

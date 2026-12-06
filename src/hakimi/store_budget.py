@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import time
 import uuid
 from dataclasses import dataclass
@@ -19,6 +21,44 @@ if TYPE_CHECKING:
     from .store import Store
 
 VALID_PROVIDERS = frozenset({"gemini_paid", "gemini_free", "vertex_paid"})
+log = logging.getLogger("hakimi")
+
+# Bounded tolerance for tiny per-call reservation estimation drift (<= 5% and <= $0.005).
+# Zero-reserved paid calls and larger overruns always latch the hard circuit breaker.
+_MINOR_OVERRUN_MIN_TOLERANCE_MICRO = 1_000
+_MINOR_OVERRUN_MAX_TOLERANCE_MICRO = 5_000
+_MINOR_OVERRUN_REL_DIVISOR = 20
+
+
+def _overrun_trips_circuit(reserved: int, amount: int) -> bool:
+    if amount <= reserved:
+        return False
+    if reserved <= 0:
+        return True
+    tolerance = min(
+        _MINOR_OVERRUN_MAX_TOLERANCE_MICRO,
+        max(_MINOR_OVERRUN_MIN_TOLERANCE_MICRO, reserved // _MINOR_OVERRUN_REL_DIVISOR),
+    )
+    return (amount - reserved) > tolerance
+
+
+def _parse_budget_overrun_value(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return {}
+    if not isinstance(raw, str):
+        return {}
+    raw_str = raw.strip()
+    if not raw_str or raw_str == "1":
+        return {}
+    try:
+        parsed = json.loads(raw_str)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
 
 _USAGE_TOKEN_KEYS = (
     "calls",
@@ -888,6 +928,8 @@ class BudgetLedgerStore:
             actual, usage, discounted_actual, fallback_actual, provider
         )
         overrun = False
+        trip_circuit = False
+        overrun_meta: dict[str, Any] | None = None
         async with store.transaction():
             row = await store.one("SELECT * FROM ledger WHERE id=?", (reservation,))
             if row is None or row["status"] != "reserved":
@@ -969,9 +1011,43 @@ class BudgetLedgerStore:
                 row["day"], resolved_provider, amount, estimated, usage
             )
             if overrun:
-                await store.db.execute("INSERT OR REPLACE INTO meta VALUES ('budget_overrun','1')")
-        if overrun:
+                reserved_micro = int(row["reserved"])
+                overrun_meta = {
+                    "at": time.time(),
+                    "day": str(row["day"]),
+                    "lane": str(row["lane"]),
+                    "model_lane": str(resolved_model_lane or ""),
+                    "provider": str(resolved_provider),
+                    "reserved": reserved_micro,
+                    "amount": int(amount),
+                    "overrun": int(amount - reserved_micro),
+                }
+                trip_circuit = _overrun_trips_circuit(reserved_micro, int(amount))
+                if trip_circuit:
+                    await store.db.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('budget_overrun',?)",
+                        (json.dumps(overrun_meta, separators=(",", ":")),),
+                    )
+        if trip_circuit:
+            try:
+                await store.runtime.event("budget_circuit_opened", "system")
+            except Exception:
+                log.warning("event=budget_circuit_opened_audit_failed")
             raise Rejected("budget_reservation_exceeded")
+        if overrun and overrun_meta is not None:
+            log.warning(
+                "event=budget_reservation_minor_overrun lane=%s model=%s "
+                "reserved=%d amount=%d overrun=%d",
+                overrun_meta["lane"],
+                overrun_meta["model_lane"],
+                overrun_meta["reserved"],
+                overrun_meta["amount"],
+                overrun_meta["overrun"],
+            )
+            try:
+                await store.runtime.event("budget_reservation_minor_overrun", "system")
+            except Exception:
+                log.warning("event=budget_minor_overrun_audit_failed")
 
     async def record_cache_usage(self, lane: str, usage: Any) -> None:
         store = self._store
@@ -1204,7 +1280,13 @@ class BudgetLedgerStore:
             monthly_observed = month[0] if month else 0
             monthly_carry = await self._calendar_carry("month:" + day[:7])
             monthly = monthly_observed + monthly_carry
-            circuit = bool(await store.one("SELECT 1 FROM meta WHERE key='budget_overrun'"))
+            circuit_row = await store.one("SELECT value FROM meta WHERE key='budget_overrun'")
+            circuit = circuit_row is not None
+            circuit_detail = (
+                _parse_budget_overrun_value(circuit_row["value"])
+                if circuit_row is not None
+                else None
+            )
             user_top_row = await store.one(
                 "SELECT COALESCE(MAX(total),0) FROM ("
                 "SELECT SUM(amount) AS total FROM budget_commitments WHERE day=? GROUP BY subject"
@@ -1275,6 +1357,24 @@ class BudgetLedgerStore:
             or monthly >= monthly_limit
             or gcp_exhausted,
             "circuit": circuit,
+            "circuit_detail": circuit_detail,
+        }
+
+    async def clear_budget_circuit(self) -> dict[str, Any]:
+        store = self._store
+        async with store.transaction():
+            existing = await store.one("SELECT value FROM meta WHERE key='budget_overrun'")
+            if existing is not None:
+                await store.db.execute("DELETE FROM meta WHERE key='budget_overrun'")
+        cleared = existing is not None
+        if cleared:
+            try:
+                await store.runtime.event("budget_circuit_reset", "system")
+            except Exception:
+                log.warning("event=budget_circuit_reset_audit_failed")
+        return {
+            "cleared": cleared,
+            "budget_status": await self.budget_status(),
         }
 
     async def lifetime_reconciliation_totals(

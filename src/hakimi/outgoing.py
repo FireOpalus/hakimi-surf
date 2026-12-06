@@ -1266,6 +1266,8 @@ async def _finalize_action_delivery(
                     turns=commit.get("turns", 1),
                     context_digests=commit.get("context_digests"),
                     seen_nearby=commit.get("seen_nearby"),
+                    chain_tokens=commit.get("chain_tokens", 0),
+                    chain_media_tokens=commit.get("chain_media_tokens", 0),
                 )
             )
             return
