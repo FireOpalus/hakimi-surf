@@ -483,6 +483,59 @@ function failCompressionField(inputId,msg){
   }
   throw Error(msg);
 }
+async function unifiedMemory(){
+  const pillsBox=$('unified-memory-pills');
+  const sumEl=$('unified-memory-summary');
+  const actBox=$('unified-memory-activity');
+  if(!pillsBox||!sumEl||!actBox)return;
+  try{
+    const d=await api('memory/unified');
+    if(!App.core.token)return;
+    if(!d.enabled){
+      pillsBox.replaceChildren(pill('本地独立 SQLite 模式','muted'));
+      text('unified-memory-summary','未配置 HAKIMI_MEMORY_URL：当前运行本地 Zone 2/1/0 SQLite 模式。');
+      actBox.replaceChildren();
+      return;
+    }
+    const z=d.zones||{};
+    const p=d.pipeline||{};
+    const o=d.owner||{};
+    pillsBox.replaceChildren(...[
+      d.healthy?pill('中枢在线','ok'):pill(d.circuit_open?'熔断降级中':'暂不可达','warn'),
+      z.owner?.configured?pill('Zone 2 Owner 已接入','ok'):pill('Zone 2 未配置','muted'),
+      z.session?.configured?pill('Zone 1 会话已接入','ok'):pill('Zone 1 未配置','muted'),
+      z.world?.configured?pill('Zone 0 世界已接入','ok'):pill('Zone 0 未配置','muted'),
+      p.summarizer_backend?pill('摘要后端 '+p.summarizer_backend,'free'):null
+    ].filter(Boolean));
+    const retired=[];
+    if(d.legacy_retired?.owner_cloud_memory)retired.push('旧云盘只读桥');
+    if(d.legacy_retired?.surf_mirror)retired.push('SurfMirror 推送');
+    const parts=[
+      d.url?('地址：'+d.url):'',
+      o.events_total!=null?('Layer 0 原话 '+o.events_total+' 条（活跃 '+(o.events_active??0)+'）'):'',
+      o.episodes_count!=null?('归档批 '+o.episodes_count):'',
+      o.active_entries!=null?('语义事实 '+o.active_entries+' 条'):'',
+      retired.length?('已停用旧桥：'+retired.join(' / ')):''
+    ].filter(Boolean);
+    text('unified-memory-summary',parts.join(' · ')||'已连接统一记忆中枢');
+    const acts=d.client_activity&&typeof d.client_activity==='object'?Object.entries(d.client_activity):[];
+    if(acts.length){
+      table('unified-memory-activity',['客户端来源','最近活跃时间','标签'],acts.map(([k,v])=>[
+        el('code',k,'code-mono'),
+        v?.latest_iso||dateTime(v?.latest_timestamp),
+        v?.latest_tag||'—'
+      ]));
+    }else{
+      actBox.replaceChildren();
+    }
+  }catch(err){
+    if(err?.name==='AbortError'||!App.core.token)return;
+    pillsBox.replaceChildren(pill('状态读取失败','warn'));
+    text('unified-memory-summary',err?.message||'无法读取统一记忆中枢状态');
+    actBox.replaceChildren();
+  }
+}
+$('refresh-unified-memory')?.addEventListener('click',e=>busy(e.target,async()=>{await unifiedMemory();notice('已刷新统一记忆中枢状态');}));
 async function compression(opts={}){
   const d=await api('compression');if(!App.core.token)return;
   const c=d.config;
@@ -727,20 +780,24 @@ function showNotebookAvailability(enabled){
   text('notebook-action-note',enabled?'读取 Owner 的只读快照':'只读快照未启用');
 }
 async function notebook(){
-  const n=await api('notebook'),am=n.antigravity_memory||{};
+  const n=await api('notebook'),um=n.unified_memory||{},am=n.antigravity_memory||{};
   if(!App.core.token)return;
   showNotebookAvailability(n.enabled);
   notebookPinnedPreview='';
   notebookPinnedRevealed=false;
-  if(!n.enabled&&am.enabled){
-    notebookPinnedPreview=am.pinned_text||'';
-    const stateText='双端记忆桥 Antigravity_Memory 已接管（只读挂载） · 常驻备忘 '+(am.pinned_chars??0)+' 字 · 索引切片 '+(am.indexed_chunks??0)+' 条 · 桌面活跃 '+(am.latest_iso||dateTime(am.latest_timestamp))+'（旧版单文件快照未启用，常驻备忘默认折叠遮罩）';
+  const activeBridge=um.enabled?um:(!n.enabled&&am.enabled?am:null);
+  if(activeBridge){
+    notebookPinnedPreview=activeBridge.pinned_text||'';
+    const bridgeLabel=um.enabled
+      ?'统一记忆中枢 hakimi-memory 已接管（Zone 2 常青《小本本》，旧云盘桥已停用）'
+      :'双端记忆桥 Antigravity_Memory 已接管（只读挂载）';
+    const stateText=bridgeLabel+' · 常驻备忘 '+(activeBridge.pinned_chars??0)+' 字 · 索引切片 '+(activeBridge.indexed_chunks??0)+' 条 · 桌面活跃 '+(activeBridge.latest_iso||dateTime(activeBridge.latest_timestamp))+'（常驻备忘默认折叠遮罩）';
     const toggleBtn=el('button','','secondary');
     toggleBtn.type='button';
     toggleBtn.dataset.notebookReveal='1';
     const syncPinned=()=>{
       $('notebook-text').hidden=!notebookPinnedRevealed;
-      $('notebook-text').value=notebookPinnedRevealed?(notebookPinnedPreview||'（Antigravity_Memory 已连接，当前未解析到常驻备忘段落）'):'';
+      $('notebook-text').value=notebookPinnedRevealed?(notebookPinnedPreview||'（统一记忆中枢已连接，当前未解析到常驻备忘段落）'):'';
       toggleBtn.textContent=notebookPinnedRevealed?'折叠并遮罩常驻备忘':'展开只读常驻备忘';
       toggleBtn.setAttribute('aria-expanded',String(notebookPinnedRevealed));
     };
@@ -789,8 +846,8 @@ onLogout(()=>{
   notebookPinnedPreview='';notebookPinnedRevealed=false;
   $('notebook-text').hidden=false;
   for(const id of ['sub-uid','tg-group-input','tg-user-input'])$(id).value='';
-  for(const id of ['groups','admission-groups','admission-users','admission-bots','sessions','memory-entries','subs','drive-consumers','diaries','log-list','tg-status-pills','tg-capabilities-row','tg-groups-list','tg-users-list'])$(id).replaceChildren();
-  for(const id of ['admission-source','admission-owner','admission-group-scope','admission-environment','compression-source','compression-summary','patrol-limits-source','drive-connection','journal-drive-status','notebook-state','notebook-action-note','memory-state','memory-mirror-state','tg-status-meta','tg-private-mode-hint'])text(id,'');
+  for(const id of ['groups','admission-groups','admission-users','admission-bots','sessions','memory-entries','subs','drive-consumers','diaries','log-list','tg-status-pills','tg-capabilities-row','tg-groups-list','tg-users-list','unified-memory-pills','unified-memory-activity'])$(id)?.replaceChildren();
+  for(const id of ['admission-source','admission-owner','admission-group-scope','admission-environment','compression-source','compression-summary','patrol-limits-source','drive-connection','journal-drive-status','notebook-state','notebook-action-note','memory-state','memory-mirror-state','tg-status-meta','tg-private-mode-hint','unified-memory-summary'])text(id,'');
   text('tg-env-defaults','等待读取配置…');
   text('diary-preview','选择日期即可阅读日记。');
   for(const id of ['save-patrol-limits','reset-patrol-limits','tg-save-config','tg-reset-config'])$(id).disabled=true;
@@ -805,7 +862,7 @@ Object.defineProperties(App.views,{
 
 Object.assign(App.views,{
   groups,normalizeTgDraft,renderTelegramSocialLists,resetTgDraft,renderTelegramSocialConfig,
-  telegramSocialConfig,admission,compression,sessions,openSession,dualMemory,
+  telegramSocialConfig,admission,unifiedMemory,compression,sessions,openSession,dualMemory,
   patrolLimits,subscriptions,driveSync,diaries,showNotebookAvailability,notebook,logs
 });
 })(App);

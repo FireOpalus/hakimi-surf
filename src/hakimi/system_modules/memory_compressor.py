@@ -70,7 +70,10 @@ class Module(SystemModule):
             detail = "已暂停压缩"
         else:
             state = "ready"
-            mode = "双轨归档" if info["prefix_history_enabled"] else "滚动摘要"
+            if info.get("remote_delegated"):
+                mode = "统一记忆中枢托管压缩"
+            else:
+                mode = "双轨归档" if info["prefix_history_enabled"] else "滚动摘要"
             parts = [mode, f"每日 {info['archive_time']}"]
             if info["active_tasks"]:
                 parts.append(f"在途 {info['active_tasks']} 项")

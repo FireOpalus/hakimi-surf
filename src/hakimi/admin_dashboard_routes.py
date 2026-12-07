@@ -251,10 +251,100 @@ async def module_delivery_action(request: Request, module_id: str, action: str):
         return await dm.manual_digest()
 
 
+@router.get("/api/memory/unified")
+async def unified_memory_status(request: Request):
+    svc = service(request)
+    mc = getattr(svc, "memory_client", None)
+    if mc is None or not getattr(mc, "enabled", False):
+        return {
+            "enabled": False,
+            "url": "",
+            "healthy": False,
+            "circuit_open": False,
+            "zones": {
+                "owner": {"configured": False},
+                "session": {"configured": False},
+                "world": {"configured": False},
+            },
+            "owner": {},
+            "client_activity": {},
+            "pipeline": {},
+            "legacy_retired": {
+                "owner_cloud_memory": False,
+                "surf_mirror": False,
+                "notebook_snapshot": False,
+            },
+        }
+    diag = mc.diagnostics()
+    health = await mc.healthz()
+    owner_data: dict = {}
+    client_activity: dict = {}
+    pipeline_data: dict = {}
+    if health is not None and mc.owner_enabled:
+        owner_client = mc.owner_client(system_trusted=True)
+        if owner_client is not None:
+            try:
+                st = await owner_client.status(use_cache=False, bypass_breaker=True)
+                if isinstance(st.get("owner"), dict):
+                    owner_data = st["owner"]
+                if isinstance(st.get("client_activity"), dict):
+                    client_activity = st["client_activity"]
+                if isinstance(st.get("pipeline"), dict):
+                    pipeline_data = st["pipeline"]
+            except Exception:
+                pass
+    return {
+        **diag,
+        "healthy": health is not None,
+        "service_version": str((health or {}).get("version") or ""),
+        "service_uptime_seconds": (health or {}).get("uptime_seconds"),
+        "owner": owner_data,
+        "client_activity": client_activity,
+        "pipeline": pipeline_data,
+        "legacy_retired": {
+            "owner_cloud_memory": bool(mc.owner_enabled),
+            "surf_mirror": True,
+            "notebook_snapshot": bool(mc.owner_enabled),
+        },
+    }
+
+
 @router.get("/api/notebook")
 async def notebook(request: Request):
     svc = service(request)
     status = dict(svc.notebook.status())
+    mc = getattr(svc, "memory_client", None)
+    if mc is not None and getattr(mc, "owner_enabled", False):
+        owner_client = mc.owner_client(system_trusted=True)
+        if owner_client is not None:
+            try:
+                nb_data, desktop = await asyncio.gather(
+                    owner_client.get_notebook(),
+                    owner_client.desktop_activity(cache_ttl=15.0),
+                )
+                pinned_text = str(nb_data.get("evergreen_markdown") or "")
+                status["unified_memory"] = {
+                    "enabled": True,
+                    "loaded": bool(pinned_text),
+                    "pinned_text": pinned_text,
+                    "pinned_chars": int(nb_data.get("pinned_chars", len(pinned_text)) or 0),
+                    "indexed_chunks": int(nb_data.get("indexed_chunks", 0) or 0),
+                    "latest_timestamp": float(desktop.get("latest_timestamp", 0.0) or 0.0),
+                    "latest_iso": str(desktop.get("latest_iso") or ""),
+                    "latest_tag": str(desktop.get("latest_tag") or ""),
+                }
+            except Exception:
+                status["unified_memory"] = {
+                    "enabled": True,
+                    "loaded": False,
+                    "pinned_text": "",
+                    "pinned_chars": 0,
+                    "indexed_chunks": 0,
+                    "latest_timestamp": 0.0,
+                    "latest_iso": "",
+                    "latest_tag": "",
+                }
+            return status
     cloud = getattr(svc, "cloud_memory", None)
     if cloud is not None and hasattr(cloud, "admin_preview"):
         status["antigravity_memory"] = await asyncio.to_thread(cloud.admin_preview)

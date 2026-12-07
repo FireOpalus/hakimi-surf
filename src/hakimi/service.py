@@ -64,6 +64,7 @@ from .media_turn import (
     load_message_images,
     load_turn_files,
 )
+from .memory_client import MemoryServiceClient
 from .memory_compressor import check_memory_text
 from .message_context import MessageContextResolver
 from .models import Message, Video
@@ -217,8 +218,12 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         drive: FolderDrive | None = None,
         http: httpx.AsyncClient | None = None,
         node_transport: NodeTransport | None = None,
+        memory_client: MemoryServiceClient | None = None,
     ):
         self.s, self.store, self.ai, self.sender = settings, store, gateway, sender
+        self.memory_client = (
+            memory_client if memory_client is not None else MemoryServiceClient(settings)
+        )
         if (
             gateway is not None
             and opt_attr(gateway, "_owned", True) is False
@@ -238,7 +243,12 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             self.bili = bili
             if node_transport is not None or opt_attr(self.bili, "node_transport") is None:
                 self.bili.node_transport = self.node_transport
-        self.sessions = SessionManager(settings, store)
+        self.sessions = SessionManager(
+            settings,
+            store,
+            session_client=self.memory_client.session_client(),
+            world_client=self.memory_client.world_client(),
+        )
         self.sessions.embedder = self.embedder
         self.hot = HotRing()
         store.runtime.hot_ring = self.hot
@@ -256,7 +266,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         )
         self.ingress_scheduler = SessionScheduler()
         self.dialogue_scheduler = SessionScheduler()
-        self.public_memory = PublicMemory(store)
+        self.public_memory = PublicMemory(store, memory_client=self.memory_client)
         self.recovery_task = None
         self.poll_lock = asyncio.Lock()
         self.owner_dialogue_lock = asyncio.Lock()
@@ -364,6 +374,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             owner_memory=self.owner_memory,
             dual_memory=self.sessions.dual,
             owner_cloud_memory=self.cloud_memory,
+            memory_client=self.memory_client,
         )
         self.world_state.subscribe(self._on_public_world_event_resonance)
         install_modules(self)
@@ -934,6 +945,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             self.memory_hub,
             self.owner_memory,
             self.cloud_memory,
+            self.memory_client,
         ):
             await close_optional(resource)
 
@@ -1487,6 +1499,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             cloud_mem = self.cloud_memory
             if (
                 cloud_mem is not None
+                and not opt_attr(self.s, "unified_memory_enabled", False)
                 and opt_attr(self.s, "enable_antigravity_memory", False)
                 and has_attr(cloud_mem, "sync_embeddings")
             ):

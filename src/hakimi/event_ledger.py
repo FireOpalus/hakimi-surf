@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import Settings
+from .memory_client import MemoryServiceClient, MemoryServiceError
 from .modules.base import sanitize_sensor_text
 from .store import Store
 
@@ -129,14 +130,51 @@ class EventLedger:
         store: Store,
         *,
         clock: Callable[[], float] = time.time,
+        memory_client: MemoryServiceClient | None = None,
     ) -> None:
         self.settings = settings
         self.s = settings
         self.store = store
         self.clock = clock
+        self._memory_client = memory_client
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._due_listener: Callable[[float], Any] | None = None
+
+    @property
+    def is_remote(self) -> bool:
+        mc = self._memory_client
+        return bool(mc is not None and (mc.world_enabled or mc.owner_enabled))
+
+    @staticmethod
+    def _from_remote_dict(raw: dict[str, Any], *, now: float | None = None) -> LedgerEvent:
+        status = str(raw.get("status") or "pending")
+        expires_at = float(raw.get("expires_at") or 0.0)
+        if now is not None and status == "pending" and expires_at > 0 and expires_at <= now:
+            status = "expired"
+        vis = str(raw.get("visibility") or "public")
+        if vis not in {"public", "owner_private"}:
+            vis = "public"
+        if status not in {"pending", "consumed", "expired"}:
+            status = "pending"
+        payload = raw.get("payload")
+        return LedgerEvent(
+            id=str(raw.get("id") or ""),
+            dedupe_key=(str(raw["dedupe_key"]) if raw.get("dedupe_key") is not None else None),
+            source_module=str(raw.get("source_module") or ""),
+            target_module=str(raw.get("target_module") or ""),
+            event_type=str(raw.get("event_type") or ""),
+            visibility=vis,  # type: ignore[arg-type]
+            status=status,  # type: ignore[arg-type]
+            created_at=float(raw.get("created_at") or 0.0),
+            due_at=float(raw.get("due_at") or 0.0),
+            expires_at=expires_at,
+            updated_at=float(raw.get("updated_at") or 0.0),
+            consumed_at=(float(raw["consumed_at"]) if raw.get("consumed_at") is not None else None),
+            consumed_by=str(raw.get("consumed_by") or ""),
+            summary=str(raw.get("summary") or ""),
+            payload=payload if isinstance(payload, dict) else {},
+        )
 
     def set_due_listener(self, listener: Callable[[float], Any] | None) -> None:
         """Attach a wakeup hook invoked when an event is posted or updated."""
@@ -147,6 +185,9 @@ class EventLedger:
             return
         async with self._init_lock:
             if self._initialized:
+                return
+            if self.is_remote:
+                self._initialized = True
                 return
             async with self.store.transaction():
                 for stmt in SCHEMA.strip().rstrip(";").split(";"):
@@ -234,6 +275,43 @@ class EventLedger:
         effective_due = ts if due_at is None else max(0.0, float(due_at))
         clamped_ttl = max(MIN_TTL_SECONDS, min(float(ttl_seconds), MAX_TTL_SECONDS))
         expires_at = min(ts + MAX_HORIZON_SECONDS, max(ts, effective_due) + clamped_ttl)
+
+        if self.is_remote:
+            mc = self._memory_client
+            assert mc is not None
+            if visibility == "owner_private":
+                remote = mc.owner_client(system_trusted=True)
+                if remote is None:
+                    raise PermissionError("owner_ledger_token_missing")
+            else:
+                remote = mc.world_client()
+                if remote is None:
+                    raise RuntimeError("world_ledger_token_missing")
+            resp = await remote.post_ledger(
+                source_module=clean_source,
+                event_type=clean_type,
+                summary=clean_summary,
+                payload=clean_payload,
+                target_module=clean_target,
+                dedupe_key=norm_key,
+                due_at=effective_due,
+                ttl_seconds=clamped_ttl,
+                visibility=visibility,
+                now=ts,
+            )
+            event = self._from_remote_dict(resp, now=ts)
+            if (
+                wake_planner
+                and self._due_listener is not None
+                and (clean_source != "planner" or effective_due > ts)
+            ):
+                try:
+                    res = self._due_listener(effective_due)
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    log.warning("event=ledger_due_listener_failed")
+            return event
 
         async with self.store.transaction():
             await self.store.db.execute(
@@ -349,6 +427,8 @@ class EventLedger:
     async def expire_due(self, now: float | None = None) -> int:
         """Transition expired pending entries so stale dead commitments never linger."""
         await self.initialize()
+        if self.is_remote:
+            return 0
         ts = self.clock() if now is None else float(now)
         async with self.store.lock:
             has_expired = await self.store.one(
@@ -380,6 +460,69 @@ class EventLedger:
         """Read matching ledger entries without consuming them or opening write locks."""
         await self.initialize()
         ts = self.clock() if now is None else float(now)
+        bounded_limit = max(1, min(int(limit), 50))
+
+        if self.is_remote:
+            mc = self._memory_client
+            assert mc is not None
+            clean_src = (
+                sanitize_sensor_text(source_module, self.s, max_tokens=24)[:64]
+                if source_module is not None and source_module.strip()
+                else None
+            )
+            clean_tgt = (
+                sanitize_sensor_text(target_module, self.s, max_tokens=24)[:64]
+                if target_module is not None and target_module.strip()
+                else None
+            )
+            clean_evt = (
+                sanitize_sensor_text(event_type, self.s, max_tokens=24)[:64]
+                if event_type is not None and event_type.strip()
+                else None
+            )
+            try:
+                if include_owner_private:
+                    owner_remote = mc.owner_client(system_trusted=True)
+                    if owner_remote is None:
+                        return []
+                    resp = await owner_remote.read_ledger(
+                        source_module=clean_src,
+                        target_module=clean_tgt,
+                        event_type=clean_evt,
+                        include_owner_private=True,
+                        only_due=only_due,
+                        include_settled=include_settled,
+                        limit=bounded_limit,
+                        now=ts,
+                    )
+                else:
+                    world_remote = mc.world_client()
+                    if world_remote is None:
+                        return []
+                    resp = await world_remote.read_ledger(
+                        source_module=clean_src,
+                        target_module=clean_tgt,
+                        event_type=clean_evt,
+                        only_due=only_due,
+                        include_settled=include_settled,
+                        limit=bounded_limit,
+                        now=ts,
+                    )
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=event_ledger_remote_read_failed code=%s status=%s",
+                    exc.code,
+                    exc.status_code,
+                )
+                return []
+            raw_items = resp.get("items")
+            if not isinstance(raw_items, list):
+                return []
+            return [
+                self._from_remote_dict(item, now=ts)
+                for item in raw_items[:bounded_limit]
+                if isinstance(item, dict)
+            ]
 
         clauses: list[str] = []
         params: list[Any] = []
@@ -402,7 +545,6 @@ class EventLedger:
             params.append(sanitize_sensor_text(event_type, self.s, max_tokens=24)[:64])
 
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        bounded_limit = max(1, min(int(limit), 50))
         async with self.store.lock:
             rows = await self.store.all(
                 f"SELECT * FROM event_ledger {where} "
@@ -429,6 +571,37 @@ class EventLedger:
             return False
         ts = self.clock() if now is None else float(now)
         clean_consumer = sanitize_sensor_text(consumer, self.s, max_tokens=24)[:64]
+        if self.is_remote:
+            mc = self._memory_client
+            assert mc is not None
+            try:
+                if allow_owner_private:
+                    owner_remote = mc.owner_client(system_trusted=True)
+                    if owner_remote is None:
+                        return False
+                    return await owner_remote.consume_ledger(
+                        target,
+                        consumer=clean_consumer,
+                        allow_owner_private=True,
+                        allowed_sources=allowed_sources,
+                        now=ts,
+                    )
+                world_remote = mc.world_client()
+                if world_remote is None:
+                    return False
+                return await world_remote.consume_ledger(
+                    target,
+                    consumer=clean_consumer,
+                    allowed_sources=allowed_sources,
+                    now=ts,
+                )
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=event_ledger_remote_consume_failed code=%s status=%s",
+                    exc.code,
+                    exc.status_code,
+                )
+                return False
         candidate_keys = [target]
         if clean_consumer and not target.startswith(f"{clean_consumer}:"):
             candidate_keys.append(f"{clean_consumer}:{target}")
@@ -460,6 +633,35 @@ class EventLedger:
     async def planner_state(self, now: float) -> tuple[list[LedgerEvent], str, float | None]:
         """Return bounded active items, due digest for idle suppression, and next due timestamp."""
         await self.initialize()
+        if self.is_remote:
+            mc = self._memory_client
+            assert mc is not None
+            try:
+                owner_remote = mc.owner_client(system_trusted=True) if mc.owner_enabled else None
+                if owner_remote is not None:
+                    resp = await owner_remote.read_ledger(
+                        include_owner_private=True, limit=10, now=now
+                    )
+                elif (world_remote := mc.world_client()) is not None:
+                    resp = await world_remote.read_ledger(limit=10, now=now)
+                else:
+                    return [], "", None
+            except MemoryServiceError:
+                return [], "", None
+            raw_items = resp.get("items")
+            items = (
+                [
+                    self._from_remote_dict(item, now=now)
+                    for item in raw_items[:10]
+                    if isinstance(item, dict)
+                ]
+                if isinstance(raw_items, list)
+                else []
+            )
+            due_digest = str(resp.get("due_digest") or "")
+            raw_next = resp.get("next_upcoming")
+            next_upcoming = float(raw_next) if raw_next is not None else None
+            return items, due_digest, next_upcoming
         async with self.store.lock:
             rows = await self.store.all(
                 "SELECT * FROM event_ledger WHERE status='pending' AND expires_at>? "
@@ -478,9 +680,34 @@ class EventLedger:
         items = [self._decode_row(row, now=now) for row in rows[:10]]
         return items, due_digest, next_upcoming
 
-    async def status_counts(self, now: float | None = None) -> tuple[int, int]:
+    async def status_counts(
+        self, now: float | None = None, *, target_module: str | None = None
+    ) -> tuple[int, int]:
         """Read-only pending/due counts for status checks without mutating SQLite."""
         ts = self.clock() if now is None else float(now)
+        if self.is_remote:
+            mc = self._memory_client
+            assert mc is not None
+            try:
+                owner_remote = mc.owner_client(system_trusted=True) if mc.owner_enabled else None
+                if owner_remote is not None:
+                    resp = await owner_remote.read_ledger(
+                        target_module=target_module,
+                        include_owner_private=True,
+                        limit=50,
+                        now=ts,
+                    )
+                elif (world_remote := mc.world_client()) is not None:
+                    resp = await world_remote.read_ledger(
+                        target_module=target_module,
+                        limit=50,
+                        now=ts,
+                    )
+                else:
+                    return 0, 0
+            except MemoryServiceError:
+                return 0, 0
+            return int(resp.get("pending_count", 0) or 0), int(resp.get("due_count", 0) or 0)
         async with self.store.lock:
             if not self._initialized:
                 exists = await self.store.one(
@@ -488,11 +715,19 @@ class EventLedger:
                 )
                 if not exists:
                     return 0, 0
-            row = await self.store.one(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN due_at<=? THEN 1 ELSE 0 END), 0) "
-                "FROM event_ledger WHERE status='pending' AND expires_at>?",
-                (ts, ts),
-            )
+            if target_module is not None and target_module.strip():
+                clean_tgt = sanitize_sensor_text(target_module, self.s, max_tokens=24)[:64]
+                row = await self.store.one(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN due_at<=? THEN 1 ELSE 0 END), 0) "
+                    "FROM event_ledger WHERE target_module=? AND status='pending' AND expires_at>?",
+                    (ts, clean_tgt, ts),
+                )
+            else:
+                row = await self.store.one(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN due_at<=? THEN 1 ELSE 0 END), 0) "
+                    "FROM event_ledger WHERE status='pending' AND expires_at>?",
+                    (ts, ts),
+                )
         return int((row[0] if row else 0) or 0), int((row[1] if row else 0) or 0)
 
     async def admin_list(
@@ -508,6 +743,9 @@ class EventLedger:
         """Background loop expiring overdue items and pruning old settled records."""
         while True:
             try:
+                if self.is_remote:
+                    await asyncio.sleep(600.0)
+                    continue
                 now = self.clock()
                 await self.expire_due(now)
                 cutoff = now - SETTLED_RETENTION_SECONDS

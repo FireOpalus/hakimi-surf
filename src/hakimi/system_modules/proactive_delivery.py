@@ -448,7 +448,9 @@ class Module(SystemModule):
                         if sched_err:
                             last_error = _safe_error_code(sched_err[0])
 
-                if "event_ledger" in tables:
+                if "event_ledger" in tables and not (
+                    self.ledger is not None and getattr(self.ledger, "is_remote", False)
+                ):
                     ledger_row = await store.one(
                         "SELECT COUNT(*) FROM event_ledger "
                         "WHERE target_module=? AND status='pending' AND expires_at>?",
@@ -456,6 +458,14 @@ class Module(SystemModule):
                     )
                     if ledger_row:
                         ledger_pending = int(ledger_row[0] or 0)
+
+        if self.ledger is not None and getattr(self.ledger, "is_remote", False):
+            try:
+                ledger_pending, _ = await self.ledger.status_counts(
+                    now=now, target_module=self.module_id
+                )
+            except Exception:
+                ledger_pending = 0
 
         inflight_total = pending_count + sending_count + delivered_count
         if not configured:

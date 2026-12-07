@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from .bot_server import is_persona_owner, untrusted_input
 from .dual_memory import EXTRACTION_INSTRUCTION, FLEX_CAPACITY_DELAYS, parse_extraction
 from .generation_policy import Scenario
+from .memory_client import MemoryServiceError
 from .security import Rejected, configured_secrets
 from .vector_codec import embed_texts_safe, supports_kwarg
 from .work_usage import model_work
@@ -114,12 +115,12 @@ class MemoryCompressor:
                 )
         return text
 
-    async def compress(self, message, *, force=False):
+    async def compress(self, message, *, force=False, retry_failed=False):
         if self.s.prefix_history_enabled:
             if not force:
                 self.wakeup.set()
                 return {"status": "queued"}
-            result = await self.extract(message, force=True)
+            result = await self.extract(message, force=True, retry_failed=retry_failed)
             if isinstance(result, dict) and result.get("status") == "compressed":
                 self.wakeup.set()
             return result
@@ -206,13 +207,40 @@ class MemoryCompressor:
         output_reserve = (20098 * decision_in) / 1_000_000
         return source_reserve + flex_reserve + output_reserve
 
-    async def extract(self, message, *, force=False, background=False, budget_status=None):
+    async def extract(
+        self,
+        message,
+        *,
+        force=False,
+        background=False,
+        budget_status=None,
+        retry_failed=False,
+    ):
         lock = self.locks[int(self.sessions.key(message)[:8], 16) % len(self.locks)]
         if lock.locked():
             return {"status": "busy"}
         async with lock, self.slots:
             if not force and not self.store.runtime.compression.enabled:
                 return {"status": "disabled"}
+            dual = getattr(self.sessions, "dual", None)
+            if dual is not None and getattr(dual, "is_remote", False):
+                if force:
+                    await dual.snapshot_cold(message, force=True)
+                pushed = await dual.push_pending_slices_remote(message)
+                if pushed > 0 or force or retry_failed:
+                    client = dual.session_client
+                    if client is None:
+                        return {"status": "failed"}
+                    try:
+                        return await client.compress(
+                            dual.canonical_scope(message),
+                            force=bool(force),
+                            retry_failed=bool(retry_failed),
+                        )
+                    except MemoryServiceError:
+                        await self.store.runtime.event("compression_failed", "memory")
+                        return {"status": "failed"}
+                return {"status": "not_due_or_cooling_down"}
             subject = self.store.vault.digest("compression-budget", self.sessions.key(message))
             # Do not snapshot/claim a slice or spend decision calls unless memory lane can pay.
             budget = (
@@ -482,7 +510,11 @@ class MemoryCompressor:
         if budget["hard_stop"]:
             return {"sessions": 0, "owner_memory": 0}
         sessions_updated = 0
-        if session_limit > 0 and hasattr(self.sessions.dual, "backfill_embeddings"):
+        if (
+            session_limit > 0
+            and hasattr(self.sessions.dual, "backfill_embeddings")
+            and not getattr(self.sessions.dual, "is_remote", False)
+        ):
             remaining = int(session_limit)
             for _, message in await self.store.runtime.sessions():
                 if remaining <= 0:
@@ -501,6 +533,7 @@ class MemoryCompressor:
             owner_memory is not None
             and owner_limit > 0
             and hasattr(owner_memory, "backfill_embeddings")
+            and not getattr(owner_memory, "is_remote", False)
         ):
             owner_updated = int(
                 await owner_memory.backfill_embeddings(embedder, limit=int(owner_limit))
@@ -540,6 +573,9 @@ class MemoryCompressor:
             "active_tasks": len(self.tasks),
             "backoff_slices": backoff_slices,
             "archive_time": str(self.s.memory_archive_time),
+            "remote_delegated": bool(
+                getattr(getattr(self.sessions, "dual", None), "is_remote", False)
+            ),
         }
 
     def _next_wait_seconds(self, *, progressed: bool = False) -> float:
@@ -571,9 +607,12 @@ class MemoryCompressor:
             self._dirty_seeded = True
         if not dual.dirty_sessions:
             return False
-        budget = await self.store.budget_status()
-        if budget["hard_stop"]:
-            return False
+        is_remote = bool(getattr(dual, "is_remote", False))
+        budget = None
+        if not is_remote:
+            budget = await self.store.budget_status()
+            if budget["hard_stop"]:
+                return False
         if all_sessions is None:
             all_sessions = await self.store.runtime.sessions()
         by_key = {session_key: message for session_key, message in all_sessions}
@@ -590,7 +629,12 @@ class MemoryCompressor:
                 return False
             if status == "compressed":
                 progressed = True
-            if status not in {"not_due_or_cooling_down", "provider_backoff", "busy", "disabled"}:
+            if not is_remote and status not in {
+                "not_due_or_cooling_down",
+                "provider_backoff",
+                "busy",
+                "disabled",
+            }:
                 budget = await self.store.budget_status()
                 if budget["hard_stop"]:
                     return False

@@ -1,4 +1,10 @@
 <section id="memory" class="tab" role="tabpanel" aria-labelledby="nav-memory" hidden>
+  <div class="card">
+    <div class="row between"><h2>统一记忆中枢（hakimi-memory）</h2><button id="refresh-unified-memory" type="button" class="secondary">刷新中枢状态</button></div>
+    <div id="unified-memory-pills" class="row" aria-live="polite"></div>
+    <p id="unified-memory-summary" class="muted" aria-live="polite"></p>
+    <div id="unified-memory-activity" class="table"></div>
+  </div>
   <div class="card"><h2>滚动压缩参数</h2>
     <p class="muted">当追加历史达到下方设定的估算 Token 折半阈值或单会话字节上限后整批折半（当前生效阈值见下方摘要）。裁切片段进入加密冷史，后台按 Flex 半价提炼；凌晨只读快照不改变热窗口。下面的条数参数仅用于兼容模式；自动压缩开关即时生效。设置不会清空现有会话。</p>
     <p id="compression-source" class="muted"></p>

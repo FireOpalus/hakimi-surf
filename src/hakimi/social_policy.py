@@ -88,6 +88,13 @@ def _read_desktop_latest_ts_sync(memory_dir: Path, tz_name: str) -> float:
 
 
 async def _desktop_latest_activity(service: Any) -> dict[str, Any]:
+    mc = getattr(service, "memory_client", None)
+    if mc is not None and getattr(mc, "owner_enabled", False):
+        owner_client = mc.owner_client(system_trusted=True)
+        if owner_client is not None:
+            return await owner_client.desktop_activity(cache_ttl=30.0)
+    if getattr(getattr(service, "s", None), "unified_memory_enabled", False):
+        return {"enabled": False, "latest_timestamp": 0.0, "latest_iso": "", "latest_tag": ""}
     cloud_mem = getattr(service, "cloud_memory", None)
     if cloud_mem is not None and hasattr(cloud_mem, "latest_activity_info"):
         info = await asyncio.to_thread(cloud_mem.latest_activity_info)

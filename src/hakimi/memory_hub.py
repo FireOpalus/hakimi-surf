@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
@@ -12,9 +13,11 @@ from typing import Any, Literal
 
 from .bot_server import is_persona_owner, untrusted_input
 from .config import Settings
+from .memory_client import MemoryServiceClient, MemoryServiceError
 from .models import Message
 from .modules.base import sanitize_sensor_text
 from .owner_memory import OwnerMemoryStore
+from .reply_style import trim_complete_text
 from .security import Rejected, clean_text, configured_secrets, safe_output
 from .social import owner_target
 from .vector_codec import supports_kwarg
@@ -113,6 +116,7 @@ class MemoryHub:
         service: Any,
         *,
         owner_memory: OwnerMemoryStore | None = None,
+        memory_client: MemoryServiceClient | None = None,
         embedder: Any = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -120,6 +124,7 @@ class MemoryHub:
         self.settings = settings
         self.service = service
         self._explicit_owner_memory = owner_memory
+        self._explicit_memory_client = memory_client
         self._lazy_owner_memory: OwnerMemoryStore | None = None
         self._embedder = embedder
         self.clock = clock
@@ -127,6 +132,23 @@ class MemoryHub:
         self._recalls: int = 0
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._closed: bool = False
+
+    def _memory_client(self) -> MemoryServiceClient | None:
+        if self._explicit_memory_client is not None:
+            return self._explicit_memory_client
+        mc = getattr(self.service, "memory_client", None)
+        return mc if isinstance(mc, MemoryServiceClient) else None
+
+    @staticmethod
+    def _source_client_for_platform(platform: str) -> str:
+        mapping = {
+            "onebot": "qq_private",
+            "qq": "qq_private",
+            "telegram": "tg_private",
+            "voice_companion": "voice",
+            "voice": "voice",
+        }
+        return mapping.get(str(platform or "").strip().lower(), str(platform or "hakimi_surf"))
 
     def capability_for(
         self,
@@ -164,11 +186,18 @@ class MemoryHub:
         if self._lazy_owner_memory is None:
             store = getattr(self.service, "store", None)
             vault = getattr(store, "vault", None) if store is not None else None
+            mc = self._memory_client()
+            remote_owner = (
+                mc.owner_client(system_trusted=True)
+                if mc is not None and mc.owner_enabled
+                else None
+            )
             self._lazy_owner_memory = OwnerMemoryStore(
                 self.s,
                 vault=vault,
                 embedder=self._embedder_client(),
                 clock=lambda: self.clock(),
+                remote_client=remote_owner,
             )
         elif self._lazy_owner_memory.embedder is None:
             emb = self._embedder_client()
@@ -214,7 +243,16 @@ class MemoryHub:
 
             async def _run_write() -> None:
                 try:
-                    if has_sync:
+                    if getattr(owner_mem, "is_remote", False) and has_async:
+                        await owner_mem.record(
+                            source,
+                            topic,
+                            text,
+                            category=category,
+                            tags=tags,
+                            now=now,
+                        )
+                    elif has_sync:
                         await asyncio.to_thread(
                             owner_mem.record_sync,
                             source,
@@ -267,6 +305,64 @@ class MemoryHub:
                 type(exc).__name__,
             )
             return False
+
+    def _schedule_owner_event_write(
+        self,
+        *,
+        cap: MemoryCapability | None,
+        system_trusted: bool = False,
+        dedupe_key: str,
+        source_client: str,
+        conversation_id: str,
+        user_text: str,
+        assistant_text: str,
+        tag: str,
+        now: float,
+    ) -> bool:
+        """Offload immutable Layer 0 Zone 2 event ingest to hakimi-memory off the chat turn."""
+        if self._closed:
+            return False
+        mc = self._memory_client()
+        if mc is None or not mc.owner_enabled:
+            return False
+        try:
+            owner_client = mc.owner_client(cap, system_trusted=system_trusted)
+        except PermissionError:
+            return False
+        if owner_client is None:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        if len(self._bg_tasks) >= _MAX_BG_WRITES:
+            log.warning("event=memory_hub_bg_event_dropped reason=queue_full")
+            return False
+
+        async def _run_event() -> None:
+            try:
+                await owner_client.record_event(
+                    dedupe_key=dedupe_key,
+                    source_client=source_client,
+                    conversation_id=conversation_id,
+                    user_text=user_text,
+                    assistant_text=assistant_text,
+                    tag=tag,
+                    now=now,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.debug(
+                    "event=memory_hub_owner_event_write_failed source=%s exc=%s",
+                    source_client,
+                    type(exc).__name__,
+                )
+
+        task = loop.create_task(_run_event(), name=f"memory-hub-event-{source_client}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return True
 
     async def drain_background_writes(
         self,
@@ -425,18 +521,51 @@ class MemoryHub:
             summary = reply_part or user_part
         if not summary:
             return False
+        ts = float(self.clock())
         wrote = False
         if identity is not None and hasattr(identity, "record_owner_recap"):
             identity.record_owner_recap(message.platform, summary, message=message)
             wrote = True
-        if owner_mem is not None and self._schedule_owner_memory_write(
+        mc = self._memory_client()
+        if mc is not None and mc.owner_enabled:
+            try:
+                full_user = (
+                    safe_output(clean_text(user_raw), secrets, limit=4000) if user_raw else ""
+                )
+                full_reply = (
+                    safe_output(clean_text(reply_raw), secrets, limit=4000) if reply_raw else ""
+                )
+            except Rejected:
+                full_user, full_reply = user_scrubbed, reply_scrubbed
+            if message.event_id:
+                ev_dedupe = f"surf:{message.platform}:{message.conversation_id}:{message.event_id}"
+            else:
+                mat = (
+                    f"{message.platform}|{message.conversation_id}|{int(ts)}|"
+                    f"{full_user[:160]}|{full_reply[:160]}"
+                )
+                ev_dedupe = "surf:" + hashlib.sha256(mat.encode("utf-8")).hexdigest()[:32]
+            ev_user = full_user.strip() or f"[{message.platform} turn]"
+            ev_reply = full_reply.strip() or "(recorded)"
+            if self._schedule_owner_event_write(
+                cap=cap,
+                dedupe_key=ev_dedupe,
+                source_client=self._source_client_for_platform(message.platform),
+                conversation_id=str(message.conversation_id or ""),
+                user_text=ev_user,
+                assistant_text=ev_reply,
+                tag=message.platform,
+                now=ts,
+            ):
+                wrote = True
+        elif owner_mem is not None and self._schedule_owner_memory_write(
             owner_mem,
             source=f"chat:{message.platform}",
             topic=f"{message.platform}_turn",
             text=summary,
             category="turn_recap",
             tags=(message.platform,),
-            now=float(self.clock()),
+            now=ts,
         ):
             wrote = True
         if wrote:
@@ -484,7 +613,32 @@ class MemoryHub:
                 private_owner=True,
             )
             wrote = True
-        if owner_mem is not None and self._schedule_owner_memory_write(
+        mc = self._memory_client()
+        if mc is not None and mc.owner_enabled:
+            if " -> " in scrubbed:
+                raw_u, raw_a = scrubbed.split(" -> ", 1)
+                u_part = sanitize_sensor_text(raw_u, self.s, max_tokens=60)
+                a_part = sanitize_sensor_text(raw_a, self.s, max_tokens=60)
+            else:
+                u_part, a_part = f"[{platform} recap]", cleaned
+            ev_user = u_part.strip() or f"[{platform} recap]"
+            ev_reply = a_part.strip() or cleaned.strip()
+            mat = f"{platform}|{int(ts)}|{cleaned[:160]}"
+            ev_dedupe = "surf-quick:" + hashlib.sha256(mat.encode("utf-8")).hexdigest()[:32]
+            msg_cap = self.capability_for(message) if message is not None else None
+            if self._schedule_owner_event_write(
+                cap=msg_cap,
+                system_trusted=(message is None),
+                dedupe_key=ev_dedupe,
+                source_client=self._source_client_for_platform(platform),
+                conversation_id=str(getattr(message, "conversation_id", "") or platform),
+                user_text=ev_user,
+                assistant_text=ev_reply,
+                tag=platform,
+                now=ts,
+            ):
+                wrote = True
+        elif owner_mem is not None and self._schedule_owner_memory_write(
             owner_mem,
             source=platform,
             topic=f"{platform}_recap",
@@ -886,6 +1040,119 @@ class MemoryHub:
             return {}
         return {key: val for key in _CHAT_CLOUD_KEYS if (val := cloud_mem.get(key))}
 
+    async def _recall_unified_owner_context(
+        self,
+        audience: Message,
+        cap: MemoryCapability,
+        query: str,
+        *,
+        mode: str,
+        recall: bool,
+        max_notebook_chars: int,
+        recent_limit: int,
+        ts: float,
+    ) -> dict[str, Any]:
+        """Recall unified Zone 2 notebook, cross-client timeline & resonance via hakimi-memory."""
+        if not cap.can_read_owner_private:
+            return {}
+        mc = self._memory_client()
+        if mc is None or not mc.owner_enabled:
+            return {}
+        try:
+            owner_client = mc.owner_client(cap)
+        except PermissionError:
+            return {}
+        if owner_client is None:
+            return {}
+        client_tag = (
+            mode
+            if mode in {"voice", "screen", "planner"}
+            else self._source_client_for_platform(audience.platform)
+        )
+        try:
+            ctx = await owner_client.session_context(
+                client=client_tag,
+                max_chars=max(4000, max_notebook_chars * 3),
+                max_notebook_chars=max_notebook_chars,
+                recent_limit=recent_limit,
+                include_resonance=(mode == "chat"),
+                include_world_highlights=False,
+                query=query if (recall or str(query or "").strip()) else None,
+            )
+        except MemoryServiceError as exc:
+            log.debug(
+                "event=memory_hub_unified_context_failed mode=%s code=%s status=%s",
+                mode,
+                exc.code,
+                exc.status_code,
+            )
+            return {}
+
+        out: dict[str, Any] = {}
+        core: dict[str, Any] = {}
+        notebook_md = str(ctx.get("notebook") or "").strip()
+        if notebook_md:
+            trimmed_nb = trim_complete_text(notebook_md, max_notebook_chars)
+            core["pinned_vows_and_memos"] = trimmed_nb
+            if mode in {"voice", "screen"}:
+                out["owner_notebook_snapshot"] = trimmed_nb
+
+        recent_raw = ctx.get("recent")
+        if isinstance(recent_raw, list) and recent_raw:
+            cross_turns: list[dict[str, str]] = []
+            for item in recent_raw:
+                if not isinstance(item, dict):
+                    continue
+                src_client = str(item.get("source_client") or "")
+                # In chat mode, avoid duplicating turns already in the local hot window for the
+                # same chat platform; keep Antigravity/OpenClaw/Voice/other platforms visible.
+                if mode == "chat" and src_client == client_tag:
+                    continue
+                dlg = item.get("dialogue") if isinstance(item.get("dialogue"), dict) else {}
+                u_txt = trim_complete_text(str(dlg.get("user") or ""), 130)
+                a_txt = trim_complete_text(str(dlg.get("assistant") or ""), 150)
+                if not u_txt and not a_txt:
+                    continue
+                cross_turns.append(
+                    {
+                        "at": str(item.get("timestamp") or "")[:16],
+                        "badge": str(item.get("source_badge") or ""),
+                        "tag": str(item.get("tag") or src_client)[:24],
+                        "boiser": u_txt,
+                        "hakimi": a_txt,
+                    }
+                )
+            if cross_turns:
+                core["recent_computer_chats"] = cross_turns[-6:]
+        if core:
+            out["owner_core_memory"] = core
+
+        resonance_raw = ctx.get("resonance")
+        if mode == "chat" and isinstance(resonance_raw, list) and resonance_raw:
+            out["owner_resonance_hints"] = [
+                {
+                    "source": str(item.get("source") or ""),
+                    "title": str(item.get("title") or ""),
+                    "summary": trim_complete_text(str(item.get("summary") or ""), 200),
+                }
+                for item in resonance_raw[:3]
+                if isinstance(item, dict) and (item.get("title") or item.get("summary"))
+            ]
+
+        recalled_facts = ctx.get("recalled_facts")
+        if recall and isinstance(recalled_facts, list) and recalled_facts:
+            out["owner_recalled_memories"] = [
+                {
+                    "source": str(item.get("source") or item.get("layer") or "hakimi-memory"),
+                    "date": str(item.get("date") or ""),
+                    "title": str(item.get("topic") or item.get("title") or ""),
+                    "excerpt": trim_complete_text(str(item.get("text") or ""), 400),
+                }
+                for item in recalled_facts[:4]
+                if isinstance(item, dict) and item.get("text")
+            ]
+        return out
+
     async def _recall_ledger_events(
         self,
         *,
@@ -1044,8 +1311,12 @@ class MemoryHub:
         if not cap.can_read_owner_private:
             return out
 
-        if snap := self._recall_owner_notebook(audience, mode="chat"):
-            out["owner_notebook_snapshot"] = snap
+        mc = self._memory_client()
+        unified_owner = bool(mc is not None and mc.owner_enabled)
+
+        if not unified_owner:
+            if snap := self._recall_owner_notebook(audience, mode="chat"):
+                out["owner_notebook_snapshot"] = snap
 
         public_memory = self._public_memory()
         if public_memory is not None and hasattr(public_memory, "recent_for"):
@@ -1059,16 +1330,30 @@ class MemoryHub:
             if public_history:
                 out["近期群聊巡逻记忆（只读背景）"] = public_history
 
-        out.update(
-            await self._recall_cloud_memory(
-                audience,
-                cap,
-                query,
-                mode="chat",
-                recall=recall,
-                query_vector=query_vector,
+        if unified_owner:
+            out.update(
+                await self._recall_unified_owner_context(
+                    audience,
+                    cap,
+                    query,
+                    mode="chat",
+                    recall=recall,
+                    max_notebook_chars=1800,
+                    recent_limit=12,
+                    ts=ts,
+                )
             )
-        )
+        else:
+            out.update(
+                await self._recall_cloud_memory(
+                    audience,
+                    cap,
+                    query,
+                    mode="chat",
+                    recall=recall,
+                    query_vector=query_vector,
+                )
+            )
 
         identity = self._identity()
         if identity is not None and hasattr(identity, "owner_other_surface_recent"):
@@ -1104,22 +1389,37 @@ class MemoryHub:
         if not cap.can_read_owner_private or audience is None:
             return None
         out: dict[str, Any] = {}
-        if snap := self._recall_owner_notebook(
-            audience, mode="voice", max_chars=800, swallow_errors=True
-        ):
-            out["owner_notebook_snapshot"] = snap
-
-        out.update(
-            await self._recall_cloud_memory(
-                audience,
-                cap,
-                query,
-                mode="voice",
-                recall=False,
-                query_vector=query_vector,
-                swallow_errors=True,
+        mc = self._memory_client()
+        if mc is not None and mc.owner_enabled:
+            out.update(
+                await self._recall_unified_owner_context(
+                    audience,
+                    cap,
+                    query,
+                    mode="voice",
+                    recall=False,
+                    max_notebook_chars=800,
+                    recent_limit=8,
+                    ts=ts,
+                )
             )
-        )
+        else:
+            if snap := self._recall_owner_notebook(
+                audience, mode="voice", max_chars=800, swallow_errors=True
+            ):
+                out["owner_notebook_snapshot"] = snap
+
+            out.update(
+                await self._recall_cloud_memory(
+                    audience,
+                    cap,
+                    query,
+                    mode="voice",
+                    recall=False,
+                    query_vector=query_vector,
+                    swallow_errors=True,
+                )
+            )
 
         sess = await self._read_owner_recent_session(
             audience,
@@ -1134,7 +1434,11 @@ class MemoryHub:
         dual_mem = getattr(sessions, "dual", None) if sessions is not None else None
         if dual_mem is not None and hasattr(dual_mem, "prefetch"):
             path_fn = getattr(sessions, "path", None)
-            if not callable(path_fn) or path_fn(audience).exists():
+            if (
+                getattr(dual_mem, "is_remote", False)
+                or not callable(path_fn)
+                or path_fn(audience).exists()
+            ):
                 try:
                     dual = await dual_mem.prefetch(
                         audience,
@@ -1176,7 +1480,21 @@ class MemoryHub:
         if not cap.can_read_owner_private or audience is None:
             return None
         out: dict[str, Any] = {}
-        if snap := self._recall_owner_notebook(
+        mc = self._memory_client()
+        if mc is not None and mc.owner_enabled:
+            out.update(
+                await self._recall_unified_owner_context(
+                    audience,
+                    cap,
+                    query,
+                    mode="screen",
+                    recall=False,
+                    max_notebook_chars=600,
+                    recent_limit=4,
+                    ts=ts,
+                )
+            )
+        elif snap := self._recall_owner_notebook(
             audience, mode="screen", max_chars=600, swallow_errors=True
         ):
             out["owner_notebook_snapshot"] = snap

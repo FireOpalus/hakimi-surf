@@ -5,6 +5,7 @@ embeddings seamlessly, with strict per-session physical SQLite isolation.
 """
 
 import json
+import logging
 import math
 import re
 import sqlite3
@@ -16,6 +17,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .memory_client import MemoryServiceError, Zone1SessionClient, canonical_session_scope
 from .outbound_actions import require_all_schema_fields
 from .security import Rejected
 from .social import bound_owner, chat_module
@@ -37,6 +39,8 @@ from .vector_codec import (
     tokenize_legacy_terms,
     try_open_vector_blob,
 )
+
+log = logging.getLogger("hakimi")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS member_profiles (
@@ -228,14 +232,183 @@ class RecallIndex:
 
 
 class DualMemory:
-    def __init__(self, sessions, *, embedder=None):
+    def __init__(
+        self,
+        sessions,
+        *,
+        embedder=None,
+        session_client: Zone1SessionClient | None = None,
+    ):
         self.sessions = sessions
         self.s, self.vault = sessions.s, sessions.vault
         self._embedder = embedder
+        self._session_client = session_client
         self.index = RecallIndex()
         self._stats_cache: OrderedDict[str, tuple[int, int, int, int]] = OrderedDict()
         self.dirty_sessions: set[str] = set()
         self.deferred_until: dict[str, float] = {}
+
+    @property
+    def session_client(self) -> Zone1SessionClient | None:
+        if self._session_client is not None:
+            return self._session_client
+        cand = getattr(self.sessions, "session_client", None)
+        return cand if isinstance(cand, Zone1SessionClient) else None
+
+    @session_client.setter
+    def session_client(self, value: Zone1SessionClient | None) -> None:
+        if value is not None and not isinstance(value, Zone1SessionClient):
+            raise TypeError("DualMemory accepts Zone1SessionClient only")
+        self._session_client = value
+
+    @property
+    def is_remote(self) -> bool:
+        return self.session_client is not None
+
+    def canonical_scope(self, message) -> str:
+        return canonical_session_scope(message, self.s.namespace)
+
+    async def _local_session_enabled(self, message) -> bool:
+        path = self.sessions.path(message)
+        self.sessions._check_not_symlink(path)
+        if not path.exists():
+            return bool(self.s.session_default_enabled)
+        try:
+            async with self.sessions.database(message, preserve_history=True, readonly=True) as (
+                db,
+                _,
+            ):
+                async with db.execute("SELECT enabled FROM session_meta") as cur:
+                    row = await cur.fetchone()
+                    return bool(row and row[0])
+        except FileNotFoundError:
+            return bool(self.s.session_default_enabled)
+
+    async def push_pending_slices_remote(self, message) -> int:
+        """Forward pending local cold slices idempotently to Zone 1 hakimi-memory."""
+        client = self.session_client
+        if client is None:
+            return 0
+        key = self.sessions.key(message)
+        path = self.sessions.path(message)
+        self.sessions._check_not_symlink(path)
+        if not path.exists():
+            self.dirty_sessions.discard(key)
+            return 0
+        pending_items: list[tuple[str, int, int, int, str, float, list[dict]]] = []
+        try:
+            async with self.sessions.database(message, preserve_history=True, readonly=True) as (
+                db,
+                sess_key,
+            ):
+                async with db.execute("SELECT enabled FROM session_meta") as cur:
+                    row = await cur.fetchone()
+                    if not row or not row[0]:
+                        self.dirty_sessions.discard(sess_key)
+                        return 0
+                async with db.execute(
+                    "SELECT c.id, c.payload, c.epoch, c.first_seq, c.last_seq, c.kind, c.created "
+                    "FROM cold_history_slices c JOIN memory_slice_jobs j ON j.id=c.id "
+                    "WHERE j.status='pending' ORDER BY c.created, c.id LIMIT 32"
+                ) as cur:
+                    rows = await cur.fetchall()
+                for ident, blob, epoch, first_seq, last_seq, kind, created in rows:
+                    msgs = [
+                        r
+                        for r in self.vault.open(sess_key + ":cold:" + ident, blob)
+                        if r.get("archive_eligible", True)
+                    ]
+                    pending_items.append(
+                        (
+                            str(ident),
+                            int(epoch),
+                            int(first_seq),
+                            int(last_seq),
+                            str(kind),
+                            float(created),
+                            msgs,
+                        )
+                    )
+        except FileNotFoundError:
+            self.dirty_sessions.discard(key)
+            return 0
+
+        if not pending_items:
+            self.dirty_sessions.discard(key)
+            return 0
+
+        scope = self.canonical_scope(message)
+        accepted_ids: list[str] = []
+        for ident, epoch, first_seq, last_seq, kind, created, msgs in pending_items:
+            if not msgs:
+                accepted_ids.append(ident)
+                continue
+            try:
+                await client.append_slice(
+                    scope,
+                    slice_id=ident,
+                    epoch=epoch,
+                    first_seq=first_seq,
+                    last_seq=last_seq,
+                    kind=kind,
+                    messages=msgs[:500],
+                    created_at=created,
+                )
+                accepted_ids.append(ident)
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=dual_remote_slice_push_failed scope=%s code=%s status=%s",
+                    scope,
+                    exc.code,
+                    exc.status_code,
+                )
+                break
+
+        if accepted_ids:
+            async with self.sessions.database(message, preserve_history=True) as (db, sess_key):
+                await db.executemany(
+                    "UPDATE memory_slice_jobs SET status='done',error=NULL,retry_at=0 WHERE id=?",
+                    [(ident,) for ident in accepted_ids],
+                )
+                await db.execute("UPDATE memory_control SET ready=1")
+                if len(accepted_ids) == len(pending_items):
+                    self.dirty_sessions.discard(sess_key)
+        return len(accepted_ids)
+
+    async def clear_remote(self, message, *, epoch: int | None = None) -> bool:
+        client = self.session_client
+        if client is None:
+            return False
+        try:
+            await client.clear(self.canonical_scope(message), epoch=epoch)
+            return True
+        except MemoryServiceError as exc:
+            log.warning(
+                "event=dual_remote_clear_failed code=%s status=%s", exc.code, exc.status_code
+            )
+            return False
+
+    async def set_enabled_remote(self, message, enabled: bool) -> bool:
+        client = self.session_client
+        if client is None:
+            return False
+        try:
+            await client.set_enabled(self.canonical_scope(message), enabled)
+            return True
+        except MemoryServiceError as exc:
+            log.debug(
+                "event=dual_remote_enable_failed code=%s status=%s", exc.code, exc.status_code
+            )
+            return False
+
+    async def prune_remote(self, message, *, now: float | None = None) -> dict[str, int] | None:
+        client = self.session_client
+        if client is None:
+            return None
+        try:
+            return await client.prune(self.canonical_scope(message), now=now)
+        except MemoryServiceError:
+            return None
 
     @property
     def embedder(self):
@@ -875,6 +1048,23 @@ class DualMemory:
         }
 
     async def stats(self, message) -> dict:
+        if (client := self.session_client) is not None:
+            try:
+                resp = await client.stats(self.canonical_scope(message))
+                return {
+                    "dual_entries_count": int(resp.get("dual_entries_count", 0) or 0),
+                    "dual_chars": int(resp.get("dual_chars", 0) or 0),
+                    "flex_retry": resp.get("flex_retry"),
+                    "archive_failed_slices": int(resp.get("archive_failed_slices", 0) or 0),
+                    "archive_unconfirmed_slices": int(
+                        resp.get("archive_unconfirmed_slices", 0) or 0
+                    ),
+                    "ready": bool(resp.get("ready", False)),
+                }
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=dual_remote_stats_failed code=%s status=%s", exc.code, exc.status_code
+                )
         path = self.sessions.path(message)
         self.sessions._check_not_symlink(path)
         if not path.exists():
@@ -894,6 +1084,31 @@ class DualMemory:
             return await self.stats_in_db(db, key, epoch, version)
 
     async def view(self, message, query=""):
+        if (client := self.session_client) is not None:
+            try:
+                resp = await client.view(self.canonical_scope(message), query=query)
+                mirror_raw = resp.get("mirror") if isinstance(resp.get("mirror"), dict) else {}
+                mirror_enabled = resp.get("mirror_enabled")
+                if mirror_enabled is None:
+                    mirror_enabled = await self._default_mirror_enabled(message)
+                return {
+                    "epoch": int(resp.get("epoch", 0) or 0),
+                    "version": int(resp.get("version", 0) or 0),
+                    "ready": bool(resp.get("ready", False)),
+                    "entries": list(resp.get("entries") or []),
+                    "jobs": dict(resp.get("jobs") or {}),
+                    "flex_retry": resp.get("flex_retry"),
+                    "mirror_enabled": bool(mirror_enabled),
+                    "mirror": {
+                        "last_success": mirror_raw.get("last_success"),
+                        "last_error": mirror_raw.get("last_error"),
+                        "digest": mirror_raw.get("digest"),
+                    },
+                }
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=dual_remote_view_failed code=%s status=%s", exc.code, exc.status_code
+                )
         path = self.sessions.path(message)
         self.sessions._check_not_symlink(path)
         if not path.exists():
@@ -1233,6 +1448,29 @@ class DualMemory:
         ts = float(time.time() if created_at is None else created_at)
         clean_source = source_id[:80] if isinstance(source_id, str) else ""
 
+        if (client := self.session_client) is not None:
+            if not await self._local_session_enabled(message):
+                return False
+            try:
+                resp = await client.record_chronicle(
+                    self.canonical_scope(message),
+                    topic=clean_topic,
+                    text=clean_text,
+                    category=category,
+                    tags=clean_tags,
+                    source_id=clean_source,
+                    created_at=ts,
+                    embedding=embedding,
+                )
+                return bool(resp.get("recorded", False))
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=dual_remote_chronicle_failed code=%s status=%s",
+                    exc.code,
+                    exc.status_code,
+                )
+                return False
+
         sem_vec: bytes | None = bytes(embedding) if is_semantic_blob(embedding) else None
         if sem_vec is None and embedding is None and (embedder := self.embedder) is not None:
             sem_vec = await embed_one_safe(
@@ -1308,6 +1546,12 @@ class DualMemory:
         )
 
     async def edit_many(self, message, edits, version):
+        if (client := self.session_client) is not None:
+            return await client.edit_entries(
+                self.canonical_scope(message),
+                version=version,
+                edits=edits,
+            )
         sem_edit_vecs: dict[str, bytes] = {}
         if (embedder := self.embedder) is not None:
             chron_edits = [
@@ -1446,6 +1690,34 @@ class DualMemory:
                 peers.append(candidate)
             if len(peers) >= 24:
                 break
+        if (client := self.session_client) is not None:
+            if not await self._local_session_enabled(message):
+                return {}
+            try:
+                resp = await client.prefetch(
+                    self.canonical_scope(message),
+                    query=str(query or ""),
+                    user_id=message.user_id,
+                    bot_id=message.bot_id,
+                    related_user_ids=peers,
+                    recall=bool(recall),
+                    query_vector=query_vector,
+                )
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=dual_remote_prefetch_failed code=%s status=%s", exc.code, exc.status_code
+                )
+                return {"speaker_profile": {}, "chronicle_recall": []}
+            if resp.get("enabled") is False:
+                return {}
+            result: dict = {
+                "speaker_profile": dict(resp.get("speaker_profile") or {}),
+                "chronicle_recall": list(resp.get("chronicle_recall") or []),
+            }
+            mentioned = resp.get("mentioned_profiles")
+            if isinstance(mentioned, dict) and mentioned:
+                result["mentioned_profiles"] = mentioned
+            return result
         path = self.sessions.path(message)
         self.sessions._check_not_symlink(path)
         if not path.exists():
@@ -1559,6 +1831,24 @@ class DualMemory:
         sem_qvec = bytes(query_vector) if is_semantic_blob(query_vector) else None
         if not q_clean and sem_qvec is None:
             return []
+        if (client := self.session_client) is not None:
+            if not await self._local_session_enabled(message):
+                return []
+            try:
+                return await client.probe_resonance(
+                    self.canonical_scope(message),
+                    query_text=q_clean,
+                    query_vector=sem_qvec,
+                    limit=limit,
+                    now=now,
+                )
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=dual_remote_resonance_failed code=%s status=%s",
+                    exc.code,
+                    exc.status_code,
+                )
+                return []
         path = self.sessions.path(message)
         self.sessions._check_not_symlink(path)
         if not path.exists():
@@ -1710,6 +2000,8 @@ class DualMemory:
 
     async def backfill_embeddings(self, message, embedder, *, limit: int = 10) -> int:
         """Backfill legacy hashed vectors in a session DB to Vault-sealed semantic embeddings."""
+        if self.is_remote:
+            return 0
         if embedder is None or limit <= 0:
             return 0
         selected = await self._select_backfill_candidates(message, limit)
