@@ -10,7 +10,11 @@ class Module(SystemModule):
 
     def __init__(self, resources, registry):
         super().__init__(resources, registry)
-        self.ledger = EventLedger(resources.settings, resources.store)
+        self.ledger = EventLedger(
+            resources.settings,
+            resources.store,
+            memory_client=getattr(resources.service, "memory_client", None),
+        )
 
     async def initialize(self):
         await self.ledger.initialize()

@@ -92,6 +92,47 @@ class Settings(BaseSettings):
         default=Path("/run/antigravity-memory"),
         validation_alias=AliasChoices("ANTIGRAVITY_MEMORY_DIR", "HAKIMI_ANTIGRAVITY_MEMORY_DIR"),
     )
+    memory_service_url: str = Field(
+        default="",
+        max_length=256,
+        validation_alias=AliasChoices(
+            "HAKIMI_MEMORY_URL", "MEMORY_SERVICE_URL", "HAKIMI_MEMORY_SERVICE_URL"
+        ),
+    )
+    memory_owner_token: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "HAKIMI_MEMORY_OWNER_TOKEN", "HAKIMI_TOKEN_SURF_OWNER", "MEMORY_OWNER_TOKEN"
+        ),
+    )
+    memory_session_token: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "HAKIMI_MEMORY_SESSION_TOKEN", "HAKIMI_TOKEN_SURF_SESSION", "MEMORY_SESSION_TOKEN"
+        ),
+    )
+    memory_world_token: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "HAKIMI_MEMORY_WORLD_TOKEN", "HAKIMI_TOKEN_SURF_WORLD", "MEMORY_WORLD_TOKEN"
+        ),
+    )
+    memory_timeout_seconds: float = Field(
+        default=3.0,
+        ge=0.5,
+        le=30.0,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices("HAKIMI_MEMORY_TIMEOUT_SECONDS", "MEMORY_TIMEOUT_SECONDS"),
+    )
+    memory_compress_timeout_seconds: float = Field(
+        default=45.0,
+        ge=5.0,
+        le=180.0,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices(
+            "HAKIMI_MEMORY_COMPRESS_TIMEOUT_SECONDS", "MEMORY_COMPRESS_TIMEOUT_SECONDS"
+        ),
+    )
     prefix_history_enabled: bool = True
     interaction_store_enabled: bool = True
     interaction_chain_ttl_seconds: int = Field(default=1800, ge=60, le=604800)
@@ -490,6 +531,57 @@ class Settings(BaseSettings):
         elif not re.fullmatch(r"(?=.*[a-z])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", host):
             raise ValueError("colab_worker_url must target loopback or internal host")
         return raw.rstrip("/")
+
+    @field_validator("memory_service_url", mode="before")
+    @classmethod
+    def _validate_memory_service_url(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        raw = str(value).strip()
+        if not raw:
+            return ""
+        if len(raw) > 256:
+            raise ValueError("memory_service_url too long")
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not host
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+            or parsed.path not in {"", "/"}
+        ):
+            raise ValueError("invalid memory_service_url")
+        if parsed.scheme == "https":
+            return raw.rstrip("/")
+        if host in {"127.0.0.1", "::1", "localhost", "host.docker.internal"}:
+            return raw.rstrip("/")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            ip = None
+        if ip is not None:
+            if ip.version == 6 and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            if not (
+                ip.is_loopback
+                or (
+                    ip.is_private
+                    and not ip.is_link_local
+                    and not ip.is_unspecified
+                    and not ip.is_multicast
+                )
+            ):
+                raise ValueError("remote memory_service_url requires HTTPS")
+        elif not re.fullmatch(r"(?=.*[a-z])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", host):
+            raise ValueError("remote memory_service_url requires HTTPS")
+        return raw.rstrip("/")
+
+    @property
+    def unified_memory_enabled(self) -> bool:
+        return bool(self.memory_service_url)
 
     group_policies: dict[str, Literal["at_only", "smart_reply", "muted"]] = Field(
         default_factory=dict

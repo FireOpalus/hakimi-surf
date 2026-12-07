@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .memory_client import MemoryServiceError, Zone2OwnerClient
 from .modules.base import sanitize_sensor_text
 from .security import Rejected, Vault, clean_text, configured_secrets, redact_secrets, safe_output
 from .vector_codec import (
@@ -235,6 +236,7 @@ class OwnerMemoryStore:
         db_path: Path | None = None,
         embedder: Any = None,
         clock: Callable[[], float] = time.time,
+        remote_client: Zone2OwnerClient | None = None,
     ) -> None:
         self.s = settings
         self.settings = settings
@@ -244,9 +246,18 @@ class OwnerMemoryStore:
         )
         self.embedder = embedder
         self.clock = clock
+        self._remote_client = remote_client
         self._thread_lock = threading.Lock()
         self._initialized = False
         self._cache = _EntryLRUCache()
+
+    @property
+    def is_remote(self) -> bool:
+        return self._remote_client is not None
+
+    @property
+    def ready(self) -> bool:
+        return self._initialized
 
     def _check_not_symlink(self) -> None:
         targets = (self.db_path, self.db_path.parent, Path(self.s.data_dir))
@@ -346,6 +357,9 @@ class OwnerMemoryStore:
             self._initialized = True
 
     async def initialize(self) -> None:
+        if self._remote_client is not None:
+            self._initialized = True
+            return
         await asyncio.to_thread(self._initialize_sync)
 
     async def close(self) -> None:
@@ -526,9 +540,11 @@ class OwnerMemoryStore:
         )
 
         clean_dedupe: str | None = None
+        raw_dedupe: str | None = None
         if isinstance(dedupe_key, str) and dedupe_key.strip():
             raw_dk = clean_text(dedupe_key).strip()[:128]
             if raw_dk:
+                raw_dedupe = raw_dk
                 clean_dedupe = self.vault.digest("owner-memory-dedupe", raw_dk)
 
         return {
@@ -545,6 +561,7 @@ class OwnerMemoryStore:
             "supersedes_topic": clean_sup_topic,
             "supersede_id": clean_sup_id,
             "dedupe_key": clean_dedupe,
+            "raw_dedupe_key": raw_dedupe,
         }
 
     def _seal_vector(self, entry_id: str, raw_vec: bytes) -> bytes:
@@ -798,6 +815,35 @@ class OwnerMemoryStore:
         )
         if prepared is None:
             return None
+        if self._remote_client is not None:
+            try:
+                resp = await self._remote_client.record_fact(
+                    source=prepared["source"],
+                    topic=prepared["topic"],
+                    text=prepared["text"],
+                    category=prepared["category"],
+                    tags=prepared["tags"],
+                    entities=prepared["entities"],
+                    links=[
+                        {"dst_id": dst, "relation": rel, "weight": weight}
+                        for dst, rel, weight in prepared["links"]
+                    ],
+                    valid_from=prepared["valid_from"],
+                    valid_until=prepared["valid_until"],
+                    supersedes_topic=prepared["supersedes_topic"],
+                    supersede_id=prepared["supersede_id"],
+                    dedupe_key=prepared["raw_dedupe_key"],
+                    now=prepared["ts"],
+                )
+                fact_id = str(resp.get("id") or "").strip()
+                return fact_id or None
+            except MemoryServiceError as exc:
+                log.warning(
+                    "event=owner_memory_remote_record_failed code=%s status=%s",
+                    exc.code,
+                    exc.status_code,
+                )
+                return None
 
         resolved_embedding = embedding if is_semantic_blob(embedding) else None
         if resolved_embedding is None and self.embedder is not None:
@@ -971,6 +1017,60 @@ class OwnerMemoryStore:
         """Recall Owner memories with bi-temporal filtering, hybrid scoring, and 1-hop expansion."""
         bounded_limit = max(1, min(int(limit), 32))
         ts = float(self.clock() if now is None else now)
+        if self._remote_client is not None:
+            try:
+                resp = await self._remote_client.recall(
+                    str(query or ""),
+                    limit=bounded_limit,
+                    layers=("facts", "episodes", "events", "notebook"),
+                    include_superseded=include_superseded,
+                    expand_hops=expand_hops,
+                    query_vector=query_vector,
+                    now=ts,
+                )
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=owner_memory_remote_recall_failed code=%s status=%s",
+                    exc.code,
+                    exc.status_code,
+                )
+                return []
+            raw_items = resp.get("items")
+            if not isinstance(raw_items, list):
+                return []
+            out: list[dict[str, Any]] = []
+            for item in raw_items[:bounded_limit]:
+                if not isinstance(item, dict):
+                    continue
+                out.append(
+                    {
+                        "id": str(item.get("id") or ""),
+                        "source": str(item.get("source") or item.get("layer") or "hakimi-memory"),
+                        "category": str(item.get("category") or item.get("layer") or "fact"),
+                        "topic": str(item.get("topic") or ""),
+                        "text": str(item.get("text") or ""),
+                        "tags": list(item.get("tags") or ()),
+                        "entities": list(item.get("entities") or ()),
+                        "score": round(max(0.0, min(1.0, float(item.get("score") or 0.0))), 4),
+                        "heat": int(item.get("heat") or 1),
+                        "created_at": float(item.get("created_at") or 0.0),
+                        "updated_at": float(item.get("updated_at") or 0.0),
+                        "valid_from": float(item.get("valid_from") or 0.0),
+                        "valid_until": (
+                            float(item["valid_until"])
+                            if item.get("valid_until") is not None
+                            else None
+                        ),
+                        "superseded_by": (
+                            str(item["superseded_by"])
+                            if item.get("superseded_by") is not None
+                            else None
+                        ),
+                        "is_active": bool(item.get("is_active", True)),
+                        "via_hop": int(item.get("via_hop") or 0),
+                    }
+                )
+            return out
         snapshot = await asyncio.to_thread(self._load_snapshot_sync)
         if not snapshot or not snapshot["entries"]:
             return []
@@ -1121,6 +1221,33 @@ class OwnerMemoryStore:
         """Probe active Owner memories for reverse semantic/lexical resonance."""
         if not str(query_text or "").strip() and not is_semantic_blob(query_vector):
             return []
+        if self._remote_client is not None:
+            try:
+                hits = await self._remote_client.probe_resonance(
+                    str(query_text or ""),
+                    query_vector=query_vector,
+                    limit=limit,
+                    now=now,
+                )
+            except MemoryServiceError as exc:
+                log.debug(
+                    "event=owner_memory_remote_probe_failed code=%s status=%s",
+                    exc.code,
+                    exc.status_code,
+                )
+                return []
+            return [
+                {
+                    "id": str(item.get("id") or ""),
+                    "source": str(item.get("source") or item.get("layer") or "hakimi-memory"),
+                    "topic": str(item.get("topic") or ""),
+                    "text": str(item.get("text") or ""),
+                    "score": round(max(0.0, min(1.0, float(item.get("score") or 0.0))), 4),
+                    "entities": list(item.get("entities") or ()),
+                }
+                for item in hits
+                if isinstance(item, dict)
+            ]
         hits = await self.recall(
             query_text,
             query_vector=query_vector,
@@ -1214,6 +1341,8 @@ class OwnerMemoryStore:
 
     async def backfill_embeddings(self, embedder: Any, *, limit: int = 20) -> int:
         """Backfill legacy hashed vectors to Vault-sealed semantic embeddings in bounded batches."""
+        if self._remote_client is not None:
+            return 0
         return await run_vector_backfill(
             embedder,
             lambda: asyncio.to_thread(self._select_backfill_candidates_sync, limit),
@@ -1285,4 +1414,43 @@ class OwnerMemoryStore:
         }
 
     async def stats(self, *, now: float | None = None) -> dict[str, Any]:
+        if self._remote_client is not None:
+            try:
+                st = await self._remote_client.status(use_cache=True, cache_ttl=15.0)
+            except MemoryServiceError:
+                return {
+                    "db_exists": False,
+                    "backend": "hakimi-memory",
+                    "healthy": False,
+                    "total_entries": 0,
+                    "active_entries": 0,
+                    "superseded_entries": 0,
+                    "semantic_entries": 0,
+                    "legacy_entries": 0,
+                    "entities_count": 0,
+                    "links_count": 0,
+                }
+            owner = st.get("owner") if isinstance(st.get("owner"), dict) else {}
+            pipeline = st.get("pipeline") if isinstance(st.get("pipeline"), dict) else {}
+            total = int(owner.get("total_entries", 0) or 0)
+            semantic = int(owner.get("semantic_entries", 0) or 0)
+            return {
+                "db_exists": True,
+                "backend": "hakimi-memory",
+                "healthy": True,
+                "total_entries": total,
+                "active_entries": int(owner.get("active_entries", 0) or 0),
+                "superseded_entries": int(owner.get("superseded_entries", 0) or 0),
+                "semantic_entries": semantic,
+                "legacy_entries": max(0, total - semantic),
+                "entities_count": int(owner.get("entities_count", 0) or 0),
+                "links_count": int(owner.get("links_count", 0) or 0),
+                "events_total": int(owner.get("events_total", 0) or 0),
+                "events_active": int(owner.get("events_active", 0) or 0),
+                "episodes_count": int(owner.get("episodes_count", 0) or 0),
+                "notebook_entries": int(owner.get("notebook_entries", 0) or 0),
+                "notes_docs": int(owner.get("notes_docs", 0) or 0),
+                "vector_coverage": owner.get("vector_coverage") or {},
+                "summarizer_backend": str(pipeline.get("summarizer_backend") or ""),
+            }
         return await asyncio.to_thread(self._stats_sync, now=now)

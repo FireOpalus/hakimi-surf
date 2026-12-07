@@ -28,15 +28,23 @@ class Module(SystemModule):
             embedder = None
         else:
             embedder = getattr(gw, "embeddings", None) or getattr(gw, "embedder", None)
+        mc = getattr(resources.service, "memory_client", None)
+        remote_owner = (
+            mc.owner_client(system_trusted=True)
+            if mc is not None and getattr(mc, "owner_enabled", False)
+            else None
+        )
         self.owner_memory = OwnerMemoryStore(
             resources.settings,
             vault=resources.store.vault,
             embedder=embedder,
+            remote_client=remote_owner,
         )
         self.hub = MemoryHub(
             resources.settings,
             resources.service,
             owner_memory=self.owner_memory,
+            memory_client=mc,
             embedder=embedder,
         )
 
@@ -46,7 +54,25 @@ class Module(SystemModule):
     async def status(self) -> dict:
         counts = self.hub.status_counts()
         detail = f"写入 {counts['writes']} 次 · 召回 {counts['recalls']} 次"
-        if getattr(self.owner_memory, "ready", getattr(self.owner_memory, "_initialized", False)):
+        state = "ready"
+        if getattr(self.owner_memory, "is_remote", False):
+            try:
+                om_stats = await self.owner_memory.stats()
+                if om_stats.get("healthy", True):
+                    active = int(om_stats.get("active_entries", 0) or 0)
+                    events_active = int(om_stats.get("events_active", 0) or 0)
+                    episodes = int(om_stats.get("episodes_count", 0) or 0)
+                    detail = (
+                        f"统一记忆中枢已连接 · 事实 {active} 条 · "
+                        f"近期事件 {events_active} 条 · 归档 {episodes} 批"
+                    )
+                else:
+                    state = "degraded"
+                    detail = f"统一记忆中枢暂不可达（降级运行） · {detail}"
+            except Exception:
+                state = "degraded"
+                detail = f"统一记忆中枢状态探针异常 · {detail}"
+        elif getattr(self.owner_memory, "ready", getattr(self.owner_memory, "_initialized", False)):
             try:
                 om_stats = await self.owner_memory.stats()
                 active = int(om_stats.get("active_entries", 0) or 0)
@@ -54,6 +80,6 @@ class Module(SystemModule):
             except Exception:
                 pass
         return {
-            "state": "ready",
+            "state": state,
             "detail": detail,
         }

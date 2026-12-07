@@ -219,12 +219,18 @@ async def compress_session(request: Request, key: str):
     request.app.state.admin_auth.costly()
     svc = service(request)
     requeued = 0
-    if options.retry_failed:
-        dual = getattr(svc.sessions, "dual", None)
+    dual = getattr(svc.sessions, "dual", None)
+    is_remote = bool(dual is not None and getattr(dual, "is_remote", False))
+    if options.retry_failed and not is_remote:
         if dual is not None and hasattr(dual, "requeue_failed"):
             requeued = await dual.requeue_failed(msg)
-    result = await svc.compressor.compress(msg, force=True)
+    if is_remote and options.retry_failed:
+        result = await svc.compressor.compress(msg, force=True, retry_failed=True)
+    else:
+        result = await svc.compressor.compress(msg, force=True)
     if options.retry_failed and isinstance(result, dict):
+        if "requeued_failed" in result:
+            return result
         return {**result, "requeued_failed": requeued}
     return result
 

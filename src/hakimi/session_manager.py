@@ -19,6 +19,7 @@ from .context_budget import estimate_tokens
 from .dual_memory import MAX_ENTRIES as DUAL_MAX_ENTRIES
 from .dual_memory import SCHEMA as DUAL_SCHEMA
 from .dual_memory import DualMemory
+from .memory_client import Zone0WorldClient, Zone1SessionClient
 from .models import Message
 from .outbound_actions import MAX_AUDIO_GIST_CHARS, MAX_IMAGE_DIGEST_CHARS
 from .public_memory import PublicMemory
@@ -118,12 +119,25 @@ async def session_epoch(sessions, message: Message) -> int:
 class SessionManager:
     _EXPIRY_SWEEP_INTERVAL = 60.0
 
-    def __init__(self, settings: Settings, store: Store):
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        *,
+        session_client: Zone1SessionClient | None = None,
+        world_client: Zone0WorldClient | None = None,
+    ):
         self.s, self.store, self.vault = settings, store, store.vault
         self.root = settings.data_dir / "sessions"
         self.locks = [asyncio.Lock() for _ in range(32)]
         self.create_lock = asyncio.Lock()
-        self.dual = DualMemory(self)
+        if session_client is not None and not isinstance(session_client, Zone1SessionClient):
+            raise TypeError("SessionManager accepts Zone1SessionClient only")
+        if world_client is not None and not isinstance(world_client, Zone0WorldClient):
+            raise TypeError("SessionManager accepts Zone0WorldClient only")
+        self.session_client = session_client
+        self._world_client = world_client
+        self.dual = DualMemory(self, session_client=session_client)
         self._initialized_paths: set[Path] = set()
         self._initialized_inodes: dict[Path, tuple[int, int]] = {}
         self._file_count: int | None = None
@@ -945,6 +959,17 @@ class SessionManager:
                     self.dual._stats_cache.popitem(last=False)
             elif cache_hit and key in self.dual._stats_cache:
                 self.dual._stats_cache.move_to_end(key)
+        if summary.get("enabled") and self.dual.is_remote:
+            remote_stats = await self.dual.stats(message)
+            summary = {
+                **summary,
+                "dual_ready": bool(remote_stats.get("ready", summary.get("dual_ready", False))),
+                "dual_entries_count": remote_stats.get("dual_entries_count", 0),
+                "dual_chars": remote_stats.get("dual_chars", 0),
+                "flex_retry": remote_stats.get("flex_retry"),
+                "archive_failed_slices": remote_stats.get("archive_failed_slices", 0),
+                "archive_unconfirmed_slices": remote_stats.get("archive_unconfirmed_slices", 0),
+            }
         return summary
 
     async def remember(self, message: Message, user: str, assistant: str, *, expected_epoch=None):
@@ -1341,6 +1366,14 @@ class SessionManager:
         await self.store.runtime.filters.clear_group(message)
         await self.store.groups.clear_recent(message)
         await self.store.cancel_session_replies(message)
+        if self._world_client is not None:
+            await PublicMemory(self.store, world_client=self._world_client).clear_group_remote(
+                message, epoch=epoch
+            )
+        if self.dual.is_remote:
+            await self.dual.clear_remote(message, epoch=epoch)
+            if enabled is not None:
+                await self.dual.set_enabled_remote(message, enabled)
 
     async def remember_assistant(self, message, text, receipt_id, *, expected_epoch):
         if message.kind != "private" or not is_persona_owner(message, self.s):
@@ -1397,6 +1430,8 @@ class SessionManager:
     async def enable(self, message: Message):
         async with self.database(message) as (db, _):
             await db.execute("UPDATE session_meta SET enabled=1")
+        if self.dual.is_remote:
+            await self.dual.set_enabled_remote(message, True)
 
     async def edit_summary(self, message, summary, expected_version):
         if len(summary) > 800:

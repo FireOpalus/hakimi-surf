@@ -28,6 +28,7 @@ from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .memory_client import MemoryServiceClient, MemoryServiceError
 from .models import Message
 from .modules.base import sanitize_sensor_text
 from .security import Rejected, redact_secrets
@@ -276,6 +277,7 @@ class ShareResonanceEngine:
         owner_memory: Any = None,
         dual_memory: Any = None,
         owner_cloud_memory: Any = None,
+        memory_client: MemoryServiceClient | None = None,
         clock: Callable[[], float] | None = None,
         config: ResonanceConfig | None = None,
     ) -> None:
@@ -286,6 +288,7 @@ class ShareResonanceEngine:
         self._owner_memory = owner_memory
         self._dual_memory = dual_memory
         self._owner_cloud_memory = owner_cloud_memory
+        self._memory_client = memory_client
         self.clock: Callable[[], float] = clock or getattr(
             getattr(service, "world_state", None), "clock", time.time
         )
@@ -357,6 +360,95 @@ class ShareResonanceEngine:
         if self._owner_cloud_memory is not None:
             return self._owner_cloud_memory
         return getattr(self.service, "cloud_memory", None)
+
+    def _get_memory_client(self) -> MemoryServiceClient | None:
+        if self._memory_client is not None:
+            return self._memory_client
+        mc = getattr(self.service, "memory_client", None)
+        return mc if isinstance(mc, MemoryServiceClient) else None
+
+    async def _sync_remote_pending_share(
+        self,
+        *,
+        share_id: str,
+        target_scope: str,
+        is_owner: bool,
+        impulse: float,
+        novelty: float,
+        topic_key: str,
+        source_event_id: str,
+        experience: dict[str, str],
+        memories: list[dict[str, Any]],
+        expires_at: float,
+        created_at: float,
+    ) -> None:
+        mc = self._get_memory_client()
+        if mc is None:
+            return
+        share_payload: dict[str, Any] = {
+            "id": share_id,
+            "dedupe_key": f"sr:{target_scope}:{topic_key or share_id}"[:128],
+            "target_scope": target_scope[:256],
+            "is_owner": bool(is_owner),
+            "source": str(experience.get("source") or "")[:64],
+            "event_type": str(experience.get("event_type") or "")[:64],
+            "source_event_id": source_event_id[:128],
+            "topic_key": topic_key[:128],
+            "title": str(experience.get("title") or "")[:200],
+            "summary": str(experience.get("summary") or "")[:600],
+            "score": round(max(0.0, min(1.0, float(impulse))), 4),
+            "novelty": round(max(0.0, min(1.0, float(novelty))), 4),
+            "matched_memories": memories[:3],
+            "payload": {"experience": experience},
+            "expires_at": float(expires_at),
+            "created_at": float(created_at),
+        }
+        try:
+            if is_owner:
+                owner_client = mc.owner_client(system_trusted=True) if mc.owner_enabled else None
+                if owner_client is not None:
+                    await owner_client.upsert_pending_share(share_payload)
+            else:
+                world_client = mc.world_client() if mc.world_enabled else None
+                if world_client is not None:
+                    await world_client.upsert_pending_share(share_payload)
+        except (MemoryServiceError, PermissionError) as exc:
+            log.debug(
+                "event=share_resonance_remote_upsert_failed is_owner=%s exc=%s",
+                is_owner,
+                type(exc).__name__,
+            )
+
+    async def _sync_remote_share_status(
+        self,
+        share_id: str,
+        *,
+        is_owner: bool,
+        status: str,
+        delivered_at: float | None = None,
+    ) -> None:
+        mc = self._get_memory_client()
+        if mc is None:
+            return
+        try:
+            if is_owner:
+                owner_client = mc.owner_client(system_trusted=True) if mc.owner_enabled else None
+                if owner_client is not None:
+                    await owner_client.update_pending_share(
+                        share_id, status=status, delivered_at=delivered_at
+                    )
+            else:
+                world_client = mc.world_client() if mc.world_enabled else None
+                if world_client is not None:
+                    await world_client.update_pending_share(
+                        share_id, status=status, delivered_at=delivered_at
+                    )
+        except (MemoryServiceError, PermissionError) as exc:
+            log.debug(
+                "event=share_resonance_remote_status_failed is_owner=%s exc=%s",
+                is_owner,
+                type(exc).__name__,
+            )
 
     # ------------------------------------------------------------------
     # Sanitization & embedding
@@ -639,15 +731,20 @@ class ShareResonanceEngine:
         limit = self.config.max_memories_per_target
         owner_mem = self._get_owner_memory()
         dual_mem = self._get_dual_memory()
-        cloud_mem = self._get_owner_cloud_memory()
+        use_legacy_cloud = not getattr(owner_mem, "is_remote", False)
+        cloud_mem = self._get_owner_cloud_memory() if use_legacy_cloud else None
 
-        results = await asyncio.gather(
+        probes = [
             self._call_probe(owner_mem, query_text, query_vector, limit=limit, now=now),
             self._call_probe(dual_mem, owner_msg, query_text, query_vector, limit=limit, now=now),
-            self._call_probe(
-                cloud_mem, query_text, query_vector, limit=limit, now=now, message=owner_msg
-            ),
-        )
+        ]
+        if cloud_mem is not None:
+            probes.append(
+                self._call_probe(
+                    cloud_mem, query_text, query_vector, limit=limit, now=now, message=owner_msg
+                )
+            )
+        results = await asyncio.gather(*probes)
         combined: list[dict[str, Any]] = []
         for batch in results:
             combined.extend(batch)
@@ -1371,7 +1468,7 @@ class ShareResonanceEngine:
             else self.config.share_ttl_seconds
         )
         async with self.store.transaction():
-            return await self._persist_pending_share_tx(
+            res = await self._persist_pending_share_tx(
                 target_scope=target_scope,
                 is_owner=is_owner,
                 impulse=impulse,
@@ -1384,6 +1481,22 @@ class ShareResonanceEngine:
                 now=now,
                 has_explicit_topic=has_explicit_topic,
             )
+        share_id, expires_at, created, status = res
+        if created and status == "pending":
+            await self._sync_remote_pending_share(
+                share_id=share_id,
+                target_scope=target_scope,
+                is_owner=is_owner,
+                impulse=impulse,
+                novelty=novelty,
+                topic_key=topic,
+                source_event_id=source_event_id,
+                experience=experience,
+                memories=memories,
+                expires_at=expires_at,
+                created_at=now,
+            )
+        return res
 
     async def on_public_experience(
         self,
@@ -1414,6 +1527,23 @@ class ShareResonanceEngine:
         ).strip()
         if not query_text:
             return []
+
+        mc = self._get_memory_client()
+        if mc is not None and mc.world_enabled and (world_client := mc.world_client()) is not None:
+            try:
+                await world_client.record_world_event(
+                    source=experience["source"] or "hakimi_surf",
+                    event_type=experience["event_type"] or "public_experience",
+                    topic=experience["title"] or experience["event_type"] or "experience",
+                    summary=experience["summary"] or experience["title"],
+                    metadata={"ref": experience["ref"], "source_event_id": source_event_id},
+                    dedupe_key=(
+                        f"we:{experience['source']}:{source_event_id}" if source_event_id else None
+                    ),
+                    now=ts,
+                )
+            except MemoryServiceError:
+                pass
 
         norm_novelty = _clamp01(novelty, 0.5)
         ref_or_digest = (
@@ -1965,6 +2095,9 @@ class ShareResonanceEngine:
                         "WHERE id=? AND status='pending'",
                         (sid,),
                     )
+                await self._sync_remote_share_status(
+                    sid, is_owner=bool(row["is_owner"]), status="dismissed"
+                )
                 return None
             _remember_bounded_ts(self._in_flight_loaded, sid, time.monotonic())
         return loaded
@@ -2011,10 +2144,12 @@ class ShareResonanceEngine:
                 return False
 
             scope = str(row["target_scope"])
+            row_is_owner = bool(row["is_owner"])
             row_topic_key = _row_str(row, "topic_key").strip()
             row_event_id = _row_str(row, "source_event_id").strip()
 
             # Cascade-dismiss any sibling pending rows (Owner or Group) for the same topic/event.
+            dismissed_siblings: list[tuple[str, bool]] = []
             if row_topic_key or row_event_id:
                 conds: list[str] = []
                 params: list[Any] = [sid]
@@ -2024,6 +2159,12 @@ class ShareResonanceEngine:
                 if row_event_id:
                     conds.append("source_event_id=?")
                     params.append(row_event_id)
+                sib_rows = await self.store.all(
+                    "SELECT id, is_owner FROM pending_shares "
+                    "WHERE status='pending' AND id!=? AND (" + " OR ".join(conds) + ")",
+                    tuple(params),
+                )
+                dismissed_siblings = [(str(r["id"]), bool(r["is_owner"])) for r in sib_rows]
                 await self.store.db.execute(
                     "UPDATE pending_shares SET status='dismissed' "
                     "WHERE status='pending' AND id!=? AND (" + " OR ".join(conds) + ")",
@@ -2042,6 +2183,11 @@ class ShareResonanceEngine:
             )
         self._in_flight_loaded.pop(sid, None)
         self._recently_dismissed_by_event.pop(sid, None)
+        await self._sync_remote_share_status(
+            sid, is_owner=row_is_owner, status="delivered", delivered_at=ts
+        )
+        for sib_id, sib_owner in dismissed_siblings:
+            await self._sync_remote_share_status(sib_id, is_owner=sib_owner, status="dismissed")
         return True
 
     async def dismiss_group_shares_for_event(
@@ -2137,31 +2283,33 @@ class ShareResonanceEngine:
         if not matched_ids:
             return 0
 
-        actually_dismissed: list[str] = []
+        actually_dismissed: list[tuple[str, bool]] = []
         async with self.store.transaction():
             placeholders = ",".join("?" for _ in matched_ids)
             still_pending = await self.store.all(
-                f"SELECT id FROM pending_shares "
+                f"SELECT id, is_owner FROM pending_shares "
                 f"WHERE {scope_filter}status='pending' AND expires_at>? "
                 f"AND id IN ({placeholders})",
                 (ts, *matched_ids),
             )
-            actually_dismissed = [str(r["id"]) for r in still_pending]
+            actually_dismissed = [(str(r["id"]), bool(r["is_owner"])) for r in still_pending]
             if not actually_dismissed:
                 return 0
-            upd_placeholders = ",".join("?" for _ in actually_dismissed)
+            dismissed_ids = [sid for sid, _ in actually_dismissed]
+            upd_placeholders = ",".join("?" for _ in dismissed_ids)
             cur = await self.store.db.execute(
                 f"UPDATE pending_shares SET status='dismissed' "
                 f"WHERE {scope_filter}status='pending' AND expires_at>? "
                 f"AND id IN ({upd_placeholders})",
-                (ts, *actually_dismissed),
+                (ts, *dismissed_ids),
             )
             updated = max(0, int(cur.rowcount or 0))
 
         if updated > 0:
             mono = time.monotonic()
-            for sid in actually_dismissed:
+            for sid, is_owner_row in actually_dismissed:
                 _remember_bounded_ts(self._recently_dismissed_by_event, sid, mono)
+                await self._sync_remote_share_status(sid, is_owner=is_owner_row, status="dismissed")
         return updated
 
     dismiss_shares_for_event = dismiss_group_shares_for_event

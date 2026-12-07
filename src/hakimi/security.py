@@ -94,6 +94,9 @@ def configured_secrets(settings: Settings) -> list[str]:
             settings.deepseek_api_key,
             settings.voice_gateway_token,
             settings.colab_worker_token,
+            settings.memory_owner_token,
+            settings.memory_session_token,
+            settings.memory_world_token,
         )
     ]
     buckets = getattr(settings, "_runtime_secret_buckets", None)
