@@ -626,6 +626,7 @@ class Settings(BaseSettings):
     image_standard_max_edge: int = Field(default=1600, ge=512, le=2560)
     image_tall_max_edge: int = Field(default=2560, ge=1024, le=4096)
     image_token_reserve: int = Field(default=8192, ge=4096, le=32768)
+    image_prefer_direct_url: bool = False
     file_read_enabled: bool = True
     file_max_bytes: int = Field(default=131_072, ge=16_384, le=262_144)
     file_daily_limit_per_user: int = Field(default=15, ge=0, le=100)

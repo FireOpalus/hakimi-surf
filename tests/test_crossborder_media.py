@@ -281,3 +281,114 @@ async def test_expanded_context_never_exceeds_message_limit(settings, message):
     incoming = message.model_copy(update={"text": "字" * 23998, "reply_ids": ["12"]})
     result = await MessageContextResolver(settings, wire).resolve(incoming)
     assert len(result.text) <= 24000
+
+
+def test_napcat_market_face_image_segment_marked_as_sticker():
+    rich = parse_message(
+        [
+            {
+                "type": "image",
+                "data": {
+                    "summary": "[贴纸]",
+                    "file": "ab-abcdef0123456789.gif",
+                    "url": "https://gxh.vip.qq.com/club/item/parcel/item/ab/abcdef0123456789/raw300.gif",
+                    "emoji_id": "abcdef0123456789",
+                    "emoji_package_id": 12345,
+                },
+            }
+        ],
+        "10000",
+    )
+    assert len(rich.images) == 1
+    assert rich.images[0].is_sticker is True
+    assert rich.images[0].url.startswith("https://gxh.vip.qq.com/")
+
+
+async def test_market_face_static_cdn_bypasses_napcat_rpc(settings, monkeypatch):
+    wire = Wire({"get_image": TimeoutError(), "get_file": TimeoutError()})
+    loader = ImageLoader(settings, wire)
+    url = "https://gxh.vip.qq.com/club/item/parcel/item/ab/abcdef0123456789/raw300.gif"
+    client = Client([Response(png())])
+    monkeypatch.setattr(loader, "_client", lambda: client)
+    results = await loader.load_results(
+        [ImageRef(file="ab-abcdef0123456789.gif", url=url, is_sticker=True)]
+    )
+    assert results[0] is not None
+    assert not wire.calls
+    assert client.requests[0][0] == url
+
+
+@pytest.mark.parametrize(
+    "err",
+    [TimeoutError(), Rejected("onebot_rpc_timeout"), Rejected("onebot_disconnected")],
+)
+async def test_napcat_timeout_or_disconnect_does_not_repeat_get_file(settings, monkeypatch, err):
+    wire = Wire({"get_image": err, "get_file": err})
+    loader = ImageLoader(settings, wire)
+    url = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=fresh"
+    client = Client([Response(png())])
+    monkeypatch.setattr(loader, "_client", lambda: client)
+    results = await loader.load_results([ImageRef(file="abc.jpg", url=url)])
+    assert results[0] is not None
+    assert wire.calls == [("get_image", {"file": "abc.jpg"})]
+    assert client.requests[0][0] == url
+
+
+async def test_prefer_direct_url_fetches_https_without_napcat_rpc(settings, monkeypatch):
+    settings.image_prefer_direct_url = True
+    wire = Wire({"get_image": TimeoutError(), "get_file": TimeoutError()})
+    loader = ImageLoader(settings, wire)
+    url = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=fresh"
+    client = Client([Response(png())])
+    monkeypatch.setattr(loader, "_client", lambda: client)
+    results = await loader.load_results([ImageRef(file="abc.jpg", url=url)])
+    assert results[0] is not None
+    assert not wire.calls
+    assert client.requests[0][0] == url
+
+
+async def test_prefer_direct_url_falls_back_to_napcat_on_expired_rkey(settings, monkeypatch):
+    settings.image_prefer_direct_url = True
+    old_url = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=expired"
+    fresh_url = "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=abc&rkey=fresh"
+    wire = Wire({"get_image": {"url": fresh_url}, "get_file": {}})
+    loader = ImageLoader(settings, wire)
+    client = Client([Response(b"", status=403), Response(png())])
+    monkeypatch.setattr(loader, "_client", lambda: client)
+    results = await loader.load_results([ImageRef(file="abc.jpg", url=old_url)])
+    assert results[0] is not None
+    assert [u for u, _ in client.requests] == [old_url, fresh_url]
+    assert wire.calls[0] == ("get_image", {"file": "abc.jpg"})
+
+
+async def test_prefer_direct_url_falls_back_to_napcat_base64_and_file_only(settings, monkeypatch):
+    settings.image_prefer_direct_url = True
+    wire = Wire({"get_image": {"base64": base64.b64encode(png()).decode()}})
+    loader = ImageLoader(settings, wire)
+    client = Client([Response(b"", status=404)])
+    monkeypatch.setattr(loader, "_client", lambda: client)
+    res_expired = await loader.load_results(
+        [ImageRef(file="a.jpg", url="https://gchat.qpic.cn/expired")]
+    )
+    res_file_only = await loader.load_results([ImageRef(file="b.jpg")])
+    assert res_expired[0] is not None and res_file_only[0] is not None
+    assert wire.calls == [("get_image", {"file": "a.jpg"}), ("get_image", {"file": "b.jpg"})]
+
+
+async def test_prefer_direct_url_never_bypasses_ssrf_or_size_guards(settings, monkeypatch):
+    settings.image_prefer_direct_url = True
+    wire = Wire({"get_image": {"base64": base64.b64encode(png()).decode()}})
+    loader = ImageLoader(settings, wire)
+    client = Client([])
+    monkeypatch.setattr(loader, "_client", lambda: client)
+    assert await loader.load_results([ImageRef(file="abc.jpg", url="https://evil.test/x.png")]) == [
+        None
+    ]
+    assert not wire.calls
+
+    oversized_client = Client([Response(b"x" * (MAX_IMAGE_BYTES + 1))])
+    monkeypatch.setattr(loader, "_client", lambda: oversized_client)
+    assert await loader.load_results(
+        [ImageRef(file="big.jpg", url="https://gchat.qpic.cn/big.jpg")]
+    ) == [None]
+    assert not wire.calls
