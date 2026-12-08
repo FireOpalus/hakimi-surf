@@ -39,6 +39,15 @@ MIN_CARD_PREVIEW_LONG_EDGE = 120
 MIN_CARD_PREVIEW_SHORT_EDGE = 64
 MAX_ENCODED_JPEG_BYTES = 800 * 1024
 HTTP_FALLBACK_HOSTS = {"multimedia.nt.qq.com.cn", "gchat.qpic.cn"}
+STATIC_QQ_IMAGE_HOSTS = frozenset({"gxh.vip.qq.com"})
+_NAPCAT_FAILFAST_CODES = frozenset(
+    {
+        "onebot_rpc_timeout",
+        "onebot_disconnected",
+        "onebot_unavailable",
+        "module_disabled",
+    }
+)
 _ALLOWED_IMAGE_CONTENT_TYPES = frozenset({"image/jpeg", "image/png", "image/webp", "image/gif"})
 _ALLOWED_CARD_PREVIEW_CONTENT_TYPES = _ALLOWED_IMAGE_CONTENT_TYPES | {"image/jpg"}
 
@@ -49,7 +58,18 @@ def _allowed_image_host(scheme: str, host: str, *, allow_http: bool) -> bool:
     return host.endswith(".qpic.cn") or host in {
         "multimedia.nt.qq.com",
         "multimedia.nt.qq.com.cn",
+        *STATIC_QQ_IMAGE_HOSTS,
     }
+
+
+def _is_static_qq_image_url(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        validate_image_url(url)
+    except Rejected:
+        return False
+    return (urlsplit(url).hostname or "").lower() in STATIC_QQ_IMAGE_HOSTS
 
 
 def validate_image_url(url: str, *, allow_http: bool = False) -> str:
@@ -355,6 +375,10 @@ class ImageLoader(MediaFetchBase):
                     self._warn("napcat", exc)
                     if str(exc) == "image_too_large":
                         raise
+                    if isinstance(exc, TimeoutError) or (
+                        isinstance(exc, Rejected) and str(exc) in _NAPCAT_FAILFAST_CODES
+                    ):
+                        break
         return None, urls
 
     async def _http_one(self, client, url, *, allow_http=False):
@@ -398,6 +422,25 @@ class ImageLoader(MediaFetchBase):
                 require_non_empty=True,
             )
 
+    @staticmethod
+    def _is_http_fallback_retryable(exc: BaseException, url: str) -> bool:
+        # Never downgrade redirects, oversized/invalid bodies or rejected origins.
+        retryable = isinstance(exc, (TimeoutError, aiohttp.ClientError, OSError)) or (
+            isinstance(exc, ImageHTTPFailure) and (exc.status == 403 or exc.status >= 500)
+        )
+        return retryable and urlsplit(url).hostname in HTTP_FALLBACK_HOSTS
+
+    async def _http_with_fallback(self, client, url: str) -> bytes:
+        try:
+            return await self._http_one(client, url)
+        except (Rejected, TimeoutError, aiohttp.ClientError, OSError, ValueError) as exc:
+            self._warn("https", exc)
+            if not self._is_http_fallback_retryable(exc, url):
+                raise
+            return await self._http_one(
+                client, "http://" + url.removeprefix("https://"), allow_http=True
+            )
+
     async def _fetch_raw_with_client(self, client, ref, *, maximum: int) -> bytes:
         if ref.file_size and ref.file_size > maximum:
             raise Rejected("image_too_large")
@@ -416,6 +459,38 @@ class ImageLoader(MediaFetchBase):
                 download_failed_code="image_download_failed",
                 too_large_code="image_too_large",
             )
+        if _is_static_qq_image_url(ref.url):
+            raw = await self._http_with_fallback(client, ref.url)
+            if len(raw) > maximum:
+                raise Rejected("image_too_large")
+            return raw
+        if getattr(self.s, "image_prefer_direct_url", False) and ref.url:
+            try:
+                raw = await self._http_one(client, ref.url)
+            except (Rejected, TimeoutError, aiohttp.ClientError, OSError, ValueError) as exc:
+                self._warn("https", exc)
+                if isinstance(exc, Rejected) and str(exc) in {
+                    "image_too_large",
+                    "image_origin_forbidden",
+                    "image_address_forbidden",
+                }:
+                    raise
+                napcat_raw, refreshed = await self._napcat(ref)
+                if napcat_raw is not None:
+                    raw = napcat_raw
+                else:
+                    fresh_url = next((u for u in refreshed if u != ref.url), "")
+                    if fresh_url:
+                        raw = await self._http_with_fallback(client, fresh_url)
+                    elif self._is_http_fallback_retryable(exc, ref.url):
+                        raw = await self._http_one(
+                            client, "http://" + ref.url.removeprefix("https://"), allow_http=True
+                        )
+                    else:
+                        raise
+            if len(raw) > maximum:
+                raise Rejected("image_too_large")
+            return raw
         raw, refreshed = await self._napcat(ref)
         if raw is not None:
             if len(raw) > maximum:
@@ -425,19 +500,7 @@ class ImageLoader(MediaFetchBase):
         url = next(iter(refreshed), ref.url)
         if not url:
             raise Rejected("image_url_unavailable")
-        try:
-            raw = await self._http_one(client, url)
-        except (Rejected, TimeoutError, aiohttp.ClientError, OSError, ValueError) as exc:
-            self._warn("https", exc)
-            # Never downgrade redirects, oversized/invalid bodies or rejected origins.
-            retryable = isinstance(exc, (TimeoutError, aiohttp.ClientError, OSError)) or (
-                isinstance(exc, ImageHTTPFailure) and (exc.status == 403 or exc.status >= 500)
-            )
-            if not retryable or urlsplit(url).hostname not in HTTP_FALLBACK_HOSTS:
-                raise
-            raw = await self._http_one(
-                client, "http://" + url.removeprefix("https://"), allow_http=True
-            )
+        raw = await self._http_with_fallback(client, url)
         if len(raw) > maximum:
             raise Rejected("image_too_large")
         return raw

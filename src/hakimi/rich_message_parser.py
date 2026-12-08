@@ -399,10 +399,14 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
                     else None
                 )
                 sub_raw = data.get("sub_type", data.get("subType"))
-                is_sticker = kind == "mface" or (
-                    not isinstance(sub_raw, bool)
-                    and re.fullmatch(r"[0-9]{1,4}", str(sub_raw or "")) is not None
-                    and int(str(sub_raw)) != 0
+                is_sticker = (
+                    kind == "mface"
+                    or bool(data.get("emoji_id"))
+                    or (
+                        not isinstance(sub_raw, bool)
+                        and re.fullmatch(r"[0-9]{1,4}", str(sub_raw or "")) is not None
+                        and int(str(sub_raw)) != 0
+                    )
                 )
                 ref = ImageRef(url=url, file=file, file_size=size, is_sticker=is_sticker)
                 if ref.identity and ref.identity not in [i.identity for i in result.images]:

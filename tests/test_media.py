@@ -16,6 +16,19 @@ def test_napcat_nt_image_origin_is_allowed():
     assert validate_image_url(url) == url
 
 
+def test_qq_market_face_origin_https_only():
+    url = "https://gxh.vip.qq.com/club/item/parcel/item/ab/abcdef0123456789/raw300.gif"
+    assert validate_image_url(url) == url
+    for bad in (
+        "http://gxh.vip.qq.com/club/item/parcel/item/ab/abcdef/raw300.gif",
+        "https://evil.gxh.vip.qq.com/raw300.gif",
+        "https://gxh.vip.qq.com:8443/raw300.gif",
+        "https://gxh.vip.qq.com@evil.test/raw300.gif",
+    ):
+        with pytest.raises(Rejected):
+            validate_image_url(bad, allow_http=True)
+
+
 @pytest.mark.parametrize(
     "url",
     [
