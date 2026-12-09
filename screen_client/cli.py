@@ -720,8 +720,18 @@ async def run_companion_session(
             cap.close()
 
 
+def _configure_stdio_utf8() -> None:
+    """Prevent Windows cp936/gbk consoles from crashing on emoji/Unicode output."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            with contextlib.suppress(Exception):
+                reconf(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for `python -m screen_client`."""
+    _configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
 
