@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import inspect
+import ipaddress
 import json
 import logging
 import re
@@ -53,12 +54,31 @@ def _safe_endpoint_label(ws_url: str) -> str:
     return "(configured-ws)"
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_V6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+
 def _resolve_ws_proxy(ws_url: str) -> str | bool | None:
-    """Resolve system/env proxy without failing on macOS SOCKS entries lacking python-socks."""
+    """Resolve system/env proxy; bypass proxy for localhost/LAN/Mesh private IPs."""
+    parsed = urlparse(ws_url)
+    host = (parsed.hostname or "").strip().lower()
+    if host:
+        if host in {"localhost", "dx4600", "dx4600.local"} or host.endswith(".local"):
+            return None
+        try:
+            ip = ipaddress.ip_address(host)
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET)
+                or (isinstance(ip, ipaddress.IPv6Address) and ip in _TAILSCALE_V6_NET)
+            ):
+                return None
+        except ValueError:
+            pass
     if importlib.util.find_spec("python_socks") is not None:
         return True
-    parsed = urlparse(ws_url)
-    host = parsed.hostname or ""
     if host:
         port = parsed.port or (443 if parsed.scheme == "wss" else 80)
         if urllib.request.proxy_bypass(f"{host}:{port}") or urllib.request.proxy_bypass(host):

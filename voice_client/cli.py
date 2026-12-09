@@ -10,18 +10,26 @@ import inspect
 import os
 import signal
 import sys
-import termios
 import time
-import tty
 import uuid
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+
+if sys.platform != "win32":
+    import termios
+    import tty
+else:  # pragma: no cover - Windows console uses msvcrt instead of termios/tty
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 
 from .audio import (
     AfplayAudioPlayer,
     EnergyVadDetector,
     FfmpegMicCapture,
     RawStreamAudioPlayer,
+    create_mic_capture,
+    list_audio_devices,
     list_avfoundation_audio_devices,
     pcm16_to_wav_bytes,
 )
@@ -34,6 +42,8 @@ from .providers import (
     build_stt_provider,
     build_tts_provider,
 )
+
+_ORIG_FFMPEG_MIC_CAPTURE = FfmpegMicCapture
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -118,13 +128,29 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_mic_capture(config: VoiceClientConfig) -> Any:
+    """Create the platform-appropriate mic capture while honoring monkeypatched FfmpegMicCapture."""
+    if sys.platform == "win32" and FfmpegMicCapture is _ORIG_FFMPEG_MIC_CAPTURE:
+        return create_mic_capture(
+            device=config.audio_input_device,
+            sample_rate=config.sample_rate,
+        )
+    return FfmpegMicCapture(
+        device=config.audio_input_device,
+        sample_rate=config.sample_rate,
+    )
+
+
 def run_list_devices() -> int:
-    """Print available AVFoundation audio input devices."""
-    devices = list_avfoundation_audio_devices()
+    """Print available audio input devices for the active platform."""
+    if sys.platform == "darwin":
+        backend, devices = "AVFoundation", list_avfoundation_audio_devices()
+    else:
+        backend, devices = list_audio_devices()
     if not devices:
-        print("未检测到可用的 AVFoundation 音频输入设备。")
+        print(f"未检测到可用的 {backend} 音频输入设备。")
         return 0
-    print("可用 AVFoundation 音频输入设备:")
+    print(f"可用 {backend} 音频输入设备:")
     for dev_id, name in devices:
         print(f"  [{dev_id}] {name}")
     return 0
@@ -202,7 +228,16 @@ async def test_tts(
                     on_chunk=on_chunk,
                 )
             )
-            mode = "流式ffplay" if getattr(player, "streaming_active", False) else "afplay"
+            if getattr(player, "sounddevice_active", False) and fmt in {
+                "pcm_16k",
+                "pcm_48k_stereo",
+                "wav",
+            }:
+                mode = "PortAudio/WASAPI"
+            elif getattr(player, "streaming_active", False):
+                mode = "流式ffplay"
+            else:
+                mode = "ffplay" if sys.platform == "win32" else "afplay"
             print(
                 f"✅ TTS 播放完成 ({mode}, 首字节={ttfb_ms:.0f}ms, "
                 f"总计={total_ms:.0f}ms, {total_bytes} bytes, {fmt})"
@@ -221,7 +256,16 @@ async def test_tts(
     try:
         if callable(getattr(player, "play_stream_once", None)):
             ttfb_ms, total_ms, total_bytes, fmt = await player.play_stream_once(text)
-            mode = "流式ffplay" if getattr(player, "streaming_active", False) else "afplay"
+            if getattr(player, "sounddevice_active", False) and fmt in {
+                "pcm_16k",
+                "pcm_48k_stereo",
+                "wav",
+            }:
+                mode = "PortAudio/WASAPI"
+            elif getattr(player, "streaming_active", False):
+                mode = "流式ffplay"
+            else:
+                mode = "ffplay" if sys.platform == "win32" else "afplay"
             print(
                 f"✅ TTS 播放完成 ({mode}, 首字节={ttfb_ms:.0f}ms, "
                 f"总计={total_ms:.0f}ms, {total_bytes} bytes, {fmt})"
@@ -237,10 +281,7 @@ async def test_tts(
 
 
 async def _capture_mic_wav(config: VoiceClientConfig, duration_seconds: float) -> bytes | None:
-    mic = FfmpegMicCapture(
-        device=config.audio_input_device,
-        sample_rate=config.sample_rate,
-    )
+    mic = _build_mic_capture(config)
     try:
         await mic.start()
         print(f"🎙️ 开始录音 {duration_seconds:.0f} 秒，请说话...", flush=True)
@@ -354,12 +395,16 @@ def _print_banner(
     voice_mode: str,
     *,
     gateway_mode: bool = False,
+    extra_banner_lines: Sequence[str] | None = None,
 ) -> None:
     mode_label = ready.get("mode", config.session_mode)
     game_label = config.game_title or "日常连麦"
     buf_mode = str(ready.get("tts_buffer_mode") or config.tts_buffer_mode)
     buf_label = "整轮合播(不切片)" if buf_mode == "turn" else "逐句流式"
-    stream_label = "流式ffplay" if config.tts_streaming else "afplay"
+    if sys.platform == "win32":
+        stream_label = "PortAudio/WASAPI" if config.tts_streaming else "ffplay"
+    else:
+        stream_label = "流式ffplay" if config.tts_streaming else "afplay"
     stt_label = str(ready.get("stt_provider") or config.stt_provider)
     tts_label = str(ready.get("tts_provider") or config.tts_provider)
     conn_label = "Voice Gateway" if gateway_mode else "直连 /ws/companion"
@@ -375,6 +420,9 @@ def _print_banner(
     print("  [m]     切换 VAD 自动检测 <-> PTT 按键说话")
     print("  [x]     立即打断/取消当前回复与播放")
     print("  [t]     输入一行文字消息发送")
+    if extra_banner_lines:
+        for extra in extra_banner_lines:
+            print(extra)
     print("  [q]     优雅退出并结束连麦")
     print("=" * 64, flush=True)
 
@@ -387,6 +435,10 @@ async def run_interactive_session(
     tts_provider: Any = None,
     mic_capture: Any = None,
     audio_player: Any = None,
+    external_stop_event: asyncio.Event | None = None,
+    on_assistant_text: Callable[[str, str], Any] | None = None,
+    on_extra_key: Callable[[str], Any] | None = None,
+    extra_banner_lines: Sequence[str] | None = None,
 ) -> int:
     """Run the interactive dual-mode (VAD/PTT) voice companion session."""
     use_gateway = config.use_gateway and stt_provider is None and tts_provider is None
@@ -467,10 +519,7 @@ async def run_interactive_session(
             enable_streaming=config.tts_streaming,
             on_first_audio=_on_first_audio,
         )
-    mic = mic_capture or FfmpegMicCapture(
-        device=config.audio_input_device,
-        sample_rate=config.sample_rate,
-    )
+    mic = mic_capture or _build_mic_capture(config)
     vad = EnergyVadDetector(
         sample_rate=config.sample_rate,
         threshold=config.vad_threshold,
@@ -480,14 +529,37 @@ async def run_interactive_session(
         barge_in_multiplier=config.vad_barge_in_multiplier,
     )
 
-    stop_event = asyncio.Event()
+    stop_event = external_stop_event if external_stop_event is not None else asyncio.Event()
     voice_mode: str = config.voice_mode
     ptt_recording = False
     ptt_buffer = bytearray()
     max_ptt_bytes = max(1, config.sample_rate * 2 * 60)
     bg_tasks: set[asyncio.Task[None]] = set()
     turn_buffers: dict[str, list[str]] = {}
+    turn_kinds: dict[str, str] = {}
     loop = asyncio.get_running_loop()
+
+    async def _notify_assistant_text(kind: str, text: str) -> None:
+        if on_assistant_text is None or not text:
+            return
+        try:
+            res = on_assistant_text(kind, text)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            pass
+
+    def _dispatch_extra_key(ch: str) -> bool:
+        if on_extra_key is None:
+            return False
+        try:
+            res = on_extra_key(ch)
+            if inspect.isawaitable(res):
+                spawn_task(res)
+                return True
+            return bool(res)
+        except Exception:
+            return False
 
     def spawn_task(coro: Any) -> asyncio.Task[None]:
         task = asyncio.create_task(coro)
@@ -529,10 +601,22 @@ async def run_interactive_session(
             else:
                 print(f"🎤 你: {text}", flush=True)
 
+        async def gw_on_turn_start(frame: dict[str, Any]) -> None:
+            tid = str(frame.get("turn_id") or "")
+            kind = str(frame.get("kind") or "").strip() or "speech"
+            if tid:
+                if len(turn_kinds) >= 64:
+                    turn_kinds.pop(next(iter(turn_kinds)), None)
+                turn_kinds[tid] = kind
+
         async def gw_on_text_chunk(frame: dict[str, Any]) -> None:
+            tid = str(frame.get("turn_id") or "")
             text = str(frame.get("text") or "").strip()
             if text:
-                print(f"🐱 哈基米: {text}", flush=True)
+                kind = turn_kinds.get(tid, "speech")
+                prefix = "📺 哈基米(看屏)" if kind == "screen_pulse" else "🐱 哈基米"
+                print(f"{prefix}: {text}", flush=True)
+                await _notify_assistant_text(kind, text)
 
         async def gw_on_tts_start(frame: dict[str, Any]) -> None:
             tid = str(frame.get("turn_id") or "")
@@ -558,6 +642,7 @@ async def run_interactive_session(
         async def gw_on_turn_end(frame: dict[str, Any]) -> None:
             status = str(frame.get("status") or "").lower()
             tid = str(frame.get("turn_id") or "")
+            turn_kinds.pop(tid, None)
             if status == "cancelled":
                 turn_metrics.pop(tid, None)
                 await player.cancel_turn(tid or None)
@@ -591,6 +676,7 @@ async def run_interactive_session(
             config,
             connect_factory=connect_factory,
             on_stt_final=gw_on_stt_final,
+            on_turn_start=gw_on_turn_start,
             on_text_chunk=gw_on_text_chunk,
             on_tts_start=gw_on_tts_start,
             on_tts_chunk=gw_on_tts_chunk,
@@ -627,8 +713,14 @@ async def run_interactive_session(
     else:
 
         async def on_turn_start(frame: dict[str, Any]) -> None:
+            tid = str(frame.get("turn_id") or "")
+            kind = str(frame.get("kind") or "").strip() or "speech"
+            if tid:
+                if len(turn_kinds) >= 64:
+                    turn_kinds.pop(next(iter(turn_kinds)), None)
+                turn_kinds[tid] = kind
             if config.tts_buffer_mode == "turn":
-                turn_buffers[str(frame.get("turn_id") or "")] = []
+                turn_buffers[tid] = []
 
         async def on_speak_chunk(frame: dict[str, Any]) -> None:
             turn_id = str(frame.get("turn_id") or "")
@@ -636,7 +728,10 @@ async def run_interactive_session(
             text = str(frame.get("text") or "").strip()
             if not text:
                 return
-            print(f"🐱 哈基米: {text}", flush=True)
+            kind = turn_kinds.get(turn_id, "speech")
+            prefix = "📺 哈基米(看屏)" if kind == "screen_pulse" else "🐱 哈基米"
+            print(f"{prefix}: {text}", flush=True)
+            await _notify_assistant_text(kind, text)
             if config.tts_buffer_mode == "turn":
                 turn_buffers.setdefault(turn_id, []).append(text)
                 return
@@ -647,6 +742,7 @@ async def run_interactive_session(
         async def on_turn_end(frame: dict[str, Any]) -> None:
             status = str(frame.get("status") or "").lower()
             turn_id = str(frame.get("turn_id") or "")
+            turn_kinds.pop(turn_id, None)
             parts = turn_buffers.pop(turn_id, [])
             if status == "cancelled":
                 turn_metrics.pop(turn_id, None)
@@ -796,19 +892,24 @@ async def run_interactive_session(
 
     async def handle_tty_text_input() -> None:
         nonlocal reader_registered
-        if text_input_lock.locked() or old_termios is None:
+        if text_input_lock.locked():
             return
         async with text_input_lock:
-            if reader_registered:
+            if reader_registered and termios is not None and old_termios is not None:
                 loop.remove_reader(stdin_fd)
                 reader_registered = False
-            termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
+                termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
             try:
                 line = await asyncio.to_thread(input, "\n💬 输入文字 (回车发送，留空取消): ")
             except (EOFError, KeyboardInterrupt):
                 line = ""
             finally:
-                if not stop_event.is_set():
+                if (
+                    not stop_event.is_set()
+                    and termios is not None
+                    and tty is not None
+                    and old_termios is not None
+                ):
                     tty.setcbreak(stdin_fd)
                     loop.add_reader(stdin_fd, on_tty_stdin_ready)
                     reader_registered = True
@@ -816,6 +917,25 @@ async def run_interactive_session(
             if clean and not stop_event.is_set():
                 print(f"💬 你: {clean}", flush=True)
                 await send_text_turn(clean)
+
+    def _handle_single_key(ch: str) -> bool:
+        """Process one single-key console command. Return True to pause further reads."""
+        if ch in ("q", "Q", "\x03", "\x04"):
+            stop_event.set()
+            return True
+        if ch in ("m", "M"):
+            toggle_mode()
+        elif ch in ("x", "X"):
+            print("⏹️ 已手动打断当前回复", flush=True)
+            spawn_task(interrupt_now())
+        elif ch == " ":
+            handle_space()
+        elif ch in ("t", "T"):
+            spawn_task(handle_tty_text_input())
+            return True
+        else:
+            _dispatch_extra_key(ch)
+        return False
 
     def on_tty_stdin_ready() -> None:
         try:
@@ -830,19 +950,29 @@ async def run_interactive_session(
         if chars.startswith("\x1b"):
             return
         for ch in chars:
-            if ch in ("q", "Q", "\x03", "\x04"):
-                stop_event.set()
+            if _handle_single_key(ch):
                 return
-            if ch in ("m", "M"):
-                toggle_mode()
-            elif ch in ("x", "X"):
-                print("⏹️ 已手动打断当前回复", flush=True)
-                spawn_task(interrupt_now())
-            elif ch == " ":
-                handle_space()
-            elif ch in ("t", "T"):
-                spawn_task(handle_tty_text_input())
-                return
+
+    async def win_tty_stdin_loop() -> None:  # pragma: no cover - Windows console polling
+        import msvcrt
+
+        try:
+            while not stop_event.is_set():
+                if text_input_lock.locked():
+                    await asyncio.sleep(0.05)
+                    continue
+                if msvcrt.kbhit():
+                    ch = msvcrt.getwch()
+                    if ch in ("\x00", "\xe0"):
+                        if msvcrt.kbhit():
+                            msvcrt.getwch()
+                        continue
+                    _handle_single_key(ch)
+                    await asyncio.sleep(0.01)
+                else:
+                    await asyncio.sleep(0.04)
+        except asyncio.CancelledError:
+            raise
 
     async def non_tty_stdin_loop() -> None:
         had_commands = False
@@ -881,6 +1011,8 @@ async def run_interactive_session(
                     if msg:
                         print(f"💬 你: {msg}", flush=True)
                         await send_text_turn(msg)
+                elif len(lower) == 1 and _dispatch_extra_key(lower):
+                    continue
                 else:
                     msg = stripped[2:].strip() if stripped.startswith("t ") else stripped
                     if msg:
@@ -905,14 +1037,25 @@ async def run_interactive_session(
         ready = await ws.start_session()
         await player.start()
         await mic.start()
-        _print_banner(config, ready, voice_mode, gateway_mode=use_gateway)
+        _print_banner(
+            config,
+            ready,
+            voice_mode,
+            gateway_mode=use_gateway,
+            extra_banner_lines=extra_banner_lines,
+        )
 
         mic_task = asyncio.create_task(mic_loop(), name="voice-mic-loop")
         if is_tty and stdin_fd >= 0:
-            old_termios = termios.tcgetattr(stdin_fd)
-            tty.setcbreak(stdin_fd)
-            loop.add_reader(stdin_fd, on_tty_stdin_ready)
-            reader_registered = True
+            if sys.platform == "win32":
+                stdin_task = asyncio.create_task(win_tty_stdin_loop(), name="voice-win-stdin-loop")
+            elif termios is not None and tty is not None:
+                old_termios = termios.tcgetattr(stdin_fd)
+                tty.setcbreak(stdin_fd)
+                loop.add_reader(stdin_fd, on_tty_stdin_ready)
+                reader_registered = True
+            else:
+                stdin_task = asyncio.create_task(non_tty_stdin_loop(), name="voice-stdin-loop")
         else:
             stdin_task = asyncio.create_task(non_tty_stdin_loop(), name="voice-stdin-loop")
 
@@ -923,7 +1066,7 @@ async def run_interactive_session(
         if reader_registered and stdin_fd >= 0:
             with contextlib.suppress(Exception):
                 loop.remove_reader(stdin_fd)
-        if old_termios is not None and stdin_fd >= 0:
+        if old_termios is not None and stdin_fd >= 0 and termios is not None:
             with contextlib.suppress(Exception):
                 termios.tcsetattr(stdin_fd, termios.TCSADRAIN, old_termios)
         for sig in installed_signals:

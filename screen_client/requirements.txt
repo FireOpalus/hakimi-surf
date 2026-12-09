@@ -1,0 +1,5 @@
+websockets>=15,<18
+httpx>=0.28,<1
+pillow>=12,<13
+mss>=10,<11
+sounddevice>=0.5,<1
