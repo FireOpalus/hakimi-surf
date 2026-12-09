@@ -93,6 +93,19 @@ def scrub_mc_patterns(text: str) -> str:
     return cleaned
 
 
+def _unescape_html_bounded(text: str, *, max_rounds: int = 10) -> str:
+    """Decode repeated HTML entities in bounded passes so sanitization stays idempotent."""
+    cur = text
+    for _ in range(max_rounds):
+        if "&" not in cur:
+            break
+        nxt = html.unescape(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def sanitize_mc_text(text: Any, *, max_tokens: int = 90) -> str:
     """Sanitize untrusted Minecraft sensor/sign/chat text without kernel dependencies."""
     if max_tokens <= 0:
@@ -100,6 +113,10 @@ def sanitize_mc_text(text: Any, *, max_tokens: int = 90) -> str:
     cleaned = clean_mc_text(str(text or ""))
     if not cleaned:
         return ""
+    if "&" in cleaned:
+        cleaned = clean_mc_text(_unescape_html_bounded(cleaned))
+        if not cleaned:
+            return ""
     cleaned = scrub_mc_patterns(cleaned)
     cleaned = html.escape(cleaned, quote=False)
     cleaned = _COLLAPSE_WS_RE.sub(" ", cleaned).strip()
@@ -121,10 +138,32 @@ def _apply_text_sanitizer(
 # Canonical constants, regexes, mode enums & verb classifications
 # ---------------------------------------------------------------------------
 
-MC_THEME_RE = re.compile(
-    r"我的世界|minecraft|\bmc\b|红石|生电|建筑教程|生存建筑|刷铁机|下界|末地|苦力怕",
+_MC_EXPLICIT_RE = re.compile(
+    r"我的世界|minecraft|\bmc\b|红石|刷铁机|苦力怕|末影龙|末地城|末地传送门|下界要塞",
     re.I,
 )
+_MC_NON_MC_GAME_RE = re.compile(
+    r"明日方舟|终末地|原神|崩坏|星穹铁道|绝区零|鸣潮|英雄联盟|王者荣耀",
+    re.I,
+)
+MC_THEME_RE = re.compile(
+    r"我的世界|minecraft|\bmc\b|红石|生电|建筑教程|生存建筑|刷铁机|"
+    r"下界(?:传送门|要塞|堡垒|合金|生存|建筑|探险|猪灵|烈焰人|岩|砖|之星)|"
+    r"(?<!终)末地|苦力怕",
+    re.I,
+)
+
+
+def is_mc_theme_text(text: str) -> bool:
+    """Return True when video title/summary genuinely refers to Minecraft themes."""
+    if not text:
+        return False
+    if _MC_EXPLICIT_RE.search(text):
+        return True
+    if _MC_NON_MC_GAME_RE.search(text):
+        return False
+    return bool(MC_THEME_RE.search(text))
+
 
 PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,16}\Z")
 ITEM_ID_RE = re.compile(r"^[a-z0-9_]{1,48}\Z")
@@ -1635,6 +1674,7 @@ __all__ = [
     "enrich_mc_milestone_payload",
     "estimate_tokens",
     "fmt_num",
+    "is_mc_theme_text",
     "mc_args_json_schema",
     "normalize_dimension",
     "normalize_item_alias",
