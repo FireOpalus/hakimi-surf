@@ -40,9 +40,6 @@ from hakimi_plugin_sdk.mc_common import (
     MC_ALLOWED_DISPATCH_FIELDS as _MC_ALLOWED_DISPATCH_FIELDS,
 )
 from hakimi_plugin_sdk.mc_common import (
-    MC_THEME_RE as _MC_THEME,
-)
-from hakimi_plugin_sdk.mc_common import (
     MICRO_GAME_VERBS as _MICRO_GAME_VERBS,
 )
 from hakimi_plugin_sdk.mc_common import (
@@ -87,6 +84,7 @@ from hakimi_plugin_sdk.mc_common import (
     downgrade_tactical_importance,
     enrich_mc_milestone_payload,
     fmt_num,
+    is_mc_theme_text,
     mc_args_json_schema,
     sanitize_goal_artifacts,
     sanitize_snapshot_dict,
@@ -1268,7 +1266,7 @@ class MinecraftPlugin:
             return
         topic = str(payload.get("title", ""))
         summary = str(payload.get("summary", ""))
-        if event_type == "bili_mc_inspiration" or _MC_THEME.search(f"{topic} {summary}"):
+        if event_type == "bili_mc_inspiration" or is_mc_theme_text(f"{topic} {summary}"):
             await self.client.enqueue_reaction(
                 "mc.build_plan",
                 "刚刷到对胃口的 MC 视频，顺手记下想搭的建造灵感",

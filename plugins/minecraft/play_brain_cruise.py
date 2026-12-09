@@ -323,7 +323,7 @@ class _PlayBrainCruiseMixin:
             return "stone"
         return "wood"
 
-    def _state_payload(self, snap: Any) -> dict[str, Any]:
+    def _state_payload(self, snap: Any, *, include_build_ideas: bool = True) -> dict[str, Any]:
         raw_eq = getattr(snap, "equipment", None)
         equipment = {k: v for k, v in raw_eq.items() if v} if isinstance(raw_eq, dict) else {}
         raw_inv = getattr(snap, "inventory_summary", None)
@@ -455,7 +455,10 @@ class _PlayBrainCruiseMixin:
             if chests_view:
                 payload["camp_chests"] = chests_view
         if self._progression.pending_build_ideas:
-            payload["pending_build_ideas"] = list(self._progression.pending_build_ideas[:5])
+            if include_build_ideas:
+                payload["pending_build_ideas"] = list(self._progression.pending_build_ideas[:5])
+            else:
+                payload["pending_build_ideas_count"] = len(self._progression.pending_build_ideas)
         return payload
 
     def _append_recent_turn(
@@ -903,7 +906,7 @@ class _PlayBrainCruiseMixin:
             screen_payload: dict[str, Any] = {
                 "trigger": trigger,
                 "session_intent": _sanitize_text(self.plugin.session_intent, max_tokens=40),
-                "state": self._state_payload(snap),
+                "state": self._state_payload(snap, include_build_ideas=False),
                 "recent_turns": list(self.recent_turns[-self.config.max_history_turns :]),
             }
             recent_failures = self._recent_failures_summary()
