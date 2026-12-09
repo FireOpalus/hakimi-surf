@@ -1100,8 +1100,18 @@ async def run_interactive_session(
         print("\n👋 已退出哈基米语音伴随客户端。", flush=True)
 
 
+def _configure_stdio_utf8() -> None:
+    """Prevent Windows cp936/gbk consoles from crashing on emoji/Unicode output."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            with contextlib.suppress(Exception):
+                reconf(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for `python -m voice_client`."""
+    _configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
 
