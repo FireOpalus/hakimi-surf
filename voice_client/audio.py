@@ -1,4 +1,4 @@
-"""Pure-Python PCM helpers, energy VAD, ffmpeg mic capture, and afplay queue player."""
+"""Pure-Python PCM helpers, energy VAD, cross-platform mic capture, and streaming audio players."""
 
 from __future__ import annotations
 
@@ -8,11 +8,13 @@ import inspect
 import io
 import logging
 import math
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 from array import array
@@ -27,7 +29,33 @@ from .providers import TTSProvider
 log = logging.getLogger("voice_client.audio")
 
 _AVFOUNDATION_DEVICE_RE = re.compile(r"\[(\d+)\]\s+(.+?)\s*$")
+_DSHOW_AUDIO_DEVICE_RE = re.compile(r'"([^"]+)"\s*\(audio\)')
 _EXT_CLEAN_RE = re.compile(r"[^a-zA-Z0-9]")
+
+_PCM_STREAM_SPEC: dict[str, tuple[int, int]] = {
+    "pcm_16k": (16000, 1),
+    "pcm_48k_stereo": (48000, 2),
+}
+
+
+def _import_sounddevice() -> Any | None:
+    """Import optional sounddevice module when installed (preferred on Windows)."""
+    try:
+        import sounddevice as sd  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    return sd
+
+
+def _parse_wav_pcm_stream(wav_bytes: bytes) -> tuple[bytes, int, int] | None:
+    """Extract raw signed 16-bit PCM bytes, sample_rate, and channels from WAV bytes."""
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return None
+            return wf.readframes(wf.getnframes()), wf.getframerate(), wf.getnchannels()
+    except Exception:
+        return None
 
 
 def pcm16_rms(pcm_bytes: bytes) -> float:
@@ -224,6 +252,235 @@ def list_avfoundation_audio_devices(ffmpeg_bin: str = "ffmpeg") -> list[tuple[st
     return devices
 
 
+def list_dshow_audio_devices(ffmpeg_bin: str = "ffmpeg") -> list[tuple[str, str]]:
+    """Query Windows DirectShow audio input devices via ffmpeg -list_devices."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-f", "dshow", "-list_devices", "true", "-i", "dummy"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"未找到 {ffmpeg_bin!r}，请安装 sounddevice（推荐）或将 ffmpeg 加入 PATH。"
+        ) from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("枚举 Windows DirectShow 音频设备超时。") from None
+
+    output = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    devices: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw_line in output.splitlines():
+        if "Alternative name" in raw_line:
+            continue
+        match = _DSHOW_AUDIO_DEVICE_RE.search(raw_line)
+        if match:
+            name = match.group(1).strip()
+            if name and name not in seen:
+                seen.add(name)
+                devices.append((name, name))
+    return devices
+
+
+def list_sounddevice_audio_devices(sd_module: Any | None = None) -> list[tuple[str, str]]:
+    """Query cross-platform audio input devices via PortAudio / sounddevice."""
+    sd = sd_module if sd_module is not None else _import_sounddevice()
+    if sd is None:
+        return []
+    raw_devices = sd.query_devices()
+    default_in: int | None = None
+    try:
+        default_pair = sd.default.device
+        if isinstance(default_pair, (tuple, list)) and len(default_pair) >= 1:
+            candidate = int(default_pair[0])
+            if candidate >= 0:
+                default_in = candidate
+    except Exception:
+        default_in = None
+
+    devices: list[tuple[str, str]] = []
+    for idx, info in enumerate(raw_devices):
+        max_in = int(info.get("max_input_channels") or 0)
+        if max_in <= 0:
+            continue
+        name = str(info.get("name") or f"Input {idx}").strip()
+        suffix = " [默认]" if default_in is not None and idx == default_in else ""
+        devices.append((str(idx), f"{name}{suffix}"))
+    return devices
+
+
+def list_audio_devices(
+    ffmpeg_bin: str = "ffmpeg",
+    *,
+    platform_name: str | None = None,
+    sd_module: Any | None = None,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Return (backend_label, [(id, display_name), ...]) for the active platform."""
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "darwin":
+        return "AVFoundation", list_avfoundation_audio_devices(ffmpeg_bin=ffmpeg_bin)
+    sd = sd_module if sd_module is not None else _import_sounddevice()
+    if sd is not None:
+        return "PortAudio/WASAPI", list_sounddevice_audio_devices(sd_module=sd)
+    if plat == "win32":
+        return "DirectShow", list_dshow_audio_devices(ffmpeg_bin=ffmpeg_bin)
+    return "AVFoundation", list_avfoundation_audio_devices(ffmpeg_bin=ffmpeg_bin)
+
+
+def _resolve_sounddevice_input(sd: Any, device: str) -> int | None:
+    """Resolve 'default', numeric index, or name substring to a PortAudio input index."""
+    clean = str(device or "").strip()
+    if not clean or clean.lower() == "default":
+        return None
+    raw_devices = list(sd.query_devices())
+    if clean.isdigit():
+        idx = int(clean)
+        if 0 <= idx < len(raw_devices) and int(raw_devices[idx].get("max_input_channels") or 0) > 0:
+            return idx
+        # Compatibility fallback when legacy macOS default "0" is carried over to Windows.
+        if clean == "0":
+            return None
+        raise RuntimeError(f"音频输入设备编号 [{idx}] 无效或不支持录音，请先运行 --list-devices。")
+    lowered = clean.lower()
+    for idx, info in enumerate(raw_devices):
+        if int(info.get("max_input_channels") or 0) <= 0:
+            continue
+        if lowered in str(info.get("name") or "").lower():
+            return idx
+    raise RuntimeError(f"未找到匹配的麦克风设备 {clean!r}，请先运行 --list-devices 查看可用设备。")
+
+
+class SoundDeviceMicCapture:
+    """Low-latency pure-RAM PCM16 microphone reader backed by sounddevice / PortAudio."""
+
+    def __init__(
+        self,
+        *,
+        device: str = "default",
+        sample_rate: int = 16000,
+        frame_bytes: int = 960,
+        sd_module: Any | None = None,
+    ) -> None:
+        self.device = device
+        self.sample_rate = sample_rate
+        self.frame_bytes = max(2, frame_bytes - (frame_bytes % 2))
+        self._sd_override = sd_module
+        self._stream: Any = None
+        self._queue: asyncio.Queue[bytes | None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._residual = bytearray()
+        self._stopping = False
+
+    async def start(self) -> None:
+        """Open the PortAudio RawInputStream and begin pushing exact PCM16 frames."""
+        if self._stream is not None:
+            return
+        sd = self._sd_override if self._sd_override is not None else _import_sounddevice()
+        if sd is None:
+            raise RuntimeError("未安装 sounddevice，请执行: uv pip install sounddevice")
+        resolved_device = _resolve_sounddevice_input(sd, self.device)
+        self._stopping = False
+        self._residual.clear()
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=256)
+        self._loop = loop
+        self._queue = q
+        blocksize = max(1, self.frame_bytes // 2)
+
+        def _enqueue_frame(payload: bytes) -> None:
+            if self._stopping:
+                return
+            if q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(payload)
+
+        def _callback(indata: Any, frames: int, time_info: Any, status: Any) -> None:
+            _ = frames, time_info, status
+            if self._stopping:
+                return
+            chunk = bytes(indata)
+            if not chunk:
+                return
+            self._residual.extend(chunk)
+            while len(self._residual) >= self.frame_bytes:
+                frame = bytes(self._residual[: self.frame_bytes])
+                del self._residual[: self.frame_bytes]
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_enqueue_frame, frame)
+
+        stream = sd.RawInputStream(
+            samplerate=self.sample_rate,
+            channels=1,
+            dtype="int16",
+            blocksize=blocksize,
+            device=resolved_device,
+            callback=_callback,
+        )
+        stream.start()
+        self._stream = stream
+
+    async def read_frame(self) -> bytes:
+        """Read one exact PCM16 frame, returning b'' once stopped."""
+        q = self._queue
+        if q is None:
+            return b""
+        item = await q.get()
+        return b"" if item is None else item
+
+    async def stop(self) -> None:
+        """Stop and close the PortAudio input stream cleanly."""
+        self._stopping = True
+        stream = self._stream
+        self._stream = None
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(stream.stop)
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(stream.close)
+        q = self._queue
+        if q is not None:
+            if q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(None)
+        self._residual.clear()
+
+
+def create_mic_capture(
+    *,
+    device: str = "0",
+    sample_rate: int = 16000,
+    frame_bytes: int = 960,
+    ffmpeg_bin: str = "ffmpeg",
+    platform_name: str | None = None,
+    sd_module: Any | None = None,
+) -> FfmpegMicCapture | SoundDeviceMicCapture:
+    """Create the best microphone capture backend for the current platform."""
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "win32":
+        sd = sd_module if sd_module is not None else _import_sounddevice()
+        if sd is not None:
+            return SoundDeviceMicCapture(
+                device=device,
+                sample_rate=sample_rate,
+                frame_bytes=frame_bytes,
+                sd_module=sd,
+            )
+    return FfmpegMicCapture(
+        device=device,
+        sample_rate=sample_rate,
+        frame_bytes=frame_bytes,
+        ffmpeg_bin=ffmpeg_bin,
+    )
+
+
 class _StderrDrain:
     """Asynchronously drain a subprocess stderr pipe into a small bounded tail buffer."""
 
@@ -299,6 +556,33 @@ class FfmpegMicCapture:
     def _build_command(self) -> list[str]:
         if self._cmd_factory is not None:
             return [str(part) for part in self._cmd_factory()]
+        if sys.platform == "win32":
+            dev = self.device.strip()
+            if not dev or dev.lower() == "default" or dev.isdigit():
+                devices = list_dshow_audio_devices(self.ffmpeg_bin)
+                if not devices:
+                    raise RuntimeError("未检测到 Windows DirectShow 麦克风设备。")
+                idx = int(dev) if dev.isdigit() else 0
+                if not (0 <= idx < len(devices)):
+                    idx = 0
+                dev = devices[idx][0]
+            return [
+                self.ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "dshow",
+                "-i",
+                f"audio={dev}",
+                "-ac",
+                "1",
+                "-ar",
+                str(self.sample_rate),
+                "-f",
+                "s16le",
+                "pipe:1",
+            ]
         return [
             self.ffmpeg_bin,
             "-hide_banner",
@@ -331,10 +615,12 @@ class FfmpegMicCapture:
                 stderr=asyncio.subprocess.PIPE,
             )
         except FileNotFoundError:
-            raise RuntimeError(
-                f"未找到 {self.ffmpeg_bin!r}，请先在 macOS 安装 ffmpeg"
-                "（例如: brew install ffmpeg）。"
-            ) from None
+            hint = (
+                "请安装 sounddevice（推荐）或将 ffmpeg 加入 PATH。"
+                if sys.platform == "win32"
+                else "请先在 macOS 安装 ffmpeg（例如: brew install ffmpeg）。"
+            )
+            raise RuntimeError(f"未找到 {self.ffmpeg_bin!r}，{hint}") from None
         self._stderr_drain = _StderrDrain(self._proc.stderr)
 
     async def read_frame(self) -> bytes:
@@ -549,8 +835,22 @@ class _PlaybackCursorTracker:
         }
 
 
+def _default_file_play_cmd(path: Path) -> list[str]:
+    if sys.platform == "win32":
+        return [
+            "ffplay",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nodisp",
+            "-autoexit",
+            str(path),
+        ]
+    return ["afplay", str(path)]
+
+
 class BaseQueuedAudioPlayer:
-    """Shared ordered playback queue, cursor tracking, temp-file afplay, and ffplay pipe logic."""
+    """Shared ordered playback queue, cursor tracking, temp-file playback, and streaming logic."""
 
     def __init__(
         self,
@@ -561,7 +861,7 @@ class BaseQueuedAudioPlayer:
         on_first_audio: Callable[[str, float], None] | None = None,
         tmpdir_prefix: str = "hakimi_voice_play_",
     ) -> None:
-        self._play_cmd_factory = play_cmd_factory or (lambda path: ["afplay", str(path)])
+        self._play_cmd_factory = play_cmd_factory or _default_file_play_cmd
         if stream_cmd_factory is not None:
             self._stream_cmd_factory: Callable[[str], Sequence[str]] | None = stream_cmd_factory
         elif enable_streaming and play_cmd_factory is None and shutil.which("ffplay") is not None:
@@ -1077,6 +1377,8 @@ class RawStreamAudioPlayer(BaseQueuedAudioPlayer):
         stream_cmd_factory: Callable[[str], Sequence[str]] | None = None,
         enable_streaming: bool = True,
         on_first_audio: Callable[[str, float], None] | None = None,
+        prefer_sounddevice: bool | None = None,
+        sd_module: Any | None = None,
     ) -> None:
         super().__init__(
             play_cmd_factory=play_cmd_factory,
@@ -1086,6 +1388,224 @@ class RawStreamAudioPlayer(BaseQueuedAudioPlayer):
             tmpdir_prefix="hakimi_voice_raw_",
         )
         self._open_streams: dict[str, _RawStreamItem] = {}
+        self._custom_play_cmd = play_cmd_factory is not None
+        self._custom_stream_cmd = stream_cmd_factory is not None
+        self._sd_override = sd_module
+        self._prefer_sounddevice = (
+            (sys.platform == "win32") if prefer_sounddevice is None else bool(prefer_sounddevice)
+        )
+        self._active_sd_stream: Any = None
+        self._active_sd_abort: threading.Event | None = None
+
+    def _sounddevice_module(self) -> Any | None:
+        if self._custom_play_cmd or self._custom_stream_cmd or not self._prefer_sounddevice:
+            return None
+        return self._sd_override if self._sd_override is not None else _import_sounddevice()
+
+    @property
+    def sounddevice_active(self) -> bool:
+        """Return True when native PortAudio/WASAPI PCM streaming is available."""
+        return self._sounddevice_module() is not None
+
+    @property
+    def streaming_active(self) -> bool:
+        """Return True when live streaming playback (PortAudio or ffplay) is enabled."""
+        return self._enable_streaming and (
+            self._stream_cmd_factory is not None or self.sounddevice_active
+        )
+
+    def _can_stream_pcm_with_sounddevice(self, fmt: str) -> bool:
+        return self.sounddevice_active and fmt.strip().lower() in _PCM_STREAM_SPEC
+
+    def _abort_active_sounddevice(self) -> None:
+        ev = self._active_sd_abort
+        if ev is not None:
+            ev.set()
+        stream = self._active_sd_stream
+        if stream is not None:
+            with contextlib.suppress(Exception):
+                stream.abort()
+
+    async def _play_pcm_stream_via_sounddevice(
+        self,
+        first_chunk: bytes,
+        rest_chunks: AsyncIterator[bytes],
+        *,
+        fmt: str,
+        turn_id: str | None,
+        seq: int | None,
+        ttfb_ms: float,
+    ) -> int:
+        sd = self._sounddevice_module()
+        assert sd is not None
+        sample_rate, channels = _PCM_STREAM_SPEC[fmt.strip().lower()]
+        frame_align = 2 * channels
+        abort_ev = threading.Event()
+        chunk_q: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
+        total_bytes = len(first_chunk)
+        writer_err: list[BaseException] = []
+
+        def _writer() -> None:
+            stream = None
+            residual = bytearray()
+            try:
+                stream = sd.RawOutputStream(
+                    samplerate=sample_rate,
+                    channels=channels,
+                    dtype="int16",
+                )
+                self._active_sd_stream = stream
+                stream.start()
+                while not abort_ev.is_set():
+                    try:
+                        piece = chunk_q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if piece is None or abort_ev.is_set():
+                        break
+                    residual.extend(piece)
+                    usable = len(residual) - (len(residual) % frame_align)
+                    if usable > 0:
+                        payload = bytes(residual[:usable])
+                        del residual[:usable]
+                        stream.write(payload)
+                if not abort_ev.is_set() and residual:
+                    pad = frame_align - (len(residual) % frame_align)
+                    if pad < frame_align:
+                        residual.extend(b"\x00" * pad)
+                    if residual:
+                        stream.write(bytes(residual))
+            except BaseException as exc:
+                if not abort_ev.is_set():
+                    writer_err.append(exc)
+            finally:
+                if stream is not None:
+                    with contextlib.suppress(Exception):
+                        if abort_ev.is_set():
+                            stream.abort()
+                        else:
+                            stream.stop()
+                    with contextlib.suppress(Exception):
+                        stream.close()
+                if self._active_sd_stream is stream:
+                    self._active_sd_stream = None
+
+        self._active_sd_abort = abort_ev
+        self._is_playing = True
+        if turn_id is not None:
+            self._cursor.mark_started(turn_id, seq)
+            self._fire_first_audio(turn_id, ttfb_ms)
+        writer_thread = threading.Thread(target=_writer, name="hakimi-sd-out", daemon=True)
+        writer_thread.start()
+        try:
+            await asyncio.to_thread(chunk_q.put, first_chunk)
+            async for chunk in rest_chunks:
+                if self._is_aborted(turn_id) or abort_ev.is_set():
+                    abort_ev.set()
+                    break
+                if chunk:
+                    total_bytes += len(chunk)
+                    await asyncio.to_thread(chunk_q.put, chunk)
+            if self._is_aborted(turn_id):
+                abort_ev.set()
+            with contextlib.suppress(Exception):
+                chunk_q.put_nowait(None)
+            await asyncio.to_thread(writer_thread.join, 5.0)
+            if writer_err and not self._is_aborted(turn_id):
+                raise RuntimeError(f"PortAudio 播放失败: {writer_err[0]}") from writer_err[0]
+            if not self._is_aborted(turn_id) and not abort_ev.is_set() and turn_id is not None:
+                self._cursor.mark_completed(turn_id, seq)
+            return total_bytes
+        except asyncio.CancelledError:
+            abort_ev.set()
+            self._abort_active_sounddevice()
+            with contextlib.suppress(Exception):
+                chunk_q.put_nowait(None)
+            await asyncio.to_thread(writer_thread.join, 1.0)
+            raise
+        finally:
+            abort_ev.set()
+            self._is_playing = False
+            if turn_id is not None:
+                self._cursor.mark_stopped(turn_id)
+            if self._active_sd_abort is abort_ev:
+                self._active_sd_abort = None
+
+    async def play_once(self, audio_bytes: bytes, ext: str = "mp3") -> None:
+        """Play one complete audio buffer via PortAudio (PCM/WAV on Windows) or file player."""
+        if not audio_bytes:
+            return
+        sd = self._sounddevice_module()
+        lowered = (ext or "mp3").strip().lower()
+        if sd is not None:
+            pcm_payload: bytes | None = None
+            sample_rate = 0
+            channels = 0
+            if lowered in _PCM_STREAM_SPEC:
+                pcm_payload = audio_bytes
+                sample_rate, channels = _PCM_STREAM_SPEC[lowered]
+            elif lowered == "wav":
+                parsed = _parse_wav_pcm_stream(audio_bytes)
+                if parsed is not None:
+                    pcm_payload, sample_rate, channels = parsed
+            if pcm_payload is not None:
+                fmt_key = "pcm_48k_stereo" if (sample_rate == 48000 and channels == 2) else None
+                if fmt_key is None and sample_rate == 16000 and channels == 1:
+                    fmt_key = "pcm_16k"
+                if fmt_key is not None:
+
+                    async def _empty() -> AsyncIterator[bytes]:
+                        if False:
+                            yield b""
+
+                    await self._play_pcm_stream_via_sounddevice(
+                        pcm_payload,
+                        _empty(),
+                        fmt=fmt_key,
+                        turn_id=None,
+                        seq=None,
+                        ttfb_ms=0.0,
+                    )
+                    return
+                # Generic WAV sample rate/channel playback via sounddevice
+                abort_ev = threading.Event()
+                self._active_sd_abort = abort_ev
+                self._is_playing = True
+                try:
+
+                    def _play_raw() -> None:
+                        stream = sd.RawOutputStream(
+                            samplerate=sample_rate,
+                            channels=channels,
+                            dtype="int16",
+                        )
+                        self._active_sd_stream = stream
+                        try:
+                            stream.start()
+                            step = 4096 * channels * 2
+                            for offset in range(0, len(pcm_payload), step):
+                                if abort_ev.is_set():
+                                    break
+                                stream.write(pcm_payload[offset : offset + step])
+                        finally:
+                            with contextlib.suppress(Exception):
+                                if abort_ev.is_set():
+                                    stream.abort()
+                                else:
+                                    stream.stop()
+                            with contextlib.suppress(Exception):
+                                stream.close()
+                            if self._active_sd_stream is stream:
+                                self._active_sd_stream = None
+
+                    await asyncio.to_thread(_play_raw)
+                finally:
+                    abort_ev.set()
+                    self._is_playing = False
+                    if self._active_sd_abort is abort_ev:
+                        self._active_sd_abort = None
+                return
+        await super().play_once(audio_bytes, ext)
 
     def begin_stream(self, turn_id: str, seq: int = 1, fmt: str = "mp3") -> None:
         """Open a new ordered audio chunk stream for (turn_id, seq)."""
@@ -1125,6 +1645,9 @@ class RawStreamAudioPlayer(BaseQueuedAudioPlayer):
             item.chunks.put_nowait(None)
 
     def _before_cancel_turn(self, turn_id: str | None) -> None:
+        active = self._active_item
+        if turn_id is None or (active is not None and active.turn_id == turn_id):
+            self._abort_active_sounddevice()
         for key in list(self._open_streams):
             if turn_id is None or key == turn_id:
                 stream_item = self._open_streams.pop(key)
@@ -1165,8 +1688,11 @@ class RawStreamAudioPlayer(BaseQueuedAudioPlayer):
                 ttfb_ms = (time.perf_counter() - t0) * 1000.0
             total_bytes += len(chunk)
 
-            if self.streaming_active:
-                assert self._stream_cmd_factory is not None
+            if (
+                self.streaming_active
+                and self._stream_cmd_factory is not None
+                and not self._can_stream_pcm_with_sounddevice(active_fmt)
+            ):
                 if proc is None:
                     cmd = [str(part) for part in self._stream_cmd_factory(active_fmt)]
                     try:
@@ -1276,6 +1802,16 @@ class RawStreamAudioPlayer(BaseQueuedAudioPlayer):
                 buf.extend(chunk)
             if not buf or self._is_aborted(item.turn_id):
                 return
+            if self.sounddevice_active and (item.fmt in _PCM_STREAM_SPEC or item.fmt == "wav"):
+                self._cursor.mark_started(item.turn_id, item.seq)
+                self._fire_first_audio(
+                    item.turn_id,
+                    (time.perf_counter() - item.enqueued_at) * 1000.0,
+                )
+                await self.play_once(bytes(buf), item.fmt)
+                if not self._is_aborted(item.turn_id):
+                    self._cursor.mark_completed(item.turn_id, item.seq)
+                return
             await self._play_bytes_in_tmpdir(bytes(buf), item.fmt, item, file_prefix="raw")
             return
 
@@ -1289,6 +1825,23 @@ class RawStreamAudioPlayer(BaseQueuedAudioPlayer):
                 break
 
         ttfb_ms = (time.perf_counter() - item.enqueued_at) * 1000.0
+        if self._can_stream_pcm_with_sounddevice(item.fmt):
+            await self._play_pcm_stream_via_sounddevice(
+                first_chunk,
+                self._iter_raw_chunks(item),
+                fmt=item.fmt,
+                turn_id=item.turn_id,
+                seq=item.seq,
+                ttfb_ms=ttfb_ms,
+            )
+            return
+        if self._stream_cmd_factory is None:
+            buf = bytearray(first_chunk)
+            async for chunk in self._iter_raw_chunks(item):
+                buf.extend(chunk)
+            if not self._is_aborted(item.turn_id):
+                await self._play_bytes_in_tmpdir(bytes(buf), item.fmt, item, file_prefix="raw")
+            return
         await self._pipe_to_stream_player(
             first_chunk,
             self._iter_raw_chunks(item),

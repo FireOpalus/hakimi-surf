@@ -1027,7 +1027,11 @@ class VoiceGatewaySession:
         if not turn_id or turn_id in self._cancelled_turns:
             return
         self._register_turn(turn_id)
-        await self._send_json({"type": "turn.start", "turn_id": turn_id})
+        payload: dict[str, Any] = {"type": "turn.start", "turn_id": turn_id}
+        kind = str(frame.get("kind") or "").strip()
+        if kind:
+            payload["kind"] = kind
+        await self._send_json(payload)
 
     async def _on_upstream_speak_chunk(self, frame: dict[str, Any]) -> None:
         turn_id = str(frame.get("turn_id") or "").strip()
