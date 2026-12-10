@@ -48,6 +48,7 @@ from .vector_codec import supports_kwarg
 
 _MAX_MEDIA_IMAGE_BYTES = 5 * 1024 * 1024
 _MAX_MEDIA_B64_CHARS = 7 * 1024 * 1024
+_MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 _NUMERIC_EVENT_ID_RE = re.compile(r"-?[0-9]{1,30}")
 _accepts_kwarg = supports_kwarg
 
@@ -97,6 +98,7 @@ PLATFORM_CAPABILITIES: dict[str, PlatformCapabilitySpec] = {
     "voice": PlatformCapabilitySpec("send_voice", "supports_voice"),
     "sticker": PlatformCapabilitySpec("send_meme", "supports_sticker"),
     "rich_card": PlatformCapabilitySpec("send_card", "supports_rich_card"),
+    "document": PlatformCapabilitySpec("send_document", "supports_document"),
     "emoji_like": PlatformCapabilitySpec("send_emoji_like", "supports_emoji_like"),
     "typing": PlatformCapabilitySpec("typing", "supports_typing", onebot_private_only=True),
     "quick_ack": PlatformCapabilitySpec("quick_ack", "supports_quick_ack"),
@@ -151,6 +153,10 @@ def platform_supports_sticker(service: RuntimeServices | Any, message: Message) 
 
 def platform_supports_rich_card(service: RuntimeServices | Any, message: Message) -> bool:
     return platform_supports(service, message, "rich_card")
+
+
+def platform_supports_document(service: RuntimeServices | Any, message: Message) -> bool:
+    return platform_supports(service, message, "document")
 
 
 def platform_supports_emoji_like(service: RuntimeServices | Any, message: Message) -> bool:
@@ -324,6 +330,150 @@ async def send_platform_meme(
     ):
         send_kwargs["reply_to"] = reply_to.strip()
     ident = await module.send_media(message, raw, **send_kwargs)
+    return {"message_id": confirmed_message_id(ident)}
+
+
+async def send_platform_image(
+    service: RuntimeServices | Any,
+    message: Message,
+    image_bytes: bytes,
+    *,
+    mime_type: str = "image/png",
+    filename: str = "image.png",
+    reply_to: str | None = None,
+    before_send=None,
+    proactive: bool = False,
+) -> dict:
+    """Deliver raw image bytes via OneBot or an external chat module's `send_media`."""
+    if not isinstance(image_bytes, (bytes, bytearray)) or not image_bytes:
+        raise Rejected("invalid_media_image")
+    raw = bytes(image_bytes)
+    if len(raw) > _MAX_MEDIA_IMAGE_BYTES:
+        raise Rejected("media_payload_too_large")
+    media_info = _detect_media_image_info(raw, as_sticker=False)
+    if media_info is None:
+        raise Rejected("invalid_media_image")
+    detected_mime, default_fname = media_info
+    eff_mime = str(mime_type or "").strip() or detected_mime
+    eff_filename = str(filename or "").strip() or default_fname
+
+    if message.platform == "onebot":
+        sender = service_sender(service)
+        if not has_attr(sender, "send_meme"):
+            raise Rejected("image_delivery_forbidden")
+        data_uri = "base64://" + base64.b64encode(raw).decode("ascii")
+        kwargs: dict[str, Any] = {"before_send": before_send}
+        if supports_kwarg(sender.send_meme, "as_sticker"):
+            kwargs["as_sticker"] = False
+        if supports_kwarg(sender.send_meme, "proactive"):
+            kwargs["proactive"] = proactive
+        return await sender.send_meme(message, data_uri, **kwargs)
+    if message.platform == "qq":
+        raise Rejected("image_delivery_forbidden")
+    module = chat_module(service.s, message.platform)
+    if (
+        module is None
+        or not (
+            opt_attr(module, "supports_sticker", False)
+            or opt_attr(module, "supports_rich_card", False)
+        )
+        or not callable(opt_attr(module, "send_media"))
+    ):
+        raise Rejected("image_delivery_forbidden")
+
+    async def still_valid() -> bool:
+        return (
+            (before_send is None or await before_send())
+            and authorize(message, service.s)
+            and (proactive or time.time() - message.created_at <= service.s.event_ttl_seconds)
+        )
+
+    if not await still_valid():
+        raise Rejected("reply_invalidated")
+    send_kwargs: dict[str, Any] = {
+        "kind": "image",
+        "mime_type": eff_mime,
+        "filename": eff_filename,
+        "before_send": still_valid,
+    }
+    if (
+        isinstance(reply_to, str)
+        and reply_to.strip()
+        and opt_attr(module, "supports_reply_anchor", False)
+        and supports_kwarg(module.send_media, "reply_to")
+    ):
+        send_kwargs["reply_to"] = reply_to.strip()
+    ident = await module.send_media(message, raw, **send_kwargs)
+    return {"message_id": confirmed_message_id(ident)}
+
+
+async def send_platform_document(
+    service: RuntimeServices | Any,
+    message: Message,
+    file_bytes: bytes,
+    *,
+    filename: str,
+    mime_type: str = "application/octet-stream",
+    caption: str | None = None,
+    reply_to: str | None = None,
+    before_send=None,
+    proactive: bool = False,
+) -> dict:
+    """Deliver a bounded document/file via OneBot or an external chat module's `send_document`."""
+    if not isinstance(file_bytes, (bytes, bytearray)) or not file_bytes:
+        raise Rejected("invalid_document")
+    raw = bytes(file_bytes)
+    if len(raw) > _MAX_DOCUMENT_BYTES:
+        raise Rejected("document_payload_too_large")
+    if not platform_supports_document(service, message):
+        raise Rejected("document_delivery_forbidden")
+
+    if message.platform == "onebot":
+        sender = service_sender(service)
+        if not has_attr(sender, "send_document"):
+            raise Rejected("document_delivery_forbidden")
+        kwargs: dict[str, Any] = {
+            "filename": filename,
+            "before_send": before_send,
+        }
+        if supports_kwarg(sender.send_document, "mime_type"):
+            kwargs["mime_type"] = mime_type
+        if supports_kwarg(sender.send_document, "proactive"):
+            kwargs["proactive"] = proactive
+        return await sender.send_document(message, raw, **kwargs)
+
+    module = chat_module(service.s, message.platform)
+    if (
+        module is None
+        or not opt_attr(module, "supports_document", False)
+        or not callable(opt_attr(module, "send_document"))
+    ):
+        raise Rejected("document_delivery_forbidden")
+
+    async def still_valid() -> bool:
+        return (
+            (before_send is None or await before_send())
+            and authorize(message, service.s)
+            and (proactive or time.time() - message.created_at <= service.s.event_ttl_seconds)
+        )
+
+    if not await still_valid():
+        raise Rejected("reply_invalidated")
+    send_kwargs: dict[str, Any] = {
+        "filename": filename,
+        "mime_type": mime_type,
+        "before_send": still_valid,
+    }
+    if caption is not None and supports_kwarg(module.send_document, "caption"):
+        send_kwargs["caption"] = caption
+    if (
+        isinstance(reply_to, str)
+        and reply_to.strip()
+        and opt_attr(module, "supports_reply_anchor", False)
+        and supports_kwarg(module.send_document, "reply_to")
+    ):
+        send_kwargs["reply_to"] = reply_to.strip()
+    ident = await module.send_document(message, raw, **send_kwargs)
     return {"message_id": confirmed_message_id(ident)}
 
 

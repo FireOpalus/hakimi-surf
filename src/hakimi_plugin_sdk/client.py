@@ -274,6 +274,10 @@ class HakimiPluginClient(_KernelApiMixin):
         """Decorator registering the ``delivery.send_media`` RPC handler."""
         return self._register_rpc_decorator("delivery.send_media", fn)
 
+    def on_document_delivery(self, fn: Callable[..., Any] | None = None) -> Any:
+        """Decorator registering the ``delivery.send_document`` RPC handler."""
+        return self._register_rpc_decorator("delivery.send_document", fn)
+
     def on_react_delivery(self, fn: Callable[..., Any] | None = None) -> Any:
         """Decorator registering the ``delivery.react`` RPC handler."""
         return self._register_rpc_decorator("delivery.react", fn)

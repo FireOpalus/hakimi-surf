@@ -10,6 +10,7 @@ import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from hakimi_plugin_sdk.protocol import (
@@ -36,8 +37,10 @@ from ..social_chat_config import (
 )
 from ..thinking_policy import ThinkingScene
 from .protocol import (
+    _ALLOWED_DOCUMENT_EXTENSIONS,
     _CODE_RE,
     _CUSTOM_RPC_RE,
+    _MAX_DOCUMENT_BYTES,
     _MAX_MEDIA_IMAGE_BYTES,
     _MAX_VOICE_AUDIO_BYTES,
     _RESERVED_CONTROL_RPCS,
@@ -244,6 +247,8 @@ class RemoteModuleProxy(BaseModule):
         cap_set = set(capabilities)
         self.supports_sticker = bool({"sticker", "supports_sticker"} & cap_set)
         self.supports_rich_card = bool({"rich_card", "supports_rich_card"} & cap_set)
+        self.supports_document = bool({"document", "supports_document"} & cap_set)
+        self.accepts_turn_attachments = "accepts_turn_attachments" in cap_set
         self.supports_emoji_like = bool({"emoji_like", "supports_emoji_like"} & cap_set)
         self.supports_poke = bool({"poke", "supports_poke"} & cap_set)
         self.supports_reply_anchor = bool({"reply_anchor", "supports_reply_anchor"} & cap_set)
@@ -958,6 +963,70 @@ class RemoteModuleProxy(BaseModule):
             before_send=before_send,
         )
 
+    async def send_document(
+        self,
+        message: Message,
+        file_bytes: bytes,
+        *,
+        filename: str,
+        mime_type: str = "application/octet-stream",
+        caption: str | None = None,
+        reply_to: str | None = None,
+        before_send=None,
+    ) -> str:
+        if "chat" not in self._scopes or message.platform not in self.chat_platforms:
+            raise Rejected("delivery_not_authorized")
+        if not self.enabled:
+            raise Rejected("module_disabled")
+        if not self.supports_document:
+            raise Rejected("document_not_supported")
+        if not isinstance(file_bytes, (bytes, bytearray)) or len(file_bytes) <= 0:
+            raise Rejected("invalid_document")
+        raw_doc = bytes(file_bytes)
+        if len(raw_doc) > _MAX_DOCUMENT_BYTES:
+            raise Rejected("document_payload_too_large")
+        clean_filename = sanitize_blob_meta_str(filename, max_len=160, default="", is_filename=True)
+        suffix = PurePosixPath(clean_filename.lower()).suffix if clean_filename else ""
+        if (
+            not clean_filename
+            or clean_filename in {".", ".."}
+            or clean_filename.startswith(".")
+            or ".." in clean_filename
+            or suffix not in _ALLOWED_DOCUMENT_EXTENSIONS
+        ):
+            raise Rejected("invalid_document_filename")
+
+        clean_mime = sanitize_blob_meta_str(
+            mime_type, max_len=96, default="application/octet-stream"
+        )
+        clean_caption = (
+            sanitize_sensor_text(str(caption), self.settings, max_tokens=200)[:1000].strip()
+            if isinstance(caption, str) and caption.strip()
+            else None
+        )
+        base_payload: dict[str, Any] = {
+            **self._base_delivery_target(message, reply_to=reply_to),
+            "filename": clean_filename,
+            "mime_type": clean_mime,
+        }
+        if clean_caption is not None:
+            base_payload["caption"] = clean_caption
+        return await self._deliver_binary_payload(
+            method="delivery.send_document",
+            base_payload=base_payload,
+            raw_bytes=raw_doc,
+            inline_field="document_b64",
+            inline_hard_cap=_MAX_DOCUMENT_BYTES,
+            inline_timeout=max(self._bus.rpc_timeout, 60.0),
+            supports_blob=self.supports_media_blob,
+            too_large_error="document_payload_too_large",
+            blob_mime_type=clean_mime,
+            blob_filename=clean_filename,
+            blob_req_cap=_MAX_DOCUMENT_BYTES,
+            blob_timeout=90.0,
+            before_send=before_send,
+        )
+
     async def send_emoji_like(
         self,
         message: Message,
@@ -1376,6 +1445,8 @@ class RemoteModuleProxy(BaseModule):
             "capabilities": list(self.capabilities),
             "supports_sticker": self.supports_sticker,
             "supports_rich_card": self.supports_rich_card,
+            "supports_document": self.supports_document,
+            "accepts_turn_attachments": self.accepts_turn_attachments,
             "supports_emoji_like": self.supports_emoji_like,
             "supports_poke": self.supports_poke,
             "supports_reply_anchor": self.supports_reply_anchor,

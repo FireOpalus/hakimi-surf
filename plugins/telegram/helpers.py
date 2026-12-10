@@ -14,6 +14,30 @@ _MAX_FETCH_BYTES = 20 * 1024 * 1024
 _MAX_PHOTO_FILE_BYTES = 20 * 1024 * 1024
 _MAX_OUTBOUND_MEDIA_BYTES = 5 * 1024 * 1024
 _MAX_OUTBOUND_MEDIA_B64_CHARS = ((_MAX_OUTBOUND_MEDIA_BYTES + 2) // 3) * 4 + 64
+_MAX_OUTBOUND_DOCUMENT_BYTES = 10 * 1024 * 1024
+_MAX_OUTBOUND_DOCUMENT_B64_CHARS = ((_MAX_OUTBOUND_DOCUMENT_BYTES + 2) // 3) * 4 + 64
+_ALLOWED_OUTBOUND_DOCUMENT_EXTENSIONS = frozenset(
+    {
+        ".pdf",
+        ".md",
+        ".markdown",
+        ".txt",
+        ".log",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".jsonl",
+        ".html",
+        ".htm",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".xlsx",
+        ".docx",
+        ".pptx",
+        ".zip",
+    }
+)
 _MAX_TEXT_CHARS = 24000
 _MAX_QUOTED_TEXT_CHARS = 2000
 _MAX_INBOUND_IMAGES = 2
@@ -32,6 +56,7 @@ _TELEGRAM_CAPABILITIES: tuple[str, ...] = (
     "proactive_speak",
     "sticker",
     "rich_card",
+    "document",
     "emoji_like",
     "typing",
     "quick_ack",
@@ -105,6 +130,18 @@ def _sanitize_filename_stem(raw: Any, *, default: str) -> str:
     cleaned = re.sub(r"[\r\n\x00-\x1f/\\\"<>:|?*]+", "_", str(raw or "")).strip(" ._")
     cleaned = re.sub(r"\.{2,}", ".", cleaned).strip(" ._")[:100]
     return cleaned or default
+
+
+def _sanitize_document_filename(raw_name: Any) -> str | None:
+    """Validate and sanitize an outbound document basename against the extension allowlist."""
+    candidate = PurePosixPath(str(raw_name or "").replace("\\", "/")).name.strip()
+    candidate = re.sub(r"[\r\n\x00-\x1f\x7f/\\<>:\"|?*]+", "_", candidate)[:120].strip()
+    if not candidate or candidate in {".", ".."} or candidate.startswith(".") or ".." in candidate:
+        return None
+    suffix = PurePosixPath(candidate.lower()).suffix
+    if suffix not in _ALLOWED_OUTBOUND_DOCUMENT_EXTENSIONS:
+        return None
+    return candidate
 
 
 def _map_tg_reaction_emoji(emoji: Any, emoji_id: Any) -> str | None:

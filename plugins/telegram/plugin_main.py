@@ -24,6 +24,7 @@ from hakimi_plugin_sdk import (
 from .delivery import (
     handle_chat_delivery,
     handle_config_update,
+    handle_document_delivery,
     handle_media_delivery,
     handle_media_fetch,
     handle_react_delivery,
@@ -179,6 +180,7 @@ class TelegramPlugin:
         self.client.on_chat_delivery(self._handle_chat_delivery)
         self.client.on_voice_delivery(self._handle_voice_delivery)
         self.client.on_media_delivery(self._handle_media_delivery)
+        self.client.on_document_delivery(self._handle_document_delivery)
         self.client.on_react_delivery(self._handle_react_delivery)
         self.client.on_typing_delivery(self._handle_typing_delivery)
         self.client.on_media_fetch(self._handle_media_fetch)
@@ -553,6 +555,9 @@ class TelegramPlugin:
 
     async def _handle_media_delivery(self, params: dict[str, Any]) -> dict[str, Any]:
         return await handle_media_delivery(self, params)
+
+    async def _handle_document_delivery(self, params: dict[str, Any]) -> dict[str, Any]:
+        return await handle_document_delivery(self, params)
 
     async def _handle_react_delivery(self, params: dict[str, Any]) -> dict[str, Any]:
         return await handle_react_delivery(self, params)

@@ -2890,7 +2890,11 @@ class _ServiceTurnMixin:
             except Exception:
                 pass
         if actions.trigger_action and ctx.verified_owner_turn:
-            self._spawn_owner_chat_action(actions.trigger_action, context_message=message)
+            self._spawn_owner_chat_action(
+                actions.trigger_action,
+                context_message=message,
+                context_members=list(ctx.members),
+            )
 
     async def _enqueue_abstain_or_audit(
         self,

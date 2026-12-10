@@ -110,6 +110,15 @@ services:
   hakimi-plugin-hands:
     <<: *plugin-base
     command: ["python", "-m", "plugins.hands.plugin_main"]
+    environment:
+      <<: *plugin-env
+      # Optional narrow host bind mounts (configured per host, e.g. DX4600):
+      #   <hermes_workspace>/outbox -> /exchange/outbox:ro  (HANDS_OUTBOX_DIR=/exchange/outbox)
+      #   <hermes_workspace>/inbox  -> /exchange/inbox:rw   (HANDS_INBOX_DIR=/exchange/inbox)
+      # Keep empty by default so hosts without a Hermes workspace dir start cleanly.
+      HANDS_OUTBOX_DIR: "${HANDS_OUTBOX_DIR:-}"
+      HANDS_INBOX_DIR: "${HANDS_INBOX_DIR:-}"
+    mem_limit: 256m
     healthcheck:
       <<: *plugin-healthcheck
       test: ["CMD", "python", "-c", "import os,pathlib,sys\nme=str(os.getpid());t=b'plugins.hands.plugin_main'\nfor p in pathlib.Path('/proc').iterdir():\n if p.name.isdigit() and p.name!=me:\n  try:\n   if t in (p/'cmdline').read_bytes():sys.exit(0)\n  except OSError:pass\nsys.exit(1)"]

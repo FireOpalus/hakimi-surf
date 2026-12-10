@@ -5,18 +5,21 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import mimetypes
 import re
 import uuid
+from collections.abc import Sequence
+from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .bot_server import is_persona_owner
-from .models import Message
+from .models import FileRef, ImageRef, Message
 from .modules.actions import ActionCall, reject_reason
 from .outbound_actions import ChatActionTrigger
 from .security import Rejected, authorize
-from .social import owner_target_scope
+from .social import is_configured_owner_id, owner_target_scope
 from .social_speak import resolve_social_message
 
 log = logging.getLogger("hakimi")
@@ -25,6 +28,102 @@ _LEARN_SONG_ACTION_NAME = "song_studio.learn_song"
 _SWITCH_SONG_VERSION_ACTION_NAME = "song_studio.switch_version"
 _CONTEXT_BVID_RE = re.compile(r"(?<![A-Za-z0-9_])(BV[1-9A-HJ-NP-Za-km-z]{10})(?![A-Za-z0-9_])")
 _EXACT_BVID_RE = re.compile(r"^BV[1-9A-HJ-NP-Za-km-z]{10}\Z")
+_ATTACHMENTS_STAGE_RPC = "attachments.stage"
+_MAX_OWNER_TURN_ATTACHMENTS = 4
+_MAX_OWNER_ATTACHMENT_FILE_BYTES = 10 * 1024 * 1024
+_MAX_OWNER_ATTACHMENT_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_OWNER_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024
+_HOT_RING_FILE_FALLBACK_SECONDS = 180
+_ATTACHMENT_MIME_BY_EXT: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".txt": "text/plain",
+    ".log": "text/plain",
+    ".csv": "text/csv",
+    ".tsv": "text/tab-separated-values",
+    ".json": "application/json",
+    ".jsonl": "application/x-ndjson",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".html": "text/html",
+    ".htm": "text/html",
+    ".xml": "application/xml",
+    ".zip": "application/zip",
+    ".py": "text/x-python",
+    ".js": "text/javascript",
+    ".ts": "text/typescript",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _is_forwarded_origin(origin: str) -> bool:
+    raw = str(origin or "").strip()
+    if not raw:
+        return False
+    lower = raw.lower()
+    return any(tok in raw for tok in ("转发", "作者声明")) or "forward" in lower
+
+
+def _is_quoted_origin(origin: str) -> bool:
+    raw = str(origin or "").strip()
+    if not raw:
+        return False
+    lower = raw.lower()
+    return "引用" in raw or any(tok in lower for tok in ("quote", "reply"))
+
+
+def _detect_image_magic(raw: bytes) -> tuple[str, str] | None:
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ("image/jpeg", ".jpg")
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ("image/png", ".png")
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return ("image/gif", ".gif")
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ("image/webp", ".webp")
+    return None
+
+
+def _guess_file_mime(filename: str, raw: bytes) -> str:
+    suffix = PurePosixPath(filename.lower()).suffix
+    if suffix in _ATTACHMENT_MIME_BY_EXT:
+        return _ATTACHMENT_MIME_BY_EXT[suffix]
+    img_info = _detect_image_magic(raw)
+    if img_info is not None:
+        return img_info[0]
+    if raw.startswith(b"%PDF-"):
+        return "application/pdf"
+    if raw.startswith(b"PK\x03\x04"):
+        return "application/zip"
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or "application/octet-stream"
+
+
+def _dedupe_attachment_name(name: str, used_lower: set[str]) -> str:
+    clean = PurePosixPath(str(name or "").replace("\\", "/")).name.strip()[:96] or "attachment.bin"
+    if clean.lower() not in used_lower:
+        used_lower.add(clean.lower())
+        return clean
+    path = PurePosixPath(clean)
+    stem = path.stem or "attachment"
+    suffix = path.suffix
+    for idx in range(2, 100):
+        tag = f"_{idx}"
+        candidate = f"{stem[: max(1, 96 - len(suffix) - len(tag))]}{tag}{suffix}"
+        if candidate.lower() not in used_lower:
+            used_lower.add(candidate.lower())
+            return candidate
+    fallback = f"att_{uuid.uuid4().hex[:8]}{suffix}"[:96]
+    used_lower.add(fallback.lower())
+    return fallback
 
 
 class _LearnSongArgs(BaseModel):
@@ -103,6 +202,12 @@ class _ServiceOwnerActionsMixin:
             }
             if required_args:
                 entry["required"] = list(required_args)
+            modules = getattr(self, "modules", None)
+            mod = (
+                modules.get(owner_mod) if modules is not None and hasattr(modules, "get") else None
+            )
+            if bool(getattr(mod, "accepts_turn_attachments", False)):
+                entry["accepts_attachments"] = True
             items.append(entry)
             if len(items) >= 12:
                 break
@@ -159,10 +264,19 @@ class _ServiceOwnerActionsMixin:
         return fallback
 
     def _spawn_owner_chat_action(
-        self, trigger: ChatActionTrigger, *, context_message: Message | None = None
+        self,
+        trigger: ChatActionTrigger,
+        *,
+        context_message: Message | None = None,
+        context_members: Sequence[Message] | None = None,
     ) -> asyncio.Task[None]:
+        members_snapshot = list(context_members) if context_members is not None else None
         return self.background(
-            self._run_owner_chat_action(trigger, context_message=context_message)
+            self._run_owner_chat_action(
+                trigger,
+                context_message=context_message,
+                context_members=members_snapshot,
+            )
         )
 
     async def _run_learn_song_owner_action(
@@ -456,8 +570,285 @@ class _ServiceOwnerActionsMixin:
                 return candidate
         return ""
 
+    def _is_owner_verified_attachment_ref(self, ref: Any, context_message: Message) -> bool:
+        ref_sender_id = str(getattr(ref, "sender_id", "") or "").strip()
+        origin = str(getattr(ref, "origin", "") or "").strip()
+        # Forwarded node sender metadata is self-declared and unverified: always reject.
+        if _is_forwarded_origin(origin):
+            return False
+        if _is_quoted_origin(origin):
+            return bool(ref_sender_id) and is_configured_owner_id(
+                self.s, context_message.platform, ref_sender_id
+            )
+        if ref_sender_id and not is_configured_owner_id(
+            self.s, context_message.platform, ref_sender_id
+        ):
+            return False
+        return True
+
+    def _is_excluded_attachment_image(self, context_message: Message, ref: ImageRef) -> bool:
+        if getattr(ref, "is_sticker", False) or getattr(ref, "is_card_preview", False):
+            return True
+        origin = str(getattr(ref, "origin", "") or "").strip()
+        if origin == "telegram_sticker" or "卡片" in origin or "card_preview" in origin.lower():
+            return True
+        sticker_check = getattr(self, "_is_sticker_candidate", None)
+        if (
+            callable(sticker_check)
+            and getattr(self, "images", None) is not None
+            and getattr(self, "store", None) is not None
+            and getattr(self, "memes", None) is not None
+        ):
+            try:
+                if sticker_check(context_message, ref):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    async def _collect_owner_turn_attachment_refs(
+        self,
+        context_message: Message | None,
+        context_members: Sequence[Message] | None,
+    ) -> list[tuple[Literal["file", "image"], FileRef | ImageRef]]:
+        """Collect strictly verified Owner-only files (first) and images for this turn."""
+        if context_message is None or not is_persona_owner(context_message, self.s):
+            return []
+        batch = list(context_members) if context_members else [context_message]
+        if not all(is_persona_owner(m, self.s) for m in batch):
+            return []
+
+        pool = list(batch)
+        if not any(m is context_message for m in pool):
+            pool.append(context_message)
+
+        candidates: list[tuple[Literal["file", "image"], FileRef | ImageRef]] = []
+        seen_files: set[str] = set()
+        seen_images: set[str] = set()
+
+        for msg in pool:
+            for fref in getattr(msg, "files", ()) or ():
+                if not isinstance(fref, FileRef):
+                    continue
+                ident = fref.identity
+                if not ident or ident in seen_files:
+                    continue
+                if not self._is_owner_verified_attachment_ref(fref, context_message):
+                    continue
+                seen_files.add(ident)
+                candidates.append(("file", fref))
+
+        for msg in pool:
+            for iref in getattr(msg, "images", ()) or ():
+                if not isinstance(iref, ImageRef):
+                    continue
+                ident = iref.identity
+                if not ident or ident in seen_images:
+                    continue
+                if self._is_excluded_attachment_image(context_message, iref):
+                    continue
+                if not self._is_owner_verified_attachment_ref(iref, context_message):
+                    continue
+                seen_images.add(ident)
+                candidates.append(("image", iref))
+
+        if candidates:
+            return candidates
+
+        hot = getattr(self, "hot", None)
+        recent_fn = getattr(hot, "recent_with_files", None) if hot is not None else None
+        if not callable(recent_fn):
+            return []
+
+        current_events = {m.event_id for m in pool if getattr(m, "event_id", "")}
+        try:
+            hot_items = recent_fn(
+                context_message,
+                max_age_seconds=_HOT_RING_FILE_FALLBACK_SECONDS,
+                limit=8,
+            )
+        except Exception:
+            return []
+
+        recalled_fn = getattr(self, "recalled", None)
+        hot_recalled_fn = getattr(hot, "recalled", None)
+        for item in reversed(list(hot_items or ())):
+            if not isinstance(item, Message):
+                continue
+            if item.event_id and item.event_id in current_events:
+                continue
+            if (
+                item.platform != context_message.platform
+                or item.user_id != context_message.user_id
+                or item.kind != context_message.kind
+                or item.conversation_id != context_message.conversation_id
+            ):
+                continue
+            if not is_persona_owner(item, self.s):
+                continue
+            if callable(hot_recalled_fn) and hot_recalled_fn(context_message, item.event_id):
+                continue
+            if callable(recalled_fn):
+                try:
+                    if await recalled_fn([item]):
+                        continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    continue
+            for fref in item.files:
+                if not isinstance(fref, FileRef):
+                    continue
+                ident = fref.identity
+                if not ident or ident in seen_files:
+                    continue
+                if not self._is_owner_verified_attachment_ref(fref, context_message):
+                    continue
+                seen_files.add(ident)
+                candidates.append(("file", fref))
+        return candidates
+
+    async def _stage_owner_turn_attachments(
+        self,
+        owner_mod: str,
+        context_message: Message | None,
+        context_members: Sequence[Message] | None,
+    ) -> dict[str, Any] | None:
+        """Fetch and stage verified Owner turn attachments via generic `attachments.stage` RPC."""
+        bus = getattr(self, "plugin_bus", None)
+        if bus is None or not hasattr(bus, "invoke_rpc_blob"):
+            return None
+        candidates = await self._collect_owner_turn_attachment_refs(
+            context_message, context_members
+        )
+        if not candidates or context_message is None:
+            return None
+
+        batch_id = f"att_{uuid.uuid4().hex[:16]}"
+        staged_items: list[dict[str, Any]] = []
+        used_names: set[str] = set()
+        total_bytes = 0
+        files_reader = getattr(self, "files", None)
+        images_loader = getattr(self, "images", None)
+
+        for kind, ref in candidates:
+            if (
+                len(staged_items) >= _MAX_OWNER_TURN_ATTACHMENTS
+                or total_bytes >= _MAX_OWNER_ATTACHMENT_TOTAL_BYTES
+            ):
+                break
+            remaining = _MAX_OWNER_ATTACHMENT_TOTAL_BYTES - total_bytes
+            try:
+                if kind == "file":
+                    assert isinstance(ref, FileRef)
+                    file_cap = min(_MAX_OWNER_ATTACHMENT_FILE_BYTES, remaining)
+                    if file_cap <= 0 or (ref.file_size is not None and ref.file_size > file_cap):
+                        continue
+                    if files_reader is None or not hasattr(files_reader, "read_raw_attachment"):
+                        continue
+                    raw, raw_name = await files_reader.read_raw_attachment(
+                        ref, context_message, max_bytes=file_cap
+                    )
+                    safe_name = _dedupe_attachment_name(raw_name, used_names)
+                    mime_type = _guess_file_mime(safe_name, raw)
+                else:
+                    assert isinstance(ref, ImageRef)
+                    image_cap = min(_MAX_OWNER_ATTACHMENT_IMAGE_BYTES, remaining)
+                    if image_cap <= 0 or (ref.file_size is not None and ref.file_size > image_cap):
+                        continue
+                    if images_loader is None or not hasattr(images_loader, "fetch_raw"):
+                        continue
+                    raw = await images_loader.fetch_raw(ref, max_bytes=image_cap)
+                    if not raw or len(raw) > image_cap:
+                        continue
+                    img_info = _detect_image_magic(raw)
+                    if img_info is None:
+                        continue
+                    mime_type, ext = img_info
+                    safe_name = _dedupe_attachment_name(
+                        f"image_{len(staged_items) + 1}{ext}", used_names
+                    )
+
+                if not raw or total_bytes + len(raw) > _MAX_OWNER_ATTACHMENT_TOTAL_BYTES:
+                    continue
+                res = await bus.invoke_rpc_blob(
+                    owner_mod,
+                    _ATTACHMENTS_STAGE_RPC,
+                    {
+                        "batch_id": batch_id,
+                        "filename": safe_name,
+                        "mime_type": mime_type,
+                        "kind": kind,
+                        "index": len(staged_items),
+                    },
+                    blob=raw,
+                    blob_mime_type=mime_type,
+                    blob_filename=safe_name,
+                    max_request_blob_bytes=_MAX_OWNER_ATTACHMENT_FILE_BYTES,
+                    max_response_blob_bytes=0,
+                    timeout=30.0,
+                )
+                data = res.data if isinstance(getattr(res, "data", None), dict) else {}
+                if data.get("ok") is False:
+                    log.info(
+                        "event=owner_attachment_stage_skipped module=%s kind=%s reason=%s",
+                        owner_mod,
+                        kind,
+                        self._safe_action_reason(data.get("reason"), fallback="stage_rejected"),
+                    )
+                    continue
+                staged_name = str(data.get("filename") or safe_name)[:96]
+                staged_mime = str(data.get("mime_type") or mime_type)[:96]
+                raw_size = data.get("byte_size")
+                staged_size = (
+                    raw_size
+                    if isinstance(raw_size, int) and not isinstance(raw_size, bool) and raw_size > 0
+                    else len(raw)
+                )
+                staged_items.append(
+                    {
+                        "filename": staged_name,
+                        "kind": str(data.get("kind") or kind)[:16],
+                        "mime_type": staged_mime,
+                        "byte_size": staged_size,
+                    }
+                )
+                total_bytes += len(raw)
+            except asyncio.CancelledError:
+                raise
+            except Rejected as exc:
+                reason = self._safe_action_reason(exc, fallback="rejected")
+                log.info(
+                    "event=owner_attachment_stage_skipped module=%s kind=%s reason=%s",
+                    owner_mod,
+                    kind,
+                    reason,
+                )
+                if reason in {
+                    "inbox_disabled",
+                    "plugin_offline",
+                    "plugin_disabled",
+                    "plugin_scope_rejected",
+                }:
+                    break
+            except Exception as exc:
+                log.warning(
+                    "event=owner_attachment_stage_skipped module=%s kind=%s reason=%s",
+                    owner_mod,
+                    kind,
+                    type(exc).__name__,
+                )
+
+        if not staged_items:
+            return None
+        return {"batch_id": batch_id, "items": staged_items}
+
     async def _run_owner_chat_action(
-        self, trigger: ChatActionTrigger, context_message: Message | None = None
+        self,
+        trigger: ChatActionTrigger,
+        context_message: Message | None = None,
+        *,
+        context_members: Sequence[Message] | None = None,
     ) -> None:
         raw_name = (trigger.action_name or "").strip()
         engine = getattr(self, "life_engine", None)
@@ -518,6 +909,17 @@ class _ServiceOwnerActionsMixin:
                 reason_code,
             )
             return
+        if context_message is not None:
+            batch_check = list(context_members) if context_members else [context_message]
+            if not (
+                is_persona_owner(context_message, self.s)
+                and all(is_persona_owner(m, self.s) for m in batch_check)
+            ):
+                log.info(
+                    "event=owner_chat_action_done action=%s status=gated_skip reason=owner_only",
+                    spec.name,
+                )
+                return
         parsed_args: dict[str, Any] = {}
         raw_args_json = trigger.arguments_json
         if isinstance(raw_args_json, str) and raw_args_json.strip():
@@ -566,6 +968,14 @@ class _ServiceOwnerActionsMixin:
                 type(exc).__name__,
             )
             return
+        modules = getattr(self, "modules", None)
+        mod = modules.get(owner_mod) if modules is not None and hasattr(modules, "get") else None
+        if context_message is not None and bool(getattr(mod, "accepts_turn_attachments", False)):
+            staged = await self._stage_owner_turn_attachments(
+                owner_mod, context_message, context_members
+            )
+            if staged:
+                ticket["staged_attachments"] = staged
         try:
             call = ActionCall(
                 ticket,

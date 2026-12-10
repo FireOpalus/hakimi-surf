@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -112,6 +113,8 @@ def build_hands_system_prompt(
     *,
     workspace_dir: str,
     topic_state_path: str | None = None,
+    outbox_dir: str = "",
+    scheduled_radar: bool = False,
 ) -> str:
     """Build the headless worker system prompt injected into each new Hermes session."""
     lines = [
@@ -124,32 +127,87 @@ def build_hands_system_prompt(
         "4. 回复结构优先包含：【结论摘要】（3-5 句以内）、"
         "【关键细节/出处】（含公开链接，如有）、【产物路径】（如有落盘文件）。",
     ]
-    if mode == "oneshot":
-        lines.append("5. 本会话为一次性即用即焚任务，请一步到位给出完整可复用结论。")
-    elif mode == "topic" and topic_state_path:
+    if outbox_dir:
         lines.append(
-            f"5. 本会话为周期专题轮换任务：执行前先检查并读取 {topic_state_path}（若存在），"
+            f"5. 最终交付产物目录（Outbox）：{outbox_dir}。"
+            "若任务要求生成可发送给用户的图片/图表（png/jpg/webp/gif，单张≤5MB）"
+            "或文档/报告/表格/压缩包（pdf/md/txt/csv/tsv/json/html/xlsx/docx/pptx/zip，单文件≤10MB，最多4个），"
+            "请先创建该目录并将最终成品写入其中（保持常规可读权限，勿设为 600；"
+            "仅放最终交付成品，切勿放入临时脚本、隐藏文件、.env 或凭证）。"
+        )
+        next_idx = 6
+    else:
+        next_idx = 5
+
+    if mode == "oneshot":
+        lines.append(f"{next_idx}. 本会话为一次性即用即焚任务，请一步到位给出完整可复用结论。")
+    elif mode == "topic" and topic_state_path:
+        topic_rule = (
+            f"{next_idx}. 本会话为周期专题轮换任务："
+            f"执行前先检查并读取 {topic_state_path}（若存在），"
             "完成后将最新精简状态（已覆盖条目、核心结论、待跟进项，控制在 40 行内）"
             "写回该文件，避免冗余历史堆积。"
         )
+        if scheduled_radar:
+            topic_rule += (
+                "若对照状态文件后确认本轮没有任何实质性新进展或值得推送的新条目，"
+                "请勿重复播报旧内容，最终回复必须严格只输出 [NO_UPDATE]（可同行附一句简短原因）。"
+            )
+        lines.append(topic_rule)
     else:
         lines.append(
-            "5. 本会话为可追问短周期工单："
+            f"{next_idx}. 本会话为可追问短周期工单："
             "若将大段资料落盘到工作目录，请在回复中标注文件路径以便后续追问秒速复用。"
         )
     return "\n".join(lines)
 
 
-def build_topic_turn_message(goal: str, state_path: str, *, prior_summary: str = "") -> str:
+def build_topic_turn_message(
+    goal: str,
+    state_path: str,
+    *,
+    prior_summary: str = "",
+    scheduled_radar: bool = False,
+    outbox_dir: str = "",
+) -> str:
     header = [f"[专题状态文件] {state_path}"]
+    if outbox_dir:
+        header.append(f"[本轮交付产物目录] {outbox_dir}")
     if prior_summary:
         header.append(f"[上轮简报] {compact_text(prior_summary, 280)}")
-    header.append(
-        "请先读取上述状态文件（若存在），完成本次任务后将更新后的精简状态写回该文件，并输出本次简报。"
-    )
+    if scheduled_radar:
+        header.append(
+            "请先读取上述状态文件（若存在），检索并对比是否有实质性新变化。"
+            "若有新进展，将更新后的精简状态写回状态文件并输出本次简报；"
+            "若无任何值得推送的新进展，请勿重复旧内容，严格只输出 [NO_UPDATE]。"
+        )
+    else:
+        header.append(
+            "请先读取上述状态文件（若存在），完成本次任务后将更新后的精简状态写回该文件，并输出本次简报。"
+        )
     header.append("")
     header.append(f"[本次任务]\n{goal}")
     return "\n".join(header)
+
+
+def build_inbox_attachment_prefix(attachments: Sequence[dict[str, Any]]) -> str:
+    """Format verified-Owner inbox attachment paths injected at the top of a Hermes turn."""
+    if not attachments:
+        return ""
+    lines = ["[主人随本轮消息附带的只读输入文件]"]
+    for item in attachments:
+        path = str(item.get("hermes_path") or "").strip()
+        if not path:
+            continue
+        fname = str(item.get("filename") or "").strip()
+        kind = str(item.get("kind") or "file").strip()
+        mime = str(item.get("mime_type") or "application/octet-stream").strip()
+        size = int(item.get("byte_size") or 0)
+        lines.append(f"- {path} (name={fname}, kind={kind}, mime={mime}, bytes={size})")
+    if len(lines) <= 1:
+        return ""
+    lines.append("请直接读取上述输入文件进行分析或处理；切勿在回复或产物中泄露敏感凭证。")
+    return "\n".join(lines)
 
 
 def build_handoff_extract_prompt(workspace_dir: str) -> str:
@@ -303,6 +361,7 @@ class CompletedRecord:
     summary: str = ""
     error: str = ""
     model: str = ""
+    artifact_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -314,6 +373,7 @@ class CompletedRecord:
             "summary": self.summary,
             "error": self.error,
             "model": self.model,
+            "artifact_count": self.artifact_count,
         }
 
     @classmethod
@@ -334,6 +394,7 @@ class CompletedRecord:
             summary=compact_text(str(raw.get("summary") or ""), 280),
             error=compact_text(str(raw.get("error") or ""), 120),
             model=str(raw.get("model") or ""),
+            artifact_count=max(0, int(raw.get("artifact_count") or 0)),
         )
 
 
@@ -525,6 +586,7 @@ class HandsSessionStore:
         summary: str = "",
         error: str = "",
         model: str = "",
+        artifact_count: int = 0,
     ) -> None:
         entry = CompletedRecord(
             task_id=task_id,
@@ -535,6 +597,7 @@ class HandsSessionStore:
             summary=compact_text(summary, 280),
             error=compact_text(error, 120),
             model=model,
+            artifact_count=max(0, int(artifact_count)),
         )
         self.recent_completed.insert(0, entry)
         del self.recent_completed[self.max_recent_completed :]
@@ -566,13 +629,16 @@ class HandsSessionStore:
     def running_count(self) -> int:
         return sum(1 for rec in self.active_tasks.values() if rec.status == "running")
 
-    def sensor_summary(self, *, hermes_online: bool, inflight_total: int = 0) -> str:
+    def sensor_summary(
+        self, *, hermes_online: bool, inflight_total: int = 0, radar_count: int = 0
+    ) -> str:
         state_str = "在线" if hermes_online else "离线"
         running = max(self.running_count(), inflight_total)
+        radar_part = f" · 雷达订阅 {radar_count}" if radar_count > 0 else ""
         return (
             f"Hermes 双手{state_str}（执行中 {running} · "
             f"活跃工单 {len(self.active_tasks)}/{self.max_active_tasks}"
-            f" · 专题 {len(self.topics)}）"
+            f" · 专题 {len(self.topics)}{radar_part}）"
         )
 
     def planning_fingerprint(self, *, hermes_online: bool, inflight_total: int = 0) -> str:
