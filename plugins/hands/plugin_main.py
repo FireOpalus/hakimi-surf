@@ -265,6 +265,7 @@ class HandsPlugin:
         self._state_lock = asyncio.Lock()
         self._task_locks: dict[str, asyncio.Lock] = {}
         self._bg_tasks: dict[str, asyncio.Task[None]] = {}
+        self._pending_dispatches: set[str] = set()
         self._janitor_task: asyncio.Task[None] | None = None
         self._hermes_online: bool = False
         self._state_loaded: bool = False
@@ -605,23 +606,21 @@ class HandsPlugin:
                 "details": {},
             }
 
-        if len(self._bg_tasks) >= self._max_concurrent:
-            return {
-                "status": "gated_skip",
-                "reason": "hands_busy",
-                "summary": (
-                    f"Hermes 双手当前已有 {len(self._bg_tasks)} 项并发任务在跑，请稍后再派单"
-                ),
-                "details": {"inflight_runs": len(self._bg_tasks)},
-            }
-
         now = time.time()
         reply_scope = sanitize_reply_scope(params.get("reply_scope"))
         target_model = self.store.resolve_model(args.model_tier)
-        run_seq = self.store.next_run_seq()
         evicted: list[tuple[str, str]] = []
 
         async with self._state_lock:
+            inflight = len(self._bg_tasks) + len(self._pending_dispatches)
+            if inflight >= self._max_concurrent:
+                return {
+                    "status": "gated_skip",
+                    "reason": "hands_busy",
+                    "summary": (f"Hermes 双手当前已有 {inflight} 项并发任务在跑，请稍后再派单"),
+                    "details": {"inflight_runs": inflight},
+                }
+            run_seq = self.store.next_run_seq()
             evicted = self.store.expire_and_prune(now)
 
             if args.resume_task_id:
@@ -636,7 +635,11 @@ class HandsPlugin:
                         ),
                         "details": {"task_id": args.resume_task_id},
                     }
-                if existing.status == "running" or args.resume_task_id in self._bg_tasks:
+                if (
+                    existing.status == "running"
+                    or args.resume_task_id in self._bg_tasks
+                    or args.resume_task_id in self._pending_dispatches
+                ):
                     return {
                         "status": "gated_skip",
                         "reason": "task_already_running",
@@ -702,28 +705,32 @@ class HandsPlugin:
                 title = derive_title(args.title, args.goal)
                 fork_source_session = ""
                 resumed = False
+            self._pending_dispatches.add(task_id)
 
-        if evicted:
-            await self._archive_evicted_sessions(evicted)
-        await self._persist_state()
+        try:
+            if evicted:
+                await self._archive_evicted_sessions(evicted)
+            await self._persist_state()
 
-        bg = asyncio.create_task(
-            self._execute_background_run(
-                task_id=task_id,
-                run_seq=run_seq,
-                title=title,
-                goal=args.goal,
-                mode=mode,
-                model_tier=args.model_tier,
-                target_model=target_model,
-                resumed=resumed,
-                fork_source_session=fork_source_session,
-                topic_key=args.topic_key,
-                reply_scope=reply_scope,
-            ),
-            name=f"hands-run-{task_id}",
-        )
-        self._bg_tasks[task_id] = bg
+            bg = asyncio.create_task(
+                self._execute_background_run(
+                    task_id=task_id,
+                    run_seq=run_seq,
+                    title=title,
+                    goal=args.goal,
+                    mode=mode,
+                    model_tier=args.model_tier,
+                    target_model=target_model,
+                    resumed=resumed,
+                    fork_source_session=fork_source_session,
+                    topic_key=args.topic_key,
+                    reply_scope=reply_scope,
+                ),
+                name=f"hands-run-{task_id}",
+            )
+            self._bg_tasks[task_id] = bg
+        finally:
+            self._pending_dispatches.discard(task_id)
         await self._push_status_safe()
 
         action_verb = (
@@ -935,6 +942,32 @@ class HandsPlugin:
                     )
             await self._push_status_safe()
 
+    async def _set_task_session_id(self, task_id: str, session_id: str) -> None:
+        async with self._state_lock:
+            rec = self.store.active_tasks.get(task_id)
+            if rec is not None:
+                rec.hermes_session_id = session_id
+
+    async def _rebuild_missing_task_session(
+        self,
+        hermes: HermesApiClient,
+        *,
+        task_id: str,
+        title: str,
+        goal: str,
+        target_model: str,
+        provider: str,
+        workspace_dir: str,
+        prior_summary: str,
+    ) -> tuple[str, str]:
+        sid = await hermes.create_session(
+            title=f"[task:{task_id}#rebuilt] {title}",
+            system_prompt=build_hands_system_prompt("task", workspace_dir=workspace_dir),
+        )
+        await self._set_task_session_id(task_id, sid)
+        await hermes.lock_model(sid, model=target_model, provider=provider)
+        return sid, build_handoff_resume_message(goal, prior_summary, workspace_dir)
+
     async def _run_hermes_session(
         self,
         *,
@@ -1030,7 +1063,7 @@ class HandsPlugin:
                     title=f"[task:{task_id}#{rec.handoff_count + 1}] {title}",
                     system_prompt=build_hands_system_prompt("task", workspace_dir=workspace_dir),
                 )
-                rec.hermes_session_id = sid
+                await self._set_task_session_id(task_id, sid)
                 await hermes.lock_model(sid, model=target_model, provider=provider)
                 prompt_to_send = build_handoff_resume_message(goal, handoff_summary, workspace_dir)
                 did_handoff = True
@@ -1040,32 +1073,27 @@ class HandsPlugin:
                 except HermesClientError as exc:
                     if exc.code != "hermes_session_not_found":
                         raise
-                    sid = await hermes.create_session(
-                        title=f"[task:{task_id}#rebuilt] {title}",
-                        system_prompt=build_hands_system_prompt(
-                            "task", workspace_dir=workspace_dir
-                        ),
-                    )
-                    rec.hermes_session_id = sid
-                    await hermes.lock_model(sid, model=target_model, provider=provider)
-                    prompt_to_send = build_handoff_resume_message(
-                        goal, rec.last_summary, workspace_dir
+                    sid, prompt_to_send = await self._rebuild_missing_task_session(
+                        hermes,
+                        task_id=task_id,
+                        title=title,
+                        goal=goal,
+                        target_model=target_model,
+                        provider=provider,
+                        workspace_dir=workspace_dir,
+                        prior_summary=rec.last_summary,
                     )
                     did_handoff = True
         elif fork_source_session:
             sid = await hermes.fork_session(fork_source_session, title=f"[fork:{task_id}] {title}")
-            rec = self.store.active_tasks.get(task_id)
-            if rec is not None:
-                rec.hermes_session_id = sid
+            await self._set_task_session_id(task_id, sid)
             await hermes.lock_model(sid, model=target_model, provider=provider)
         else:
             sid = await hermes.create_session(
                 title=f"[task:{task_id}] {title}",
                 system_prompt=build_hands_system_prompt("task", workspace_dir=workspace_dir),
             )
-            rec = self.store.active_tasks.get(task_id)
-            if rec is not None:
-                rec.hermes_session_id = sid
+            await self._set_task_session_id(task_id, sid)
             await hermes.lock_model(sid, model=target_model, provider=provider)
 
         try:
@@ -1075,14 +1103,16 @@ class HandsPlugin:
                 raise
             rec = self.store.active_tasks.get(task_id)
             prior_summary = rec.last_summary if rec is not None else ""
-            sid = await hermes.create_session(
-                title=f"[task:{task_id}#rebuilt] {title}",
-                system_prompt=build_hands_system_prompt("task", workspace_dir=workspace_dir),
+            sid, rebuilt_prompt = await self._rebuild_missing_task_session(
+                hermes,
+                task_id=task_id,
+                title=title,
+                goal=goal,
+                target_model=target_model,
+                provider=provider,
+                workspace_dir=workspace_dir,
+                prior_summary=prior_summary,
             )
-            if rec is not None:
-                rec.hermes_session_id = sid
-            await hermes.lock_model(sid, model=target_model, provider=provider)
-            rebuilt_prompt = build_handoff_resume_message(goal, prior_summary, workspace_dir)
             res = await hermes.chat(sid, rebuilt_prompt, model=target_model, provider=provider)
             did_handoff = True
         return res.content, res.model or target_model, res.session_id or sid, did_handoff

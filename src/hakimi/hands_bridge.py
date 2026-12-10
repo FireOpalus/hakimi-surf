@@ -15,6 +15,7 @@ import logging
 import uuid
 from typing import Any
 
+from .bot_server import is_persona_owner
 from .modules.actions import ActionCall, NoArgs
 from .modules.base import sanitize_sensor_text
 from .plugin_bus import DomainHook, register_default_domain_hook
@@ -26,6 +27,17 @@ log = logging.getLogger("hakimi")
 _BUSY_RETRY_ATTEMPTS = 4
 _BUSY_RETRY_DELAY_SECONDS = 5.0
 _HANDS_DIRECT_EVENTS = frozenset({"hands_task_completed", "hands_task_failed"})
+_HANDS_DIRECT_REPLY_TRIGGER_GROUP = (
+    "[系统任务回流触发：BOISER 刚才在这个群里让你去做的公开调研/资料整理已经完成了。"
+    "请结合 jit_proactive_intent.module_material 里的完整调研结论，用自然清晰的公开群聊口吻"
+    "直接把核心结论与关键来源整理好发回群里给大家看；保持公开人设、不要泄露任何私密记忆，"
+    "这是明确交付结果，不要把 abstain 设为 true]"
+)
+_HANDS_DIRECT_REPLY_TRIGGER_OWNER = (
+    "[系统任务回流触发：BOISER 刚才在私聊里让你去做的调研/整理任务已经完成了。"
+    "请结合 jit_proactive_intent.module_material 里的完整结果，用自然贴心的私聊口吻"
+    "直接向 BOISER 汇报核心结论、关键来源与产物路径（如有），不要把 abstain 设为 true]"
+)
 
 
 def _is_target_session_busy(service: Any, target_msg: Any) -> bool:
@@ -99,6 +111,7 @@ async def _deliver_hands_direct_reply(
     if target_msg is None or not authorize(target_msg, service.s):
         return
 
+    private_owner = target_msg.kind == "private" and is_persona_owner(target_msg, service.s)
     ticket: dict[str, Any] = {
         "id": delivery_id,
         "action_name": "social.speak",
@@ -106,6 +119,13 @@ async def _deliver_hands_direct_reply(
         "action_type": "hands_direct_reply",
         "target_scope": reply_scope,
         "origin": "owner_chat",
+        "direct_reply": True,
+        "material_max_tokens": 900,
+        "trigger_message": (
+            _HANDS_DIRECT_REPLY_TRIGGER_OWNER
+            if private_owner
+            else _HANDS_DIRECT_REPLY_TRIGGER_GROUP
+        ),
         "intent_note": {"note": intent_note},
         "gate_condition": {},
     }
@@ -141,8 +161,17 @@ async def _deliver_hands_direct_reply(
     if outcome.status == "done" and business_key:
         ledger = getattr(service, "event_ledger", None)
         if ledger is not None and hasattr(ledger, "consume"):
+            ledger_ref = (
+                business_key if business_key.startswith("hands:") else f"hands:{business_key}"
+            )
             try:
-                await ledger.consume(f"hands:{business_key}")
+                await ledger.consume(
+                    ledger_ref,
+                    consumer="hands",
+                    allow_owner_private=False,
+                    allowed_sources={"hands"},
+                    now=float(clock_fn()) if callable(clock_fn) else None,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception:
