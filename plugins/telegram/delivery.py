@@ -16,12 +16,15 @@ from hakimi_plugin_sdk import BlobResult, PluginRpcError
 from .helpers import (
     _MAX_CONFIG_IDS,
     _MAX_FETCH_BYTES,
+    _MAX_OUTBOUND_DOCUMENT_B64_CHARS,
+    _MAX_OUTBOUND_DOCUMENT_BYTES,
     _MAX_OUTBOUND_MEDIA_B64_CHARS,
     _MAX_OUTBOUND_MEDIA_BYTES,
     _NUMERIC_ID_RE,
     _detect_image_magic,
     _map_tg_reaction_emoji,
     _parse_reply_id,
+    _sanitize_document_filename,
     _sanitize_filename_stem,
     _sanitize_media_filename,
 )
@@ -219,6 +222,54 @@ async def handle_media_delivery(plugin: TelegramPlugin, params: dict[str, Any]) 
                 mime_type=detected_mime,
                 reply_to_message_id=reply_to,
             )
+    except TelegramApiError as exc:
+        raise PluginRpcError(exc.code, exc.description) from None
+    plugin._tx_count += 1
+    return {"message_id": msg_id}
+
+
+async def handle_document_delivery(
+    plugin: TelegramPlugin, params: dict[str, Any]
+) -> dict[str, Any]:
+    _kind, chat_id = plugin._delivery_allowed(params)
+    raw_doc: bytes | None = None
+    if isinstance(params.get("blob"), (bytes, bytearray)):
+        raw_doc = bytes(params["blob"])
+    elif isinstance(params.get("document_b64"), str) and params["document_b64"]:
+        raw_b64 = params["document_b64"]
+        if len(raw_b64) > _MAX_OUTBOUND_DOCUMENT_B64_CHARS:
+            raise PluginRpcError("document_payload_too_large", "document exceeds 10 MiB limit")
+        try:
+            raw_doc = base64.b64decode(raw_b64, validate=True)
+        except (ValueError, binascii.Error):
+            raise PluginRpcError("invalid_document", "invalid base64 document") from None
+    if not raw_doc:
+        raise PluginRpcError("invalid_document", "empty document payload")
+    if len(raw_doc) > _MAX_OUTBOUND_DOCUMENT_BYTES:
+        raise PluginRpcError("document_payload_too_large", "document exceeds 10 MiB limit")
+
+    blob_meta = params.get("blob_meta")
+    blob_meta_fname = blob_meta.get("filename") if isinstance(blob_meta, dict) else None
+    fname = _sanitize_document_filename(
+        params.get("filename") or params.get("blob_filename") or blob_meta_fname
+    )
+    if fname is None:
+        raise PluginRpcError("invalid_document_filename", "unsupported or unsafe document filename")
+
+    raw_mime = str(params.get("mime_type") or "").strip()
+    mime_type = raw_mime or mimetypes.guess_type(fname)[0] or "application/octet-stream"
+    caption = str(params.get("caption") or "").strip()[:1024] or None
+    reply_to = _parse_reply_id(params.get("reply_to"))
+
+    try:
+        msg_id = await plugin.api.send_document(
+            chat_id,
+            raw_doc,
+            filename=fname,
+            mime_type=mime_type,
+            caption=caption,
+            reply_to_message_id=reply_to,
+        )
     except TelegramApiError as exc:
         raise PluginRpcError(exc.code, exc.description) from None
     plugin._tx_count += 1

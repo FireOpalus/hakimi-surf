@@ -9,6 +9,7 @@
   <template id="catalog-icon-group_memory_mirror"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h16v11H8l-5 4z M7 8h8 M7 11h4 M12 19h5l4 3V9"/></svg></template>
   <template id="catalog-icon-memory_hub"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="5" cy="18" r="2"/><circle cx="19" cy="18" r="2"/><path d="M9.6 10.2 6.6 7.4 M14.4 10.2 17.4 7.4 M9.6 13.8 6.6 16.6 M14.4 13.8 17.4 16.6"/></svg></template>
   <template id="catalog-icon-voice_gateway"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10v4 M8 6v12 M12 3v18 M16 7v10 M20 10v4"/></svg></template>
+  <template id="catalog-icon-hands"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3 M12 18v3 M3 12h3 M18 12h3 M12 12l4.5-4.5"/></svg></template>
   <div class="directory-heading"><h2>平台模块</h2><div class="row"><button class="secondary" type="button" data-open-tab="plugin-bus">管理远程插件总线 →</button><button class="secondary" id="reload-modules" type="button">刷新目录</button></div></div>
   <div id="module-catalog" class="module-catalog" aria-live="polite"></div>
   <div class="directory-heading system-heading"><h2>常驻系统模块</h2></div>
@@ -235,6 +236,106 @@
   </div>
   <div class="card"><h2>模块动作</h2>
     <div id="minecraft-actions" class="module-tools"></div>
+  </div>
+</section>
+
+<section id="hands" class="tab" role="tabpanel" aria-labelledby="nav-hands" hidden>
+  <div class="card">
+    <div class="row between">
+      <h2>运行概览</h2>
+      <button id="hands-refresh" type="button" class="secondary">刷新状态</button>
+    </div>
+    <p class="muted">Hermes 世界双手作为进程外远程插件运行，隔离承接深度调研、产物生成与周期专题雷达（Topic Radar），严禁接触主脑私密记忆或凭据。</p>
+    <div id="hands-status-pills" class="pill-row"></div>
+    <dl id="hands-overview" class="node-details"></dl>
+    <p id="hands-status-note" class="muted" aria-live="polite"></p>
+  </div>
+  <div class="card">
+    <div class="row between">
+      <h2>周期专题雷达（Topic Radar）</h2>
+      <span id="hands-topics-count" class="muted"></span>
+    </div>
+    <p class="muted">按固定间隔、每日或每周（北京时间）自动巡检公开信息源；当 Hermes 判定与上轮状态无实质变化（[NO_UPDATE]）时静默跳过，0 Gemini Token 消耗；连续失败 5 次自动暂停并告警。</p>
+    <div id="hands-topics-table" class="table"></div>
+    <details id="hands-topic-details" class="panel-fold">
+      <summary>新建 / 编辑周期专题<span class="fold-hint">最多 12 个专题 · 推送目标由服务端鉴权</span></summary>
+      <div class="panel-fold-body">
+        <form id="hands-topic-form">
+          <div class="grid">
+            <label for="hands-topic-key">专题标识（topic_key）
+              <input id="hands-topic-key" type="text" minlength="2" maxlength="32" pattern="[a-z0-9][a-z0-9_-]{1,31}" placeholder="例如 arxiv-daily、hn-ai" autocomplete="off" required>
+            </label>
+            <label for="hands-topic-title">专题标题（可选）
+              <input id="hands-topic-title" type="text" maxlength="60" placeholder="留空按标识自动命名" autocomplete="off">
+            </label>
+          </div>
+          <label for="hands-topic-goal">监控目标与交付要求（goal，≤ 800 字）
+            <textarea id="hands-topic-goal" rows="4" minlength="2" maxlength="800" placeholder="描述要持续追踪的公开信息源与关注点；若与上次记录无实质变化请以 [NO_UPDATE] 开头回复。" required></textarea>
+          </label>
+          <div class="grid">
+            <label for="hands-topic-schedule-kind">调度周期
+              <select id="hands-topic-schedule-kind">
+                <option value="daily">每日定时（北京时间）</option>
+                <option value="weekly">每周定时（北京时间）</option>
+                <option value="interval">固定间隔（分钟）</option>
+              </select>
+            </label>
+            <label for="hands-topic-model-tier">模型档位
+              <select id="hands-topic-model-tier">
+                <option value="fast">fast（轻量快速）</option>
+                <option value="standard" selected>standard（标准默认）</option>
+                <option value="deep">deep（深度分析）</option>
+                <option value="max">max（旗舰最强）</option>
+              </select>
+            </label>
+          </div>
+          <div id="hands-schedule-interval-wrap" class="grid" hidden>
+            <label for="hands-topic-interval">间隔分钟数（60–10080）
+              <input id="hands-topic-interval" type="number" min="60" max="10080" step="1" value="360">
+            </label>
+          </div>
+          <div id="hands-schedule-time-wrap" class="grid">
+            <label for="hands-topic-run-time">执行时间（HH:MM，北京时间）
+              <input id="hands-topic-run-time" type="text" maxlength="5" pattern="(?:[01][0-9]|2[0-3]):[0-5][0-9]" value="09:00" placeholder="09:00" autocomplete="off">
+            </label>
+            <label id="hands-schedule-weekday-wrap" for="hands-topic-weekday" hidden>每周星期
+              <select id="hands-topic-weekday">
+                <option value="0">周一</option>
+                <option value="1">周二</option>
+                <option value="2">周三</option>
+                <option value="3">周四</option>
+                <option value="4">周五</option>
+                <option value="5">周六</option>
+                <option value="6">周日</option>
+              </select>
+            </label>
+          </div>
+          <label for="hands-topic-scope">推送目标（reply_scope，留空默认主 Owner 私聊）
+            <input id="hands-topic-scope" type="text" maxlength="128" list="hands-topic-scope-list" placeholder="留空默认主 Owner 私聊（或填 onebot:群号 / telegram:群号）" autocomplete="off">
+          </label>
+          <datalist id="hands-topic-scope-list"></datalist>
+          <div class="row">
+            <label><input id="hands-topic-enabled" type="checkbox" checked> 启用自动调度</label>
+            <label><input id="hands-topic-run-now" type="checkbox"> 保存后立即运行一轮</label>
+          </div>
+          <div class="row">
+            <button id="hands-topic-submit" type="submit" class="primary">保存周期专题</button>
+            <button id="hands-topic-reset" type="button" class="secondary">清空重置</button>
+          </div>
+        </form>
+      </div>
+    </details>
+  </div>
+  <div class="card">
+    <h2>活跃工单与近期记录</h2>
+    <h3>活跃工单</h3>
+    <div id="hands-tasks-table" class="table"></div>
+    <h3>近期执行记录</h3>
+    <div id="hands-recent-table" class="table"></div>
+  </div>
+  <div class="card">
+    <h2>模块动作</h2>
+    <div id="hands-actions" class="module-tools"></div>
   </div>
 </section>
 

@@ -686,8 +686,8 @@ onLogout(()=>{
   text('connection-label','等待连接状态');
   $('connection-dot').className='status-dot';
   text('ws-heartbeat','—');text('ws-source','—');
-  for(const id of ['qq-actions','telegram-actions','bili-actions','minecraft-actions','weather-actions'])cleanupScheduleDirty($(id));
-  for(const id of ['module-catalog','system-catalog','qq-actions','telegram-actions','tg-privacy-table','bili-actions','minecraft-actions','weather-actions','module-heading-switch'])$(id).replaceChildren();
+  for(const id of ['qq-actions','telegram-actions','bili-actions','minecraft-actions','weather-actions','hands-actions'])cleanupScheduleDirty($(id));
+  for(const id of ['module-catalog','system-catalog','qq-actions','telegram-actions','tg-privacy-table','bili-actions','minecraft-actions','weather-actions','hands-actions','module-heading-switch'])$(id).replaceChildren();
   text('tg-privacy-note','');
   $('module-heading-switch').hidden=true;
   resetWeatherEditor();

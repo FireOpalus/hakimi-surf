@@ -48,6 +48,7 @@ from .protocol import (
     _CAPABILITY_RE,
     _CODE_RE,
     _CORE_ADMIN_PANELS,
+    _CUSTOM_RPC_RE,
     _DEFAULT_HANDSHAKE_TIMEOUT_SECONDS,
     _DEFAULT_HEARTBEAT_SECONDS,
     _DEFAULT_IDLE_TIMEOUT_SECONDS,
@@ -62,12 +63,14 @@ from .protocol import (
     _NOTIFY_MAX_PER_WINDOW,
     _NOTIFY_WINDOW_SECONDS,
     _RESERVED_ACTION_PREFIXES,
+    _RESERVED_CONTROL_RPCS,
     _RESERVED_SCENE_KEYS,
     _SCHEMA,
     _SCOPED_ACTION_PREFIX_OWNERS,
     _SCOPED_SCENE_OWNERS,
     _VALID_OUTCOME_STATUSES,
     _VAULT_CRED_PREFIX,
+    ATTACHMENTS_STAGE_RPC,
     PLATFORM_ID_RE,
     PLUGIN_ID_RE,
     RESERVED_CHAT_PLATFORMS,
@@ -876,6 +879,105 @@ class PluginBus(
             blob_filename=resp_filename,
         )
 
+    async def invoke_rpc_blob(
+        self,
+        plugin_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        blob: bytes | None = None,
+        blob_mime_type: str = "application/octet-stream",
+        blob_filename: str = "blob.bin",
+        max_request_blob_bytes: int = 10 * 1024 * 1024,
+        max_response_blob_bytes: int = 10 * 1024 * 1024,
+        timeout: float = 30.0,  # noqa: ASYNC109
+        require_enabled: bool = True,
+    ) -> ToolCallResult:
+        """Invoke a scoped plugin custom RPC with bounded bidirectional chunked blob transfer."""
+        if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
+            raise Rejected("invalid_plugin_id")
+        if not isinstance(method, str) or not _CUSTOM_RPC_RE.fullmatch(method):
+            raise Rejected("plugin_invalid_method")
+        is_stage_rpc = method == ATTACHMENTS_STAGE_RPC
+        if not is_stage_rpc:
+            if not method.startswith(f"{plugin_id}.") or method in _RESERVED_CONTROL_RPCS:
+                raise Rejected("plugin_invalid_method")
+        if params is not None and not isinstance(params, dict):
+            raise Rejected("plugin_invalid_params")
+        sess = self._sessions.get(plugin_id)
+        if sess is None or not sess.ready or sess.closed:
+            raise Rejected("plugin_offline")
+        if "actions" not in sess.scopes:
+            raise Rejected("plugin_scope_rejected")
+        proxy = sess.proxy
+        if proxy is None or (require_enabled and not proxy.enabled):
+            raise Rejected("plugin_disabled")
+        if is_stage_rpc and not getattr(proxy, "accepts_turn_attachments", False):
+            raise Rejected("plugin_scope_rejected")
+
+        req_cap = min(max(0, int(max_request_blob_bytes)), BLOB_HARD_MAX_BYTES)
+        resp_cap = min(max(0, int(max_response_blob_bytes)), BLOB_HARD_MAX_BYTES)
+        effective_timeout = (
+            float(timeout) if math.isfinite(timeout) and timeout > 0 else self.rpc_timeout
+        )
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + effective_timeout
+        rpc_params: dict[str, Any] = {k: v for k, v in (params or {}).items() if k != BLOB_FIELD}
+
+        uploaded_transfer_id: str | None = None
+        if blob is not None:
+            blob_desc, uploaded_transfer_id = await self._prepare_request_blob(
+                sess,
+                blob,
+                rpc_params=rpc_params,
+                blob_mime_type=blob_mime_type,
+                blob_filename=blob_filename,
+                req_cap=req_cap,
+                deadline=deadline,
+            )
+            rpc_params[BLOB_FIELD] = blob_desc
+
+        try:
+            rem = deadline - loop.time()
+            if rem <= 0:
+                raise Rejected("plugin_rpc_timeout")
+            resp = await self._rpc(sess, method, rpc_params, timeout=rem)
+        except Exception:
+            if uploaded_transfer_id is not None:
+                await self._best_effort_release_blob(sess, transfer_id=uploaded_transfer_id)
+            raise
+
+        if not resp.get("ok", False):
+            raw_err = str(resp.get("error") or "")
+            code = raw_err if _CODE_RE.fullmatch(raw_err) else "plugin_rpc_failed"
+            raise Rejected(code)
+
+        raw_res = resp.get("result") if "result" in resp else resp.get("data")
+        if raw_res is None:
+            res_dict: dict[str, Any] = {}
+        elif isinstance(raw_res, dict):
+            res_dict = dict(raw_res)
+        else:
+            res_dict = {"value": raw_res}
+
+        resp_blob, resp_mime, resp_filename = await self._extract_response_blob(
+            sess,
+            res_dict,
+            resp_cap=resp_cap,
+            deadline=deadline,
+        )
+
+        clean_data = _scrub_json_secrets(res_dict, self._all_secrets())
+        if not isinstance(clean_data, dict):
+            clean_data = {"value": clean_data}
+        return ToolCallResult(
+            data=clean_data,
+            blob=resp_blob,
+            blob_mime_type=resp_mime,
+            blob_filename=resp_filename,
+        )
+
     async def fetch_plugin_media(
         self,
         ref_id: str,
@@ -1049,6 +1151,18 @@ class PluginBus(
                     ]
                     if clean_reply_scope:
                         rpc_params["reply_scope"] = clean_reply_scope
+                raw_staged = call.ticket.get("staged_attachments")
+                if isinstance(raw_staged, dict) and raw_staged:
+                    clean_staged = _sanitize_payload(
+                        raw_staged,
+                        self.s,
+                        key_limit=32,
+                        val_limit=96,
+                        dict_limit=16,
+                        list_limit=8,
+                    )
+                    if isinstance(clean_staged, dict) and clean_staged:
+                        rpc_params["staged_attachments"] = clean_staged
                 try:
                     resp = await self._rpc(
                         session,

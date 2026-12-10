@@ -7,12 +7,14 @@ import contextlib
 import logging
 import os
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from hakimi_plugin_sdk import (
     ActionSpec,
+    BlobResult,
     HakimiPluginClient,
     PluginRpcError,
     PluginRuntimeConfig,
@@ -20,12 +22,29 @@ from hakimi_plugin_sdk import (
     run_plugin_main,
 )
 
+from .exchange import (
+    MAX_DOC_BYTES,
+    ExchangeError,
+    HandsExchange,
+)
 from .hermes_client import (
     DEFAULT_CHAT_TIMEOUT_SECONDS,
     DEFAULT_CONTROL_TIMEOUT_SECONDS,
     DEFAULT_HERMES_BASE_URL,
     HermesApiClient,
     HermesClientError,
+)
+from .radar import (
+    DEFAULT_RADAR_POLL_SECONDS,
+    MANUAL_RUN_COOLDOWN_SECONDS,
+    MAX_INTERVAL_MINUTES,
+    STAGGER_GAP_SECONDS,
+    STATE_RADAR_KV_KEY,
+    ScheduleKind,
+    TopicRadarStore,
+    compute_content_hash,
+    is_no_update_response,
+    validate_schedule,
 )
 from .session_store import (
     DEFAULT_MAX_ACTIVE_TASKS,
@@ -40,6 +59,7 @@ from .session_store import (
     build_handoff_extract_prompt,
     build_handoff_resume_message,
     build_hands_system_prompt,
+    build_inbox_attachment_prefix,
     build_topic_turn_message,
     compact_text,
     derive_title,
@@ -55,6 +75,7 @@ log = logging.getLogger("hakimi_plugin_hands")
 STATE_KV_KEY = "hands_sessions_v1"
 DEFAULT_MAX_CONCURRENT_TASKS = 2
 JANITOR_INTERVAL_SECONDS = 600.0
+HANDS_MAX_BLOB_BYTES = 15 * 1024 * 1024
 
 DISPATCH_ACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -127,6 +148,111 @@ CLOSE_TASK_ACTION_SCHEMA: dict[str, Any] = {
     },
 }
 
+SUBSCRIBE_TOPIC_ACTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["topic_key", "goal"],
+    "properties": {
+        "topic_key": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 32,
+            "description": "专题唯一标识（小写字母/数字/-/_，如 arxiv-3d）",
+        },
+        "goal": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 800,
+            "description": "周期追踪的公开调研目标与筛选要求（禁含私密记忆或凭证）",
+        },
+        "title": {
+            "type": "string",
+            "maxLength": 60,
+            "default": "",
+            "description": "简短专题名称（可选）",
+        },
+        "schedule_kind": {
+            "type": "string",
+            "enum": ["interval", "daily", "weekly"],
+            "default": "daily",
+            "description": (
+                "周期类型：interval=按分钟间隔 / daily=每日定时 / weekly=每周定时（北京时间）"
+            ),
+        },
+        "interval_minutes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": MAX_INTERVAL_MINUTES,
+            "default": 0,
+            "description": "schedule_kind=interval 时的间隔分钟数（60-10080）",
+        },
+        "run_time": {
+            "type": "string",
+            "maxLength": 5,
+            "default": "09:00",
+            "description": "daily/weekly 运行时刻 HH:MM（Asia/Shanghai）",
+        },
+        "weekday": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 6,
+            "default": None,
+            "description": "schedule_kind=weekly 时的星期几（0=周一..6=周日）",
+        },
+        "model_tier": {
+            "type": "string",
+            "enum": ["fast", "standard", "deep", "max"],
+            "default": "standard",
+            "description": "模型档位：fast / standard / deep / max",
+        },
+        "run_immediately": {
+            "type": "boolean",
+            "default": False,
+            "description": "订阅后是否立即执行一次巡查",
+        },
+    },
+}
+
+UNSUBSCRIBE_TOPIC_ACTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["topic_key"],
+    "properties": {
+        "topic_key": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 32,
+            "description": "要操作的专题标识",
+        },
+        "action": {
+            "type": "string",
+            "enum": ["delete", "pause", "resume"],
+            "default": "delete",
+            "description": "操作类型：delete=删除订阅 / pause=暂停 / resume=恢复",
+        },
+    },
+}
+
+RUN_TOPIC_ACTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["topic_key"],
+    "properties": {
+        "topic_key": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 32,
+            "description": "要立即触发一次巡查的已订阅专题标识",
+        },
+        "override_goal": {
+            "type": "string",
+            "maxLength": 800,
+            "default": "",
+            "description": "可选：仅覆盖本轮的临时补充关注点",
+        },
+    },
+}
+
 
 class DispatchArgs(BaseModel):
     """Strict input validation for `hands.dispatch`."""
@@ -178,6 +304,136 @@ class CloseTaskArgs(BaseModel):
     @classmethod
     def _clean_task_id(cls, value: str) -> str:
         return validate_task_id(value)
+
+
+class SubscribeTopicArgs(BaseModel):
+    """Strict input validation for `hands.subscribe_topic`."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    topic_key: str = Field(min_length=2, max_length=32)
+    goal: str = Field(min_length=2, max_length=800)
+    title: str = Field(default="", max_length=60)
+    schedule_kind: ScheduleKind = "daily"
+    interval_minutes: int = Field(default=0, ge=0, le=MAX_INTERVAL_MINUTES)
+    run_time: str = Field(default="09:00", max_length=5)
+    weekday: int | None = Field(default=None, ge=0, le=6)
+    model_tier: ModelTier = "standard"
+    run_immediately: bool = False
+
+    @field_validator("title", "run_time", mode="before")
+    @classmethod
+    def _none_to_empty_str(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("interval_minutes", mode="before")
+    @classmethod
+    def _none_to_zero(cls, value: Any) -> Any:
+        return 0 if value is None else value
+
+    @field_validator("run_immediately", mode="before")
+    @classmethod
+    def _none_to_false(cls, value: Any) -> Any:
+        return False if value is None else value
+
+    @field_validator("topic_key")
+    @classmethod
+    def _clean_key(cls, value: str) -> str:
+        return validate_topic_key(value)
+
+    @field_validator("goal")
+    @classmethod
+    def _clean_goal(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("goal too short")
+        return cleaned
+
+
+class AdminTopicUpsertArgs(SubscribeTopicArgs):
+    """Strict input validation for `hands.topics.upsert` admin RPC."""
+
+    reply_scope: str = Field(default="", max_length=128)
+    enabled: bool = True
+
+    @field_validator("reply_scope", mode="before")
+    @classmethod
+    def _none_scope_to_empty(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _none_enabled_to_true(cls, value: Any) -> Any:
+        return True if value is None else value
+
+
+class UnsubscribeTopicArgs(BaseModel):
+    """Strict input validation for `hands.unsubscribe_topic`."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    topic_key: str = Field(min_length=2, max_length=32)
+    action: Literal["delete", "pause", "resume"] = "delete"
+
+    @field_validator("topic_key")
+    @classmethod
+    def _clean_key(cls, value: str) -> str:
+        return validate_topic_key(value)
+
+
+class RunTopicArgs(BaseModel):
+    """Strict input validation for `hands.run_topic`."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    topic_key: str = Field(min_length=2, max_length=32)
+    override_goal: str = Field(default="", max_length=800)
+
+    @field_validator("topic_key")
+    @classmethod
+    def _clean_key(cls, value: str) -> str:
+        return validate_topic_key(value)
+
+
+class AdminTopicToggleArgs(BaseModel):
+    """Strict input validation for `hands.topics.toggle` admin RPC."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    topic_key: str = Field(min_length=2, max_length=32)
+    enabled: bool
+
+    @field_validator("topic_key")
+    @classmethod
+    def _clean_key(cls, value: str) -> str:
+        return validate_topic_key(value)
+
+
+class AdminTopicRunNowArgs(BaseModel):
+    """Strict input validation for `hands.topics.run_now` admin RPC."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    topic_key: str = Field(min_length=2, max_length=32)
+    force: bool = True
+
+    @field_validator("topic_key")
+    @classmethod
+    def _clean_key(cls, value: str) -> str:
+        return validate_topic_key(value)
+
+
+class AdminTopicDeleteArgs(BaseModel):
+    """Strict input validation for `hands.topics.delete` admin RPC."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    topic_key: str = Field(min_length=2, max_length=32)
+
+    @field_validator("topic_key")
+    @classmethod
+    def _clean_key(cls, value: str) -> str:
+        return validate_topic_key(value)
 
 
 def _env_int(name: str, default: int, *, low: int, high: int) -> int:
@@ -236,6 +492,10 @@ class HandsPlugin:
         max_concurrent_tasks: int = DEFAULT_MAX_CONCURRENT_TASKS,
         task_timeout_seconds: float = DEFAULT_CHAT_TIMEOUT_SECONDS,
         janitor_interval_seconds: float = JANITOR_INTERVAL_SECONDS,
+        outbox_dir: str = "",
+        inbox_dir: str = "",
+        radar_poll_seconds: float = DEFAULT_RADAR_POLL_SECONDS,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._hermes: HermesApiClient | None = hermes_client
         self._config_issue: str | None = None
@@ -258,16 +518,26 @@ class HandsPlugin:
             provider=provider or DEFAULT_PROVIDER,
             model_tiers=dict(model_tiers or DEFAULT_MODEL_TIERS),
         )
+        self.exchange = HandsExchange(outbox_dir=outbox_dir, inbox_dir=inbox_dir)
+        self.radar = TopicRadarStore()
+        self._clock = clock
         self._max_concurrent = max(1, min(6, int(max_concurrent_tasks)))
         self._task_timeout = max(15.0, float(task_timeout_seconds))
         self._janitor_interval = max(30.0, float(janitor_interval_seconds))
+        self._radar_poll_seconds = max(5.0, float(radar_poll_seconds))
         self._sem = asyncio.Semaphore(self._max_concurrent)
+        self._radar_sem = asyncio.Semaphore(1)
         self._state_lock = asyncio.Lock()
         self._task_locks: dict[str, asyncio.Lock] = {}
         self._bg_tasks: dict[str, asyncio.Task[None]] = {}
         self._pending_dispatches: set[str] = set()
+        self._running_topics: set[str] = set()
+        self._last_manual_topic_run: dict[str, float] = {}
+        self._last_radar_launch_at: float = 0.0
         self._janitor_task: asyncio.Task[None] | None = None
+        self._radar_task: asyncio.Task[None] | None = None
         self._hermes_online: bool = False
+        self._module_enabled: bool = True
         self._state_loaded: bool = False
 
         config = PluginRuntimeConfig(
@@ -276,12 +546,13 @@ class HandsPlugin:
             token=token,
             display_name="Hermes 世界双手",
             description=(
-                "隔离的 Hermes Agent 后台执行器（调研/资料整理/多步工具任务，三档会话管理）"
+                "隔离的 Hermes Agent 后台执行器"
+                "（调研/资料整理/图表与文档生成/周期专题雷达/附件处理）"
             ),
             scopes=("actions", "sensors"),
             node_region="KR",
             attention_level="LOW",
-            capabilities=("context_data", "owner_context_only"),
+            capabilities=("context_data", "owner_context_only", "accepts_turn_attachments"),
         )
         self.client = HakimiPluginClient(
             config,
@@ -289,8 +560,10 @@ class HandsPlugin:
                 ActionSpec(
                     name="hands.dispatch",
                     description=(
-                        "当主人要求深度调研、对比分析、多网页资料整理、脚本处理或对已有工单追问续查时自动调用"
-                        "（无需点名双手/Hermes；异步后台执行，完成后自动发回原群或私聊；禁传私密记忆与凭证）"
+                        "当主人要求深度调研、对比分析、多网页资料整理、脚本/数据处理、"
+                        "生成图表图片或 PDF/Markdown/HTML/CSV/Excel/压缩包报告、"
+                        "分析随消息附带的文件图片或对已有工单追问续查时自动调用"
+                        "（异步后台执行，完成后自动发回原群或私聊；禁传私密记忆与凭证）"
                     ),
                     arguments=DISPATCH_ACTION_SCHEMA,
                     origins=["planner", "owner_chat", "admin"],
@@ -309,22 +582,63 @@ class HandsPlugin:
                 ),
                 ActionSpec(
                     name="hands.list_tasks",
-                    description="查看 Hermes 双手在线状态、活跃工单、周期专题及近期执行结果",
+                    description="查看 Hermes 双手在线状态、活跃工单、周期专题雷达及近期执行结果",
                     arguments={},
                     origins=["admin", "query"],
                     effortful=False,
                     timeout_seconds=15.0,
                     handler=self._handle_list_tasks_action,
                 ),
+                ActionSpec(
+                    name="hands.subscribe_topic",
+                    description=(
+                        "创建或更新 Hermes 周期专题雷达订阅（按间隔/每日/每周定时巡查公开动态，"
+                        "无实质变化自动静默去重，有更新时主动推送到当前会话）"
+                    ),
+                    arguments=SUBSCRIBE_TOPIC_ACTION_SCHEMA,
+                    origins=["planner", "owner_chat", "admin"],
+                    effortful=False,
+                    timeout_seconds=20.0,
+                    handler=self._handle_subscribe_topic_action,
+                ),
+                ActionSpec(
+                    name="hands.unsubscribe_topic",
+                    description="删除、暂停或恢复指定的 Hermes 周期专题雷达订阅",
+                    arguments=UNSUBSCRIBE_TOPIC_ACTION_SCHEMA,
+                    origins=["planner", "owner_chat", "admin"],
+                    effortful=False,
+                    timeout_seconds=15.0,
+                    handler=self._handle_unsubscribe_topic_action,
+                ),
+                ActionSpec(
+                    name="hands.run_topic",
+                    description=(
+                        "立即手动触发一次指定 Hermes 周期专题雷达巡查（含冷却防抖与无更新静默）"
+                    ),
+                    arguments=RUN_TOPIC_ACTION_SCHEMA,
+                    origins=["planner", "owner_chat", "admin"],
+                    effortful=False,
+                    timeout_seconds=20.0,
+                    handler=self._handle_run_topic_action,
+                ),
             ],
             initial_status=self._build_status(),
             configuration_issue=self._config_issue,
+            max_blob_bytes=HANDS_MAX_BLOB_BYTES,
         )
         self.client.on_connect(self._on_connect)
+        self.client.on_switch(self._on_switch)
         self.client.sensor(self._rpc_sensor_read)
         self.client.register_rpc("context.read", self._rpc_context_read)
         self.client.register_rpc("hands.tasks.list", self._rpc_tasks_list)
         self.client.register_rpc("hands.tasks.close", self._rpc_tasks_close)
+        self.client.register_rpc("hands.artifacts.fetch", self._rpc_artifacts_fetch)
+        self.client.register_rpc("attachments.stage", self._rpc_attachments_stage)
+        self.client.register_rpc("hands.topics.list", self._rpc_topics_list)
+        self.client.register_rpc("hands.topics.upsert", self._rpc_topics_upsert)
+        self.client.register_rpc("hands.topics.toggle", self._rpc_topics_toggle)
+        self.client.register_rpc("hands.topics.run_now", self._rpc_topics_run_now)
+        self.client.register_rpc("hands.topics.delete", self._rpc_topics_delete)
 
     def _task_lock(self, task_id: str) -> asyncio.Lock:
         lock = self._task_locks.get(task_id)
@@ -342,6 +656,9 @@ class HandsPlugin:
             "active_tasks": len(self.store.active_tasks),
             "max_active_tasks": self.store.max_active_tasks,
             "topics": len(self.store.topics),
+            "radar_topics": len(self.radar.topics),
+            "outbox_enabled": self.exchange.outbox_enabled,
+            "inbox_enabled": self.exchange.inbox_enabled,
             "provider": self.store.provider,
             "planning_fingerprint": self.store.planning_fingerprint(
                 hermes_online=self._hermes_online, inflight_total=inflight
@@ -355,6 +672,14 @@ class HandsPlugin:
             await self.client.state_set(STATE_KV_KEY, self.store.export_dict())
         except Exception as exc:
             log.warning("event=hands_state_save_failed error=%s", type(exc).__name__)
+
+    async def _persist_radar_state(self) -> None:
+        if not self.client.connected:
+            return
+        try:
+            await self.client.state_set(STATE_RADAR_KV_KEY, self.radar.export_dict())
+        except Exception as exc:
+            log.warning("event=hands_radar_save_failed error=%s", type(exc).__name__)
 
     async def _push_status_safe(self) -> None:
         if not self.client.connected:
@@ -371,10 +696,11 @@ class HandsPlugin:
             log.warning("event=hands_push_status_failed error=%s", type(exc).__name__)
 
     async def _archive_evicted_sessions(self, evicted: list[tuple[str, str]]) -> None:
-        if not evicted or self._hermes is None:
+        if not evicted:
             return
         for tid, sid in evicted:
-            if not sid:
+            self.exchange.cleanup_task_inbox(tid)
+            if self._hermes is None or not sid:
                 continue
             try:
                 await self._hermes.archive_session(sid)
@@ -392,13 +718,20 @@ class HandsPlugin:
         self._hermes_online = await self._hermes.health_check()
         return self._hermes_online
 
-    async def _on_connect(self) -> None:
+    async def _on_switch(self, enabled: bool) -> None:
+        self._module_enabled = bool(enabled)
+
+    async def _on_connect(self, welcome: dict[str, Any] | None = None) -> None:
+        if isinstance(welcome, dict) and "enabled" in welcome:
+            self._module_enabled = bool(welcome.get("enabled", True))
         if not self._state_loaded:
             try:
                 saved = await self.client.state_get(STATE_KV_KEY)
+                saved_radar = await self.client.state_get(STATE_RADAR_KV_KEY)
                 async with self._state_lock:
                     self.store.load_from_dict(saved)
-                    evicted = self.store.expire_and_prune(time.time())
+                    self.radar.load_from_dict(saved_radar)
+                    evicted = self.store.expire_and_prune(self._clock())
                 self._state_loaded = True
                 if evicted:
                     await self._archive_evicted_sessions(evicted)
@@ -409,14 +742,18 @@ class HandsPlugin:
         await self._push_status_safe()
         if self._janitor_task is None or self._janitor_task.done():
             self._janitor_task = asyncio.create_task(self._janitor_loop(), name="hands-janitor")
+        if self._radar_task is None or self._radar_task.done():
+            self._radar_task = asyncio.create_task(self._radar_loop(), name="hands-radar")
 
     async def _janitor_loop(self) -> None:
         while True:
             try:
                 await asyncio.sleep(self._janitor_interval)
-                now = time.time()
+                now = self._clock()
                 async with self._state_lock:
                     evicted = self.store.expire_and_prune(now)
+                    active_ids = set(self.store.active_tasks)
+                self.exchange.prune_expired(now=now, active_task_ids=active_ids)
                 prev_online = self._hermes_online
                 await self._refresh_hermes_health()
                 if evicted:
@@ -429,6 +766,41 @@ class HandsPlugin:
             except Exception as exc:
                 log.warning("event=hands_janitor_error error=%s", type(exc).__name__)
 
+    async def _radar_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(self._radar_poll_seconds)
+                await self._tick_radar(now=self._clock())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("event=hands_radar_tick_error error=%s", type(exc).__name__)
+
+    async def _tick_radar(self, *, now: float | None = None) -> str | None:
+        """Inspect due Topic Radar subscriptions and launch at most one respecting fairness caps."""
+        if not self._module_enabled or not self.client.connected or self._hermes is None:
+            return None
+        ts = self._clock() if now is None else float(now)
+        async with self._state_lock:
+            if len(self._running_topics) >= 1:
+                return None
+            inflight = len(self._bg_tasks) + len(self._pending_dispatches)
+            # Reserve at least 1 interactive slot when max_concurrent >= 2.
+            radar_limit = max(1, self._max_concurrent - 1) if self._max_concurrent >= 2 else 1
+            if inflight >= radar_limit:
+                return None
+            if (ts - self._last_radar_launch_at) < STAGGER_GAP_SECONDS:
+                return None
+            due = self.radar.due_topics(ts, running_keys=self._running_topics)
+            if not due:
+                return None
+            sub = due[0]
+            topic_key = sub.topic_key
+            self._last_radar_launch_at = ts
+
+        launched = await self._launch_radar_topic_run(topic_key, manual=False, force=False, now=ts)
+        return topic_key if launched[0] else None
+
     async def start(self) -> None:
         await self.client.start()
 
@@ -439,16 +811,18 @@ class HandsPlugin:
         await self.stop()
 
     async def stop(self) -> None:
-        if self._janitor_task is not None and not self._janitor_task.done():
-            self._janitor_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._janitor_task
+        for bg_loop in (self._janitor_task, self._radar_task):
+            if bg_loop is not None and not bg_loop.done():
+                bg_loop.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await bg_loop
         for task in list(self._bg_tasks.values()):
             if not task.done():
                 task.cancel()
         if self._bg_tasks:
             await asyncio.gather(*self._bg_tasks.values(), return_exceptions=True)
             self._bg_tasks.clear()
+        self._running_topics.clear()
         await self.client.stop()
         if self._hermes is not None:
             await self._hermes.aclose()
@@ -458,6 +832,7 @@ class HandsPlugin:
             "summary": self.store.sensor_summary(
                 hermes_online=self._hermes_online,
                 inflight_total=len(self._bg_tasks),
+                radar_count=len(self.radar.topics),
             )
         }
 
@@ -470,9 +845,18 @@ class HandsPlugin:
         now = (
             float(raw_now)
             if isinstance(raw_now, int | float) and not isinstance(raw_now, bool)
-            else time.time()
+            else self._clock()
         )
-        return self.store.active_context_payload(now=now, limit=limit)
+        payload = self.store.active_context_payload(now=now, limit=limit)
+        if self.radar.topics:
+            payload["radar_topics"] = self.radar.context_items(limit=6)
+        return payload
+
+    def _radar_topics_dicts(self) -> list[dict[str, Any]]:
+        return [
+            sub.to_dict(running=sub.topic_key in self._running_topics)
+            for sub in self.radar.ordered_topics()
+        ]
 
     def _snapshot_dict(self) -> dict[str, Any]:
         return {
@@ -480,10 +864,14 @@ class HandsPlugin:
             "configuration_issue": self._config_issue,
             "inflight_runs": len(self._bg_tasks),
             "max_concurrent_tasks": self._max_concurrent,
+            "max_active_tasks": self.store.max_active_tasks,
             "provider": self.store.provider,
             "model_tiers": dict(self.store.model_tiers),
+            "outbox_enabled": self.exchange.outbox_enabled,
+            "inbox_enabled": self.exchange.inbox_enabled,
             "active_tasks": [rec.to_dict() for rec in self.store.ordered_active_tasks()],
             "topics": [rec.to_dict() for rec in self.store.ordered_topics()],
+            "radar_topics": self._radar_topics_dicts(),
             "recent_completed": [rec.to_dict() for rec in self.store.recent_completed],
         }
 
@@ -498,9 +886,613 @@ class HandsPlugin:
             "summary": self.store.sensor_summary(
                 hermes_online=self._hermes_online,
                 inflight_total=len(self._bg_tasks),
+                radar_count=len(self.radar.topics),
             ),
             "details": snap,
         }
+
+    async def _rpc_artifacts_fetch(self, params: dict[str, Any]) -> BlobResult:
+        raw_id = params.get("artifact_id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise PluginRpcError("artifact_not_found", "missing artifact_id")
+        try:
+            art, raw = self.exchange.read_artifact(raw_id, now=self._clock())
+        except ExchangeError as exc:
+            raise PluginRpcError(exc.code, exc.detail) from None
+        if len(raw) > MAX_DOC_BYTES:
+            raise PluginRpcError("file_too_large", "artifact exceeds max document bytes")
+        return BlobResult(
+            data={
+                "artifact_id": art.artifact_id,
+                "filename": art.filename,
+                "mime_type": art.mime_type,
+                "kind": art.kind,
+                "byte_size": art.byte_size,
+            },
+            blob=raw,
+            mime_type=art.mime_type,
+            filename=art.filename,
+        )
+
+    async def _rpc_attachments_stage(self, params: dict[str, Any]) -> dict[str, Any]:
+        blob = params.get("blob")
+        if not isinstance(blob, (bytes, bytearray)):
+            raise PluginRpcError("invalid_attachment_payload", "missing blob bytes")
+        batch_id = str(params.get("batch_id") or "")
+        filename = str(params.get("filename") or "")
+        if not filename and isinstance(params.get("blob_meta"), dict):
+            filename = str(params["blob_meta"].get("filename") or "")
+        mime_type = str(params.get("mime_type") or "")
+        if not mime_type and isinstance(params.get("blob_meta"), dict):
+            mime_type = str(params["blob_meta"].get("mime_type") or "")
+        kind = str(params.get("kind") or "file")
+        raw_index = params.get("index", 0)
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int):
+            raise PluginRpcError("invalid_attachment_index", "index must be integer")
+        try:
+            staged = self.exchange.stage_inbox_attachment(
+                batch_id=batch_id,
+                filename=filename,
+                raw=bytes(blob),
+                mime_type=mime_type,
+                kind=kind,
+                index=raw_index,
+                now=self._clock(),
+            )
+        except ExchangeError as exc:
+            raise PluginRpcError(exc.code, exc.detail) from None
+        return {
+            "ok": True,
+            "batch_id": batch_id.strip(),
+            "filename": staged.filename,
+            "kind": staged.kind,
+            "mime_type": staged.mime_type,
+            "byte_size": staged.byte_size,
+        }
+
+    async def _rpc_topics_list(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return {"radar_topics": self._radar_topics_dicts()}
+
+    async def _rpc_topics_upsert(self, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            args = AdminTopicUpsertArgs.model_validate(params)
+        except ValidationError as exc:
+            raise PluginRpcError("invalid_admin_input", "invalid topic upsert params") from exc
+        leak_code = detect_sensitive_goal(args.goal)
+        if leak_code is not None:
+            raise PluginRpcError("sensitive_goal_blocked", leak_code)
+        try:
+            validate_schedule(
+                args.schedule_kind,
+                interval_minutes=args.interval_minutes,
+                run_time=args.run_time,
+                weekday=args.weekday,
+            )
+        except ValueError as exc:
+            raise PluginRpcError("invalid_schedule", str(exc)) from exc
+
+        now = self._clock()
+        async with self._state_lock:
+            try:
+                sub = self.radar.upsert(
+                    topic_key=args.topic_key,
+                    goal=args.goal,
+                    title=args.title,
+                    schedule_kind=args.schedule_kind,
+                    interval_minutes=args.interval_minutes,
+                    run_time=args.run_time,
+                    weekday=args.weekday,
+                    model_tier=args.model_tier,
+                    reply_scope=args.reply_scope,
+                    enabled=args.enabled,
+                    now=now,
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                code = "topic_limit_reached" if "max radar topics" in msg else "invalid_admin_input"
+                raise PluginRpcError(code, msg) from exc
+            topic_dict = sub.to_dict(running=sub.topic_key in self._running_topics)
+        await self._persist_radar_state()
+        await self._push_status_safe()
+
+        if args.run_immediately and args.enabled:
+            await self._launch_radar_topic_run(args.topic_key, manual=True, force=True, now=now)
+            async with self._state_lock:
+                fresh = self.radar.topics.get(args.topic_key)
+                if fresh is not None:
+                    topic_dict = fresh.to_dict(running=fresh.topic_key in self._running_topics)
+        return {"ok": True, "topic": topic_dict}
+
+    async def _rpc_topics_toggle(self, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            args = AdminTopicToggleArgs.model_validate(params)
+        except ValidationError as exc:
+            raise PluginRpcError("invalid_admin_input", "invalid topic toggle params") from exc
+        now = self._clock()
+        async with self._state_lock:
+            sub = self.radar.toggle(args.topic_key, enabled=args.enabled, now=now)
+            if sub is None:
+                raise PluginRpcError("topic_not_found", f"unknown topic {args.topic_key}")
+            topic_dict = sub.to_dict(running=sub.topic_key in self._running_topics)
+        await self._persist_radar_state()
+        await self._push_status_safe()
+        return {"ok": True, "topic": topic_dict}
+
+    async def _rpc_topics_run_now(self, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            args = AdminTopicRunNowArgs.model_validate(params)
+        except ValidationError as exc:
+            raise PluginRpcError("invalid_admin_input", "invalid topic run_now params") from exc
+        if args.topic_key not in self.radar.topics:
+            raise PluginRpcError("topic_not_found", f"unknown topic {args.topic_key}")
+        queued, reason = await self._launch_radar_topic_run(
+            args.topic_key, manual=True, force=args.force, now=self._clock()
+        )
+        async with self._state_lock:
+            sub = self.radar.topics.get(args.topic_key)
+            if sub is None:
+                raise PluginRpcError("topic_not_found", f"unknown topic {args.topic_key}")
+            topic_dict = sub.to_dict(running=sub.topic_key in self._running_topics)
+        return {"ok": True, "topic": topic_dict, "queued": queued, "reason": reason}
+
+    async def _rpc_topics_delete(self, params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            args = AdminTopicDeleteArgs.model_validate(params)
+        except ValidationError as exc:
+            raise PluginRpcError("invalid_admin_input", "invalid topic delete params") from exc
+        async with self._state_lock:
+            deleted = self.radar.delete(args.topic_key)
+        if deleted:
+            await self._persist_radar_state()
+            await self._push_status_safe()
+        return {"ok": True, "deleted": deleted}
+
+    async def _handle_subscribe_topic_action(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else params
+        try:
+            args = SubscribeTopicArgs.model_validate(raw_args)
+        except ValidationError as exc:
+            raise PluginRpcError(
+                "invalid_action_arguments", "invalid subscribe_topic args"
+            ) from exc
+
+        leak_code = detect_sensitive_goal(args.goal)
+        if leak_code is not None:
+            return {
+                "status": "gated_skip",
+                "reason": "sensitive_goal_blocked",
+                "summary": "专题目标疑似包含敏感凭证或密钥，已拦截未保存",
+                "details": {"blocked_pattern": leak_code},
+            }
+        try:
+            validate_schedule(
+                args.schedule_kind,
+                interval_minutes=args.interval_minutes,
+                run_time=args.run_time,
+                weekday=args.weekday,
+            )
+        except ValueError as exc:
+            return {
+                "status": "gated_skip",
+                "reason": "invalid_schedule",
+                "summary": f"定时规则无效：{exc}",
+                "details": {},
+            }
+
+        now = self._clock()
+        reply_scope = sanitize_reply_scope(params.get("reply_scope"))
+        async with self._state_lock:
+            try:
+                sub = self.radar.upsert(
+                    topic_key=args.topic_key,
+                    goal=args.goal,
+                    title=args.title,
+                    schedule_kind=args.schedule_kind,
+                    interval_minutes=args.interval_minutes,
+                    run_time=args.run_time,
+                    weekday=args.weekday,
+                    model_tier=args.model_tier,
+                    reply_scope=reply_scope or None,
+                    enabled=True,
+                    now=now,
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                reason = (
+                    "topic_limit_reached" if "max radar topics" in msg else "topic_limit_or_budget"
+                )
+                return {
+                    "status": "gated_skip",
+                    "reason": reason,
+                    "summary": f"无法创建专题订阅：{msg}",
+                    "details": {},
+                }
+            topic_dict = sub.to_dict(running=sub.topic_key in self._running_topics)
+        await self._persist_radar_state()
+        await self._push_status_safe()
+
+        queued = False
+        if args.run_immediately:
+            queued, _ = await self._launch_radar_topic_run(
+                args.topic_key, manual=True, force=False, now=now
+            )
+        return {
+            "status": "done",
+            "reason": "subscribed",
+            "summary": (
+                f"已订阅专题雷达「{sub.title}」（{sub.topic_key}），"
+                + ("并已触发首次后台巡查" if queued else "到点会自动巡查并在有新进展时汇报")
+            ),
+            "details": {"topic": topic_dict, "queued": queued},
+        }
+
+    async def _handle_unsubscribe_topic_action(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else params
+        try:
+            args = UnsubscribeTopicArgs.model_validate(raw_args)
+        except ValidationError as exc:
+            raise PluginRpcError(
+                "invalid_action_arguments", "invalid unsubscribe_topic args"
+            ) from exc
+
+        now = self._clock()
+        async with self._state_lock:
+            if args.action == "delete":
+                deleted = self.radar.delete(args.topic_key)
+                if not deleted:
+                    return {
+                        "status": "gated_skip",
+                        "reason": "topic_not_found",
+                        "summary": f"未找到专题订阅 {args.topic_key}",
+                        "details": {"topic_key": args.topic_key},
+                    }
+                verb = "已删除"
+                topic_dict: dict[str, Any] | None = None
+            else:
+                want_enabled = args.action == "resume"
+                sub = self.radar.toggle(args.topic_key, enabled=want_enabled, now=now)
+                if sub is None:
+                    return {
+                        "status": "gated_skip",
+                        "reason": "topic_not_found",
+                        "summary": f"未找到专题订阅 {args.topic_key}",
+                        "details": {"topic_key": args.topic_key},
+                    }
+                verb = "已恢复" if want_enabled else "已暂停"
+                topic_dict = sub.to_dict(running=sub.topic_key in self._running_topics)
+        await self._persist_radar_state()
+        await self._push_status_safe()
+        return {
+            "status": "done",
+            "reason": args.action,
+            "summary": f"{verb}专题雷达 {args.topic_key}",
+            "details": {"topic_key": args.topic_key, "action": args.action, "topic": topic_dict},
+        }
+
+    async def _handle_run_topic_action(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_args = params.get("arguments") if isinstance(params.get("arguments"), dict) else params
+        try:
+            args = RunTopicArgs.model_validate(raw_args)
+        except ValidationError as exc:
+            raise PluginRpcError("invalid_action_arguments", "invalid run_topic args") from exc
+
+        if args.override_goal:
+            leak_code = detect_sensitive_goal(args.override_goal)
+            if leak_code is not None:
+                return {
+                    "status": "gated_skip",
+                    "reason": "sensitive_goal_blocked",
+                    "summary": "补充关注点疑似包含敏感凭证或密钥，已拦截",
+                    "details": {"blocked_pattern": leak_code},
+                }
+        if args.topic_key not in self.radar.topics:
+            return {
+                "status": "gated_skip",
+                "reason": "topic_not_found",
+                "summary": f"未找到已订阅的专题 {args.topic_key}",
+                "details": {"topic_key": args.topic_key},
+            }
+
+        force = str(params.get("origin") or "") == "admin"
+        queued, reason = await self._launch_radar_topic_run(
+            args.topic_key,
+            manual=True,
+            force=force,
+            override_goal=args.override_goal,
+            now=self._clock(),
+        )
+        if not queued:
+            return {
+                "status": "gated_skip",
+                "reason": reason,
+                "summary": f"专题 {args.topic_key} 暂未触发（{reason}）",
+                "details": {"topic_key": args.topic_key, "queued": False},
+            }
+        return {
+            "status": "done",
+            "reason": "queued",
+            "summary": f"已触发专题雷达 {args.topic_key} 后台巡查，若有新进展会自动汇报",
+            "details": {"topic_key": args.topic_key, "queued": True},
+        }
+
+    async def _launch_radar_topic_run(
+        self,
+        topic_key: str,
+        *,
+        manual: bool,
+        force: bool,
+        override_goal: str = "",
+        now: float | None = None,
+    ) -> tuple[bool, str]:
+        if self._hermes is None:
+            return False, self._config_issue or "hermes_unconfigured"
+        ts = self._clock() if now is None else float(now)
+        async with self._state_lock:
+            sub = self.radar.topics.get(topic_key)
+            if sub is None:
+                return False, "topic_not_found"
+            if topic_key in self._running_topics:
+                return False, "topic_already_running"
+            if manual and not force:
+                last_m = self._last_manual_topic_run.get(topic_key, 0.0)
+                if last_m > 0.0 and (ts - last_m) < MANUAL_RUN_COOLDOWN_SECONDS:
+                    return False, "topic_cooldown"
+            inflight = len(self._bg_tasks) + len(self._pending_dispatches)
+            if inflight >= self._max_concurrent:
+                return False, "hands_busy"
+            run_seq = self.store.next_run_seq()
+            run_task_id = f"radar_{topic_key}_{run_seq}"
+            self._running_topics.add(topic_key)
+            self._pending_dispatches.add(run_task_id)
+            if manual:
+                self._last_manual_topic_run[topic_key] = ts
+            title = sub.title
+            goal = (
+                f"{sub.goal}\n\n[本轮补充关注]\n{override_goal.strip()}"
+                if override_goal.strip()
+                else sub.goal
+            )
+            model_tier = sub.model_tier
+            target_model = self.store.resolve_model(model_tier)
+            reply_scope = sub.reply_scope
+            prior_summary = sub.last_summary
+            prior_hash = sub.last_content_hash
+            prior_status = sub.last_status
+
+        try:
+            bg = asyncio.create_task(
+                self._execute_radar_run(
+                    run_task_id=run_task_id,
+                    run_seq=run_seq,
+                    topic_key=topic_key,
+                    title=title,
+                    goal=goal,
+                    model_tier=model_tier,
+                    target_model=target_model,
+                    reply_scope=reply_scope,
+                    prior_summary=prior_summary,
+                    prior_hash=prior_hash,
+                    prior_status=prior_status,
+                    manual=manual,
+                ),
+                name=f"hands-radar-{topic_key}-{run_seq}",
+            )
+            self._bg_tasks[run_task_id] = bg
+        except Exception:
+            self._running_topics.discard(topic_key)
+            raise
+        finally:
+            self._pending_dispatches.discard(run_task_id)
+        await self._push_status_safe()
+        return True, "queued"
+
+    async def _execute_radar_run(
+        self,
+        *,
+        run_task_id: str,
+        run_seq: int,
+        topic_key: str,
+        title: str,
+        goal: str,
+        model_tier: ModelTier,
+        target_model: str,
+        reply_scope: str,
+        prior_summary: str,
+        prior_hash: str,
+        prior_status: str,
+        manual: bool,
+    ) -> None:
+        assert self._hermes is not None
+        hermes = self._hermes
+        ephemeral_sid = ""
+        outbox_task_id = f"topic_{topic_key}"
+        outbox_dir = (
+            self.exchange.hermes_outbox_path(outbox_task_id, run_seq)
+            if self.exchange.outbox_enabled
+            else ""
+        )
+        try:
+            sem_ctx = self._radar_sem if not manual else contextlib.nullcontext()
+            async with sem_ctx, self._sem:
+                if self.client.connected:
+                    with contextlib.suppress(Exception):
+                        await self.client.report_activity(
+                            f"Hermes 专题巡查：{title}",
+                            kind="hands",
+                            active=True,
+                        )
+                result_text, effective_model, new_sid, _ = await asyncio.wait_for(
+                    self._run_hermes_session(
+                        hermes=hermes,
+                        task_id=run_task_id,
+                        run_seq=run_seq,
+                        title=title,
+                        goal=goal,
+                        mode="topic",
+                        target_model=target_model,
+                        resumed=False,
+                        fork_source_session="",
+                        topic_key=topic_key,
+                        outbox_dir=outbox_dir,
+                        scheduled_radar=True,
+                        prior_topic_summary=prior_summary,
+                    ),
+                    timeout=self._task_timeout,
+                )
+                ephemeral_sid = new_sid
+                now = self._clock()
+                artifacts = self.exchange.scan_outbox(outbox_task_id, run_seq, now=now)
+
+                silent_no_update = is_no_update_response(result_text)
+                content_hash = "" if silent_no_update else compute_content_hash(result_text)
+                if (
+                    not silent_no_update
+                    and not artifacts
+                    and content_hash
+                    and prior_hash
+                    and content_hash == prior_hash
+                    and prior_status in {"updated", "no_update"}
+                ):
+                    silent_no_update = True
+
+                self._hermes_online = True
+                if silent_no_update:
+                    async with self._state_lock:
+                        self.radar.record_success(
+                            topic_key,
+                            updated=False,
+                            summary="",
+                            content_hash=prior_hash,
+                            now=now,
+                        )
+                    await self._persist_radar_state()
+                    return
+
+                summary = compact_text(result_text or "专题巡查有新进展", 260)
+                report_text = (result_text or summary)[:3800]
+                async with self._state_lock:
+                    self.radar.record_success(
+                        topic_key,
+                        updated=True,
+                        summary=summary,
+                        content_hash=content_hash,
+                        now=now,
+                    )
+                    self.store.record_topic_run(
+                        topic_key=topic_key,
+                        title=title,
+                        summary=summary,
+                        model=effective_model or target_model,
+                        now=now,
+                    )
+                    self.store.record_completed(
+                        task_id=run_task_id,
+                        title=title,
+                        mode="topic",
+                        ok=True,
+                        now=now,
+                        summary=summary,
+                        model=effective_model or target_model,
+                        artifact_count=len(artifacts),
+                    )
+                await self._persist_radar_state()
+                await self._persist_state()
+
+                if self.client.connected:
+                    payload: dict[str, Any] = {
+                        "task_id": run_task_id,
+                        "topic_key": topic_key,
+                        "title": title,
+                        "mode": "topic",
+                        "scheduled": not manual,
+                        "model": effective_model or target_model,
+                        "model_tier": model_tier,
+                        "state_path": f"{WORKSPACE_ROOT}/topics/{topic_key}/state.md",
+                        "due_at": now,
+                        "result_excerpt": compact_text(result_text, 600),
+                    }
+                    if reply_scope:
+                        payload["reply_scope"] = reply_scope
+                    if artifacts:
+                        payload["artifacts"] = [art.to_event_dict() for art in artifacts]
+                    await self.client.emit_world_event(
+                        "hands_topic_updated",
+                        payload,
+                        importance="high",
+                        business_key=f"hands:topic:{topic_key}:{run_seq}",
+                        summary=f"Hermes 专题雷达「{title}」（{topic_key}）有新进展：{summary}",
+                        report_text=report_text,
+                        owner_recap=not is_group_reply_scope(reply_scope),
+                        chronicle_topic=f"专题雷达:{title}",
+                        chronicle_tags=["hands", "radar", topic_key[:24]],
+                        write_ledger=True,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err_code = (
+                exc.code
+                if isinstance(exc, HermesClientError)
+                else ("hermes_timeout" if isinstance(exc, TimeoutError) else type(exc).__name__)
+            )
+            log.warning("event=hands_radar_run_failed topic=%s code=%s", topic_key, err_code)
+            if err_code in {"hermes_unreachable", "hermes_auth_failed"}:
+                self._hermes_online = False
+            now = self._clock()
+            async with self._state_lock:
+                sub, auto_paused = self.radar.record_failure(topic_key, error=err_code, now=now)
+                self.store.record_completed(
+                    task_id=run_task_id,
+                    title=title,
+                    mode="topic",
+                    ok=False,
+                    now=now,
+                    error=err_code,
+                    model=target_model,
+                )
+                fail_count = sub.consecutive_failures if sub is not None else 0
+            await self._persist_radar_state()
+            await self._persist_state()
+            if self.client.connected and (auto_paused or manual):
+                with contextlib.suppress(Exception):
+                    fail_payload: dict[str, Any] = {
+                        "task_id": run_task_id,
+                        "topic_key": topic_key,
+                        "title": title,
+                        "mode": "topic",
+                        "error": err_code,
+                        "consecutive_failures": fail_count,
+                        "auto_paused": auto_paused,
+                        "due_at": now,
+                    }
+                    if reply_scope:
+                        fail_payload["reply_scope"] = reply_scope
+                    pause_note = "（已连续失败达到上限并自动暂停）" if auto_paused else ""
+                    await self.client.emit_world_event(
+                        "hands_task_failed",
+                        fail_payload,
+                        importance="high",
+                        business_key=f"hands:topic_fail:{topic_key}:{run_seq}",
+                        summary=(
+                            f"Hermes 专题雷达「{title}」（{topic_key}）巡查失败："
+                            f"{err_code}{pause_note}"
+                        ),
+                        write_ledger=True,
+                    )
+        finally:
+            if ephemeral_sid:
+                with contextlib.suppress(Exception):
+                    await hermes.archive_session(ephemeral_sid)
+            self._running_topics.discard(topic_key)
+            self._bg_tasks.pop(run_task_id, None)
+            if self.client.connected:
+                with contextlib.suppress(Exception):
+                    await self.client.report_activity(
+                        f"Hermes 双手处理中({len(self._bg_tasks)})" if self._bg_tasks else "",
+                        kind="hands",
+                        active=bool(self._bg_tasks),
+                    )
+            await self._push_status_safe()
 
     async def _close_task_impl(
         self, task_id: str, *, delete_session: bool = False
@@ -514,6 +1506,7 @@ class HandsPlugin:
         async with self._state_lock:
             rec = self.store.remove_task(task_id)
         self._task_locks.pop(task_id, None)
+        self.exchange.cleanup_task_inbox(task_id)
         if rec is None:
             return {
                 "status": "gated_skip",
@@ -606,8 +1599,12 @@ class HandsPlugin:
                 "details": {},
             }
 
-        now = time.time()
+        now = self._clock()
         reply_scope = sanitize_reply_scope(params.get("reply_scope"))
+        raw_staged = params.get("staged_attachments")
+        staged_batch_id = (
+            str(raw_staged.get("batch_id") or "").strip() if isinstance(raw_staged, dict) else ""
+        )
         target_model = self.store.resolve_model(args.model_tier)
         evicted: list[tuple[str, str]] = []
 
@@ -712,6 +1709,11 @@ class HandsPlugin:
                 await self._archive_evicted_sessions(evicted)
             await self._persist_state()
 
+            bound_attachments = (
+                self.exchange.bind_staging_to_task(staged_batch_id, task_id, now=now)
+                if staged_batch_id
+                else []
+            )
             bg = asyncio.create_task(
                 self._execute_background_run(
                     task_id=task_id,
@@ -725,6 +1727,7 @@ class HandsPlugin:
                     fork_source_session=fork_source_session,
                     topic_key=args.topic_key,
                     reply_scope=reply_scope,
+                    inbox_attachments=bound_attachments,
                 ),
                 name=f"hands-run-{task_id}",
             )
@@ -754,6 +1757,7 @@ class HandsPlugin:
                 "resumed": resumed,
                 "forked_from": args.fork_from_task_id or None,
                 "topic_key": args.topic_key or None,
+                "attached_count": len(bound_attachments),
             },
         }
 
@@ -771,10 +1775,17 @@ class HandsPlugin:
         fork_source_session: str,
         topic_key: str,
         reply_scope: str = "",
+        inbox_attachments: list[dict[str, Any]] | None = None,
     ) -> None:
         assert self._hermes is not None
         hermes = self._hermes
         ephemeral_sid: str = ""
+        outbox_task_id = f"topic_{topic_key}" if mode == "topic" and topic_key else task_id
+        outbox_dir = (
+            self.exchange.hermes_outbox_path(outbox_task_id, run_seq)
+            if self.exchange.outbox_enabled
+            else ""
+        )
         try:
             async with self._sem, self._task_lock(task_id):
                 if self.client.connected:
@@ -788,6 +1799,7 @@ class HandsPlugin:
                     self._run_hermes_session(
                         hermes=hermes,
                         task_id=task_id,
+                        run_seq=run_seq,
                         title=title,
                         goal=goal,
                         mode=mode,
@@ -795,11 +1807,14 @@ class HandsPlugin:
                         resumed=resumed,
                         fork_source_session=fork_source_session,
                         topic_key=topic_key,
+                        outbox_dir=outbox_dir,
+                        inbox_attachments=inbox_attachments or [],
                     ),
                     timeout=self._task_timeout,
                 )
                 ephemeral_sid = new_sid if mode in {"oneshot", "topic"} else ""
-                now = time.time()
+                now = self._clock()
+                artifacts = self.exchange.scan_outbox(outbox_task_id, run_seq, now=now)
                 summary = compact_text(result_text or "任务已完成（无正文输出）", 260)
                 report_text = (result_text or summary)[:3800]
 
@@ -829,6 +1844,7 @@ class HandsPlugin:
                         now=now,
                         summary=summary,
                         model=effective_model or target_model,
+                        artifact_count=len(artifacts),
                     )
                     evicted = self.store.expire_and_prune(now)
 
@@ -856,6 +1872,8 @@ class HandsPlugin:
                         payload["state_path"] = f"{WORKSPACE_ROOT}/topics/{topic_key}/state.md"
                     if reply_scope:
                         payload["reply_scope"] = reply_scope
+                    if artifacts:
+                        payload["artifacts"] = [art.to_event_dict() for art in artifacts]
                     await self.client.emit_world_event(
                         "hands_task_completed",
                         payload,
@@ -884,12 +1902,13 @@ class HandsPlugin:
             )
             if err_code in {"hermes_unreachable", "hermes_auth_failed"}:
                 self._hermes_online = False
-            now = time.time()
+            now = self._clock()
             async with self._state_lock:
                 if mode == "task":
                     rec = self.store.active_tasks.get(task_id)
                     if rec is not None and not rec.hermes_session_id:
                         self.store.remove_task(task_id)
+                        self.exchange.cleanup_task_inbox(task_id)
                     else:
                         self.store.touch_task_failed(task_id, error=err_code, now=now)
                 self.store.record_completed(
@@ -930,6 +1949,8 @@ class HandsPlugin:
                             await hermes.archive_session(ephemeral_sid)
                     else:
                         await hermes.archive_session(ephemeral_sid)
+            if mode in {"oneshot", "topic"}:
+                self.exchange.cleanup_task_inbox(task_id)
             self._bg_tasks.pop(task_id, None)
             if mode in {"oneshot", "topic"}:
                 self._task_locks.pop(task_id, None)
@@ -959,20 +1980,43 @@ class HandsPlugin:
         provider: str,
         workspace_dir: str,
         prior_summary: str,
+        outbox_dir: str = "",
     ) -> tuple[str, str]:
         sid = await hermes.create_session(
             title=f"[task:{task_id}#rebuilt] {title}",
-            system_prompt=build_hands_system_prompt("task", workspace_dir=workspace_dir),
+            system_prompt=build_hands_system_prompt(
+                "task", workspace_dir=workspace_dir, outbox_dir=outbox_dir
+            ),
         )
         await self._set_task_session_id(task_id, sid)
         await hermes.lock_model(sid, model=target_model, provider=provider)
         return sid, build_handoff_resume_message(goal, prior_summary, workspace_dir)
+
+    @staticmethod
+    def _decorate_turn_prompt(
+        prompt: str,
+        *,
+        outbox_dir: str = "",
+        include_outbox_hint: bool = False,
+        inbox_attachments: list[dict[str, Any]] | None = None,
+    ) -> str:
+        prefixes: list[str] = []
+        if include_outbox_hint and outbox_dir:
+            prefixes.append(f"[本轮交付产物目录] {outbox_dir}")
+        if inbox_attachments:
+            inbox_block = build_inbox_attachment_prefix(inbox_attachments)
+            if inbox_block:
+                prefixes.append(inbox_block)
+        if not prefixes:
+            return prompt
+        return "\n\n".join([*prefixes, prompt])
 
     async def _run_hermes_session(
         self,
         *,
         hermes: HermesApiClient,
         task_id: str,
+        run_seq: int = 1,
         title: str,
         goal: str,
         mode: HandsMode,
@@ -980,22 +2024,35 @@ class HandsPlugin:
         resumed: bool,
         fork_source_session: str,
         topic_key: str,
+        outbox_dir: str = "",
+        inbox_attachments: list[dict[str, Any]] | None = None,
+        scheduled_radar: bool = False,
+        prior_topic_summary: str = "",
     ) -> tuple[str, str, str, bool]:
         """Run the appropriate 3-tier Hermes session flow.
 
         Returns ``(content, effective_model, session_id, did_handoff)``.
         """
         provider = self.store.provider
+        _ = run_seq
 
         if mode == "oneshot":
             workspace_dir = f"{WORKSPACE_ROOT}/oneshot/{task_id}"
             sid = await hermes.create_session(
                 title=f"[oneshot] {title}",
-                system_prompt=build_hands_system_prompt("oneshot", workspace_dir=workspace_dir),
+                system_prompt=build_hands_system_prompt(
+                    "oneshot", workspace_dir=workspace_dir, outbox_dir=outbox_dir
+                ),
             )
             try:
                 await hermes.lock_model(sid, model=target_model, provider=provider)
-                res = await hermes.chat(sid, goal, model=target_model, provider=provider)
+                msg = self._decorate_turn_prompt(
+                    goal,
+                    outbox_dir=outbox_dir,
+                    include_outbox_hint=False,
+                    inbox_attachments=inbox_attachments,
+                )
+                res = await hermes.chat(sid, msg, model=target_model, provider=provider)
                 return res.content, res.model or target_model, res.session_id or sid, False
             except Exception:
                 with contextlib.suppress(Exception):
@@ -1007,12 +2064,15 @@ class HandsPlugin:
             workspace_dir = f"{WORKSPACE_ROOT}/topics/{topic_key}"
             state_path = f"{workspace_dir}/state.md"
             prior = self.store.topics.get(topic_key)
+            eff_prior = prior_topic_summary or (prior.last_summary if prior is not None else "")
             sid = await hermes.create_session(
                 title=f"[topic:{topic_key}] {title}",
                 system_prompt=build_hands_system_prompt(
                     "topic",
                     workspace_dir=workspace_dir,
                     topic_state_path=state_path,
+                    outbox_dir=outbox_dir,
+                    scheduled_radar=scheduled_radar,
                 ),
             )
             try:
@@ -1020,7 +2080,15 @@ class HandsPlugin:
                 prompt = build_topic_turn_message(
                     goal,
                     state_path,
-                    prior_summary=prior.last_summary if prior is not None else "",
+                    prior_summary=eff_prior,
+                    scheduled_radar=scheduled_radar,
+                    outbox_dir=outbox_dir,
+                )
+                prompt = self._decorate_turn_prompt(
+                    prompt,
+                    outbox_dir=outbox_dir,
+                    include_outbox_hint=False,
+                    inbox_attachments=inbox_attachments,
                 )
                 res = await hermes.chat(sid, prompt, model=target_model, provider=provider)
                 return res.content, res.model or target_model, res.session_id or sid, False
@@ -1033,6 +2101,7 @@ class HandsPlugin:
         workspace_dir = f"{WORKSPACE_ROOT}/tasks/{task_id}"
         did_handoff = False
         prompt_to_send = goal
+        need_turn_outbox_hint = bool(outbox_dir and (resumed or fork_source_session))
 
         if resumed:
             rec = self.store.active_tasks.get(task_id)
@@ -1061,12 +2130,15 @@ class HandsPlugin:
                     await hermes.archive_session(sid)
                 sid = await hermes.create_session(
                     title=f"[task:{task_id}#{rec.handoff_count + 1}] {title}",
-                    system_prompt=build_hands_system_prompt("task", workspace_dir=workspace_dir),
+                    system_prompt=build_hands_system_prompt(
+                        "task", workspace_dir=workspace_dir, outbox_dir=outbox_dir
+                    ),
                 )
                 await self._set_task_session_id(task_id, sid)
                 await hermes.lock_model(sid, model=target_model, provider=provider)
                 prompt_to_send = build_handoff_resume_message(goal, handoff_summary, workspace_dir)
                 did_handoff = True
+                need_turn_outbox_hint = False
             elif rec.model != target_model:
                 try:
                     await hermes.lock_model(sid, model=target_model, provider=provider)
@@ -1082,8 +2154,10 @@ class HandsPlugin:
                         provider=provider,
                         workspace_dir=workspace_dir,
                         prior_summary=rec.last_summary,
+                        outbox_dir=outbox_dir,
                     )
                     did_handoff = True
+                    need_turn_outbox_hint = False
         elif fork_source_session:
             sid = await hermes.fork_session(fork_source_session, title=f"[fork:{task_id}] {title}")
             await self._set_task_session_id(task_id, sid)
@@ -1091,13 +2165,21 @@ class HandsPlugin:
         else:
             sid = await hermes.create_session(
                 title=f"[task:{task_id}] {title}",
-                system_prompt=build_hands_system_prompt("task", workspace_dir=workspace_dir),
+                system_prompt=build_hands_system_prompt(
+                    "task", workspace_dir=workspace_dir, outbox_dir=outbox_dir
+                ),
             )
             await self._set_task_session_id(task_id, sid)
             await hermes.lock_model(sid, model=target_model, provider=provider)
 
+        decorated_prompt = self._decorate_turn_prompt(
+            prompt_to_send,
+            outbox_dir=outbox_dir,
+            include_outbox_hint=need_turn_outbox_hint,
+            inbox_attachments=inbox_attachments,
+        )
         try:
-            res = await hermes.chat(sid, prompt_to_send, model=target_model, provider=provider)
+            res = await hermes.chat(sid, decorated_prompt, model=target_model, provider=provider)
         except HermesClientError as exc:
             if not resumed or did_handoff or exc.code != "hermes_session_not_found":
                 raise
@@ -1112,8 +2194,15 @@ class HandsPlugin:
                 provider=provider,
                 workspace_dir=workspace_dir,
                 prior_summary=prior_summary,
+                outbox_dir=outbox_dir,
             )
-            res = await hermes.chat(sid, rebuilt_prompt, model=target_model, provider=provider)
+            rebuilt_decorated = self._decorate_turn_prompt(
+                rebuilt_prompt,
+                outbox_dir=outbox_dir,
+                include_outbox_hint=False,
+                inbox_attachments=inbox_attachments,
+            )
+            res = await hermes.chat(sid, rebuilt_decorated, model=target_model, provider=provider)
             did_handoff = True
         return res.content, res.model or target_model, res.session_id or sid, did_handoff
 
@@ -1142,6 +2231,11 @@ def build_hands_plugin_from_env(**overrides: Any) -> HandsPlugin:
         ),
         "task_timeout_seconds": _env_float(
             "HANDS_TASK_TIMEOUT_SECONDS", DEFAULT_CHAT_TIMEOUT_SECONDS, low=15.0, high=900.0
+        ),
+        "outbox_dir": (os.getenv("HANDS_OUTBOX_DIR") or "").strip(),
+        "inbox_dir": (os.getenv("HANDS_INBOX_DIR") or "").strip(),
+        "radar_poll_seconds": _env_float(
+            "HANDS_RADAR_POLL_SECONDS", DEFAULT_RADAR_POLL_SECONDS, low=5.0, high=600.0
         ),
     }
     kwargs.update(overrides)

@@ -285,16 +285,42 @@ _FORBIDDEN_AI_SCREEN_KEYS = frozenset(
 _VALID_VOICE_FORMATS = frozenset({"ogg_opus", "mp3", "wav"})
 _MAX_VOICE_AUDIO_BYTES = 2 * 1024 * 1024
 _MAX_MEDIA_IMAGE_BYTES = 5 * 1024 * 1024
+_MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 _VALID_MEDIA_KINDS = frozenset({"sticker", "card", "image"})
+_ALLOWED_DOCUMENT_EXTENSIONS = frozenset(
+    {
+        ".pdf",
+        ".md",
+        ".markdown",
+        ".txt",
+        ".log",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".jsonl",
+        ".html",
+        ".htm",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".xlsx",
+        ".docx",
+        ".pptx",
+        ".zip",
+    }
+)
 CONFIG_UPDATE_RPC = "config.update"
+ATTACHMENTS_STAGE_RPC = "attachments.stage"
 _RESERVED_CONTROL_RPCS = frozenset(
     {
         "delivery.send",
         "delivery.send_voice",
         "delivery.send_media",
+        "delivery.send_document",
         "delivery.react",
         "delivery.typing",
         CONFIG_UPDATE_RPC,
+        ATTACHMENTS_STAGE_RPC,
     }
 )
 

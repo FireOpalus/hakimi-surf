@@ -21,6 +21,7 @@ from .security import Rejected, authorize, clean_text, configured_secrets
 
 MAX_FILE_HARD_BYTES = 262_144
 MAX_RICH_DOCUMENT_BYTES = 15 * 1024 * 1024
+MAX_RAW_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_AUDIO_ATTACHMENT_BYTES = 100 * 1024 * 1024
 MAX_EXCERPT_CHARS = 3200
 HTTP_TIMEOUT = 12
@@ -94,6 +95,55 @@ ALLOWED_TEXT_EXTENSIONS = frozenset(
     }
 )
 ALLOWED_SPECIAL_FILENAMES = frozenset({"dockerfile", ".gitignore", ".env.example"})
+_BLOCKED_RAW_ATTACHMENT_NAMES = frozenset(
+    {
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "authorized_keys",
+        "known_hosts",
+        "shadow",
+        "passwd",
+        "credentials.json",
+        "auth.json",
+        "secrets.json",
+        "secrets.yaml",
+        "secrets.yml",
+        "secrets.toml",
+        "secrets.env",
+        "roaming-oauth.json",
+        "colab-adc.json",
+        "application_default_credentials.json",
+    }
+)
+_BLOCKED_RAW_ATTACHMENT_EXTENSIONS = frozenset(
+    {
+        ".env",
+        ".key",
+        ".pem",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".ovpn",
+        ".ppk",
+        ".db",
+        ".sqlite",
+        ".sqlite3",
+        ".wal",
+        ".shm",
+        ".exe",
+        ".dll",
+        ".bat",
+        ".cmd",
+        ".msi",
+        ".scr",
+        ".com",
+    }
+)
+_BLOCKED_RAW_ATTACHMENT_INFIX_SUFFIXES = frozenset({".env", ".key", ".pem"})
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS file_read_attempts (
@@ -149,6 +199,51 @@ def _sanitize_audio_filename(name: str) -> str | None:
     if suffix not in ALLOWED_AUDIO_EXTENSIONS:
         return None
     return clean[:120]
+
+
+def _sanitize_raw_attachment_filename(name: str) -> str | None:
+    clean = _clean_basename(name)
+    if not clean or ".." in clean:
+        return None
+    lower = clean.lower()
+    if lower.startswith(".") or lower == ".env" or lower.endswith(".env") or ".env." in lower:
+        return None
+    if lower in _BLOCKED_RAW_ATTACHMENT_NAMES:
+        return None
+    path_lower = PurePosixPath(lower)
+    if path_lower.suffix in _BLOCKED_RAW_ATTACHMENT_EXTENSIONS:
+        return None
+    if any(sfx in _BLOCKED_RAW_ATTACHMENT_INFIX_SUFFIXES for sfx in path_lower.suffixes):
+        return None
+    return clean
+
+
+def _is_text_like_attachment(filename: str, raw: bytes) -> bool:
+    suffix = PurePosixPath(filename.lower()).suffix
+    if suffix in ALLOWED_TEXT_EXTENSIONS:
+        return True
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    return b"\x00" not in raw[:8192]
+
+
+def _scan_attachment_secrets(filename: str, raw: bytes, settings) -> None:
+    secrets_list = [s for s in configured_secrets(settings) if s and len(s) >= 8]
+    if not secrets_list or not _is_text_like_attachment(filename, raw):
+        return
+    for secret in secrets_list:
+        if secret.encode("utf-8") in raw:
+            raise Rejected("credential_in_input")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        decoded = raw.decode("utf-16", errors="ignore")
+        for secret in secrets_list:
+            if secret in decoded:
+                raise Rejected("credential_in_input")
+    elif b"\x00" not in raw[:8192]:
+        for secret in secrets_list:
+            encoded_gb = secret.encode("gb18030", errors="ignore")
+            if len(encoded_gb) >= 8 and encoded_gb in raw:
+                raise Rejected("credential_in_input")
 
 
 def _public_download_url(url: str) -> str | None:
@@ -325,18 +420,19 @@ class FileReader:
         if self.transport is None or not ref.file_id:
             return None, []
         actions: list[tuple[str, dict]] = []
-        if context_msg.kind == "group":
-            params = {"group_id": int(context_msg.conversation_id), "file_id": ref.file_id}
-            if ref.busid is not None:
-                params["busid"] = ref.busid
-            actions.append(("get_group_file_url", params))
-        else:
-            actions.append(
-                (
-                    "get_private_file_url",
-                    {"user_id": int(context_msg.conversation_id), "file_id": ref.file_id},
+        if str(context_msg.conversation_id).isdecimal():
+            if context_msg.kind == "group":
+                params = {"group_id": int(context_msg.conversation_id), "file_id": ref.file_id}
+                if ref.busid is not None:
+                    params["busid"] = ref.busid
+                actions.append(("get_group_file_url", params))
+            else:
+                actions.append(
+                    (
+                        "get_private_file_url",
+                        {"user_id": int(context_msg.conversation_id), "file_id": ref.file_id},
+                    )
                 )
-            )
         actions.append(("get_file", {"file_id": ref.file_id}))
 
         urls: list[str] = []
@@ -568,25 +664,7 @@ class FileReader:
                 selected_members.append(owner_msg)
         return attachments, sources
 
-    async def read_audio_attachment(
-        self,
-        ref: FileRef,
-        context_msg: Message,
-        *,
-        max_bytes: int = MAX_AUDIO_ATTACHMENT_BYTES,
-    ) -> tuple[bytes, str]:
-        """Download a bounded audio attachment using strict extension & SSRF checks."""
-        if not isinstance(ref, FileRef):
-            raise Rejected("invalid_song_audio")
-        filename = _sanitize_audio_filename(self._display_name(ref))
-        if not filename:
-            raise Rejected("invalid_song_audio")
-        if isinstance(max_bytes, bool) or max_bytes <= 0:
-            raise Rejected("oversized")
-        maximum = min(int(max_bytes), MAX_AUDIO_ATTACHMENT_BYTES * 2)
-        if ref.file_size is not None and ref.file_size > maximum:
-            raise Rejected("oversized")
-
+    async def _fetch_raw_bytes(self, ref: FileRef, context_msg: Message, maximum: int) -> bytes:
         if ref.file_id.startswith("plugin_media:"):
             if self.plugin_bus is None or not hasattr(self.plugin_bus, "fetch_plugin_media"):
                 raise Rejected("unavailable")
@@ -612,4 +690,47 @@ class FileReader:
             raise Rejected("unavailable")
         if len(raw) > maximum:
             raise Rejected("oversized")
+        return raw
+
+    async def read_raw_attachment(
+        self,
+        ref: FileRef,
+        context_msg: Message,
+        *,
+        max_bytes: int = MAX_RAW_ATTACHMENT_BYTES,
+    ) -> tuple[bytes, str]:
+        """Download a bounded raw attachment with secret-filename and secret-content guards."""
+        if not isinstance(ref, FileRef):
+            raise Rejected("invalid_attachment")
+        filename = _sanitize_raw_attachment_filename(self._display_name(ref))
+        if not filename:
+            raise Rejected("blocked_attachment_filename")
+        if isinstance(max_bytes, bool) or max_bytes <= 0:
+            raise Rejected("oversized")
+        maximum = min(int(max_bytes), MAX_RAW_ATTACHMENT_BYTES)
+        if ref.file_size is not None and ref.file_size > maximum:
+            raise Rejected("oversized")
+        raw = await self._fetch_raw_bytes(ref, context_msg, maximum)
+        _scan_attachment_secrets(filename, raw, self.s)
+        return raw, filename
+
+    async def read_audio_attachment(
+        self,
+        ref: FileRef,
+        context_msg: Message,
+        *,
+        max_bytes: int = MAX_AUDIO_ATTACHMENT_BYTES,
+    ) -> tuple[bytes, str]:
+        """Download a bounded audio attachment using strict extension & SSRF checks."""
+        if not isinstance(ref, FileRef):
+            raise Rejected("invalid_song_audio")
+        filename = _sanitize_audio_filename(self._display_name(ref))
+        if not filename:
+            raise Rejected("invalid_song_audio")
+        if isinstance(max_bytes, bool) or max_bytes <= 0:
+            raise Rejected("oversized")
+        maximum = min(int(max_bytes), MAX_AUDIO_ATTACHMENT_BYTES * 2)
+        if ref.file_size is not None and ref.file_size > maximum:
+            raise Rejected("oversized")
+        raw = await self._fetch_raw_bytes(ref, context_msg, maximum)
         return raw, filename

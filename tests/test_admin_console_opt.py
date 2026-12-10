@@ -2487,6 +2487,7 @@ def test_admin_app_namespace_and_split_modules():
         "08a-modules.js",
         "08b-colab.js",
         "08c-shell.js",
+        "08d-hands.js",
         "09-ux.js",
     ]
     for split_name in (
@@ -2496,6 +2497,7 @@ def test_admin_app_namespace_and_split_modules():
         "08a-modules.js",
         "08b-colab.js",
         "08c-shell.js",
+        "08d-hands.js",
     ):
         line_count = len((js_dir / split_name).read_text(encoding="utf-8").splitlines())
         assert line_count < 750, f"{split_name} should stay focused (<750L), got {line_count}L"

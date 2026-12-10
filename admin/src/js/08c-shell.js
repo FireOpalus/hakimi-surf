@@ -24,6 +24,7 @@ const tabLoaders={
   bili:()=>App.actions.loadModule('bilibili_surf'),
   weather:()=>App.actions.loadModule('weather'),
   minecraft:()=>App.actions.loadModule('minecraft'),
+  hands:()=>App.views.handsTab(),
   'group-policy':()=>App.views.groups(),
   memory:()=>Promise.all([App.views.unifiedMemory(),App.views.sessions(),App.views.compression()]),
   'bili-account':()=>App.views.biliAccount(),

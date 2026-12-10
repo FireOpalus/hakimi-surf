@@ -463,6 +463,36 @@ class TelegramBotApi:
         )
         return str(res["message_id"])
 
+    async def send_document(
+        self,
+        chat_id: str,
+        doc_bytes: bytes,
+        *,
+        filename: str = "document.bin",
+        mime_type: str = "application/octet-stream",
+        caption: str | None = None,
+        reply_to_message_id: int | None = None,
+    ) -> str:
+        data: dict[str, Any] = {"chat_id": str(chat_id)}
+        clean_caption = str(caption or "").strip()[:1024]
+        if clean_caption:
+            data["caption"] = clean_caption
+        if reply_to_message_id is not None:
+            data["reply_parameters"] = json.dumps(
+                {
+                    "message_id": int(reply_to_message_id),
+                    "allow_sending_without_reply": True,
+                },
+                separators=(",", ":"),
+            )
+        res = await self._send_with_reply_fallback(
+            "sendDocument",
+            data=data,
+            files={"document": (filename, doc_bytes, mime_type)},
+            timeout=60.0,
+        )
+        return str(res["message_id"])
+
     async def set_message_reaction(self, chat_id: str, message_id: int, emoji: str) -> bool:
         clean_emoji = str(emoji or "").strip()
         if not clean_emoji:

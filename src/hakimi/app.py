@@ -26,6 +26,7 @@ from .community_admin import router as community_router
 from .config import Settings
 from .gcp_admin import router as gcp_billing_router
 from .gemini import GeminiGateway
+from .hands_admin import router as hands_router
 from .identity_admin import router as identity_router
 from .life_admin import router as life_router
 from .meme_admin import router as meme_router
@@ -358,6 +359,7 @@ def create_app(
     app.include_router(affection_router)
     app.include_router(identity_router)
     app.include_router(plugin_router)
+    app.include_router(hands_router)
     app.include_router(life_router)
     for platform, entry in platform_entries():
         if (router := getattr(entry, "admin_router", None)) is not None:
