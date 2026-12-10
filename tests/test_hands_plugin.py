@@ -537,3 +537,135 @@ async def test_kernel_action_prefix_schemas_and_owner_context_only_guard(setting
         addressed=False,
     )
     assert await proxy.context_data(limit=4, now=1000.0, message=stranger_msg) == {}
+
+
+@pytest.mark.asyncio
+async def test_group_direct_reply_scope_bridge_and_no_double_delivery(
+    settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from hakimi import hands_bridge
+    from hakimi.life_rules import milestone_sharing
+    from hakimi.modules.actions import Outcome
+    from hakimi.service_owner_actions import _ServiceOwnerActionsMixin
+    from hakimi.world_state import MilestoneEvent
+
+    # 1. Plugin propagates reply_scope and keeps owner_recap=False for group-origin research.
+    plugin, _hermes, _kv, emitted = _make_plugin_with_fakes()
+    r_grp = await plugin._handle_dispatch_action(  # noqa: SLF001
+        {
+            "arguments": {"goal": "调研一下 2026 最火的开源 3D 工具", "mode": "oneshot"},
+            "reply_scope": "onebot:40000",
+        }
+    )
+    assert r_grp["status"] == "done"
+    await _wait_bg(plugin)
+    assert emitted[-1]["event_type"] == "hands_task_completed"
+    assert emitted[-1]["payload"]["reply_scope"] == "onebot:40000"
+    assert emitted[-1]["owner_recap"] is False
+
+    # 2. milestone_sharing skips hands events that already carry reply_scope (no double send).
+    rule = milestone_sharing(settings)
+    ev_direct = MilestoneEvent(
+        id="ev_1",
+        source_module="hands",
+        event_type="hands_task_completed",
+        payload={"task_id": "ho_1", "reply_scope": "onebot:40000"},
+        importance="high",
+        created_at=1000.0,
+    )
+    assert rule.match(ev_direct) is None
+
+    # 3. _resolve_verified_reply_scope permits authorized owner group/DM and blocks others.
+    fake_mod = SimpleNamespace(
+        inactive_reason=None,
+        module_id="qq_social",
+        normalize_recipient=lambda s: s,
+        bot_id_for=lambda _p: "10000",
+        chat_connected=lambda _p: True,
+    )
+
+    class _DummyService(_ServiceOwnerActionsMixin):
+        def __init__(self) -> None:
+            self.s = settings
+            self.modules = SimpleNamespace(chat_platforms={"onebot": fake_mod})
+
+    svc = _DummyService()
+    owner_group_msg = Message(
+        platform="onebot",
+        bot_id="10000",
+        kind="group",
+        conversation_id="40000",
+        user_id="20000",
+        text="@bot 调研一下",
+        event_id="g1",
+        created_at=1000.0,
+        addressed=True,
+    )
+    assert svc._resolve_verified_reply_scope(owner_group_msg) == "onebot:40000"  # noqa: SLF001
+
+    stranger_group_msg = owner_group_msg.model_copy(update={"user_id": "30000"})
+    assert svc._resolve_verified_reply_scope(stranger_group_msg) == ""  # noqa: SLF001
+
+    unallowed_group_msg = owner_group_msg.model_copy(update={"conversation_id": "99999"})
+    assert svc._resolve_verified_reply_scope(unallowed_group_msg) == ""  # noqa: SLF001
+
+    owner_dm_msg = Message(
+        platform="onebot",
+        bot_id="10000",
+        kind="private",
+        conversation_id="20000",
+        user_id="20000",
+        text="帮我调研",
+        event_id="p1",
+        created_at=1000.0,
+        addressed=True,
+    )
+    owner_dm_scope = svc._resolve_verified_reply_scope(owner_dm_msg)  # noqa: SLF001
+    assert owner_dm_scope == "owner:20000"
+    from hakimi.social_speak import resolve_social_message
+
+    resolved_dm = resolve_social_message(svc, owner_dm_scope, event_id="dm1", created_at=1000.0)
+    assert (
+        resolved_dm is not None and resolved_dm.kind == "private" and resolved_dm.user_id == "20000"
+    )
+
+    # 4. hands_bridge delivers back to onebot:40000 and consumes event_ledger on success.
+    captured_calls: list[tuple[Message, Any]] = []
+
+    async def _fake_speak(service: Any, target_msg: Message, call: Any) -> Outcome:
+        captured_calls.append((target_msg, call))
+        return Outcome("done", "proactive_sent")
+
+    monkeypatch.setattr(hands_bridge, "speak_proactive", _fake_speak)
+
+    consumed_refs: list[str] = []
+    bg_tasks: list[asyncio.Task[Any]] = []
+    live_svc = SimpleNamespace(
+        s=settings,
+        modules=SimpleNamespace(chat_platforms={"onebot": fake_mod}),
+        store=SimpleNamespace(session_scope=lambda m: f"{m.platform}:{m.conversation_id}"),
+        event_ledger=SimpleNamespace(consume=AsyncMock(side_effect=consumed_refs.append)),
+        background=lambda coro: bg_tasks.append(asyncio.create_task(coro)),
+    )
+    bus = SimpleNamespace(service=live_svc, s=settings, clock=lambda: 1050.0)
+    await hands_bridge._hands_on_world_event(  # noqa: SLF001
+        bus,
+        SimpleNamespace(plugin_id="hands"),
+        "hands_task_completed",
+        {
+            "task_id": "ho_1",
+            "title": "开源3D工具",
+            "mode": "oneshot",
+            "reply_scope": "onebot:40000",
+        },
+        {"business_key": "hands:done:ho_1:1", "report_text": "【结论摘要】共有 3 个代表项目..."},
+    )
+    assert len(bg_tasks) == 1
+    await asyncio.gather(*bg_tasks)
+    assert len(captured_calls) == 1
+    delivered_msg, delivered_call = captured_calls[0]
+    assert delivered_msg.kind == "group"
+    assert delivered_msg.conversation_id == "40000"
+    assert delivered_call.ticket["action_type"] == "hands_direct_reply"
+    assert "3 个代表项目" in delivered_call.evidence["payload"]["report"]
+    assert consumed_refs == ["hands:hands:done:ho_1:1"]

@@ -1043,6 +1043,12 @@ class PluginBus(
                     ]
                     if clean_exit_reason:
                         rpc_params["exit_reason"] = clean_exit_reason
+                if reply_scope := str(call.ticket.get("reply_scope") or "").strip():
+                    clean_reply_scope = sanitize_sensor_text(reply_scope, self.s, max_tokens=24)[
+                        :128
+                    ]
+                    if clean_reply_scope:
+                        rpc_params["reply_scope"] = clean_reply_scope
                 try:
                     resp = await self._rpc(
                         session,
