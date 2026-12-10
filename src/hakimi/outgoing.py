@@ -1526,6 +1526,7 @@ async def deliver_proactive_jit(
     intent_id: str | None = None,
     still_allowed: Callable[[], bool] = lambda: True,
     before_delivery: Callable[[], Awaitable[bool]] | None = None,
+    allow_direct_group_reply: bool = False,
 ) -> dict:
     """Deliver JIT proactive bubbles sequentially with at-most-once ambiguity safety."""
     plan = _parse_proactive_jit_plan(service, message, raw_action_or_text)
@@ -1536,13 +1537,18 @@ async def deliver_proactive_jit(
 
     def permitted() -> bool:
         hooks = get_platform_hooks(message.platform)
-        return (
+        if not (
             still_allowed()
             and hooks is not None
-            and bool(hooks.allowed_proactive(message, service.s))
             and authorize(message, service.s)
             and (identity is None or not identity.is_muted(message.platform, message.user_id))
-        )
+        ):
+            return False
+        if allow_direct_group_reply and message.kind == "group":
+            policies = getattr(service.s, "group_policies", {}) or {}
+            scope_key = f"{message.platform}:{message.conversation_id}"
+            return policies.get(scope_key, "at_only") != "muted"
+        return bool(hooks.allowed_proactive(message, service.s))
 
     if not permitted() or not await _reserve_proactive_intent(
         service, intent_id, plan.expected_bubbles

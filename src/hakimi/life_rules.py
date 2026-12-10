@@ -66,6 +66,8 @@ def milestone_sharing(settings) -> Rule:
     def match(ev):
         if ev.importance != "high" or ev.event_type == "bili_mc_inspiration":
             return None
+        if ev.source_module == "hands" and str(ev.payload.get("reply_scope") or "").strip():
+            return None
         chosen = _select_milestone_recipient(ev, settings)
         if chosen is None:
             return None

@@ -42,6 +42,7 @@ from .drive_client import FolderDrive
 from .file_reader import FileReader
 from .gemini import GeminiGateway
 from .group_pipeline import other_mentions
+from .hands_bridge import register_hands_plugin_bus_hooks
 from .hot_ring import HotRing
 from .life_engine import LifeEngine
 from .link_preview import preview_links
@@ -350,6 +351,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         self.memes = self.modules.systems["meme_library"].library
         self.plugin_bus = self.modules.systems["plugin_bus"].plugin_bus
         register_bili_plugin_bus_hooks(self.plugin_bus)
+        register_hands_plugin_bus_hooks(self.plugin_bus)
         self.images.plugin_bus = self.plugin_bus
         self.audios.plugin_bus = self.plugin_bus
         self.files.plugin_bus = self.plugin_bus

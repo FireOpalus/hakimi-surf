@@ -39,6 +39,7 @@ WORKSPACE_ROOT = "/opt/data/workspace"
 
 _TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}\Z")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,39}\Z")
+_REPLY_SCOPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,20}:-?[A-Za-z0-9_.:-]{1,80}\Z")
 
 _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
@@ -78,6 +79,17 @@ def validate_task_id(raw: str) -> str:
     if not _TASK_ID_RE.fullmatch(cleaned):
         raise ValueError("invalid task_id format")
     return cleaned
+
+
+def sanitize_reply_scope(raw: Any) -> str:
+    cleaned = str(raw or "").strip()
+    if not cleaned or not _REPLY_SCOPE_RE.fullmatch(cleaned):
+        return ""
+    return cleaned
+
+
+def is_group_reply_scope(scope: str) -> bool:
+    return bool(scope) and not scope.startswith(("owner:", "boundowner:", "private:"))
 
 
 def compact_text(text: str, limit: int) -> str:
@@ -183,6 +195,7 @@ class TaskRecord:
     workspace_dir: str = ""
     handoff_count: int = 0
     forked_from: str = ""
+    reply_scope: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -201,6 +214,7 @@ class TaskRecord:
             "workspace_dir": self.workspace_dir,
             "handoff_count": self.handoff_count,
             "forked_from": self.forked_from,
+            "reply_scope": self.reply_scope,
         }
 
     @classmethod
@@ -232,6 +246,7 @@ class TaskRecord:
             workspace_dir=str(raw.get("workspace_dir") or f"{WORKSPACE_ROOT}/tasks/{tid}"),
             handoff_count=max(0, int(raw.get("handoff_count") or 0)),
             forked_from=str(raw.get("forked_from") or ""),
+            reply_scope=sanitize_reply_scope(raw.get("reply_scope")),
         )
 
 
@@ -407,6 +422,7 @@ class HandsSessionStore:
         model: str,
         now: float,
         forked_from: str = "",
+        reply_scope: str = "",
         status: TaskStatus = "running",
     ) -> TaskRecord:
         rec = TaskRecord(
@@ -422,6 +438,7 @@ class HandsSessionStore:
             expires_at=now + self.task_ttl_seconds,
             workspace_dir=f"{WORKSPACE_ROOT}/tasks/{task_id}",
             forked_from=forked_from,
+            reply_scope=sanitize_reply_scope(reply_scope),
         )
         self.active_tasks[task_id] = rec
         return rec

@@ -15,7 +15,9 @@ from .bot_server import is_persona_owner
 from .models import Message
 from .modules.actions import ActionCall, reject_reason
 from .outbound_actions import ChatActionTrigger
-from .security import Rejected
+from .security import Rejected, authorize
+from .social import owner_target_scope
+from .social_speak import resolve_social_message
 
 log = logging.getLogger("hakimi")
 
@@ -436,6 +438,24 @@ class _ServiceOwnerActionsMixin:
             _SWITCH_SONG_VERSION_ACTION_NAME,
         )
 
+    def _resolve_verified_reply_scope(self, context_message: Message | None) -> str:
+        """Compute a server-verified reply scope from an authenticated Owner message."""
+        if context_message is None or not is_persona_owner(context_message, self.s):
+            return ""
+        if context_message.kind == "private":
+            return owner_target_scope(self.s, context_message.platform) or ""
+        if context_message.kind == "group":
+            candidate = f"{context_message.platform}:{context_message.conversation_id}"
+            target_msg = resolve_social_message(
+                self,
+                candidate,
+                event_id="owner_action_scope_check",
+                created_at=float(getattr(context_message, "created_at", 0.0) or 0.0),
+            )
+            if target_msg is not None and authorize(target_msg, self.s):
+                return candidate
+        return ""
+
     async def _run_owner_chat_action(
         self, trigger: ChatActionTrigger, context_message: Message | None = None
     ) -> None:
@@ -519,6 +539,7 @@ class _ServiceOwnerActionsMixin:
                 return
             parsed_args = loaded
         alias = next((a for a in spec.aliases if a[0] == owner_mod), None)
+        reply_scope = self._resolve_verified_reply_scope(context_message)
         ticket = {
             "action_name": spec.name,
             "target_module": owner_mod,
@@ -527,6 +548,8 @@ class _ServiceOwnerActionsMixin:
             "target_scope": "",
             "arguments": parsed_args,
         }
+        if reply_scope:
+            ticket["reply_scope"] = reply_scope
         try:
             resolved_spec, validated = engine.resolve(ticket)
         except ValueError as exc:

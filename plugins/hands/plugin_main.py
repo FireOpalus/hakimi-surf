@@ -44,6 +44,8 @@ from .session_store import (
     compact_text,
     derive_title,
     detect_sensitive_goal,
+    is_group_reply_scope,
+    sanitize_reply_scope,
     validate_task_id,
     validate_topic_key,
 )
@@ -286,8 +288,8 @@ class HandsPlugin:
                 ActionSpec(
                     name="hands.dispatch",
                     description=(
-                        "将公开调研、网页资料整理、脚本或多步工具任务异步派发给 Hermes 双手后台执行"
-                        "（默认 24h 可追问工单，支持续办/分叉/一次性/周期专题；禁传私密记忆与凭证）"
+                        "当主人要求深度调研、对比分析、多网页资料整理、脚本处理或对已有工单追问续查时自动调用"
+                        "（无需点名双手/Hermes；异步后台执行，完成后自动发回原群或私聊；禁传私密记忆与凭证）"
                     ),
                     arguments=DISPATCH_ACTION_SCHEMA,
                     origins=["planner", "owner_chat", "admin"],
@@ -614,6 +616,7 @@ class HandsPlugin:
             }
 
         now = time.time()
+        reply_scope = sanitize_reply_scope(params.get("reply_scope"))
         target_model = self.store.resolve_model(args.model_tier)
         run_seq = self.store.next_run_seq()
         evicted: list[tuple[str, str]] = []
@@ -646,6 +649,8 @@ class HandsPlugin:
                 existing.model_tier = args.model_tier
                 existing.last_active_at = now
                 existing.expires_at = now + self.store.task_ttl_seconds
+                if reply_scope:
+                    existing.reply_scope = reply_scope
                 fork_source_session = ""
                 resumed = True
             elif args.fork_from_task_id:
@@ -669,6 +674,7 @@ class HandsPlugin:
                     model=target_model,
                     now=now,
                     forked_from=src.task_id,
+                    reply_scope=reply_scope,
                     status="running",
                 )
             elif mode == "task":
@@ -683,6 +689,7 @@ class HandsPlugin:
                     model_tier=args.model_tier,
                     model=target_model,
                     now=now,
+                    reply_scope=reply_scope,
                     status="running",
                 )
             elif mode == "topic":
@@ -712,6 +719,7 @@ class HandsPlugin:
                 resumed=resumed,
                 fork_source_session=fork_source_session,
                 topic_key=args.topic_key,
+                reply_scope=reply_scope,
             ),
             name=f"hands-run-{task_id}",
         )
@@ -755,6 +763,7 @@ class HandsPlugin:
         resumed: bool,
         fork_source_session: str,
         topic_key: str,
+        reply_scope: str = "",
     ) -> None:
         assert self._hermes is not None
         hermes = self._hermes
@@ -838,6 +847,8 @@ class HandsPlugin:
                     elif mode == "topic":
                         payload["topic_key"] = topic_key
                         payload["state_path"] = f"{WORKSPACE_ROOT}/topics/{topic_key}/state.md"
+                    if reply_scope:
+                        payload["reply_scope"] = reply_scope
                     await self.client.emit_world_event(
                         "hands_task_completed",
                         payload,
@@ -845,7 +856,7 @@ class HandsPlugin:
                         business_key=f"hands:done:{task_id}:{run_seq}",
                         summary=f"Hermes 双手完成「{title}」（工单 {task_id}）：{summary}",
                         report_text=report_text,
-                        owner_recap=True,
+                        owner_recap=not is_group_reply_scope(reply_scope),
                         chronicle_topic=f"双手任务:{title}",
                         chronicle_tags=["hands", mode],
                         write_ledger=True,
@@ -886,15 +897,18 @@ class HandsPlugin:
             await self._persist_state()
             if self.client.connected:
                 with contextlib.suppress(Exception):
+                    fail_payload: dict[str, Any] = {
+                        "task_id": task_id,
+                        "title": title,
+                        "mode": mode,
+                        "error": err_code,
+                        "due_at": now,
+                    }
+                    if reply_scope:
+                        fail_payload["reply_scope"] = reply_scope
                     await self.client.emit_world_event(
                         "hands_task_failed",
-                        {
-                            "task_id": task_id,
-                            "title": title,
-                            "mode": mode,
-                            "error": err_code,
-                            "due_at": now,
-                        },
+                        fail_payload,
                         importance="high",
                         business_key=f"hands:fail:{task_id}:{run_seq}",
                         summary=f"Hermes 双手执行「{title}」（工单 {task_id}）失败：{err_code}",
