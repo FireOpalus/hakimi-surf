@@ -10,10 +10,10 @@ fi
 targets=("$@")
 compose=(docker compose -f compose.yaml -f compose.roaming-oauth.yaml -f compose.plugins.yaml)
 
-ALL_PLUGIN_SERVICES="hakimi-plugin-weather hakimi-plugin-minecraft hakimi-plugin-bilibili hakimi-plugin-web-tools hakimi-plugin-doc-render hakimi-plugin-song-finder hakimi-plugin-telegram"
+ALL_PLUGIN_SERVICES="hakimi-plugin-weather hakimi-plugin-minecraft hakimi-plugin-bilibili hakimi-plugin-web-tools hakimi-plugin-doc-render hakimi-plugin-song-finder hakimi-plugin-telegram hakimi-plugin-hands"
 
 usage() {
-    echo "Usage: $0 {up|restart|down|status} [weather|minecraft|bilibili|web_tools|doc_render|song_finder|telegram|wave3|all ...]" >&2
+    echo "Usage: $0 {up|restart|down|status} [weather|minecraft|bilibili|web_tools|doc_render|song_finder|telegram|hands|wave3|all ...]" >&2
     exit 2
 }
 
@@ -45,6 +45,9 @@ resolve_single_target() {
             ;;
         telegram|tg|hakimi-plugin-telegram)
             echo "hakimi-plugin-telegram"
+            ;;
+        hands|hermes|hakimi-plugin-hands)
+            echo "hakimi-plugin-hands"
             ;;
         *)
             usage

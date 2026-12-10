@@ -106,3 +106,10 @@ services:
     healthcheck:
       <<: *plugin-healthcheck
       test: ["CMD", "python", "-c", "import os,pathlib,sys\nme=str(os.getpid());t=b'plugins.telegram.plugin_main'\nfor p in pathlib.Path('/proc').iterdir():\n if p.name.isdigit() and p.name!=me:\n  try:\n   if t in (p/'cmdline').read_bytes():sys.exit(0)\n  except OSError:pass\nsys.exit(1)"]
+
+  hakimi-plugin-hands:
+    <<: *plugin-base
+    command: ["python", "-m", "plugins.hands.plugin_main"]
+    healthcheck:
+      <<: *plugin-healthcheck
+      test: ["CMD", "python", "-c", "import os,pathlib,sys\nme=str(os.getpid());t=b'plugins.hands.plugin_main'\nfor p in pathlib.Path('/proc').iterdir():\n if p.name.isdigit() and p.name!=me:\n  try:\n   if t in (p/'cmdline').read_bytes():sys.exit(0)\n  except OSError:pass\nsys.exit(1)"]

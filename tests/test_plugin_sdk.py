@@ -727,6 +727,7 @@ def test_packaging_and_deploy_script_conventions():
         "hakimi-plugin-doc-render:",
         "hakimi-plugin-song-finder:",
         "hakimi-plugin-telegram:",
+        "hakimi-plugin-hands:",
         "plugins.weather.plugin_main",
         "plugins.minecraft.plugin_main",
         "plugins.bilibili.plugin_main",
@@ -734,6 +735,7 @@ def test_packaging_and_deploy_script_conventions():
         "plugins.doc_render.plugin_main",
         "plugins.song_finder.plugin_main",
         "plugins.telegram.plugin_main",
+        "plugins.hands.plugin_main",
         "dockerfile: plugins/doc_render/Dockerfile",
         "dockerfile: plugins/song_finder/Dockerfile",
         "secrets/plugins.env",
@@ -760,6 +762,7 @@ def test_packaging_and_deploy_script_conventions():
         "hakimi-plugin-doc-render",
         "hakimi-plugin-song-finder",
         "hakimi-plugin-telegram",
+        "hakimi-plugin-hands",
     }
     for svc_name, cfg in services.items():
         assert cfg.get("read_only") is True, svc_name
@@ -787,6 +790,7 @@ def test_packaging_and_deploy_script_conventions():
         "doc_render|doc-render|hakimi-plugin-doc-render",
         "song_finder|song-finder|hakimi-plugin-song-finder",
         "telegram|tg|hakimi-plugin-telegram",
+        "hands|hermes|hakimi-plugin-hands",
         "wave3)",
     ):
         assert wave3_pattern in deploy_text

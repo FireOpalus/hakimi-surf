@@ -605,6 +605,7 @@ def test_compose_plugins_shared_image_cpus_and_healthchecks() -> None:
         "hakimi-plugin-bilibili",
         "hakimi-plugin-web-tools",
         "hakimi-plugin-telegram",
+        "hakimi-plugin-hands",
     }
     dedicated_svcs = {
         "hakimi-plugin-doc-render": "hakimi-plugin-doc-render:latest",
@@ -672,7 +673,7 @@ def test_deploy_scripts_hardening_and_compose_consolidation() -> None:
     expected_all = (
         "hakimi-plugin-weather hakimi-plugin-minecraft hakimi-plugin-bilibili "
         "hakimi-plugin-web-tools hakimi-plugin-doc-render hakimi-plugin-song-finder "
-        "hakimi-plugin-telegram"
+        "hakimi-plugin-telegram hakimi-plugin-hands"
     )
     assert out["DEFAULT"] == expected_all
     assert out["ALL"] == expected_all
