@@ -25,17 +25,6 @@ JIT_TRIGGER_MESSAGE = (
     "除非当前上下文刚有人主动提起，否则绝不重复提及；"
     "私聊可自然开启新话头或挂念日常，群聊若正逢严肃争执或完全插不上嘴可将 abstain 设为 true]"
 )
-HANDS_DIRECT_REPLY_TRIGGER_GROUP = (
-    "[系统任务回流触发：BOISER 刚才在这个群里让你去做的公开调研/资料整理已经完成了。"
-    "请结合 jit_proactive_intent.module_material 里的完整调研结论，用自然清晰的公开群聊口吻"
-    "直接把核心结论与关键来源整理好发回群里给大家看；保持公开人设、不要泄露任何私密记忆，"
-    "这是明确交付结果，不要把 abstain 设为 true]"
-)
-HANDS_DIRECT_REPLY_TRIGGER_OWNER = (
-    "[系统任务回流触发：BOISER 刚才在私聊里让你去做的调研/整理任务已经完成了。"
-    "请结合 jit_proactive_intent.module_material 里的完整结果，用自然贴心的私聊口吻"
-    "直接向 BOISER 汇报核心结论、关键来源与产物路径（如有），不要把 abstain 设为 true]"
-)
 
 
 def resolve_social_message(
@@ -305,8 +294,14 @@ async def speak_proactive(
         )
     if resonance_exp_material:
         parts.append(resonance_exp_material)
-    direct_hands_reply = action_type == "hands_direct_reply"
-    material_limit = 900 if direct_hands_reply else (220 if resonance_bundle is not None else 90)
+    direct_reply = bool(ticket.get("direct_reply"))
+    default_material_limit = 900 if direct_reply else (220 if resonance_bundle is not None else 90)
+    raw_material_limit = ticket.get("material_max_tokens") if direct_reply else None
+    material_limit = (
+        max(90, min(int(raw_material_limit), 1200))
+        if isinstance(raw_material_limit, int) and not isinstance(raw_material_limit, bool)
+        else default_material_limit
+    )
     material_summary = sanitize_sensor_text(
         " | ".join(filter(None, parts)), service.s, max_tokens=material_limit
     )
@@ -385,9 +380,10 @@ async def speak_proactive(
             if cleaned_titles:
                 jit_intent["recently_shared_topics"] = cleaned_titles
 
+    raw_trigger = ticket.get("trigger_message") if direct_reply else None
     trigger_text = (
-        (HANDS_DIRECT_REPLY_TRIGGER_OWNER if private_owner else HANDS_DIRECT_REPLY_TRIGGER_GROUP)
-        if direct_hands_reply
+        raw_trigger.strip()
+        if isinstance(raw_trigger, str) and raw_trigger.strip()
         else JIT_TRIGGER_MESSAGE
     )
     payload: dict[str, Any] = {
@@ -516,10 +512,10 @@ async def speak_proactive(
         target_msg,
         raw_reply,
         reply_id=f"jit:{intent_id}",
-        intent_id=None if direct_hands_reply else intent_id,
+        intent_id=None if direct_reply else intent_id,
         still_allowed=call.still_allowed,
-        before_delivery=(owner_available if (private_owner and not direct_hands_reply) else None),
-        allow_direct_group_reply=direct_hands_reply,
+        before_delivery=(owner_available if (private_owner and not direct_reply) else None),
+        allow_direct_group_reply=direct_reply,
     )
     status = str(res.get("status", "not_dispatched"))
     if status == "sent":

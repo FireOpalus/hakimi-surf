@@ -541,9 +541,10 @@ async def test_kernel_action_prefix_schemas_and_owner_context_only_guard(setting
 
 @pytest.mark.asyncio
 async def test_group_direct_reply_scope_bridge_and_no_double_delivery(
-    settings: Any, monkeypatch: pytest.MonkeyPatch
+    settings: Any, store: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from hakimi import hands_bridge
+    from hakimi.event_ledger import EventLedger
     from hakimi.life_rules import milestone_sharing
     from hakimi.modules.actions import Outcome
     from hakimi.service_owner_actions import _ServiceOwnerActionsMixin
@@ -563,17 +564,18 @@ async def test_group_direct_reply_scope_bridge_and_no_double_delivery(
     assert emitted[-1]["payload"]["reply_scope"] == "onebot:40000"
     assert emitted[-1]["owner_recap"] is False
 
-    # 2. milestone_sharing skips hands events that already carry reply_scope (no double send).
+    # 2. milestone_sharing skips any event that already carries reply_scope (generic rule).
     rule = milestone_sharing(settings)
-    ev_direct = MilestoneEvent(
-        id="ev_1",
-        source_module="hands",
-        event_type="hands_task_completed",
-        payload={"task_id": "ho_1", "reply_scope": "onebot:40000"},
-        importance="high",
-        created_at=1000.0,
-    )
-    assert rule.match(ev_direct) is None
+    for src_mod in ("hands", "other_plugin"):
+        ev_direct = MilestoneEvent(
+            id=f"ev_{src_mod}",
+            source_module=src_mod,
+            event_type="hands_task_completed",
+            payload={"task_id": "ho_1", "reply_scope": "onebot:40000"},
+            importance="high",
+            created_at=1000.0,
+        )
+        assert rule.match(ev_direct) is None
 
     # 3. _resolve_verified_reply_scope permits authorized owner group/DM and blocks others.
     fake_mod = SimpleNamespace(
@@ -629,7 +631,20 @@ async def test_group_direct_reply_scope_bridge_and_no_double_delivery(
         resolved_dm is not None and resolved_dm.kind == "private" and resolved_dm.user_id == "20000"
     )
 
-    # 4. hands_bridge delivers back to onebot:40000 and consumes event_ledger on success.
+    # 4. hands_bridge delivers back to onebot:40000 and ACTUALLY consumes the real EventLedger row.
+    real_ledger = EventLedger(settings, store, clock=lambda: 1050.0)
+    posted = await real_ledger.post(
+        "hands",
+        "hands_task_completed",
+        "Hermes 双手完成「开源3D工具」（工单 ho_1）",
+        payload={"task_id": "ho_1", "reply_scope": "onebot:40000"},
+        dedupe_key="hands:done:ho_1:1",
+        visibility="public",
+        now=1049.0,
+    )
+    assert posted.dedupe_key == "hands:done:ho_1:1"
+    assert len(await real_ledger.read(include_owner_private=False, now=1050.0)) == 1
+
     captured_calls: list[tuple[Message, Any]] = []
 
     async def _fake_speak(service: Any, target_msg: Message, call: Any) -> Outcome:
@@ -638,13 +653,12 @@ async def test_group_direct_reply_scope_bridge_and_no_double_delivery(
 
     monkeypatch.setattr(hands_bridge, "speak_proactive", _fake_speak)
 
-    consumed_refs: list[str] = []
     bg_tasks: list[asyncio.Task[Any]] = []
     live_svc = SimpleNamespace(
         s=settings,
         modules=SimpleNamespace(chat_platforms={"onebot": fake_mod}),
         store=SimpleNamespace(session_scope=lambda m: f"{m.platform}:{m.conversation_id}"),
-        event_ledger=SimpleNamespace(consume=AsyncMock(side_effect=consumed_refs.append)),
+        event_ledger=real_ledger,
         background=lambda coro: bg_tasks.append(asyncio.create_task(coro)),
     )
     bus = SimpleNamespace(service=live_svc, s=settings, clock=lambda: 1050.0)
@@ -667,5 +681,56 @@ async def test_group_direct_reply_scope_bridge_and_no_double_delivery(
     assert delivered_msg.kind == "group"
     assert delivered_msg.conversation_id == "40000"
     assert delivered_call.ticket["action_type"] == "hands_direct_reply"
+    assert delivered_call.ticket["direct_reply"] is True
+    assert delivered_call.ticket["material_max_tokens"] == 900
+    assert "公开群聊" in delivered_call.ticket["trigger_message"]
     assert "3 个代表项目" in delivered_call.evidence["payload"]["report"]
-    assert consumed_refs == ["hands:hands:done:ho_1:1"]
+    # Real SQLite EventLedger row must be consumed (no double-prefix miss).
+    assert await real_ledger.read(include_owner_private=False, now=1051.0) == []
+
+    # 5. Also verify unprefixed business_key still consumes the canonical hands:<key> row.
+    await real_ledger.post(
+        "hands",
+        "hands_task_completed",
+        "Hermes 双手完成「私聊调研」（工单 h_2）",
+        payload={"task_id": "h_2", "reply_scope": owner_dm_scope},
+        dedupe_key="done:h_2:2",
+        visibility="public",
+        now=1052.0,
+    )
+    bg_tasks.clear()
+    await hands_bridge._hands_on_world_event(  # noqa: SLF001
+        bus,
+        SimpleNamespace(plugin_id="hands"),
+        "hands_task_completed",
+        {
+            "task_id": "h_2",
+            "title": "私聊调研",
+            "mode": "task",
+            "reply_scope": owner_dm_scope,
+        },
+        {"business_key": "done:h_2:2", "report_text": "【结论摘要】私聊结论..."},
+    )
+    await asyncio.gather(*bg_tasks)
+    dm_msg, dm_call = captured_calls[-1]
+    assert dm_msg.kind == "private"
+    assert dm_call.ticket["direct_reply"] is True
+    assert "私聊口吻" in dm_call.ticket["trigger_message"]
+    assert await real_ledger.read(include_owner_private=False, now=1053.0) == []
+
+
+def test_hands_package_init_avoids_eager_plugin_main_import() -> None:
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, plugins.hands; assert 'plugins.hands.plugin_main' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
