@@ -1133,6 +1133,9 @@ class RemoteModuleProxy(BaseModule):
                 }
             return {}
         if "context_data" in self.capabilities and self._session.ready and not self._session.closed:
+            if "owner_context_only" in self.capabilities and message is not None:
+                if message.kind != "private" or not bound_owner(message, self.settings):
+                    return {}
             try:
                 resp = await self._bus._rpc(
                     self._session,

@@ -92,6 +92,7 @@ _SCOPED_ACTION_PREFIX_OWNERS: dict[str, str] = {
     "doc_render": "doc_render",
     "song_finder": "song_finder",
     "telegram": "telegram",
+    "hands": "hands",
 }
 _SCOPED_SCENE_OWNERS: dict[str, str] = {
     "bilibili_summary": "bilibili_surf",

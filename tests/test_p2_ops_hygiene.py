@@ -249,6 +249,7 @@ def test_compose_plugins_yaml_anchor_equivalence_and_security() -> None:
             "plugins.telegram.plugin_main",
             mem_limit="192m",
         ),
+        "hakimi-plugin-hands": _expected_service("plugins.hands.plugin_main"),
     }
 
     assert set(services) == set(expected)
