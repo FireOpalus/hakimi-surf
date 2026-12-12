@@ -19,13 +19,16 @@ const colabErrorLabels={
   song_source_required:'缺少待学原曲音源，无法入队翻唱',
   ref_voice_not_found:'Drive models/ 未找到可用参考干声',
   svc_all_engines_failed:'双引擎 SVC 推理均失败',
-  invalid_song_engine:'翻唱引擎参数无效'
+  invalid_song_engine:'翻唱引擎参数无效',
+  whisper_audio_not_found:'暂存长视频音频未找到',
+  whisper_audio_sha256_mismatch:'长视频音频 SHA-256 校验失败',
+  whisper_transcribe_failed:'Colab Whisper 转写执行失败'
 };
-const colabJobTypeLabels={rvc_cover:'翻唱学歌 (SVC/RVC)',rvc_train:'RVC 音色训练'};
+const colabJobTypeLabels={rvc_cover:'翻唱学歌 (SVC/RVC)',rvc_train:'RVC 音色训练',whisper_transcribe:'长视频 Whisper 转写'};
 const colabEngineLabels={dual:'双引擎亲挑',yingmusic_svc:'YingMusic-SVC',seed_vc:'Seed-VC',rvc:'RVC'};
 const colabJobStatusLabels={queued:'排队中',dispatching:'下发中',running:'运行中',succeeded:'已完成',failed:'失败',cancelled:'已取消'};
 const colabJobStatusVariant={queued:'warn',dispatching:'warn',running:'paid',succeeded:'ok',failed:'err',cancelled:'muted'};
-const colabRequesterLabels={owner:'Owner',admin:'管理后台',song_studio:'学歌工坊',system:'系统'};
+const colabRequesterLabels={owner:'Owner',admin:'管理后台',song_studio:'学歌工坊',video_watch:'双轨看片引擎',system:'系统'};
 
 let lastColabData=null;
 let colabFormHydrated=false;
@@ -108,12 +111,17 @@ function renderColabJobsTable(jobs){
   table('colab-jobs-table',['作业 ID','类型','发起方','目标','状态','GPU / 回退','CU 消耗','时间 / 耗时','错误信息','操作'],filtered.map(job=>{
     const p=job.payload||{};
     const r=job.result&&typeof job.result==='object'?job.result:{};
-    const target=p.title||p.model_name||p.query||p.target||p.inbox_filename||'—';
+    const bvidTarget=p.bvid?(p.page&&Number(p.page)>1?(p.bvid+' P'+p.page):p.bvid):'';
+    const target=p.title||bvidTarget||p.model_name||p.query||p.target||p.inbox_filename||'—';
     const engReq=String(r.engine_requested||p.engine||'').trim();
     const engUsed=String(r.engine_used||'').trim();
     const cands=Array.isArray(r.candidates)?r.candidates:[];
     const targetMeta=[];
     if(engReq)targetMeta.push(colabEngineLabels[engReq]||engReq);
+    if(job.job_type==='whisper_transcribe'){
+      if(p.model_size)targetMeta.push('Whisper '+p.model_size);
+      if(r.segment_count!=null)targetMeta.push(r.segment_count+' 段');
+    }
     if(cands.length){
       const okCount=cands.filter(c=>c&&c.status==='succeeded').length;
       targetMeta.push(okCount+'/'+cands.length+' 候选成功'+(engUsed&&engUsed!==engReq?' → '+(colabEngineLabels[engUsed]||engUsed):''));

@@ -177,17 +177,29 @@ async function videoWatch(opts={}){
     $('video-watch-prefer-nas').checked=c.prefer_nas_media!==false;
     $('video-watch-long-audio').checked=c.allow_long_audio_keyframes!==false;
     $('video-watch-audio-seconds').value=String(c.max_audio_seconds??1800);
+    if($('video-watch-whisper-enabled'))$('video-watch-whisper-enabled').checked=c.colab_whisper_enabled!==false;
+    if($('video-watch-whisper-max-seconds'))$('video-watch-whisper-max-seconds').value=String(c.whisper_max_seconds??3600);
+    if($('video-watch-whisper-model'))$('video-watch-whisper-model').value=String(c.whisper_model||'large-v3-turbo');
     clearDirty('video-watch-policy');
   }
   const nasReady=Boolean(d.nas_media_ready);
-  $('video-watch-nas-badge').replaceChildren(pill(nasReady?'NAS 媒体通道就绪':'NAS 媒体通道未就绪',nasReady?'ok':'muted'));
+  const whisperPending=Number.isFinite(Number(d.whisper_pending_count))?Number(d.whisper_pending_count):0;
+  const whisperReady=Boolean(d.whisper_ready);
+  const badges=[pill(nasReady?'NAS 媒体通道就绪':'NAS 媒体通道未就绪',nasReady?'ok':'muted')];
+  if(whisperPending>0)badges.push(pill('Whisper 待转写 '+whisperPending+' 条','warn'));
+  else if(whisperReady)badges.push(pill('Colab Whisper 就绪','ok'));
+  else if(c.colab_whisper_enabled!==false)badges.push(pill('Colab Whisper 未就绪','muted'));
+  $('video-watch-nas-badge').replaceChildren(...badges);
   const remaining=c.daily_limit==='unlimited'?'不限次数':'剩余 '+(d.remaining_today??0)+' 次';
-  text('video-watch-state','原片分析 '+(c.enabled?'已开启':'已关闭')+' · NAS 通道'+(nasReady?'就绪':'未就绪')+' · 配置来自 '+(cfgSourceLabels[d.source]||d.source)+' · 今日已尝试 '+(d.attempts_today??0)+' 次 · '+remaining+(d.remote_cleanup_pending?' · 远端文件待清理 '+d.remote_cleanup_pending+' 个（自动重试）':''));
+  text('video-watch-state','原片分析 '+(c.enabled?'已开启':'已关闭')+' · NAS 通道'+(nasReady?'就绪':'未就绪')+' · 配置来自 '+(cfgSourceLabels[d.source]||d.source)+' · 今日已尝试 '+(d.attempts_today??0)+' 次 · '+remaining+(whisperPending?' · Whisper 排队 '+whisperPending+' 条':'')+(d.remote_cleanup_pending?' · 远端文件待清理 '+d.remote_cleanup_pending+' 个（自动重试）':''));
   table('video-watch-attempts',['时间','视频','状态','原因'],(d.recent_attempts||[]).map(x=>[dateTime(x.created),x.bvid,videoStatusLabels[x.status]||x.status,d.reasons?.[x.reason]||x.reason||'—']),'暂无最近原片分析尝试记录。');
 }
 bindFormSubmit('video-watch-policy',async()=>{
   const seconds=parseBiliInt('video-watch-seconds',180,30,900,'原片最长时长'),audioSeconds=parseBiliInt('video-watch-audio-seconds',1800,60,3600,'纯音轨最长时长'),selected=$('video-watch-limit').value;
-  await api('bili-account/video-watch','PUT',{enabled:$('video-watch-enabled').checked,max_seconds:seconds,daily_limit:selected==='unlimited'?'unlimited':Number(selected),prefer_nas_media:$('video-watch-prefer-nas').checked,allow_long_audio_keyframes:$('video-watch-long-audio').checked,max_audio_seconds:audioSeconds});
+  const whisperMaxSeconds=$('video-watch-whisper-max-seconds')?parseBiliInt('video-watch-whisper-max-seconds',3600,900,7200,'Whisper 最长时长'):3600;
+  const whisperModel=$('video-watch-whisper-model')?.value||'large-v3-turbo';
+  const whisperEnabled=$('video-watch-whisper-enabled')?$('video-watch-whisper-enabled').checked:true;
+  await api('bili-account/video-watch','PUT',{enabled:$('video-watch-enabled').checked,max_seconds:seconds,daily_limit:selected==='unlimited'?'unlimited':Number(selected),prefer_nas_media:$('video-watch-prefer-nas').checked,allow_long_audio_keyframes:$('video-watch-long-audio').checked,max_audio_seconds:audioSeconds,colab_whisper_enabled:whisperEnabled,whisper_max_seconds:whisperMaxSeconds,whisper_model:whisperModel});
   notice('看片设置已保存并立即生效');await videoWatch({forceConfig:true});
 });
 $('video-watch-reset').addEventListener('click',e=>busy(e.target,async()=>{

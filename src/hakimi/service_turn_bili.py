@@ -256,6 +256,8 @@ class _ServiceTurnBiliMixin:
                 "scope": clean_scope,
                 "summary": clean_summary,
             }
+            if watch_mode == "whisper_queued":
+                findings["whisper_queued"] = True
             if watch_reason:
                 cleaned_note = " ".join(clean_text_fn(str(watch_reason)).split()).strip()
                 if cleaned_note:
@@ -264,7 +266,9 @@ class _ServiceTurnBiliMixin:
                     except Rejected:
                         pass
             ctx.payload["bili_watch_findings"] = findings
-            ctx.payload["bili_watch_status"] = "done"
+            ctx.payload["bili_watch_status"] = (
+                "whisper_queued" if watch_mode == "whisper_queued" else "done"
+            )
         except Rejected as exc:
             if str(exc) in rethrow_errors:
                 raise

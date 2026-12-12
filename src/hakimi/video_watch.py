@@ -23,9 +23,17 @@ from .audio_media import ALLOWED_INLINE_AUDIO_MIMES, MAX_AUDIO_BYTES, ModelAudio
 from .bot_server import untrusted_input
 from .media import ModelImage
 from .security import Rejected, authorize
+from .song_remote import song_finder_online
 from .video_download_worker import WorkerError, inspect_media
 from .video_downloader import VideoDownloader
 from .video_policy import VideoWatchConfig
+from .video_whisper import (
+    WHISPER_TASKS_SCHEMA,
+    lookup_cached_whisper_transcript,
+    try_handle_long_video_whisper,
+    whisper_backend_ready,
+    whisper_status_snapshot,
+)
 
 log = logging.getLogger("hakimi")
 
@@ -36,7 +44,8 @@ _REASON_CODE_RE = re.compile(r"^[a-z0-9_]{1,48}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _MEDIA_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
-SCHEMA = """
+SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS video_watch_attempts (
  id TEXT PRIMARY KEY, day TEXT NOT NULL, bvid TEXT NOT NULL, subject TEXT NOT NULL,
  status TEXT NOT NULL, reason TEXT, created REAL NOT NULL,
@@ -44,6 +53,8 @@ CREATE TABLE IF NOT EXISTS video_watch_attempts (
 );
 CREATE INDEX IF NOT EXISTS video_watch_day ON video_watch_attempts(day);
 """
+    + WHISPER_TASKS_SCHEMA
+)
 
 LOCAL_DOWNLOAD_REASONS = (
     "download_failed",
@@ -122,6 +133,7 @@ REASONS = {
     "files_unavailable": "视频上传或处理暂不可用",
     "deadline": "原片处理超时",
     "interrupted": "服务重启中断，不自动重放",
+    "whisper_queued": "长视频已入队 Colab Whisper 异步转写",
 }
 
 
@@ -282,6 +294,8 @@ class VideoWatch:
                 if has_files
                 else 0
             )
+        whisper_pending, recent_whisper = await whisper_status_snapshot(self.store)
+        whisper_ready, _, _ = whisper_backend_ready(self.svc, settings=self.s, store=self.store)
         return {
             "config": self.config.model_dump(),
             "environment": self.env_config.model_dump(),
@@ -296,6 +310,9 @@ class VideoWatch:
             "reasons": REASONS,
             "remote_cleanup_pending": pending,
             "nas_media_ready": self._nas_media_ready(),
+            "whisper_ready": bool(self.config.colab_whisper_enabled and whisper_ready),
+            "whisper_pending_count": whisper_pending,
+            "recent_whisper_tasks": recent_whisper,
         }
 
     def bounded(self, material, query="", *, patrol=False):
@@ -354,6 +371,21 @@ class VideoWatch:
         if not isinstance(caps, (list, tuple, set, frozenset)):
             return False
         return "bili.video_fetch" in caps
+
+    async def _whisper_path_available(self, bvid: str, page: int) -> bool:
+        if not self.config.colab_whisper_enabled:
+            return False
+        cached = await lookup_cached_whisper_transcript(self.store, bvid, page, now=self.clock())
+        if cached is not None:
+            return True
+        ready, _, _ = whisper_backend_ready(self.svc, settings=self.s, store=self.store)
+        if not ready:
+            return False
+        return bool(
+            self._nas_media_ready()
+            or self._cn_delegate_ready()
+            or song_finder_online(getattr(self.svc, "plugin_bus", None))
+        )
 
     async def _verify_nas_mp4(self, path: Path, max_seconds: int) -> float:
         try:
@@ -422,11 +454,19 @@ class VideoWatch:
                 and math.isfinite(duration)
                 and duration > self.config.max_seconds
             )
+            can_whisper_long = (
+                is_too_long
+                and not payload.get("subtitle_excerpt", "").strip()
+                and self.config.colab_whisper_enabled
+                and duration >= self.config.whisper_min_seconds
+                and duration <= self.config.whisper_max_seconds
+                and await self._whisper_path_available(bvid, page)
+            )
             if not self.config.enabled:
                 reason = "disabled"
             elif self.config.daily_limit == 0:
                 reason = "daily_limit"
-            elif is_too_long and not self._cn_delegate_ready():
+            elif is_too_long and not self._cn_delegate_ready() and not can_whisper_long:
                 reason = "too_long"
             elif self.video_lock.locked():
                 reason = "busy"
@@ -952,6 +992,26 @@ class VideoWatch:
                         if hasattr(watcher, "download_credentials")
                         else dict(watcher.creds)
                     )
+                    if videoshot_only and config.colab_whisper_enabled:
+                        whisper_analysis, whisper_reason = await try_handle_long_video_whisper(
+                            self,
+                            bvid=bvid,
+                            payload=payload,
+                            subject=subject,
+                            lane=lane,
+                            message=message,
+                            deep=deep,
+                            config=config,
+                            cookies=cookies,
+                            key=key,
+                            valid=valid,
+                            page=page,
+                            cid=cid,
+                        )
+                        if whisper_analysis is not None:
+                            state, reason = "done", whisper_reason
+                            return whisper_analysis, None
+
                     if config.prefer_nas_media and self._nas_media_ready():
                         nas_analysis, nas_err = await self._try_nas_media(
                             bvid,
@@ -979,6 +1039,9 @@ class VideoWatch:
                             )
 
                     if videoshot_only:
+                        if not self._cn_delegate_ready():
+                            state, reason = "failed", "too_long"
+                            return None, "too_long"
                         analysis, sb_err = await self._try_cn_storyboard(
                             bvid,
                             payload,
