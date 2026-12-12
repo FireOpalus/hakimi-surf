@@ -1,12 +1,20 @@
 """Authenticated policy, limits, routing-model, search, filter, group, admission, and bot routes."""
 
+import collections
 import re
 import time
 from decimal import Decimal
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+
+from hakimi_plugin_sdk.doodle_schema import (
+    DOODLE_MAX_PAYLOAD_BYTES,
+    DoodleExpression,
+    DoodleLayout,
+    DoodleTheme,
+)
 
 from .admin_common import body, domain_lock, invalid_input_http_error, partial_body, service
 from .admin_dashboard_routes import Input
@@ -18,6 +26,13 @@ from .admission_policy import (
 )
 from .budget_policy import BudgetConfig
 from .debounce_policy import DebounceConfig
+from .doodle import (
+    build_diary_mood_doodle_spec,
+    build_preset_doodle_spec,
+    read_today_diary_mood_text,
+    render_doodle_async,
+    scrub_and_validate_doodle_spec,
+)
 from .gateway import FilterConfig
 from .models import Message, PlatformId
 from .policy_registry import SIMPLE_LIMIT_SPECS, PolicySpec, export_policy_schemas
@@ -101,6 +116,35 @@ class DeepSeekCredentialsBody(BaseModel):
     clear: bool = False
 
 
+class DoodlePreviewBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    mode: Literal["preset", "diary", "custom"] = "preset"
+    expression: DoodleExpression = "happy"
+    caption: str = Field(default="", max_length=120)
+    theme: DoodleTheme | None = None
+    layout: DoodleLayout = "single"
+    title: str = Field(default="", max_length=48)
+    spec_json: str | None = Field(default=None, max_length=DOODLE_MAX_PAYLOAD_BYTES)
+
+
+_DOODLE_PREVIEW_WINDOW_SECONDS = 60.0
+_DOODLE_PREVIEW_MAX_PER_WINDOW = 12
+
+
+def _check_doodle_preview_rate_limit(request: Request) -> None:
+    now = time.monotonic()
+    hits = getattr(request.app.state, "doodle_preview_hits", None)
+    if hits is None:
+        hits = collections.deque()
+        request.app.state.doodle_preview_hits = hits
+    cutoff = now - _DOODLE_PREVIEW_WINDOW_SECONDS
+    while hits and hits[0] < cutoff:
+        hits.popleft()
+    if len(hits) >= _DOODLE_PREVIEW_MAX_PER_WINDOW:
+        raise HTTPException(429, "doodle_preview_rate_limited")
+    hits.append(now)
+
+
 @router.get("/budget")
 async def budget_config(request: Request):
     return await service(request).store.budget_config_status()
@@ -181,6 +225,51 @@ def _mount_simple_limit_routes(spec: PolicySpec) -> None:
 
 for _spec in SIMPLE_LIMIT_SPECS:
     _mount_simple_limit_routes(_spec)
+
+
+@router.post("/content-tools/doodle-preview")
+async def content_tools_doodle_preview(request: Request):
+    data = await body(request, DoodlePreviewBody)
+    svc = service(request)
+    async with domain_lock(request, "doodle_preview"):
+        _check_doodle_preview_rate_limit(request)
+        if data.mode == "custom":
+            if not data.spec_json or not data.spec_json.strip():
+                raise HTTPException(400, "doodle_spec_invalid")
+            spec_input: Any = data.spec_json
+        elif data.mode == "diary":
+            day, summary_text = await read_today_diary_mood_text(svc, allow_private_summary=True)
+            spec_input = build_diary_mood_doodle_spec(day, summary_text)
+        else:
+            caption = data.caption.strip() or "吉米奈随手涂鸦测试喵~"
+            spec_input = build_preset_doodle_spec(
+                data.expression,
+                caption,
+                theme=data.theme,
+                title=data.title,
+                layout=data.layout,
+            )
+        try:
+            canonical, _ = scrub_and_validate_doodle_spec(spec_input, settings=svc.s)
+            image_bytes, mime_type, _filename = await render_doodle_async(
+                canonical,
+                plugin_bus=_plugin_bus(svc),
+                settings=svc.s,
+            )
+        except Rejected as exc:
+            code = str(exc).strip()
+            if code == "doodle_spec_invalid":
+                raise HTTPException(400, code) from None
+            if code == "doodle_too_large":
+                raise HTTPException(413, code) from None
+            if code == "doc_render_remote_unavailable":
+                raise HTTPException(503, code) from None
+            raise HTTPException(502, "render_failed") from None
+        return Response(
+            content=image_bytes,
+            media_type=mime_type,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
 
 
 @router.get("/rest-hours")

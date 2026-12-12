@@ -86,6 +86,7 @@ def _actions_have_deliverable_content(actions: Any) -> bool:
     return bool(
         actions.voice_text
         or actions.sing_song
+        or getattr(actions, "doodle_spec", None)
         or (actions.sticker is not None and actions.sticker.label)
         or actions.emoji_like
         or actions.poke_qq
@@ -217,6 +218,7 @@ class _PreGateOutcome:
     members: list[Message] | None = None
     caps_msg: Message | None = None
     aff_active: bool | None = None
+    doodle_requested: bool = False
 
 
 @dataclasses.dataclass
@@ -284,6 +286,8 @@ class TurnContext:
     owner_chat_actions: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     allow_voice: bool = False
     allow_sing_song: bool = False
+    allow_doodle: bool = False
+    doodle_requested: bool = False
     explicit_voice: bool = False
     explicit_voice_bypass: bool = False
     allowed_at: set[str] = dataclasses.field(default_factory=set)

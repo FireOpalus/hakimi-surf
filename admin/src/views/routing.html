@@ -122,8 +122,8 @@
       <div class="row"><button id="save-deepseek" type="submit" class="primary" disabled>加密保存 DeepSeek 配置</button><button id="clear-deepseek" type="button" class="danger push-end" disabled>清除密钥</button></div>
     </form>
   </div>
-  <div class="card"><div class="row between"><h2 data-nav-label="文件阅读与卡片">文本文件阅读与代码表格卡片</h2><button id="refresh-content-tools" type="button" class="secondary">刷新配置</button></div>
-    <p class="muted">开放给白名单群与获准私聊：安全读取群聊或私聊分享的小体积纯文本 / 代码 / 报错日志（严格白名单扩展名，拒绝二进制与含敏感凭据文件）；以及群聊回复含多行代码块或 Markdown 表格时自动渲染高清排版卡片图。</p>
+  <div class="card"><div class="row between"><h2 data-nav-label="文件阅读与卡片">文本文件阅读、代码卡片与随手涂鸦板</h2><button id="refresh-content-tools" type="button" class="secondary">刷新配置</button></div>
+    <p class="muted">开放给白名单群与获准私聊：安全读取群聊或私聊分享的小体积纯文本 / 代码 / 报错日志（严格白名单扩展名，拒绝二进制与含敏感凭据文件）；群聊回复含多行代码块或 Markdown 表格时自动渲染高清排版卡片图；以及零 GPU 沙盒化「小猫随手涂鸦板」（支持 /涂鸦 预设、日记心情与自由涂鸦）。</p>
     <p id="content-tools-source" class="muted"></p>
     <form id="content-tools-form">
       <div class="grid">
@@ -131,9 +131,41 @@
         <label for="text-card-mode">群聊代码与表格卡片模式 <select id="text-card-mode"><option value="rich_auto">rich_auto · 检测到代码块/表格自动发卡片图</option><option value="fallback_only">fallback_only · 仅超长折叠兜底时发图</option></select></label>
         <label for="file-max-kib">单文件大小上限（16–256 KiB）<input id="file-max-kib" type="number" min="16" max="256" step="1" required></label>
         <label for="file-daily-limit">单用户每日文件读取上限（0–100 次）<input id="file-daily-limit" type="number" min="0" max="100" step="1" required></label>
+        <label><input id="doodle-enabled" type="checkbox"> 启用小猫随手涂鸦板（QQ / Telegram 图床直发）</label>
+        <label for="doodle-daily-limit">单用户每日涂鸦上限（0–100 次，主人私聊豁免）<input id="doodle-daily-limit" type="number" min="0" max="100" step="1" required></label>
       </div>
       <div class="row"><button id="save-content-tools" type="submit" class="primary" disabled>保存配置并立即生效</button><button id="reset-content-tools" type="button" class="secondary" disabled>恢复 .env 初始值</button></div>
     </form>
+    <hr>
+    <h3>涂鸦板预设预览</h3>
+    <p class="muted">无需调用大模型，实时测试隔离 doc_render 涂鸦渲染管线（PNG 经内存 Blob URL 预览）。</p>
+    <div class="grid">
+      <label for="doodle-preview-mood">表情预设
+        <select id="doodle-preview-mood">
+          <option value="happy">happy · 开心</option>
+          <option value="smug">smug · 得意</option>
+          <option value="shock">shock · 震惊</option>
+          <option value="cry">cry · 哭哭</option>
+          <option value="sleepy">sleepy · 困倦</option>
+          <option value="angry">angry · 气鼓鼓</option>
+          <option value="uwu">uwu · 贴贴</option>
+        </select>
+      </label>
+      <label for="doodle-preview-theme">画纸主题
+        <select id="doodle-preview-theme">
+          <option value="cream">cream · 暖米纸</option>
+          <option value="lavender">lavender · 淡紫手账</option>
+          <option value="notebook">notebook · 笔记本</option>
+          <option value="night">night · 星夜黑</option>
+          <option value="pink">pink · 樱花粉</option>
+        </select>
+      </label>
+      <label for="doodle-preview-caption">气泡配字（可选）<input id="doodle-preview-caption" type="text" maxlength="120" placeholder="吉米奈随手涂鸦测试喵~"></label>
+    </div>
+    <div class="row">
+      <button id="doodle-preview-btn" type="button" class="secondary" disabled>生成涂鸦预览</button>
+    </div>
+    <div id="doodle-preview-box" class="tts-preview" hidden></div>
   </div>
 </section>
 

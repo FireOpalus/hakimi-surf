@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from hakimi_plugin_sdk.doodle_schema import sanitize_doodle_spec_json
+
 from .memes import extract_meme, validate_meme_label
 from .output_links import filter_reply_links
 from .reply_style import casual_reply, clean_chinese_punctuation, public_reply
@@ -203,6 +205,7 @@ class ChatActions(BaseModel):
     audio_gist: str | None = None
     search_query: str | None = None
     bili_lookup: BiliLookup | None = None
+    doodle_spec: str | None = None
 
 
 # Stable for BOTH personas and all tiers, including sandbox turns. Never put IDs/tags in schema.
@@ -418,6 +421,7 @@ def parse_actions(
     allow_bili_lookup: bool = False,
     allow_bili_owner_browse: bool = False,
     allow_bili_watch: bool = False,
+    allow_doodle: bool = False,
 ):
     try:
         value = json.loads(raw)
@@ -553,6 +557,20 @@ def parse_actions(
         abstain=actions.abstain,
         settings=settings,
     )
+    if (
+        allow_doodle
+        and not actions.abstain
+        and isinstance(actions.doodle_spec, str)
+        and actions.doodle_spec.strip()
+    ):
+        doodle_secrets = configured_secrets(settings) if settings else ()
+        actions.doodle_spec = sanitize_doodle_spec_json(
+            actions.doodle_spec,
+            secrets=doodle_secrets,
+            scrub_fn=lambda text, limit: safe_output(text, doodle_secrets, limit=limit),
+        )
+    else:
+        actions.doodle_spec = None
     clean = []
     for text in actions.bubbles:
         text, _ = extract_meme(text)

@@ -557,6 +557,31 @@ def _attach_capability_hints(
             "若 bili_watch_status 为错误码（如 daily_limit、bili_account_cooling_down、"
             "disabled、unavailable 等），请自然诚实地告诉对方暂时看不了这个视频。"
         )
+    if payload.get("doodle_available"):
+        doodle_hint = (
+            "你有一块「小猫随手涂鸦板」。仅当对方让你画图/涂鸦/画小漫画/画表情，"
+            "或你特别想随手画一张简笔画吐槽图时，可在 doodle_spec 填一段紧凑 JSON 字符串"
+            "（平时不画图时必须填 null，不要乱画）："
+            '{"width":768,"height":768,"theme":"cream|lavender|notebook|night|pink",'
+            '"layout":"single|grid_2x2|strip_4","title":"可选<=48字",'
+            '"signature":true,"elements":[...]}。'
+            "坐标统一归一化 0..1000（grid_2x2/strip_4 每元素填 panel:0..3），最多 64 个元素；支持："
+            "stamp(kind: cat_head/cat_ears/paw/star/sparkle/heart/sweat/anger/"
+            "music_note/fish/zzz/question/exclaim/blush/crown, cx,cy,size:20..400,"
+            "expression: happy/smug/shock/cry/sleepy/angry/uwu; cat_head即紫发异色瞳吉米奈喵)、"
+            "speech_bubble(x,y,w,h,text,tail,style: speech/thought/shout)、"
+            "text(x,y,text,font_size,align)、"
+            "stroke(points:[[x,y],...],color,width,smooth,dashed)、"
+            "line(x1,y1,x2,y2,color,width,arrow)、"
+            "rect(x,y,w,h,radius,fill,stroke)、ellipse(cx,cy,rx,ry,fill,stroke)、"
+            "polygon(points,fill,stroke)、arc(cx,cy,rx,ry,start_deg,end_deg,color,width)。"
+            '颜色一律用 #RRGGBB；可配简短 bubbles 一起发，纯发涂鸦时 bubbles 可填 [""]。'
+        )
+        if payload.get("doodle_requested"):
+            doodle_hint += (
+                "对方本轮已通过 /涂鸦 明确点名要你画一张图，请认真构图并填写合法的 doodle_spec！"
+            )
+        metadata["doodle_hint"] = doodle_hint
     if payload.get("module_context"):
         metadata["module_context"] = payload["module_context"]
     if payload.get("unshared_world_news"):
@@ -795,6 +820,7 @@ def _build_trim_pipeline(
         lambda: _pop_meta_keys(meta, "jit_proactive_intent"),
         lambda: _pop_meta_keys(meta, "voice_reply_hint"),
         lambda: _pop_meta_keys(meta, "audio_gist_hint"),
+        lambda: _pop_meta_keys(meta, "doodle_hint"),
         lambda: _pop_meta_keys(meta, "sing_song_hint", "song_catalog", "song_full_supported"),
         lambda: _trim_drop_owner_actions(state),
     ]

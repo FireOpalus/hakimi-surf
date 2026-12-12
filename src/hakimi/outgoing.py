@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .bot_server import is_persona_owner
+from .doodle import record_doodle_attempt, render_doodle_async
 from .memes import explicit_meme_request
 from .models import Message
 from .modules.adapters import farewell_send_bypass
@@ -75,6 +76,17 @@ _SONG_FALLBACK_ERRORS = frozenset(
         "song_transcode_failed",
         "song_full_unavailable",
         "invalid_song_clip",
+    }
+)
+_DOODLE_FALLBACK_ERRORS = frozenset(
+    {
+        "doc_render_remote_unavailable",
+        "doodle_spec_invalid",
+        "doodle_too_large",
+        "render_failed",
+        "image_delivery_forbidden",
+        "invalid_media_image",
+        "media_payload_too_large",
     }
 )
 
@@ -174,6 +186,23 @@ def platform_supports_quick_ack(service: RuntimeServices | Any, message: Message
 def platform_supports_full_song(message: Message) -> bool:
     """Return True when the platform supports full-length audio delivery (Telegram sendAudio)."""
     return message.platform == "telegram"
+
+
+def platform_supports_image(service: RuntimeServices | Any, message: Message) -> bool:
+    """Return True when ``message.platform`` supports outbound image delivery (QQ/Telegram/etc)."""
+    if message.platform == "onebot":
+        return has_attr(service_sender(service), "send_meme")
+    if message.platform == "qq":
+        return False
+    module = chat_module(service.s, message.platform)
+    return bool(
+        module is not None
+        and (
+            opt_attr(module, "supports_sticker", False)
+            or opt_attr(module, "supports_rich_card", False)
+        )
+        and callable(opt_attr(module, "send_media"))
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1325,6 +1354,76 @@ async def _send_reserved_sticker(
     )
 
 
+async def _deliver_doodle(
+    ctx: _DeliveryContext,
+    doodle_spec: str,
+    *,
+    has_confirmed_before: bool = False,
+) -> None:
+    if not doodle_spec:
+        return
+    if ctx.confirmed:
+        await _pace_with_typing(ctx.service, ctx.message, 0.5)
+    if not await ctx.valid():
+        raise Rejected("reply_invalidated")
+
+    fallback_reason: str | None = None
+    if not platform_supports_image(ctx.service, ctx.message):
+        fallback_reason = "image_delivery_forbidden"
+    else:
+        try:
+            image_bytes, mime_type, filename = await render_doodle_async(
+                doodle_spec,
+                plugin_bus=opt_attr(ctx.service, "plugin_bus"),
+                settings=ctx.service.s,
+            )
+            if not await ctx.valid():
+                raise Rejected("reply_invalidated")
+            receipt = await send_platform_image(
+                ctx.service,
+                ctx.message,
+                image_bytes,
+                mime_type=mime_type,
+                filename=filename,
+                reply_to=ctx.reply_to_if_first,
+                before_send=ctx.valid,
+                proactive=ctx.proactive,
+            )
+            await ctx.acknowledge("[随手涂鸦]", receipt)
+            try:
+                await record_doodle_attempt(ctx.service.store, ctx.message)
+            except Exception:
+                pass
+            return
+        except Rejected as exc:
+            code = str(exc).strip()
+            if code in _DOODLE_FALLBACK_ERRORS:
+                fallback_reason = code
+            else:
+                raise
+
+    if has_confirmed_before or ctx.confirmed:
+        return
+    if not await ctx.valid():
+        raise Rejected("reply_invalidated")
+    fallback_text = (
+        "刚想给你画张随手涂鸦，结果画板暂时掉线了喵…"
+        if fallback_reason == "doc_render_remote_unavailable"
+        else "刚想给你画张随手涂鸦，结果笔滑没画出来喵…"
+    )
+    receipt = await _send_text_bubble(
+        ctx.service,
+        ctx.message,
+        fallback_text,
+        anchor=ctx.anchor,
+        include_anchor=not ctx.confirmed,
+        targets=ctx.targets,
+        before_send=ctx.before_send,
+        apply_output=ctx.apply_output,
+    )
+    await ctx.acknowledge(fallback_text, receipt)
+
+
 async def _deliver_action_body(
     ctx: _DeliveryContext,
     reply_id: str,
@@ -1340,7 +1439,13 @@ async def _deliver_action_body(
         if isinstance(raw_sing_segment, str) and raw_sing_segment.strip()
         else None
     )
-    has_reply_body = bool(raw_bubbles or voice_text or sing_song)
+    raw_doodle_spec = actions.get("doodle_spec")
+    doodle_spec = (
+        str(raw_doodle_spec).strip()
+        if isinstance(raw_doodle_spec, str) and raw_doodle_spec.strip()
+        else ""
+    )
+    has_reply_body = bool(raw_bubbles or voice_text or sing_song or doodle_spec)
     sticker_choice = await _reserve_delivery_sticker(
         ctx.service, ctx.message, members, reply_id, actions, has_reply_body=has_reply_body
     )
@@ -1380,6 +1485,9 @@ async def _deliver_action_body(
     await _deliver_audio_attachment(
         ctx, sing_song=sing_song, sing_segment=sing_segment, voice_text=voice_text
     )
+
+    if doodle_spec:
+        await _deliver_doodle(ctx, doodle_spec, has_confirmed_before=bool(ctx.confirmed))
 
     if actions["sticker"].get("timing") != "before_text" and sticker_choice:
         if ctx.confirmed:

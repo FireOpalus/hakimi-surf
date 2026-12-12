@@ -5,7 +5,10 @@ const routingErrorLabels={
   sandbox_busy:'已有沙盒测试正在运行，请等待完成后再试',
   sandbox_requires_onebot:'沙盒模拟测试需要启用 OneBot 渠道',
   credential_in_input:'测试文本中包含敏感凭据，已拒绝执行',
-  invalid_model_settings:'模型或思考强度参数无效，请检查后重试'
+  invalid_model_settings:'模型或思考强度参数无效，请检查后重试',
+  doodle_preview_rate_limited:'涂鸦预览请求过于频繁，请稍后再试',
+  doc_render_remote_unavailable:'远程 doc_render 插件离线，暂无法渲染涂鸦预览',
+  doodle_spec_invalid:'涂鸦参数无效，请检查后重试'
 };
 const api=async(...a)=>{
   try{return await App.core.api(...a);}
@@ -303,10 +306,19 @@ function renderContentToolsCard(ct,opts={}){
     $('file-max-kib').value=Math.round(ct.config.file_max_bytes/1024);
     $('file-daily-limit').value=ct.config.file_daily_limit_per_user;
     $('text-card-mode').value=ct.config.text_card_mode;
+    $('doodle-enabled').checked=ct.config.doodle_enabled!==false;
+    $('doodle-daily-limit').value=ct.config.doodle_daily_limit_per_user??10;
     clearDirty('content-tools-form');
   }
-  text('content-tools-source','当前来源：'+(ct.source==='admin'?'后台 SQLite（重启保留）':'.env 初始值'));
-  $('save-content-tools').disabled=$('reset-content-tools').disabled=false;
+  text('content-tools-source','当前来源：'+(ct.source==='admin'?'后台 SQLite（重启保留）':'.env 初始值')+' · 涂鸦板 '+(ct.config.doodle_enabled!==false?'开启':'关闭'));
+  $('save-content-tools').disabled=$('reset-content-tools').disabled=$('doodle-preview-btn').disabled=false;
+}
+let doodlePreviewUrl='';
+function clearDoodlePreview(){
+  if(doodlePreviewUrl){URL.revokeObjectURL(doodlePreviewUrl);doodlePreviewUrl='';}
+  const box=$('doodle-preview-box');
+  box.replaceChildren();
+  box.hidden=true;
 }
 function renderSearchCard(w,opts={}){
   if(!w||!w.config)return;
@@ -406,7 +418,37 @@ for(const [btnId,formId,label,refreshCard] of [
 bindFormSubmit('debounce-form','save-debounce',async()=>{const c={};for(const [key] of debounceFields)c[key]=Number($('debounce-'+key).value);const res=await api('debounce','PUT',c);notice('防抖时间已热更新，未开始的等待批次已调整');await refreshDebounceCard(res);});
 bindFormSubmit('rate-limits-form','save-rate-limits',async()=>{const c={};for(const [key,label,min,max,_,isInt] of rateLimitFields){const v=Number($('rate-limit-'+key).value);if(!Number.isFinite(v)||v<min||v>max||(isInt&&!Number.isInteger(v)))throw Error(label+' 参数超出有效范围');c[key]=v;}if(c.send_delay_max<c.send_delay_min)throw Error('发送最长延迟不得小于最短延迟');const res=await api('rate-limits','PUT',c);notice('请求限流与发送延迟已保存并立即生效');await refreshRateLimitsCard(res);});
 bindFormSubmit('image-limits-form','save-image-limits',async()=>{const mib=Number($('img-max-mib').value),mp=Number($('img-max-mp').value),std=Number($('img-std-edge').value),tall=Number($('img-tall-edge').value);if(!Number.isFinite(mib)||mib<1||mib>20)throw Error('原图大小上限须为 1–20 MiB');if(!Number.isFinite(mp)||mp<1||mp>80)throw Error('原图总像素上限须为 1–80 MP');if(!Number.isInteger(std)||std<512||std>2560)throw Error('常规图长边须为 512–2560 的整数');if(!Number.isInteger(tall)||tall<1024||tall>4096||tall<std)throw Error('长截图长边须为 1024–4096 的整数且不得小于常规图长边');const bytes=Math.min(20971520,Math.max(1048576,Math.round(mib*1048576))),pixels=Math.min(80000000,Math.max(65536,Math.round(mp*1000000)));const res=await api('image-limits','PUT',{image_max_bytes:bytes,image_max_pixels:pixels,image_standard_max_edge:std,image_tall_max_edge:tall});notice('图片尺寸与压缩设置已保存并立即生效');await refreshImageLimitsCard(res);});
-bindFormSubmit('content-tools-form','save-content-tools',async()=>{const kib=Number($('file-max-kib').value),daily=Number($('file-daily-limit').value);if(!Number.isInteger(kib)||kib<16||kib>256)throw Error('单文件大小上限须为 16–256 KiB 的整数');if(!Number.isInteger(daily)||daily<0||daily>100)throw Error('单用户每日上限须为 0–100 的整数');const res=await api('content-tools','PUT',{file_read_enabled:$('file-read-enabled').checked,file_max_bytes:kib*1024,file_daily_limit_per_user:daily,text_card_mode:$('text-card-mode').value});notice('文件阅读与卡片设置已保存并立即生效');await refreshContentToolsCard(res);});
+bindFormSubmit('content-tools-form','save-content-tools',async()=>{const kib=Number($('file-max-kib').value),daily=Number($('file-daily-limit').value),doodleDaily=Number($('doodle-daily-limit').value);if(!Number.isInteger(kib)||kib<16||kib>256)throw Error('单文件大小上限须为 16–256 KiB 的整数');if(!Number.isInteger(daily)||daily<0||daily>100)throw Error('单用户每日上限须为 0–100 的整数');if(!Number.isInteger(doodleDaily)||doodleDaily<0||doodleDaily>100)throw Error('单用户每日涂鸦上限须为 0–100 的整数');const res=await api('content-tools','PUT',{file_read_enabled:$('file-read-enabled').checked,file_max_bytes:kib*1024,file_daily_limit_per_user:daily,text_card_mode:$('text-card-mode').value,doodle_enabled:$('doodle-enabled').checked,doodle_daily_limit_per_user:doodleDaily});notice('文件阅读、卡片与涂鸦板设置已保存并立即生效');await refreshContentToolsCard(res);});
+$('doodle-preview-btn').addEventListener('click',e=>busy(e.target,async()=>{
+  const payload={
+    mode:'preset',
+    expression:$('doodle-preview-mood').value||'happy',
+    theme:$('doodle-preview-theme').value||'cream',
+    caption:$('doodle-preview-caption').value.trim()
+  };
+  const r=await App.core.apiRaw('content-tools/doodle-preview','POST',JSON.stringify(payload),{
+    contentType:'application/json',
+    timeout:30000,
+    mapError:code=>routingErrorLabels[code]||code
+  });
+  if(!App.core.token)return;
+  const blob=await r.blob();
+  clearDoodlePreview();
+  doodlePreviewUrl=URL.createObjectURL(blob);
+  const head=el('div',undefined,'tts-preview-head');
+  const closeBtn=el('button','关闭预览','secondary');
+  closeBtn.type='button';
+  closeBtn.addEventListener('click',clearDoodlePreview);
+  head.append(el('span','涂鸦预览（'+payload.expression+' · '+payload.theme+' · '+blob.size+' 字节）'),closeBtn);
+  const img=document.createElement('img');
+  img.alt='小猫随手涂鸦板预览';
+  img.width=384;
+  img.src=doodlePreviewUrl;
+  const box=$('doodle-preview-box');
+  box.replaceChildren(head,img);
+  box.hidden=false;
+  notice('涂鸦预览已生成');
+}));
 bindFormSubmit('search-form','save-search',async()=>{const daily=Number($('search-limit').value),monthly=Number($('search-monthly-limit').value);if(!Number.isInteger(daily)||daily<0||daily>500)throw Error('每日搜索上限须为 0–500 的整数');if(!Number.isInteger(monthly)||monthly<0||monthly>100000)throw Error('每月 Google 免费上限须为 0–100000 的整数');const res=await api('web-search','PUT',{enabled:$('search-enabled').checked,daily_limit:daily,monthly_google_limit:monthly});notice('联网配置已保存并立即生效');await refreshSearchCard(res,{forceSearch:true,forceDeepseek:false});});
 bindFormSubmit('deepseek-form','save-deepseek',async()=>{const res=await api('web-search/deepseek','POST',{api_key:$('deepseek-key').value.trim(),base_url:$('deepseek-base-url').value.trim(),model:$('deepseek-model').value.trim()});$('deepseek-key').value='';notice('DeepSeek 备用搜索配置已加密保存');await refreshSearchCard(res,{forceSearch:false,forceDeepseek:true});});
 $('clear-deepseek').addEventListener('click',e=>busy(e.target,async()=>{
@@ -691,10 +733,11 @@ trackDirty('filter-policy','Decisions 阈值');
 onLogout(()=>{
   thinkingReady=false;thinkingDirty=false;scenePolicy=null;sceneEdits.clear();genCapFields={};
   auditExpandedKeys.clear();auditRevealedExcerpts.clear();
+  clearDoodlePreview();
   for(const id of ['prov-cred-pills','prov-sessions-table','thinking-fields','primary-model','gen-caps-fields','debounce-fields','rate-limits-fields','decision-audit','scores'])$(id).replaceChildren();
   for(const id of ['prov-cred-status','prov-policy-source','thinking-source','thinking-edit-state','gen-caps-source','debounce-source','rate-limits-source','image-limits-source','content-tools-source','search-status','deepseek-status','filter-source','decision-raw','preview-meta'])text(id,'');
   text('decision-result','尚未运行');text('preview-text','尚未运行');
-  for(const id of ['prov-save-creds','prov-save-policy','prov-reset-policy','prov-add-session-policy','qq-privacy-default-save','primary-model','thinking-all','apply-thinking-all','save-thinking','reset-thinking','save-gen-caps','reset-gen-caps','save-debounce','reset-debounce','save-rate-limits','reset-rate-limits','save-image-limits','reset-image-limits','save-content-tools','reset-content-tools','save-search','reset-search','save-deepseek','clear-deepseek'])$(id).disabled=true;
+  for(const id of ['prov-save-creds','prov-save-policy','prov-reset-policy','prov-add-session-policy','qq-privacy-default-save','primary-model','thinking-all','apply-thinking-all','save-thinking','reset-thinking','save-gen-caps','reset-gen-caps','save-debounce','reset-debounce','save-rate-limits','reset-rate-limits','save-image-limits','reset-image-limits','save-content-tools','reset-content-tools','doodle-preview-btn','save-search','reset-search','save-deepseek','clear-deepseek'])$(id).disabled=true;
 });
 
 Object.defineProperties(App.views,{

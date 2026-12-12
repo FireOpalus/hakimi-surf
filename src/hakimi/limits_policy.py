@@ -80,9 +80,11 @@ class ImageLimitsConfig(_LimitsBase):
 
 
 class ContentToolsConfig(_LimitsBase):
-    """Hot-configurable text/code file reader limits and rich Markdown card mode."""
+    """Hot-configurable text/code file reader limits, rich Markdown card mode, and doodle board."""
 
     file_read_enabled: StrictBool = True
     file_max_bytes: StrictInt = Field(default=131_072, ge=16_384, le=262_144)
     file_daily_limit_per_user: StrictInt = Field(default=15, ge=0, le=100)
     text_card_mode: Literal["rich_auto", "fallback_only"] = "rich_auto"
+    doodle_enabled: StrictBool = True
+    doodle_daily_limit_per_user: StrictInt = Field(default=10, ge=0, le=100)

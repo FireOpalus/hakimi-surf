@@ -24,7 +24,16 @@ from hakimi_plugin_sdk import (
     resolve_plugin_connection_env,
     run_plugin_main,
 )
+from hakimi_plugin_sdk.doodle_schema import (
+    DOODLE_LAYOUTS,
+    DOODLE_MAX_OUTPUT_BYTES,
+    DOODLE_MAX_PAYLOAD_BYTES,
+    DOODLE_MAX_PIXELS,
+    DOODLE_STAMP_KINDS,
+    DOODLE_THEMES,
+)
 
+from .doodle import DoodleRenderError, render_doodle_bytes
 from .parser import (
     ALLOWED_RICH_DOC_EXTENSIONS,
     DEFAULT_MAX_CHARS,
@@ -56,6 +65,7 @@ _T = TypeVar("_T")
 PLUGIN_ID = "doc_render"
 ACTION_READ_FILE = "doc_render.read_file"
 ACTION_RENDER_CARD = "doc_render.render_card"
+ACTION_RENDER_DOODLE = "doc_render.render_doodle"
 
 MAX_BLOB_BYTES = 16 * 1024 * 1024
 DEFAULT_PARSE_TIMEOUT_SECONDS = 15.0
@@ -160,6 +170,29 @@ _RENDER_CARD_ACTION_SCHEMA: dict[str, Any] = {
 }
 
 
+class RenderDoodleArgs(BaseModel):
+    """Strict wrapper schema when `doc_render.render_doodle` is invoked with `spec_json`."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    spec_json: str = Field(min_length=2, max_length=DOODLE_MAX_PAYLOAD_BYTES)
+
+
+_RENDER_DOODLE_ACTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "spec_json": {
+            "type": "string",
+            "min_length": 2,
+            "max_length": DOODLE_MAX_PAYLOAD_BYTES,
+            "description": "严格受限的 DoodleSpec 声明式涂鸦 JSON 载荷",
+        },
+    },
+    "required": ["spec_json"],
+}
+
+
 class DocRenderPlugin:
     """Sandboxed out-of-process document parser and Pillow card renderer plugin."""
 
@@ -187,7 +220,7 @@ class DocRenderPlugin:
             plugin_id=PLUGIN_ID,
             token=token,
             display_name="文档解析与卡片渲染",
-            description="沙盒化富文档解析（文本/PDF/Office）与 Pillow Markdown 卡片渲染",
+            description="沙盒化富文档解析（文本/PDF/Office）、Pillow Markdown 卡片与随手涂鸦板渲染",
             scopes=("actions",),
             node_region="KR",
             admin_panel=None,
@@ -216,6 +249,14 @@ class DocRenderPlugin:
                     timeout_seconds=30.0,
                     handler=self._handle_render_card,
                 ),
+                ActionSpec(
+                    name=ACTION_RENDER_DOODLE,
+                    description="使用 Pillow 2x 超采样将声明式 JSON 涂鸦板渲染为有界 PNG 或 JPEG",
+                    arguments=_RENDER_DOODLE_ACTION_SCHEMA,
+                    origins=["admin"],
+                    timeout_seconds=30.0,
+                    handler=self._handle_render_doodle,
+                ),
             ),
             initial_status=self.status_snapshot(),
             connect_factory=connect_factory,
@@ -227,9 +268,14 @@ class DocRenderPlugin:
         return {
             "rich_formats": sorted(ext.lstrip(".") for ext in ALLOWED_RICH_DOC_EXTENSIONS),
             "card_themes": sorted(CARD_THEMES.keys()),
+            "doodle_themes": list(DOODLE_THEMES),
+            "doodle_layouts": list(DOODLE_LAYOUTS),
+            "doodle_stamps": list(DOODLE_STAMP_KINDS),
             "max_doc_bytes": MAX_DOCUMENT_BYTES,
             "max_card_bytes": MAX_CARD_BYTES,
             "max_card_pixels": MAX_RENDER_PIXELS,
+            "max_doodle_bytes": DOODLE_MAX_OUTPUT_BYTES,
+            "max_doodle_pixels": DOODLE_MAX_PIXELS,
             "pypdf_available": _has_pypdf(),
         }
 
@@ -356,6 +402,48 @@ class DocRenderPlugin:
         except TimeoutError:
             raise PluginRpcError("render_failed", "card rendering timed out") from None
         except CardRenderError as exc:
+            raise PluginRpcError(exc.code, exc.message) from None
+
+        return BlobResult(
+            data=rendered.to_metadata(),
+            blob=rendered.image_bytes,
+            mime_type=rendered.mime_type,
+            filename=rendered.filename,
+        )
+
+    async def _handle_render_doodle(self, params: dict[str, Any]) -> BlobResult:
+        raw_args = params.get("arguments")
+        if not isinstance(raw_args, dict):
+            raise PluginRpcError("doodle_spec_invalid", "invalid arguments")
+
+        spec_input: str | dict[str, Any]
+        if "spec_json" in raw_args:
+            try:
+                args = RenderDoodleArgs.model_validate(raw_args)
+            except ValidationError:
+                raise PluginRpcError(
+                    "doodle_spec_invalid", "invalid render_doodle arguments"
+                ) from None
+            if len(args.spec_json.encode("utf-8")) > DOODLE_MAX_PAYLOAD_BYTES:
+                raise PluginRpcError("doodle_spec_invalid", "doodle payload exceeds limit")
+            spec_input = args.spec_json
+        else:
+            spec_input = raw_args
+
+        deadline = time.monotonic() + self.render_timeout_seconds
+        try:
+            rendered = await self._run_bounded(
+                functools.partial(
+                    render_doodle_bytes,
+                    spec_input,
+                    max_bytes=DOODLE_MAX_OUTPUT_BYTES,
+                    deadline=deadline,
+                ),
+                timeout_seconds=self.render_timeout_seconds,
+            )
+        except TimeoutError:
+            raise PluginRpcError("render_failed", "doodle rendering timed out") from None
+        except DoodleRenderError as exc:
             raise PluginRpcError(exc.code, exc.message) from None
 
         return BlobResult(

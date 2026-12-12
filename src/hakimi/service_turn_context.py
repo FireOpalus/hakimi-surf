@@ -8,8 +8,9 @@ import time
 from typing import Any
 
 from .bot_server import is_persona_owner
+from .doodle import doc_render_doodle_online, doodle_quota_remaining
 from .mentions import valid_at_targets
-from .outgoing import platform_supports_full_song
+from .outgoing import platform_supports_full_song, platform_supports_image
 from .service_turn_types import TurnContext, _build_silent_poke_hint, _resolve_facade
 from .voice_reply import explicit_voice_request
 
@@ -103,6 +104,7 @@ class _ServiceTurnContextMixin:
             if ctx_results.get("ws_summary"):
                 ctx.payload["world_state_summary"] = ctx_results["ws_summary"]
             self._populate_owner_and_voice_context(ctx)
+            await self._populate_doodle_context(ctx)
         self._compute_allowed_at(ctx)
 
     def _apply_affection_context(
@@ -198,6 +200,35 @@ class _ServiceTurnContextMixin:
                 "platform_supports_full_song", platform_supports_full_song
             )
             ctx.payload["song_full_supported"] = full_song_fn(message)
+
+    async def _populate_doodle_context(self, ctx: TurnContext) -> None:
+        message = ctx.message
+        if (
+            ctx.sandbox
+            or not bool(getattr(self.s, "doodle_enabled", True))
+            or self.bot_guard.known_bot(message)
+            or (ctx.aff_active and not ctx.caps.allow_sticker)
+        ):
+            ctx.allow_doodle = False
+            return
+        image_supported_fn = _resolve_facade("platform_supports_image", platform_supports_image)
+        if not image_supported_fn(self, message):
+            ctx.allow_doodle = False
+            return
+        if not doc_render_doodle_online(getattr(self, "plugin_bus", None)):
+            ctx.allow_doodle = False
+            return
+        quota_ok, _used, _limit = await doodle_quota_remaining(
+            self.store,
+            message,
+            self.s,
+            is_owner_private=(not ctx.public),
+        )
+        ctx.allow_doodle = bool(quota_ok)
+        if ctx.allow_doodle:
+            ctx.payload["doodle_available"] = True
+            if ctx.doodle_requested:
+                ctx.payload["doodle_requested"] = True
 
     def _compute_allowed_at(self, ctx: TurnContext) -> None:
         message = ctx.message

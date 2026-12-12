@@ -19,10 +19,24 @@ from .affection import _validate_platform_user
 from .audio_media import is_direct_audio
 from .bili_drafts import DRAFT_ID_RE, MAX_DRAFT_IMAGES, MAX_DRAFT_INPUT_IMAGE_BYTES
 from .bot_server import is_persona_owner
+from .doodle import (
+    build_diary_mood_doodle_spec,
+    build_preset_doodle_spec,
+    can_render_doodle,
+    doc_render_doodle_online,
+    doodle_quota_remaining,
+    read_today_diary_mood_text,
+    resolve_doodle_mood,
+    scrub_and_validate_doodle_spec,
+)
 from .memes import MAX_UPLOAD_BYTES, validate_meme_label
 from .models import Message
 from .outbound_actions import MAX_SING_SEGMENT_CHARS
-from .outgoing import platform_supports_full_song, resolve_platform_voice_capability
+from .outgoing import (
+    platform_supports_full_song,
+    platform_supports_image,
+    resolve_platform_voice_capability,
+)
 from .roaming_logger import redact_public_summary
 from .security import CREDENTIAL_RE, Rejected, clean_text, safe_output
 from .songs import DEFAULT_COVER_ENGINE, normalize_cover_engine, normalize_take_key
@@ -41,6 +55,7 @@ HELP = """哈基米在这里。私聊可直接提问或发 B 站视频；群聊�
 /watch-video（随 B 站链接或引用视频发送）：请求原片画面/音频分析（默认优先读字幕与热评摘要）
 /歌单（或 /songs）：查看哈基米已学会的翻唱歌单与段落目录
 /唱 <歌名> [完整版|段落名|起始-结束]（或 /sing、/点歌）：点唱歌曲或指定段落（Telegram 支持完整版）
+/涂鸦 [预设 表情 配字 | 日记 | 描述]（或 /doodle）：小猫随手涂鸦板（预设/日记心情或现场构图）
 /哈基米 记忆 开：为当前私聊或本群启用短期与双轨记忆
 /哈基米 记忆 关 或 /哈基米 清空：关闭并删除当前会话记忆
 外部 Bot 默认按阈值限流；群内记忆与策略由配置中的主人管理，私聊记忆绝不进入群聊。
@@ -547,6 +562,125 @@ class SingCommandReply(str):
         obj.bubbles = bubbles
         obj.explicit_voice = explicit_voice
         return obj
+
+
+class DoodleCommandReply(str):
+    """Structured string reply instructing the turn pipeline to queue a 0-Token doodle delivery."""
+
+    doodle_spec: str
+    bubbles: tuple[str, ...]
+
+    def __new__(
+        cls,
+        text: str,
+        *,
+        doodle_spec: str,
+        bubbles: tuple[str, ...] = ("",),
+    ) -> DoodleCommandReply:
+        obj = super().__new__(cls, text)
+        obj.doodle_spec = doodle_spec
+        obj.bubbles = bubbles
+        return obj
+
+
+_DOODLE_HELP = (
+    "小猫随手涂鸦板用法：\n"
+    "• /涂鸦 预设 [表情] [配字]：0-Token 快速画吉米奈表情涂鸦"
+    "（表情：happy/smug/shock/cry/sleepy/angry/uwu 或 开心/得意/震惊/哭/困/生气/撒娇）\n"
+    "• /涂鸦 日记：只读参考今日巡逻日记画一张心情涂鸦（不写入云端）\n"
+    "• /涂鸦 <画面描述>：让哈基米现场自由构图画一张简笔画\n"
+    "示例：/涂鸦 预设 smug 下班啦！ 或 /涂鸦 画一只在敲代码的猫猫"
+)
+_DOODLE_HELP_TOKENS = frozenset({"help", "帮助", "?"})
+_DOODLE_PRESET_TOKENS = frozenset({"preset", "预设", "快速"})
+_DOODLE_DIARY_TOKENS = frozenset({"diary", "日记", "今日日记"})
+
+
+async def _check_doodle_command_guards(
+    service: Any, message: Message, *, require_remote_online: bool
+) -> str | None:
+    if not bool(getattr(service.s, "doodle_enabled", True)):
+        return "小猫随手涂鸦板当前已在后台关闭哦~"
+    if not platform_supports_image(service, message):
+        return "当前聊天平台暂不支持发送涂鸦图片哦~"
+    bus = getattr(service, "plugin_bus", None)
+    if require_remote_online:
+        if not doc_render_doodle_online(bus):
+            return "涂鸦画板服务（doc_render）暂时离线，稍后再让我自由画画吧~"
+    elif not can_render_doodle(bus):
+        return "涂鸦画板服务（doc_render）暂时离线，稍后再试吧~"
+
+    is_owner = is_persona_owner(message, service.s)
+    aff = getattr(getattr(getattr(service, "store", None), "runtime", None), "affection", None)
+    if aff is not None and getattr(getattr(aff, "config", None), "enabled", False) and not is_owner:
+        caps = await aff.capabilities_for(message)
+        if not getattr(caps, "allow_sticker", True):
+            return "我现在不太想画画呢。"
+
+    is_owner_private = message.kind == "private" and is_owner
+    allowed, _used, _limit = await doodle_quota_remaining(
+        service.store, message, service.s, is_owner_private=is_owner_private
+    )
+    if not allowed:
+        return "今天涂鸦画太多啦，笔尖都秃了，明天再画吧~"
+    return None
+
+
+async def handle_doodle_command(service: Any, message: Message, raw_args: str) -> str | None:
+    stripped = raw_args.strip()
+    if not stripped:
+        return _DOODLE_HELP
+    parts = stripped.split(None, 1)
+    first = parts[0].strip()
+    first_low = first.lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if first_low in _DOODLE_HELP_TOKENS and not rest:
+        return _DOODLE_HELP
+
+    if first_low in _DOODLE_PRESET_TOKENS:
+        blocked = await _check_doodle_command_guards(service, message, require_remote_online=False)
+        if blocked is not None:
+            return blocked
+        mood = "happy"
+        caption = rest
+        if rest:
+            sub = rest.split(None, 1)
+            resolved = resolve_doodle_mood(sub[0])
+            if resolved is not None:
+                mood = resolved
+                caption = sub[1].strip() if len(sub) > 1 else ""
+        try:
+            spec = build_preset_doodle_spec(mood, caption)
+            canonical, _ = scrub_and_validate_doodle_spec(spec, settings=service.s)
+        except Rejected:
+            return "配字里包含不允许输出的内容，换句话再画吧~"
+        return DoodleCommandReply("涂鸦画好啦喵~", doodle_spec=canonical, bubbles=("",))
+
+    if first_low in _DOODLE_DIARY_TOKENS and not rest:
+        blocked = await _check_doodle_command_guards(service, message, require_remote_online=False)
+        if blocked is not None:
+            return blocked
+        allow_private = message.kind == "private" and is_persona_owner(message, service.s)
+        day, summary_text = await read_today_diary_mood_text(
+            service, allow_private_summary=allow_private
+        )
+        try:
+            spec = build_diary_mood_doodle_spec(day, summary_text)
+            canonical, _ = scrub_and_validate_doodle_spec(spec, settings=service.s)
+        except Rejected:
+            return "今日日记涂鸦生成失败，稍后再试吧~"
+        return DoodleCommandReply(
+            f"今日巡逻心情涂鸦（{day}）画好啦喵~",
+            doodle_spec=canonical,
+            bubbles=("",),
+        )
+
+    # Freeform `/涂鸦 <prompt>` passes through to the main chat model with doodle_requested=True.
+    blocked = await _check_doodle_command_guards(service, message, require_remote_online=True)
+    if blocked is not None:
+        return blocked
+    return None
 
 
 def _format_duration_mmss(seconds: float | int) -> str:
@@ -1604,6 +1738,15 @@ def build_default_command_registry() -> CommandRegistry:
         dotall=False,
         permission="public",
         description="点唱翻唱歌曲（支持完整版、段落名或时间范围）",
+    )
+    registry.register(
+        "/涂鸦",
+        handle_doodle_command,
+        aliases=("/doodle",),
+        prefix_aliases=("涂鸦",),
+        dotall=True,
+        permission="public",
+        description="小猫随手涂鸦板（预设、今日日记心情或自由画面描述）",
     )
     registry.register(
         "/学歌",

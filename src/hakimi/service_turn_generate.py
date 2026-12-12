@@ -52,6 +52,7 @@ class _ServiceTurnGenerateMixin:
             or ctx.payload.get("url_context_findings")
             or ctx.file_attachments
             or ctx.late_images
+            or (ctx.doodle_requested and ctx.allow_doodle)
             or any(i.resolution == "high" for i in ctx.images)
         ) and tier < 2:
             tier = 2
@@ -190,6 +191,7 @@ class _ServiceTurnGenerateMixin:
             allow_bili_lookup=allow_bili_lookup,
             allow_bili_owner_browse=allow_bili_owner_browse,
             allow_bili_watch=allow_bili_watch,
+            allow_doodle=ctx.allow_doodle,
         )
         if (
             allow_bili_watch_only

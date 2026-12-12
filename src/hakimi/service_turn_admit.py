@@ -16,7 +16,7 @@ from .affection_rules import (
 )
 from .audio_media import is_direct_audio
 from .bot_server import is_persona_owner
-from .commands import SingCommandReply
+from .commands import DoodleCommandReply, SingCommandReply
 from .group_pipeline import other_mentions, record_line
 from .models import Message
 from .outgoing import platform_supports_typing, send_platform_typing
@@ -124,6 +124,7 @@ class _ServiceTurnAdmitMixin:
             direct_chat=direct_chat,
             direct=direct,
             deep=deep,
+            doodle_requested=pre_gate.doodle_requested,
             img_limit=img_limit,
             affection_prob_skip=pre_gate.affection_prob_skip,
             silent_poke_settled_users=pre_gate.silent_poke_settled_users,
@@ -373,9 +374,51 @@ class _ServiceTurnAdmitMixin:
                     },
                 )
                 return None
+            if isinstance(fixed, DoodleCommandReply):
+                epoch = await session_epoch_fn(self.sessions, message)
+                public = not (message.kind == "private" and is_owner_fn(message, self.s))
+                reply_id_anchor = (
+                    message.event_id
+                    if message.kind == "group" and re.fullmatch(r"-?[0-9]{1,30}", message.event_id)
+                    else None
+                )
+                await self.store.enqueue_reply(
+                    job["id"],
+                    message,
+                    "\n".join(fixed.bubbles),
+                    session_epoch=epoch,
+                    participants=members,
+                    allowed_at_qqs=set(),
+                    actions={
+                        "abstain": False,
+                        "bubbles": list(fixed.bubbles),
+                        "anchor": {"reply_id": reply_id_anchor, "mentions": []},
+                        "sticker": {"label": None, "timing": "after_text"},
+                        "image_digest": None,
+                        "emoji_like": None,
+                        "poke_qq": None,
+                        "save_meme_label": None,
+                        "set_longnick": None,
+                        "folded": None,
+                        "watermark": watermark,
+                        "source_ids": [m.event_id for m in members],
+                        "public": public,
+                        "allow_text_card": False,
+                        "doodle_spec": fixed.doodle_spec,
+                    },
+                )
+                return None
             await self.store.enqueue_reply(job["id"], message, self.output(fixed))
             return None
         direct = message.command_text if message.command_text is not None else message.text
+        doodle_prefix_pat = (
+            r"^(?:/涂鸦|/doodle|" + re.escape(self.s.command_prefix) + r"\s*涂鸦)\s+(.+)$"
+        )
+        doodle_requested = (
+            (not has_direct_audio)
+            and not self.bot_guard.known_bot(message)
+            and bool(re.match(doodle_prefix_pat, direct.strip(), re.DOTALL | re.IGNORECASE))
+        )
         deep_match = re.fullmatch(r"/deep(?:\s+(.*))?", direct, re.DOTALL)
         deep = (
             (not has_direct_audio)
@@ -486,6 +529,7 @@ class _ServiceTurnAdmitMixin:
             members=updated_members,
             caps_msg=updated_caps_msg,
             aff_active=updated_aff_active,
+            doodle_requested=doodle_requested,
         )
 
     def _neighbour_bot_allowed(self, message: Message) -> bool:
