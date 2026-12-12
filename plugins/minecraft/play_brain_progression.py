@@ -1,0 +1,629 @@
+"""Progression stage tracking, build-idea ring, ledger sync, and cave descent observation."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+from typing import Any
+
+from hakimi_plugin_sdk.mc_common import build_plan_dedupe_key
+
+from .play_brain_models import (
+    _COLLAPSE_WS_RE,
+    _DEATH_DESPAWN_SECONDS,
+    _MAX_PENDING_BUILD_IDEAS,
+    _MILESTONE_WORTHY_STAGES,
+    _PROGRESSION_STAGE_LABELS,
+    _PROGRESSION_STAGE_ORDER,
+    _PROGRESSION_STATE_KEY,
+    _clean_text,
+    _sanitize_text,
+    _scrub_patterns,
+    normalize_dimension,
+    normalize_item_alias,
+)
+
+log = logging.getLogger("hakimi_plugin_minecraft")
+
+_GEAR_SUMMARY_PRIORITY: tuple[str, ...] = (
+    "netherite_pickaxe",
+    "diamond_pickaxe",
+    "iron_pickaxe",
+    "stone_pickaxe",
+    "wooden_pickaxe",
+    "diamond_sword",
+    "iron_sword",
+    "shield",
+    "diamond_chestplate",
+    "iron_chestplate",
+    "golden_helmet",
+    "golden_boots",
+    "water_bucket",
+    "flint_and_steel",
+    "ender_eye",
+    "blaze_rod",
+    "obsidian",
+)
+
+
+def _stage_rank(stage: str) -> int:
+    return _PROGRESSION_STAGE_ORDER.get(str(stage or "").strip(), -1)
+
+
+class _PlayBrainProgressionMixin:
+    """Mixin managing progression tiers, build ideas, milestones, and surface/cave tracking."""
+
+    def current_progression_stage(self, snap: Any | None = None) -> str:
+        """Return live progression stage when online, or persisted cached stage when offline."""
+        target = self.plugin.snapshot if snap is None else snap
+        if bool(getattr(target, "connected", False)):
+            return self._compute_progression_stage(target)
+        if self._progression.progression_stage in _PROGRESSION_STAGE_ORDER:
+            return self._progression.progression_stage
+        if self._progression.highest_stage in _PROGRESSION_STAGE_ORDER:
+            return self._progression.highest_stage
+        return self._compute_progression_stage(target)
+
+    def _build_gear_summary(self, snap: Any) -> str:
+        """Build a concise, canonical-ID-only gear summary from equipment and inventory."""
+        seen: list[str] = []
+        raw_eq = getattr(snap, "equipment", None)
+        if isinstance(raw_eq, dict):
+            for slot in ("main_hand", "off_hand", "chest", "head", "legs", "feet"):
+                raw_item = raw_eq.get(slot)
+                if isinstance(raw_item, str) and raw_item.strip():
+                    item_id = normalize_item_alias(raw_item)
+                    if item_id and item_id not in seen:
+                        seen.append(item_id)
+        owned = self._owned_item_ids(snap)
+        for notable in _GEAR_SUMMARY_PRIORITY:
+            if len(seen) >= 5:
+                break
+            if notable in owned and notable not in seen:
+                seen.append(notable)
+        if not seen:
+            return ""
+        return _sanitize_text(",".join(seen[:5]), max_tokens=20)[:80]
+
+    def _enqueue_ledger_consume(self, dedupe_key: str) -> None:
+        key = str(dedupe_key or "").strip()
+        if not key or key in self._pending_ledger_consumes:
+            return
+        self._pending_ledger_consumes.append(key)
+        if len(self._pending_ledger_consumes) > 16:
+            self._pending_ledger_consumes = self._pending_ledger_consumes[-16:]
+
+    async def _consume_ledger_key(self, dedupe_key: str) -> bool:
+        ledger_consume = getattr(self.plugin.client, "ledger_consume", None)
+        if not callable(ledger_consume) or not getattr(self.plugin.client, "connected", False):
+            return False
+        try:
+            return bool(await ledger_consume(dedupe_key))
+        except Exception as exc:
+            log.warning("event=mc_ledger_consume_failed key=%s err=%s", dedupe_key, exc)
+            return False
+
+    async def flush_pending_ledger_consumes(self) -> int:
+        """Best-effort consume evicted/cleared build-plan ledger rows when bus is online."""
+        if not self._pending_ledger_consumes:
+            return 0
+        ledger_consume = getattr(self.plugin.client, "ledger_consume", None)
+        if not callable(ledger_consume) or not getattr(self.plugin.client, "connected", False):
+            return 0
+        pending = list(self._pending_ledger_consumes)
+        self._pending_ledger_consumes.clear()
+        consumed = 0
+        failed: list[str] = []
+        for key in pending:
+            if not getattr(self.plugin.client, "connected", False):
+                failed.append(key)
+                continue
+            try:
+                await ledger_consume(key)
+                consumed += 1
+            except Exception as exc:
+                log.warning("event=mc_ledger_consume_failed key=%s err=%s", key, exc)
+                failed.append(key)
+        if failed:
+            existing = set(self._pending_ledger_consumes)
+            requeued = [k for k in failed if k not in existing]
+            self._pending_ledger_consumes = (requeued + self._pending_ledger_consumes)[-16:]
+        return consumed
+
+    def record_build_idea(self, topic: str) -> str:
+        """Record a deduplicated building inspiration in the bounded ring (max 5)."""
+        clean = _sanitize_text(str(topic or ""), max_tokens=25)[:80].strip()
+        if not clean:
+            return ""
+        ring = [item for item in self._progression.pending_build_ideas if item != clean]
+        ring.append(clean)
+        if len(ring) > _MAX_PENDING_BUILD_IDEAS:
+            evicted = ring[:-_MAX_PENDING_BUILD_IDEAS]
+            for old_topic in evicted:
+                self._enqueue_ledger_consume(build_plan_dedupe_key(old_topic))
+            ring = ring[-_MAX_PENDING_BUILD_IDEAS:]
+        self._progression.pending_build_ideas = ring
+        return clean
+
+    async def consume_build_idea(self, topic: str) -> bool:
+        """Remove a completed/discarded build idea and best-effort consume its ledger row."""
+        clean = _sanitize_text(str(topic or ""), max_tokens=25)[:80].strip()
+        if not clean:
+            return False
+        before = len(self._progression.pending_build_ideas)
+        self._progression.pending_build_ideas = [
+            item for item in self._progression.pending_build_ideas if item != clean
+        ]
+        removed = len(self._progression.pending_build_ideas) < before
+        if removed:
+            self._enqueue_ledger_consume(build_plan_dedupe_key(clean))
+            await self.save_progression_state()
+            await self.flush_pending_ledger_consumes()
+            await self._push_status_safe(mark_idle=False)
+        return removed
+
+    async def clear_build_ideas(self) -> int:
+        """Clear all pending build ideas and best-effort consume their event_ledger rows."""
+        ideas = list(self._progression.pending_build_ideas)
+        if not ideas:
+            return 0
+        self._progression.pending_build_ideas.clear()
+        for idea in ideas:
+            self._enqueue_ledger_consume(build_plan_dedupe_key(idea))
+        await self.save_progression_state()
+        await self.flush_pending_ledger_consumes()
+        await self._push_status_safe(mark_idle=False)
+        return len(ideas)
+
+    def _apply_loaded_progression(self, raw_prog: dict[str, Any]) -> None:
+        raw_stage = str(raw_prog.get("progression_stage") or "").strip().lower()
+        if raw_stage in _PROGRESSION_STAGE_ORDER:
+            if not self._progression.progression_stage or (
+                not getattr(self.plugin.snapshot, "connected", False)
+                and _stage_rank(raw_stage) > _stage_rank(self._progression.progression_stage)
+            ):
+                self._progression.progression_stage = raw_stage
+        raw_highest = str(raw_prog.get("highest_stage") or "").strip().lower()
+        if raw_highest in _PROGRESSION_STAGE_ORDER and _stage_rank(raw_highest) > _stage_rank(
+            self._progression.highest_stage
+        ):
+            self._progression.highest_stage = raw_highest
+        if _stage_rank(self._progression.progression_stage) > _stage_rank(
+            self._progression.highest_stage
+        ):
+            self._progression.highest_stage = self._progression.progression_stage
+        raw_gear = raw_prog.get("gear_summary")
+        if isinstance(raw_gear, str) and raw_gear.strip() and not self._progression.gear_summary:
+            self._progression.gear_summary = _sanitize_text(raw_gear, max_tokens=20)[:80]
+        raw_last_at = raw_prog.get("last_session_at")
+        loaded_last_at = (
+            float(raw_last_at)
+            if isinstance(raw_last_at, (int, float))
+            and not isinstance(raw_last_at, bool)
+            and math.isfinite(float(raw_last_at))
+            and float(raw_last_at) >= 0.0
+            else 0.0
+        )
+        raw_last = raw_prog.get("last_session_summary")
+        if isinstance(raw_last, str) and raw_last.strip():
+            if (
+                not self._progression.last_session_summary
+                or loaded_last_at >= self._progression.last_session_at
+            ):
+                self._progression.last_session_summary = _sanitize_text(raw_last, max_tokens=40)[
+                    :140
+                ]
+                self._progression.last_session_at = max(
+                    self._progression.last_session_at, loaded_last_at
+                )
+        elif loaded_last_at > self._progression.last_session_at:
+            self._progression.last_session_at = loaded_last_at
+        raw_ideas = raw_prog.get("pending_build_ideas")
+        if isinstance(raw_ideas, list):
+            loaded_ideas: list[str] = []
+            for item in raw_ideas:
+                if not isinstance(item, str):
+                    continue
+                clean = _sanitize_text(item, max_tokens=25)[:80].strip()
+                if clean and clean not in loaded_ideas:
+                    loaded_ideas.append(clean)
+            if loaded_ideas:
+                existing_ideas = list(self._progression.pending_build_ideas)
+                merged_ideas = [
+                    it for it in loaded_ideas if it not in existing_ideas
+                ] + existing_ideas
+                self._progression.pending_build_ideas = merged_ideas[-_MAX_PENDING_BUILD_IDEAS:]
+        raw_dims = raw_prog.get("visited_dimensions")
+        if isinstance(raw_dims, list):
+            for d in raw_dims:
+                nd = normalize_dimension(d)
+                if (
+                    nd in ("the_nether", "the_end")
+                    and nd not in self._progression.visited_dimensions
+                ):
+                    self._progression.visited_dimensions.append(nd)
+
+    def _has_progression_data(self) -> bool:
+        p = self._progression
+        return bool(
+            p.progression_stage
+            or p.highest_stage
+            or p.gear_summary
+            or p.last_session_summary
+            or p.pending_build_ideas
+            or p.visited_dimensions
+        )
+
+    async def save_progression_state(self) -> bool:
+        """Persist cross-session MC progression, recap summary, and build ideas to KV."""
+        state_set = getattr(self.plugin.client, "state_set", None)
+        if not callable(state_set) or not getattr(self.plugin.client, "connected", False):
+            return False
+        p = self._progression
+        payload = {
+            "progression_stage": p.progression_stage,
+            "highest_stage": p.highest_stage,
+            "gear_summary": p.gear_summary,
+            "last_session_summary": p.last_session_summary,
+            "last_session_at": float(p.last_session_at or 0.0),
+            "pending_build_ideas": list(p.pending_build_ideas[:_MAX_PENDING_BUILD_IDEAS]),
+            "visited_dimensions": list(p.visited_dimensions[:4]),
+        }
+        try:
+            await state_set(_PROGRESSION_STATE_KEY, payload)
+            return True
+        except Exception:
+            return False
+
+    def _schedule_progression_save(self) -> None:
+        if not getattr(self.plugin.client, "connected", False):
+            return
+        if not callable(getattr(self.plugin.client, "state_set", None)):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self.save_progression_state(), name="mc-save-progression")
+        except RuntimeError:
+            return
+        self._waypoint_save_tasks.add(task)
+        task.add_done_callback(self._waypoint_save_tasks.discard)
+
+    def _track_progression_from_snapshot(self, snap: Any, cur_dim: str) -> None:
+        """Update persisted progression state and enqueue high-importance stage/dim milestones."""
+        cur_stage = self._compute_progression_stage(snap)
+        cur_gear = self._build_gear_summary(snap)
+        prog_dirty = False
+        if cur_stage != self._progression.progression_stage:
+            self._progression.progression_stage = cur_stage
+            prog_dirty = True
+        if cur_gear != self._progression.gear_summary:
+            self._progression.gear_summary = cur_gear
+            prog_dirty = True
+
+        if not self._recap.session_stage:
+            self._recap.session_stage = cur_stage
+        elif _stage_rank(cur_stage) > _stage_rank(self._recap.session_stage):
+            self._recap.session_stage = cur_stage
+            stage_label = _PROGRESSION_STAGE_LABELS.get(cur_stage, cur_stage)
+            self._append_milestone(f"晋升{stage_label}")
+
+        prev_highest = self._progression.highest_stage
+        stage_upgraded = cur_stage in _MILESTONE_WORTHY_STAGES and _stage_rank(
+            cur_stage
+        ) > _stage_rank(prev_highest)
+        first_dim = (
+            cur_dim in ("the_nether", "the_end")
+            and cur_dim not in self._progression.visited_dimensions
+        )
+        if first_dim:
+            self._progression.visited_dimensions.append(cur_dim)
+            dim_zh = "下界" if cur_dim == "the_nether" else "末地"
+            self._append_milestone(f"首次踏入{dim_zh}")
+            prog_dirty = True
+        if stage_upgraded:
+            self._progression.highest_stage = cur_stage
+            prog_dirty = True
+
+        if stage_upgraded or first_dim:
+            stage_label = _PROGRESSION_STAGE_LABELS.get(cur_stage, cur_stage)
+            if first_dim:
+                dim_zh = "下界" if cur_dim == "the_nether" else "末地"
+                title = f"MC首次踏入{dim_zh}"
+                patrol_raw = (
+                    f"在Minecraft首次踏入{dim_zh}，进入{stage_label}！"
+                    if stage_upgraded
+                    else f"在Minecraft首次踏入{dim_zh}！"
+                )
+                bkey = f"mc-stage:{cur_stage}" if stage_upgraded else f"mc-dim:{cur_dim}"
+            else:
+                title = f"MC生存晋升：{stage_label}"
+                patrol_raw = f"在Minecraft生存晋升至{stage_label}！"
+                bkey = f"mc-stage:{cur_stage}"
+            patrol_summary = _COLLAPSE_WS_RE.sub(
+                " ", _scrub_patterns(_clean_text(patrol_raw))
+            ).strip()[:120]
+            summary_raw = f"{patrol_summary}（装备:{cur_gear}）" if cur_gear else patrol_summary
+            summary_text = _COLLAPSE_WS_RE.sub(
+                " ", _scrub_patterns(_clean_text(summary_raw))
+            ).strip()[:140]
+            existing_keys = {item["business_key"] for item in self._pending_progression_milestones}
+            if bkey not in existing_keys:
+                self._pending_progression_milestones.append(
+                    {
+                        "business_key": bkey,
+                        "summary": summary_text,
+                        "topic": f"MC里程碑:{stage_label}"[:80],
+                        "tags": ["minecraft", "MC里程碑", cur_stage],
+                        "payload": {
+                            "stage": cur_stage,
+                            "stage_label": stage_label,
+                            "previous_stage": prev_highest or "wood",
+                            "dimension": cur_dim,
+                            "first_dimension_entry": bool(first_dim),
+                            "title": title,
+                            "summary": summary_text,
+                            "patrol_summary": patrol_summary,
+                        },
+                    }
+                )
+                if len(self._pending_progression_milestones) > 8:
+                    self._pending_progression_milestones = self._pending_progression_milestones[-8:]
+
+        if prog_dirty:
+            self._schedule_progression_save()
+
+    async def flush_progression_milestones(self) -> int:
+        """Emit queued `mc_progression_milestone` high-importance world events."""
+        if not self._pending_progression_milestones or not self.plugin.client.connected:
+            return 0
+        pending = list(self._pending_progression_milestones)
+        self._pending_progression_milestones.clear()
+        emitted = 0
+        failed: list[dict[str, Any]] = []
+        for item in pending:
+            if not self.plugin.client.connected:
+                failed.append(item)
+                continue
+            try:
+                await self.plugin._emit_world_event_safe(
+                    "mc_progression_milestone",
+                    item["payload"],
+                    importance="high",
+                    business_key=item["business_key"],
+                    summary=item["summary"],
+                    owner_recap=True,
+                    chronicle_topic=item["topic"],
+                    chronicle_tags=item["tags"],
+                )
+                emitted += 1
+            except Exception as exc:
+                log.warning(
+                    "event=mc_progression_milestone_emit_failed key=%s err=%s",
+                    item.get("business_key"),
+                    exc,
+                )
+                failed.append(item)
+        if failed:
+            existing_keys = {it["business_key"] for it in self._pending_progression_milestones}
+            requeued = [it for it in failed if it["business_key"] not in existing_keys]
+            self._pending_progression_milestones = (
+                requeued + self._pending_progression_milestones
+            )[-8:]
+        return emitted
+
+    def observe_snapshot(self, snap: Any) -> bool:
+        """Track progression, open-surface -> cave descent, and `cave_entry` landmark."""
+        if not bool(getattr(snap, "connected", False)):
+            return False
+        cur_dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
+        self._nav.reset_on_dimension_change(cur_dim)
+        self._track_progression_from_snapshot(snap, cur_dim)
+
+        # Ingest explicit L0 cave_entry_pos & last_death_pos if reported on snapshot.
+        dirty_l0 = False
+        raw_l0_cave = getattr(snap, "cave_entry_pos", None)
+        if cur_dim == "overworld" and raw_l0_cave is not None:
+            l0_cave = self._coerce_waypoint_pos(raw_l0_cave)
+            if l0_cave is not None and self._active_cave_entry != l0_cave:
+                self._active_cave_entry = l0_cave
+                self._active_cave_dim = cur_dim
+                if self.record_waypoint("cave_entry", l0_cave, dimension=cur_dim):
+                    dirty_l0 = True
+        raw_l0_bed = getattr(snap, "nearby_bed_pos", None)
+        if (
+            cur_dim == "overworld"
+            and bool(getattr(snap, "is_sleeping", False))
+            and raw_l0_bed is not None
+        ):
+            l0_bed = self._coerce_waypoint_pos(raw_l0_bed)
+            if l0_bed is not None:
+                already_known_bed = False
+                for bed_key in ("home", "camp_bed"):
+                    bwp = self._waypoints.get(bed_key)
+                    bdim = (
+                        normalize_dimension(bwp.get("dimension") or "overworld") or "overworld"
+                        if isinstance(bwp, dict)
+                        else ""
+                    )
+                    if (
+                        isinstance(bwp, dict)
+                        and bdim == cur_dim
+                        and isinstance(bwp.get("pos"), list)
+                        and len(bwp["pos"]) == 3
+                        and math.dist(
+                            (float(l0_bed[0]), float(l0_bed[1]), float(l0_bed[2])),
+                            (float(bwp["pos"][0]), float(bwp["pos"][1]), float(bwp["pos"][2])),
+                        )
+                        <= 4.5
+                    ):
+                        already_known_bed = True
+                        break
+                if not already_known_bed:
+                    _, bed_dirty = self.record_bed_waypoint(l0_bed, dimension=cur_dim)
+                    if bed_dirty:
+                        dirty_l0 = True
+        raw_l0_death = getattr(snap, "last_death_pos", None)
+        if raw_l0_death is not None:
+            l0_death_coords = self._coerce_waypoint_pos(raw_l0_death)
+            death_dim = normalize_dimension(getattr(snap, "last_death_dimension", "")) or cur_dim
+            raw_death_at = getattr(snap, "last_death_at", None)
+            despawn_at = (
+                float(raw_death_at) + _DEATH_DESPAWN_SECONDS
+                if isinstance(raw_death_at, (int, float))
+                and not isinstance(raw_death_at, bool)
+                and math.isfinite(float(raw_death_at))
+                else None
+            )
+            existing_death = self._waypoints.get("last_death")
+            existing_pos = existing_death.get("pos") if isinstance(existing_death, dict) else None
+            existing_dim = (
+                normalize_dimension(existing_death.get("dimension"))
+                if isinstance(existing_death, dict)
+                else ""
+            )
+            existing_despawn = (
+                existing_death.get("despawn_at") if isinstance(existing_death, dict) else None
+            )
+            death_changed = l0_death_coords is not None and (
+                existing_pos != l0_death_coords
+                or existing_dim != death_dim
+                or (
+                    despawn_at is not None
+                    and (
+                        not isinstance(existing_despawn, (int, float))
+                        or abs(float(existing_despawn) - despawn_at) > 1.0
+                    )
+                )
+            )
+            if death_changed and self.record_waypoint(
+                "last_death", l0_death_coords, dimension=death_dim, despawn_at=despawn_at
+            ):
+                dirty_l0 = True
+
+        if cur_dim != "overworld":
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
+
+        pos = getattr(snap, "pos", None)
+        if not (
+            isinstance(pos, (list, tuple))
+            and len(pos) == 3
+            and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in pos)
+        ):
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
+        x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
+
+        # Never treat digging a cramped night shelter pit as a cave entrance descent.
+        if self._is_sheltered(snap):
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
+
+        in_water = bool(getattr(snap, "in_water", False))
+        sky_exposed = getattr(snap, "sky_exposed", None)
+        sky_light = getattr(snap, "sky_light", None)
+        has_sky_exposed = isinstance(sky_exposed, bool)
+        has_sky_light = isinstance(sky_light, int) and not isinstance(sky_light, bool)
+
+        if has_sky_exposed:
+            is_open_surface = sky_exposed and y >= 54.0
+        elif has_sky_light:
+            is_open_surface = sky_light >= 12 and y >= 54.0
+        else:
+            is_open_surface = y >= 60.0
+
+        if is_open_surface and not in_water:
+            self._last_surface_pos = (x, y, z)
+            self._last_surface_dim = cur_dim
+            self._underground_active = False
+            self._active_cave_entry = None
+            self._active_cave_dim = ""
+            self._nav.nav_interrupt_times.clear()
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
+
+        if self._last_surface_pos is None or self._last_surface_dim != cur_dim:
+            if dirty_l0:
+                self._schedule_waypoints_save()
+            return dirty_l0
+
+        sx, sy, sz = self._last_surface_pos
+        drop_y = sy - y
+        horiz = math.hypot(x - sx, z - sz)
+        if has_sky_exposed:
+            is_underground = (not sky_exposed) and (drop_y >= 6.0 or (y <= 52.0 and drop_y >= 4.0))
+        elif has_sky_light:
+            is_underground = sky_light <= 4 and (drop_y >= 6.0 or (y <= 52.0 and drop_y >= 4.0))
+        else:
+            is_underground = y <= 52.0 and drop_y >= 8.0
+
+        if is_underground and horiz <= 96.0:
+            if not self._underground_active:
+                self._underground_active = True
+                entry_coords = [int(round(sx)), int(round(sy)), int(round(sz))]
+                self._active_cave_entry = entry_coords
+                self._active_cave_dim = cur_dim
+                if self.record_waypoint("cave_entry", entry_coords, dimension=cur_dim):
+                    self._schedule_waypoints_save()
+                    return True
+        if dirty_l0:
+            self._schedule_waypoints_save()
+        return dirty_l0
+
+    def _resolve_underground_cave_entry(
+        self, pos_raw: Any, dimension: str = ""
+    ) -> list[int] | None:
+        """Return matching surface `cave_entry` coords if `pos_raw` is an underground landmark."""
+        coords = self._coerce_waypoint_pos(pos_raw)
+        if coords is None:
+            return None
+        dim = (
+            normalize_dimension(dimension or getattr(self.plugin.snapshot, "dimension", ""))
+            or "overworld"
+        )
+        if dim != "overworld":
+            return None
+        px, py, pz = coords
+        snap = self.plugin.snapshot
+        sky_exposed = getattr(snap, "sky_exposed", None)
+        is_underground_target = (
+            py <= 52
+            or self._underground_active
+            or (isinstance(sky_exposed, bool) and (not sky_exposed) and py <= 56)
+        )
+        if not is_underground_target:
+            return None
+        if self._active_cave_entry and self._active_cave_dim == dim:
+            return list(self._active_cave_entry)
+        if (
+            self._last_surface_pos is not None
+            and self._last_surface_dim == dim
+            and (self._last_surface_pos[1] - py) >= 6.0
+            and math.hypot(px - self._last_surface_pos[0], pz - self._last_surface_pos[2]) <= 128.0
+        ):
+            entry_coords = [int(round(v)) for v in self._last_surface_pos]
+            self.record_waypoint("cave_entry", entry_coords, dimension=dim)
+            self._active_cave_entry = entry_coords
+            self._active_cave_dim = dim
+            self._underground_active = True
+            return list(entry_coords)
+        existing = self._waypoints.get("cave_entry")
+        if (
+            isinstance(existing, dict)
+            and (normalize_dimension(existing.get("dimension") or "overworld") or "overworld")
+            == dim
+            and isinstance(existing.get("pos"), list)
+            and len(existing["pos"]) == 3
+        ):
+            ex, _ey, ez = existing["pos"]
+            if math.hypot(px - float(ex), pz - float(ez)) <= 256.0:
+                return list(existing["pos"])
+        return None
+
+
+__all__ = ["_GEAR_SUMMARY_PRIORITY", "_PlayBrainProgressionMixin", "_stage_rank"]
