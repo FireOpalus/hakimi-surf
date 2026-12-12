@@ -787,10 +787,10 @@ async def test_status_dict_worst_case_key_budget_and_remote_proxy_survival(
 
 
 def test_mc_theme_filter_rejects_endfield_and_math_lower_bound() -> None:
-    """Non-MC titles mentioning 终末地 or 数学下界 must not trigger mc.build_plan."""
+    """Non-MC titles and non-build MC videos (speedrun/AI/news) must not trigger mc.build_plan."""
     from hakimi.modules.platforms.minecraft.inspiration import build_from_video
     from hakimi.world_state import MilestoneEvent
-    from hakimi_plugin_sdk.mc_common import is_mc_theme_text
+    from hakimi_plugin_sdk.mc_common import is_mc_build_inspiration_text, is_mc_theme_text
 
     false_cases = [
         "《明日方舟:终末地》「全新版本&2.0揭幕前瞻」特别节目回顾",
@@ -801,6 +801,7 @@ def test_mc_theme_filter_rejects_endfield_and_math_lower_bound() -> None:
     ]
     for text in false_cases:
         assert not is_mc_theme_text(text), f"false positive on: {text}"
+        assert not is_mc_build_inspiration_text(text), f"build false positive on: {text}"
         ev = MilestoneEvent(
             id="non-mc",
             source_module="bilibili_surf",
@@ -811,15 +812,35 @@ def test_mc_theme_filter_rejects_endfield_and_math_lower_bound() -> None:
         )
         assert build_from_video(ev) is None
 
-    true_cases = [
+    # MC-themed but NOT building inspiration: is_mc_theme_text=True, build_from_video=None!
+    mc_non_build_cases = [
+        ("GPT-6.2 Astra挑战MC速通周榜", "AI大模型在Minecraft速通榜单的表现测评"),
+        ("末地城探险与鞘翅攻略", ""),
+        ("下界要塞寻找烈焰人", ""),
+        ("我的世界生存实况第12集", ""),
+    ]
+    for title, summary in mc_non_build_cases:
+        combined = f"{title} {summary}".strip()
+        assert is_mc_theme_text(combined), f"missed valid MC theme: {combined}"
+        assert not is_mc_build_inspiration_text(combined), f"polluted build idea: {combined}"
+        ev = MilestoneEvent(
+            id="mc-non-build",
+            source_module="bilibili_surf",
+            event_type="bili_video_watched",
+            importance="normal",
+            created_at=1_700_000_000.0,
+            payload={"title": title, "summary": summary},
+        )
+        assert build_from_video(ev) is None
+
+    build_true_cases = [
         "我的世界红石刷铁机教程",
         "Minecraft 生存建筑小屋合集",
-        "末地城探险与鞘翅攻略",
-        "下界要塞寻找烈焰人",
         "在我的世界里还原明日方舟终末地基地",
     ]
-    for text in true_cases:
+    for text in build_true_cases:
         assert is_mc_theme_text(text), f"missed valid MC theme: {text}"
+        assert is_mc_build_inspiration_text(text), f"missed valid MC build idea: {text}"
         ev = MilestoneEvent(
             id="valid-mc",
             source_module="bilibili_surf",
@@ -888,13 +909,24 @@ async def test_mc_cruise_screen_omits_pending_build_ideas_text_but_keeps_signs_a
     )
     plugin.client = _FakeClient()  # type: ignore[assignment]
 
-    # Verify _on_world_event ignores Endfield and accepts genuine MC videos
+    # Verify _on_world_event ignores Endfield & speedrun/AI news, accepts genuine MC build videos
     await plugin._on_world_event(
         {
             "id": "ev-endfield",
             "source_module": "bilibili_surf",
             "event_type": "bili_video_watched",
             "payload": {"title": "《明日方舟:终末地》「全新版本&2.0揭幕前瞻」", "summary": ""},
+        }
+    )
+    await plugin._on_world_event(
+        {
+            "id": "ev-speedrun-ai",
+            "source_module": "bilibili_surf",
+            "event_type": "bili_video_watched",
+            "payload": {
+                "title": "GPT-6.2 Astra挑战MC速通周榜",
+                "summary": "我的世界速通周榜实测与AI跑分",
+            },
         }
     )
     assert enqueued == []

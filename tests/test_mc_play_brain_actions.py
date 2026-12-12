@@ -1548,3 +1548,303 @@ async def test_gather_mine_namespace_normalization_and_l2_evade_backoff_alignmen
         assert plugin.brain._evade_backoff_active is True
     finally:
         await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_sleep_failed_placed_bed_camp_anchor_dim_scope_and_hunt5() -> None:
+    """Verify failed-sleep bed tracking, camp station protection, Nether scope, hunt<=5, drop<=3."""
+    from pydantic import ValidationError
+
+    from hakimi_plugin_sdk.mc_common import HuntArgs
+
+    now = [45_000.0]
+    dispatched: list[dict[str, Any]] = []
+    bridge_queue: list[dict[str, Any]] = []
+
+    async def fake_bridge(action: str, params: dict[str, Any]) -> dict[str, Any]:
+        if action == "mc.dispatch_goal":
+            dispatched.append(dict(params))
+        return bridge_queue.pop(0) if bridge_queue else {"ok": True, "accepted": True}
+
+    plugin = make_unit_mc_plugin(clock=lambda: now[0], bridge=fake_bridge)
+    try:
+        # 1. HuntArgs accepts up to 5 (default 1) and rejects 6
+        assert HuntArgs().count == 1
+        assert HuntArgs(count=5).count == 5
+        with pytest.raises(ValidationError):
+            HuntArgs(count=6)
+
+        plugin.apply_snapshot(
+            connected_snapshot(
+                pos=(10.0, 64.0, 10.0),
+                time_of_day="night",
+                in_shelter=False,
+                inventory_summary=["stone_pickaxe:1", "brown_bed:1"],
+                nearby_players=[],
+            )
+        )
+        bridge_queue.append({"ok": True, "accepted": True, "hunted_count": 4, "target_mob": "cow"})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="hunt", target_mob="cow", count=5, reason="批量打猎备粮"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched[-1] == {"action_type": "hunt", "target_mob": "cow", "count": 5}
+
+        # 2. sleep:sleep_failed after placing bed STILL records bed_pos & surfaces detail
+        bridge_queue.append(
+            {
+                "ok": False,
+                "accepted": True,
+                "reason": "sleep_failed",
+                "sleep_error_detail": "monsters_nearby",
+                "placed_bed": True,
+                "bed_reclaimed": False,
+                "bed_pos": [12, 64, 10],
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="sleep", reason="放床睡觉"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._waypoints["home"]["pos"] == [12, 64, 10]
+        assert (
+            plugin.brain.recent_turns[-1]["outcome"] == "sleep:monsters_nearby(placed_bed@12,64,10)"
+        )
+
+        # If bed was reclaimed after failed sleep, do NOT leave orphan camp_bed waypoint
+        bridge_queue.append(
+            {
+                "ok": False,
+                "accepted": True,
+                "reason": "sleep_failed",
+                "sleep_error_detail": "not_night_yet",
+                "placed_bed": True,
+                "bed_reclaimed": True,
+                "bed_pos": [120, 64, 10],
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="sleep", reason="野外试睡"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert "camp_bed" not in plugin.brain._waypoints
+        assert plugin.brain.recent_turns[-1]["outcome"] == "sleep:not_night_yet(bed_reclaimed)"
+
+        # sleep inside 1x1x2 shelter is blocked pre-dispatch
+        dispatched.clear()
+        plugin.apply_snapshot(
+            connected_snapshot(pos=(10.0, 64.0, 10.0), in_shelter=True, reflex_modes=["sheltered"])
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="sleep", reason="掩体内尝试睡觉"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert dispatched == []
+        assert plugin.brain.recent_turns[-1]["outcome"] == "sleep:in_shelter_too_cramped"
+
+        # Walking past a bed while NOT sleeping surfaces nearby_bed_pos without hijacking home/camp
+        plugin.apply_snapshot(
+            connected_snapshot(
+                pos=(300.0, 64.0, 10.0),
+                in_shelter=False,
+                is_sleeping=False,
+                nearby_bed_pos=[302.0, 64.0, 10.0],
+                inventory_summary=["stone_pickaxe:1"],
+            )
+        )
+        assert plugin.status_dict()["nearby_bed_pos"] == [302.0, 64.0, 10.0]
+        assert plugin.brain._state_payload(plugin.snapshot)["nearby_bed_pos"] == [302, 64, 10]
+        assert plugin.brain._waypoints["home"]["pos"] == [12, 64, 10]
+        assert "camp_bed" not in plugin.brain._waypoints
+
+        # Snapshot with is_sleeping=True auto-registers bed waypoint
+        plugin.apply_snapshot(
+            connected_snapshot(
+                pos=(100.0, 64.0, 10.0),
+                in_shelter=False,
+                is_sleeping=True,
+                nearby_bed_pos=[102.0, 64.0, 10.0],
+                inventory_summary=["stone_pickaxe:1"],
+            )
+        )
+        assert plugin.status_dict()["is_sleeping"] is True
+        assert plugin.status_dict()["nearby_bed_pos"] == [102.0, 64.0, 10.0]
+        assert plugin.brain._waypoints["camp_bed"]["pos"] == [102, 64, 10]
+        st_bed = plugin.brain._state_payload(plugin.snapshot)
+        assert st_bed["is_sleeping"] is True
+        assert st_bed["nearby_bed_pos"] == [102, 64, 10]
+
+        # 3. Camp station anchor protection & temporary station reclaim reminder
+        plugin.apply_snapshot(
+            connected_snapshot(
+                pos=(12.0, 64.0, 10.0),
+                inventory_summary=["stone_pickaxe:1"],
+                nearby_players=[],
+            )
+        )
+        bridge_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "item_name": "stone_sword",
+                "crafted_count": 1,
+                "workbench_pos": [14, 64, 10],
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="craft", item_name="stone_sword", reason="营地合成"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._waypoints["workbench"]["pos"] == [14, 64, 10]
+        assert plugin.brain._camp.recent_temp_station == ""
+
+        # Distant field craft (>40m from home) MUST NOT overwrite camp workbench & sets reminder
+        bridge_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "item_name": "torch",
+                "crafted_count": 4,
+                "workbench_pos": [180, 64, 10],
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="craft", item_name="torch", reason="野外临时合成"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._waypoints["workbench"]["pos"] == [14, 64, 10]
+        assert plugin.brain._camp.recent_temp_station == "crafting_table"
+        gen_temp = plugin.brain._build_generate_payload(
+            trigger="cruise", snap=plugin.snapshot, chat_batch=[], event_batch=[]
+        )
+        assert "reclaim_station" in gen_temp["routing_hint"]["temp_station_advice"]
+
+        # Failed craft MUST NOT overwrite camp workbench
+        bridge_queue.append(
+            {"ok": False, "accepted": True, "reason": "craft_failed", "workbench_pos": [15, 64, 10]}
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="craft", item_name="shield", reason="失败合成"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._waypoints["workbench"]["pos"] == [14, 64, 10]
+
+        # Reclaiming station clears reminder
+        bridge_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "mode": "reclaim_station",
+                "station_type": "crafting_table",
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(
+                action="interact", mode="reclaim_station", item_name="crafting_table", reason="回收"
+            ),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._camp.recent_temp_station == ""
+
+        # 4. Dimension-scoped station keys: Nether furnace does NOT overwrite Overworld furnace
+        plugin.brain.record_waypoint("furnace", [15, 64, 10], dimension="overworld")
+        plugin.apply_snapshot(
+            connected_snapshot(pos=(20.0, 50.0, -5.0), dimension="the_nether", nearby_players=[])
+        )
+        bridge_queue.append(
+            {"ok": True, "accepted": True, "smelted_count": 1, "furnace_pos": [21, 50, -5]}
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="smelt", item_name="beef", count=1, reason="下界烤肉"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._waypoints["furnace"]["pos"] == [15, 64, 10]
+        assert plugin.brain._waypoints["nether_furnace"]["pos"] == [21, 50, -5]
+
+        # Legacy KV reload with {"name":"furnace","dimension":"the_nether"} merges by scoped key
+        # without being skipped by a newer Overworld furnace; nether_furnace stays pinned.
+        kv_legacy: dict[str, Any] = {
+            "mc_waypoints": [
+                {
+                    "name": "furnace",
+                    "dimension": "the_nether",
+                    "pos": [44, 52, -9],
+                    "updated_at": 100.0,
+                }
+            ]
+        }
+        plugin_kv = make_unit_mc_plugin(clock=lambda: 500.0, kv_store=kv_legacy)
+        try:
+            plugin_kv.brain.record_waypoint(
+                "furnace", [15, 64, 10], dimension="overworld", updated_at=200.0
+            )
+            await plugin_kv.brain.load_waypoints()
+            assert plugin_kv.brain._waypoints["furnace"]["pos"] == [15, 64, 10]
+            assert plugin_kv.brain._waypoints["nether_furnace"]["pos"] == [44, 52, -9]
+            for idx in range(30):
+                plugin_kv.brain.record_waypoint(
+                    f"poi_{idx}", [idx * 10, 64, 0], dimension="overworld", updated_at=300.0 + idx
+                )
+            assert "nether_furnace" in plugin_kv.brain._waypoints
+        finally:
+            await plugin_kv.close()
+
+        # 5. Rare diamond ore in stone stage gets requires_tool & priority 2; drop_junk fires at <=3
+        plugin.apply_snapshot(
+            connected_snapshot(
+                pos=(12.0, 64.0, 10.0),
+                dimension="overworld",
+                free_slots=3,
+                time_of_day="day",
+                inventory_summary=["stone_pickaxe:1"],
+                nearby_players=[],
+            )
+        )
+        plugin.brain.record_waypoint(
+            "rare_deepslate_diamond_ore", [14, -54, 12], dimension="overworld"
+        )
+        plugin.brain.record_waypoint("chest", [13, 64, 10], dimension="overworld")
+        wps_stone = {
+            w["name"]: w for w in plugin.brain._state_payload(plugin.snapshot)["waypoints"]
+        }
+        assert wps_stone["rare_deepslate_diamond_ore"]["requires_tool"] == "iron_pickaxe"
+        hint_bag: dict[str, Any] = {}
+        plugin.brain._attach_bag_full_advice(hint_bag, plugin.snapshot)
+        assert "existing camp chest" in hint_bag["bag_full_advice"]
+
+        dispatched.clear()
+        bridge_queue.append({"ok": True, "accepted": True, "tossed_count": 64, "free_slots": 6})
+        fast_dropped = await plugin.brain._try_fast_drop_junk(
+            snap=plugin.snapshot, now=now[0], threat_recheck=False
+        )
+        assert fast_dropped is True
+        assert dispatched == [{"action_type": "drop_junk"}]
+    finally:
+        await plugin.close()

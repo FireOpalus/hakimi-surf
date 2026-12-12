@@ -10,6 +10,7 @@ from hakimi_plugin_sdk import PluginRpcError
 from hakimi_plugin_sdk.protocol import ScreenDecisionResult, parse_screen_decision_result
 
 from .play_brain_models import (
+    _AERIAL_HOSTILE_MOBS,
     _ALL_SAFE_FOODS,
     _CHAT_DETAIL_HINTS,
     _COOKABLE_RAW_FOODS,
@@ -96,9 +97,9 @@ class _PlayBrainCruiseMixin:
                 base_interval,
                 max(0.01, float(self.config.post_death_recovery_interval_seconds)),
             )
-        if self._threat_interrupt_pending and len(self._call_times) < max(
-            1, self.config.max_calls_per_10m - 1
-        ):
+        if (self._threat_interrupt_pending or self._shelter.urgent_shelter_retry_pending) and len(
+            self._call_times
+        ) < max(1, self.config.max_calls_per_10m - 1):
             return min(
                 base_interval,
                 max(0.01, float(self.config.threat_interrupt_interval_seconds)),
@@ -371,6 +372,15 @@ class _PlayBrainCruiseMixin:
             payload["wearing_gold_armor"] = True
         if getattr(snap, "has_water_bucket", False):
             payload["has_water_bucket"] = True
+        if getattr(snap, "is_sleeping", False):
+            payload["is_sleeping"] = True
+        raw_bed = getattr(snap, "nearby_bed_pos", None)
+        if raw_bed is not None:
+            bed_coords = self._coerce_waypoint_pos(raw_bed)
+            if bed_coords is not None:
+                payload["nearby_bed_pos"] = bed_coords
+        if self._nav.consecutive_explore_count >= 2:
+            payload["explore_streak"] = self._nav.consecutive_explore_count
         if getattr(snap, "in_water", False):
             payload["in_water"] = True
             cur_dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
@@ -525,13 +535,36 @@ class _PlayBrainCruiseMixin:
         entities = getattr(snap, "nearby_entities", ()) or ()
         return any(_is_immediate_hostile(_parse_nearby_entity(ent)) for ent in entities)
 
-    def _has_actionable_food_option(self, snap: Any) -> bool:
+    @staticmethod
+    def _has_phantom_threat(snap: Any) -> bool:
+        entities = getattr(snap, "nearby_entities", ()) or ()
+        for raw in entities:
+            ent = _parse_nearby_entity(raw)
+            if ent.name in _AERIAL_HOSTILE_MOBS and ent.name == "phantom" and not ent.blocked:
+                if ent.dist_m is None or ent.dist_m <= 24.0:
+                    return True
+        return False
+
+    def _has_actionable_food_option(
+        self, snap: Any, *, food: float | None = None, health: float | None = None
+    ) -> bool:
+        del health
         if (
             self._inventory_count(snap, "wheat") >= 3
             or self._inventory_count(snap, "hay_block") >= 1
         ):
             return True
-        return any(self._inventory_count(snap, food_id) >= 1 for food_id in _COOKABLE_RAW_FOODS)
+        total_raw = sum(self._inventory_count(snap, food_id) for food_id in _COOKABLE_RAW_FOODS)
+        if total_raw <= 0:
+            return False
+        eff_food = food if food is not None else getattr(snap, "food", None)
+        if (
+            isinstance(eff_food, (int, float))
+            and not isinstance(eff_food, bool)
+            and float(eff_food) >= 18.0
+        ):
+            return total_raw >= 2
+        return True
 
     def _has_basic_tool(self, snap: Any) -> bool:
         equip = getattr(snap, "equipment", None)
@@ -711,13 +744,13 @@ class _PlayBrainCruiseMixin:
         return True
 
     async def _try_fast_drop_junk(self, *, snap: Any, now: float, threat_recheck: bool) -> bool:
-        """0-Token cruise fast-path to clear excess junk when inventory free_slots <= 1."""
+        """0-Token cruise fast-path to clear excess junk when inventory free_slots <= 3."""
         free_slots = getattr(snap, "free_slots", None)
         if (
             free_slots is None
             or isinstance(free_slots, bool)
             or not isinstance(free_slots, int)
-            or free_slots > 1
+            or free_slots > 3
         ):
             return False
         if now < self._drop_junk_cooldown_until:
@@ -802,11 +835,36 @@ class _PlayBrainCruiseMixin:
             if cur_mode != "evade" and (has_players or "mc_death" not in etypes):
                 return False
         # Allow Layer 2 to craft bread or smelt raw meat on mc_low_food unless currently
-        # sheltering at night or actively evading threats.
-        if "mc_low_food" in etypes and self._has_actionable_food_option(snap):
-            reflex_now = set(getattr(snap, "reflex_modes", ()) or ())
-            in_shelter_night = self._is_sheltered(snap) and self._is_night_time(snap)
-            if not (in_shelter_night or "evade_active" in reflex_now or self._evade_backoff_active):
+        # sheltering at night or actively evading threats (and never churn on food>=18 + 1 meat).
+        if "mc_low_food" in etypes:
+            low_ev_pre = next(
+                (ev for ev in reversed(event_batch) if ev.get("event_type") == "mc_low_food"), {}
+            )
+            pre_food = low_ev_pre.get("food")
+            if not isinstance(pre_food, (int, float)) or isinstance(pre_food, bool):
+                pre_food = getattr(snap, "food", None)
+            pre_food_f = (
+                float(pre_food)
+                if isinstance(pre_food, (int, float)) and not isinstance(pre_food, bool)
+                else None
+            )
+            if self._has_actionable_food_option(snap, food=pre_food_f):
+                reflex_now = set(getattr(snap, "reflex_modes", ()) or ())
+                in_shelter_night = self._is_sheltered(snap) and self._is_night_time(snap)
+                if not (
+                    in_shelter_night or "evade_active" in reflex_now or self._evade_backoff_active
+                ):
+                    return False
+
+        # Never swallow night-exposed or phantom health emergencies into a silent 0-Token evade.
+        if "mc_health_alert" in etypes and "mc_death" not in etypes:
+            night_exposed = (
+                self._is_night_time(snap)
+                and not self._is_sheltered(snap)
+                and getattr(snap, "sky_exposed", None) is not False
+            )
+            if night_exposed or self._has_phantom_threat(snap):
+                self._shelter.urgent_shelter_retry_pending = True
                 return False
 
         clean_say = ""
@@ -873,6 +931,13 @@ class _PlayBrainCruiseMixin:
                 and float(raw_food) < 16.0
             )
             if (
+                isinstance(raw_food, (int, float))
+                and not isinstance(raw_food, bool)
+                and float(raw_food) >= 16.0
+            ):
+                # Well-fed reserve warning: suppress silently without polluting _last_reason/recap.
+                return True
+            if (
                 has_players
                 and is_actually_hungry
                 and (now - self._last_low_food_chat_at) >= self.config.low_food_cooldown_seconds
@@ -909,6 +974,8 @@ class _PlayBrainCruiseMixin:
                 "state": self._state_payload(snap, include_build_ideas=False),
                 "recent_turns": list(self.recent_turns[-self.config.max_history_turns :]),
             }
+            if self._active_plan:
+                screen_payload["active_plan"] = self._active_plan
             recent_failures = self._recent_failures_summary()
             if recent_failures:
                 screen_payload["recent_failures"] = recent_failures
@@ -956,13 +1023,13 @@ class _PlayBrainCruiseMixin:
         return isinstance(res, dict) and res.get("ok") is True and res.get("accepted", True) is True
 
     def _is_bag_full_need_chest(self, snap: Any) -> bool:
-        """True when inventory has <=1 free slot and drop_junk already found no droppable junk."""
+        """True when inventory has <=3 free slots and drop_junk already found no droppable junk."""
         free_slots = getattr(snap, "free_slots", None)
         if (
             free_slots is None
             or isinstance(free_slots, bool)
             or not isinstance(free_slots, int)
-            or free_slots > 1
+            or free_slots > 3
         ):
             return False
         if self._is_sheltered(snap) or bool(getattr(snap, "in_water", False)):
@@ -972,11 +1039,27 @@ class _PlayBrainCruiseMixin:
         last_outcome = str(self.recent_turns[-1].get("outcome") or "") if self.recent_turns else ""
         return last_outcome == "drop_junk:no_junk_to_drop"
 
-    @staticmethod
-    def _attach_bag_full_advice(hint_payload: dict[str, Any]) -> None:
+    def _has_existing_camp_chest(self, snap: Any) -> bool:
+        cur_dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
+        for k, wp in self._waypoints.items():
+            if not (k == "chest" or k.startswith("chest_")):
+                continue
+            wdim = normalize_dimension(wp.get("dimension") or "overworld") or "overworld"
+            if wdim == cur_dim:
+                return True
+        return False
+
+    def _attach_bag_full_advice(self, hint_payload: dict[str, Any], snap: Any = None) -> None:
+        if snap is not None and self._has_existing_camp_chest(snap):
+            hint_payload["bag_full_advice"] = (
+                "Inventory is full with no droppable junk; return to an existing camp chest "
+                "(goto chest waypoint) and deposit non-junk surplus (action='chest', "
+                "mode='deposit') instead of crafting a new scattered chest."
+            )
+            return
         hint_payload["bag_full_advice"] = (
-            "Inventory is full with no droppable junk; deposit surplus items into a nearby "
-            "or camp chest (action='chest', mode='deposit') or craft & place a chest."
+            "Inventory is full with no droppable junk; deposit non-junk surplus into a nearby "
+            "or camp chest (action='chest', mode='deposit') or place a chest near home."
         )
 
     def _prune_nav_interrupts(self, now: float) -> None:
@@ -1059,10 +1142,29 @@ class _PlayBrainCruiseMixin:
             return ""
         if self._post_death_recovery_pending:
             return "post_death_recovery"
+        if self._shelter.urgent_shelter_retry_pending:
+            return "night_shelter_recovery"
         if threat_recheck or self._threat_interrupt_pending:
             return "threat_interrupted_reevaluate"
         if getattr(snap, "in_water", False):
             return "in_water_needs_land"
+        if (
+            self._is_night_time(snap)
+            and getattr(snap, "sky_exposed", None) is not False
+            and not self._underground_active
+            and not bool(getattr(snap, "is_sleeping", False))
+            and (
+                self._has_phantom_threat(snap)
+                or self._has_immediate_hostile(snap)
+                or (
+                    isinstance(getattr(snap, "health", None), (int, float))
+                    and not isinstance(getattr(snap, "health", None), bool)
+                    and float(snap.health) <= 14.0
+                )
+                or not getattr(snap, "nearby_players", ())
+            )
+        ):
+            return "night_exposed_need_sleep_or_shelter"
         if self._is_underground_stalled(snap):
             return "underground_escape_advice"
         if self._evade_noop_streak >= 2 or (
@@ -1188,10 +1290,13 @@ class _PlayBrainCruiseMixin:
                 or underground_stuck
                 or repeated_unchanged_evade
                 or non_critical_not_hungry
+                or (self._has_phantom_threat(snap) and not self._is_sheltered(snap))
                 or (not has_ready_food and (not has_immediate_hostile or is_night))
             ):
                 if in_water:
                     hint_code = "in_water_needs_land"
+                elif self._has_phantom_threat(snap) and not self._is_sheltered(snap):
+                    hint_code = "phantom_overhead_need_shelter_or_roof"
                 elif underground_stalled:
                     hint_code = "underground_escape_advice"
                 elif repeated_unchanged_evade or non_critical_not_hungry or underground_stuck:
@@ -1211,6 +1316,7 @@ class _PlayBrainCruiseMixin:
                 return "escalate", self._finalize_cruise_escalation_hint(hint_payload, snap)
             dispatched_evade = False
             evade_actually_fled = False
+            evade_outcome = ""
             if cur_mode != "evade" or has_immediate_hostile:
                 res = await self._dispatch_goal_result({"action_type": "evade"})
                 if not self._receipt_ok(res):
@@ -1219,9 +1325,21 @@ class _PlayBrainCruiseMixin:
                     await self._push_status_safe()
                     return "handled", None
                 dispatched_evade = True
-                evade_actually_fled = isinstance(res, dict) and (
-                    bool(res.get("fled_to")) or res.get("threats_nearby") is True
+                fled_flag = isinstance(res, dict) and bool(res.get("fled_to"))
+                threats_flag = isinstance(res, dict) and res.get("threats_nearby") is True
+                already_flag = isinstance(res, dict) and (
+                    bool(res.get("already_evading")) or cur_mode == "evade"
                 )
+                evade_actually_fled = fled_flag or threats_flag
+                if fled_flag:
+                    evade_outcome = "evade:fled"
+                    self._evade_noop_streak = 0
+                elif already_flag and not threats_flag:
+                    evade_outcome = "evade:already_active_no_threat"
+                    self._evade_noop_streak += 1
+                else:
+                    evade_outcome = "evade:active"
+                    self._evade_noop_streak = 0
             self.layer1_routed_count += 1
             switched_from_guard = cur_mode != "evade" and dispatched_evade
             # Only engage 2.5x evade backoff when we actually evaded a threat or switched mode;
@@ -1237,6 +1355,7 @@ class _PlayBrainCruiseMixin:
                     say="",
                     action="evade",
                     reason="cruise_gate:retreat_eat",
+                    outcome=evade_outcome,
                 )
             self._record_last_turn_snapshot(self.plugin.snapshot, "evade")
             await self._push_status_safe()
@@ -1256,7 +1375,7 @@ class _PlayBrainCruiseMixin:
                 if escalate_hint == "threat_interrupted_reevaluate" and threat_mob:
                     hint_payload["threat_mob"] = threat_mob
                 if escalate_hint == "bag_full_need_chest":
-                    self._attach_bag_full_advice(hint_payload)
+                    self._attach_bag_full_advice(hint_payload, snap)
                 return "escalate", self._finalize_cruise_escalation_hint(hint_payload, snap)
             self._chain_next_step = False
             self._recovery_retry_pending = False
@@ -1292,6 +1411,15 @@ class _PlayBrainCruiseMixin:
         # 3. High-confidence pure combat mode switches -> handle at Layer 1 without waking Layer 2.
         if stance in ("guard_player", "fight_hostiles") and stance_conf >= direct_conf:
             if self._has_creeper_or_critical_hp(snap):
+                if self._has_phantom_threat(snap) and not self._is_sheltered(snap):
+                    return "escalate", self._finalize_cruise_escalation_hint(
+                        {
+                            "template": _MC_CRUISE_GATE_TEMPLATE,
+                            "stance": stance,
+                            "hint": "phantom_overhead_need_shelter_or_roof",
+                        },
+                        snap,
+                    )
                 if cur_mode == "guard":
                     await self._dispatch_goal_result({"action_type": "evade"})
                 self.layer1_routed_count += 1
@@ -1353,7 +1481,7 @@ class _PlayBrainCruiseMixin:
                 hint_payload["still_in_water"] = True
             elif self._is_bag_full_need_chest(snap):
                 hint_payload["hint"] = "bag_full_need_chest"
-                self._attach_bag_full_advice(hint_payload)
+                self._attach_bag_full_advice(hint_payload, snap)
             return "escalate", self._finalize_cruise_escalation_hint(hint_payload, snap)
 
         # 5. Low-confidence stance degradation: escalate if should_replan is confident True,
@@ -1370,7 +1498,7 @@ class _PlayBrainCruiseMixin:
                     hint_payload["threat_mob"] = threat_mob
             elif self._is_bag_full_need_chest(snap):
                 hint_payload["hint"] = "bag_full_need_chest"
-                self._attach_bag_full_advice(hint_payload)
+                self._attach_bag_full_advice(hint_payload, snap)
             return "escalate", self._finalize_cruise_escalation_hint(hint_payload, snap)
 
         hp = getattr(snap, "health", None)
@@ -1541,6 +1669,65 @@ class _PlayBrainCruiseMixin:
                 self._attach_underground_escape_advice(eff_hint, snap)
             if not eff_hint.get("hint"):
                 eff_hint["hint"] = "underground_escape_advice"
+        if self._nav.consecutive_explore_count >= 2:
+            cur_dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
+            alt_parts: list[str] = []
+            if cur_dim == "overworld" and self._inventory_count(snap, "wheat_seeds") >= 3:
+                alt_parts.append("use farm(mode='auto') near water")
+            if (
+                self._inventory_count(snap, "wheat") >= 3
+                or self._inventory_count(snap, "hay_block") >= 1
+            ):
+                alt_parts.append("craft bread")
+            if any(self._inventory_count(snap, fid) >= 1 for fid in _COOKABLE_RAW_FOODS):
+                alt_parts.append("smelt raw meat")
+            if cur_dim == "overworld" and self._compute_progression_stage(snap) == "stone":
+                alt_parts.append("mine(mode='staircase', target_y=16) for iron_ore")
+            has_dim_camp = any(
+                (normalize_dimension(wp.get("dimension") or "overworld") or "overworld") == cur_dim
+                and (
+                    self._unscope_waypoint_name(k) in {"home", "workbench", "furnace", "farm"}
+                    or k == "chest"
+                    or k.startswith("chest_")
+                )
+                for k, wp in self._waypoints.items()
+                if isinstance(wp, dict)
+            )
+            if has_dim_camp:
+                alt_parts.append("return to camp waypoints")
+            default_alt = (
+                "batch-hunt (count=3..4) or mine/craft"
+                if cur_dim == "overworld"
+                else "mine/attack/craft or return via portal"
+            )
+            alt_str = "; ".join(alt_parts) if alt_parts else default_alt
+            eff_hint["explore_loop_advice"] = (
+                f"Already ran explore {self._nav.consecutive_explore_count} times in a row; "
+                f"STOP looping explore and switch action: {alt_str}."
+            )
+        last_turn_outcome = (
+            str(self.recent_turns[-1].get("outcome") or "") if self.recent_turns else ""
+        )
+        if (
+            self._shelter.last_shelter_fail_reason == "unsafe_shelter_ground"
+            or "unsafe_shelter_ground" in last_turn_outcome
+        ) and not self._is_sheltered(snap):
+            eff_hint["shelter_recovery_advice"] = (
+                "Previous shelter failed with unsafe_shelter_ground; move 4-10 blocks onto dry "
+                "solid terrain (or under tree/roof cover) and retry shelter, or sleep if a bed "
+                "is available."
+            )
+        if self._has_phantom_threat(snap) and not self._is_sheltered(snap):
+            eff_hint["phantom_advice"] = (
+                "Overhead phantom detected; evade cannot outrun aerial phantoms in open sky — "
+                "immediately take cover with shelter or sleep."
+            )
+        if self._camp.recent_temp_station:
+            eff_hint["temp_station_advice"] = (
+                f"Temporary field station ({self._camp.recent_temp_station}) used far from camp; "
+                "call interact(mode='reclaim_station', item_name="
+                f"'{self._camp.recent_temp_station}') before leaving."
+            )
         if eff_hint:
             payload["routing_hint"] = eff_hint
         return payload

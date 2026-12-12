@@ -525,23 +525,54 @@ class _PlayBrainActionsMixin:
         cur_dim: str,
         *,
         default_wp_name: str = "",
+        action_ok: bool = True,
+        explicit_place: bool = False,
     ) -> bool:
-        if not isinstance(res, dict):
+        if not isinstance(res, dict) or not action_ok:
             return False
         dirty = False
-        if res.get("furnace_pos") is not None and self.record_waypoint(
-            "furnace", res.get("furnace_pos"), dimension=cur_dim
-        ):
-            dirty = True
-        if res.get("workbench_pos") is not None and self.record_waypoint(
-            "workbench", res.get("workbench_pos"), dimension=cur_dim
-        ):
-            dirty = True
+        temp_station = ""
+        if res.get("furnace_pos") is not None:
+            st_dirty, is_temp = self.record_station_waypoint(
+                "furnace", res.get("furnace_pos"), dimension=cur_dim, explicit_place=explicit_place
+            )
+            if st_dirty:
+                dirty = True
+            if is_temp:
+                temp_station = "furnace"
+        if res.get("workbench_pos") is not None:
+            st_dirty, is_temp = self.record_station_waypoint(
+                "workbench",
+                res.get("workbench_pos"),
+                dimension=cur_dim,
+                explicit_place=explicit_place,
+            )
+            if st_dirty:
+                dirty = True
+            if is_temp:
+                temp_station = "crafting_table"
         if res.get("station_pos") is not None:
             raw_type = _strip_mc_namespace(str(res.get("station_type") or "").strip().lower())
             wp_name = _PLACE_WAYPOINT_MAP.get(raw_type, default_wp_name)
-            if wp_name and self.record_waypoint(wp_name, res.get("station_pos"), dimension=cur_dim):
+            if wp_name in ("workbench", "furnace"):
+                st_dirty, is_temp = self.record_station_waypoint(
+                    wp_name,
+                    res.get("station_pos"),
+                    dimension=cur_dim,
+                    explicit_place=explicit_place,
+                )
+                if st_dirty:
+                    dirty = True
+                if is_temp:
+                    temp_station = raw_type or (
+                        "crafting_table" if wp_name == "workbench" else "furnace"
+                    )
+            elif wp_name and self.record_waypoint(
+                wp_name, res.get("station_pos"), dimension=cur_dim
+            ):
                 dirty = True
+        if temp_station:
+            self._camp.recent_temp_station = temp_station
         return dirty
 
     @staticmethod
@@ -717,10 +748,36 @@ class _PlayBrainActionsMixin:
             return ""
         if res.get("ok") is True:
             return "slept:home"
-        reason = res.get("reason")
-        if isinstance(reason, str) and reason.strip():
-            return f"sleep:{reason.strip()[:32]}"
-        return ""
+        detail = str(res.get("sleep_error_detail") or res.get("reason") or "").strip()
+        if not detail:
+            return ""
+        suffix = ""
+        if res.get("placed_bed") is True:
+            if res.get("bed_reclaimed") is True:
+                suffix = "(bed_reclaimed)"
+            else:
+                raw_bpos = res.get("bed_pos")
+                if (
+                    isinstance(raw_bpos, (list, tuple))
+                    and len(raw_bpos) == 3
+                    and all(
+                        isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and math.isfinite(float(v))
+                        for v in raw_bpos
+                    )
+                ):
+                    bx, by, bz = (
+                        int(round(float(raw_bpos[0]))),
+                        int(round(float(raw_bpos[1]))),
+                        int(round(float(raw_bpos[2]))),
+                    )
+                    suffix = f"(placed_bed@{bx},{by},{bz})"
+                else:
+                    suffix = "(placed_bed)"
+        elif res.get("bed_reclaimed") is True:
+            suffix = "(bed_reclaimed)"
+        return f"sleep:{detail[:32]}{suffix}"[:80]
 
     @staticmethod
     def _format_chest_outcome(res: dict[str, Any] | None, mode: str, item_name: str) -> str:
@@ -1141,11 +1198,12 @@ class _PlayBrainActionsMixin:
         craft_res = await self._dispatch_goal_result(
             {"action_type": "craft", "item_name": raw_item, "count": craft_count}
         )
+        action_ok = self._receipt_ok(craft_res)
         waypoints_dirty = self._record_station_pos_from_res(
-            craft_res, ctx.cur_dim, default_wp_name="workbench"
+            craft_res, ctx.cur_dim, default_wp_name="workbench", action_ok=action_ok
         )
         return _ActionExecutionResult(
-            action_ok=self._receipt_ok(craft_res),
+            action_ok=action_ok,
             outcome_note=self._format_craft_outcome(craft_res, raw_item),
             last_res=craft_res,
             waypoints_dirty=waypoints_dirty,
@@ -1175,7 +1233,9 @@ class _PlayBrainActionsMixin:
         partial_progress = self._has_partial_progress(
             acq_res, count_keys=("acquired_count",), require_steps=True
         )
-        waypoints_dirty = self._record_station_pos_from_res(acq_res, ctx.cur_dim)
+        waypoints_dirty = self._record_station_pos_from_res(
+            acq_res, ctx.cur_dim, action_ok=(action_ok or partial_progress)
+        )
         return _ActionExecutionResult(
             action_ok=action_ok,
             partial_progress=partial_progress,
@@ -1215,7 +1275,10 @@ class _PlayBrainActionsMixin:
             smelt_res, count_keys=("smelted_count",), allow_furnace_remaining=True
         )
         waypoints_dirty = self._record_station_pos_from_res(
-            smelt_res, ctx.cur_dim, default_wp_name="furnace"
+            smelt_res,
+            ctx.cur_dim,
+            default_wp_name="furnace",
+            action_ok=(action_ok or partial_progress),
         )
         return _ActionExecutionResult(
             action_ok=action_ok,
@@ -1232,7 +1295,7 @@ class _PlayBrainActionsMixin:
             return _ActionExecutionResult(outcome_note=f"hunt:invalid_mob:{raw_mob[:24]}")
         hunt_params: dict[str, Any] = {
             "action_type": "hunt",
-            "count": max(1, min(3, ctx.decision.count if ctx.decision.count > 0 else 1)),
+            "count": max(1, min(5, ctx.decision.count if ctx.decision.count > 0 else 1)),
         }
         if raw_mob:
             hunt_params["target_mob"] = raw_mob
@@ -1289,11 +1352,21 @@ class _PlayBrainActionsMixin:
         partial_progress = self._has_partial_progress(
             farm_res, count_keys=("harvested_count", "planted_count")
         )
+        waypoints_dirty = False
+        if (
+            (action_ok or partial_progress)
+            and isinstance(farm_res, dict)
+            and farm_res.get("farm_pos") is not None
+        ):
+            waypoints_dirty = self.record_waypoint(
+                "farm", farm_res.get("farm_pos"), dimension=ctx.cur_dim
+            )
         return _ActionExecutionResult(
             action_ok=action_ok,
             partial_progress=partial_progress,
             outcome_note=self._format_farm_outcome(farm_res, farm_mode),
             last_res=farm_res,
+            waypoints_dirty=waypoints_dirty,
         )
 
     def _evict_reclaimed_waypoint(
@@ -1316,8 +1389,11 @@ class _PlayBrainActionsMixin:
             if ref_pos is not None
             else cur_pos
         )
+        dim_prefix = (
+            "nether_" if cur_dim == "the_nether" else "end_" if cur_dim == "the_end" else ""
+        )
         if mode == "reclaim_bed":
-            candidates = ("camp_bed", "home")
+            candidates = (f"{dim_prefix}camp_bed", f"{dim_prefix}home", "camp_bed", "home")
         else:
             st_type = _strip_mc_namespace(str(res.get("station_type") or raw_item or "").lower())
             mapped = _PLACE_WAYPOINT_MAP.get(st_type, "")
@@ -1326,9 +1402,13 @@ class _PlayBrainActionsMixin:
                     k for k in self._waypoints if k == "chest" or k.startswith("chest_")
                 )
             elif mapped:
-                candidates = (mapped,)
+                candidates = (f"{dim_prefix}{mapped}", mapped) if dim_prefix else (mapped,)
             else:
-                candidates = ("workbench", "furnace")
+                candidates = (
+                    (f"{dim_prefix}workbench", f"{dim_prefix}furnace", "workbench", "furnace")
+                    if dim_prefix
+                    else ("workbench", "furnace")
+                )
 
         best_key = ""
         best_dist = float("inf")
@@ -1381,6 +1461,8 @@ class _PlayBrainActionsMixin:
         action_ok = self._receipt_ok(interact_res)
         waypoints_dirty = False
         if action_ok and interact_mode in ("reclaim_bed", "reclaim_station"):
+            if interact_mode == "reclaim_station":
+                self._camp.recent_temp_station = ""
             waypoints_dirty = self._evict_reclaimed_waypoint(
                 mode=interact_mode,
                 raw_item=raw_item,
@@ -1402,10 +1484,23 @@ class _PlayBrainActionsMixin:
                 action_ok=False,
                 outcome_note="sleep:bed_explodes_in_dimension",
             )
+        if self._is_sheltered(ctx.snap):
+            log.info("event=mc_brain_sleep_blocked_in_shelter")
+            return _ActionExecutionResult(
+                action_ok=False,
+                outcome_note="sleep:in_shelter_too_cramped",
+                shelter_guarded=True,
+            )
         sleep_res = await self._dispatch_goal_result({"action_type": "sleep"})
         action_ok = self._receipt_ok(sleep_res)
         waypoints_dirty = False
-        if action_ok and isinstance(sleep_res, dict) and sleep_res.get("bed_pos") is not None:
+        placed_bed = isinstance(sleep_res, dict) and sleep_res.get("placed_bed") is True
+        bed_reclaimed = isinstance(sleep_res, dict) and sleep_res.get("bed_reclaimed") is True
+        if (
+            isinstance(sleep_res, dict)
+            and sleep_res.get("bed_pos") is not None
+            and (action_ok or (placed_bed and not bed_reclaimed))
+        ):
             _, waypoints_dirty = self.record_bed_waypoint(
                 sleep_res.get("bed_pos"), dimension=ctx.cur_dim
             )
@@ -1513,7 +1608,13 @@ class _PlayBrainActionsMixin:
                 _, waypoints_dirty = self.record_chest_waypoint(placed_pos, dimension=ctx.cur_dim)
             else:
                 wp_name = _PLACE_WAYPOINT_MAP.get(raw_item, "")
-                if wp_name and self.record_waypoint(wp_name, placed_pos, dimension=ctx.cur_dim):
+                if wp_name in ("workbench", "furnace"):
+                    waypoints_dirty, is_temp = self.record_station_waypoint(
+                        wp_name, placed_pos, dimension=ctx.cur_dim, explicit_place=True
+                    )
+                    if is_temp:
+                        self._camp.recent_temp_station = raw_item
+                elif wp_name and self.record_waypoint(wp_name, placed_pos, dimension=ctx.cur_dim):
                     waypoints_dirty = True
         return _ActionExecutionResult(
             action_ok=action_ok,
@@ -1672,7 +1773,7 @@ class _PlayBrainActionsMixin:
             or (action == "goto" and exec_res.action_ok and self._goto_relay is None)
         ) and self._active_plan.startswith(_GOTO_RELAY_PLAN_PREFIX):
             self._active_plan = ""
-        elif action in ("idle", "none"):
+        elif not (action == "goto" and (is_threat_interrupt or self._goto_relay is not None)):
             self._active_plan = ""
 
     async def _update_post_action_state(
@@ -1768,6 +1869,48 @@ class _PlayBrainActionsMixin:
         else:
             self._evade_noop_streak = 0
 
+        live_snap = self.plugin.snapshot if self.plugin.snapshot is not None else snap
+        night_exposed_or_phantom = (
+            self._is_night_time(live_snap)
+            and not self._is_sheltered(live_snap)
+            and getattr(live_snap, "sky_exposed", None) is not False
+        ) or self._has_phantom_threat(live_snap)
+        raw_live_hp = getattr(live_snap, "health", None)
+        low_live_hp = (
+            isinstance(raw_live_hp, (int, float))
+            and not isinstance(raw_live_hp, bool)
+            and float(raw_live_hp) <= 10.0
+        )
+
+        if action == "explore" and (exec_res.action_ok or exec_res.partial_progress):
+            self._nav.consecutive_explore_count += 1
+        elif action not in ("explore", "observe", "look_signs", "none", "idle") and (
+            exec_res.action_ok or exec_res.partial_progress
+        ):
+            self._nav.consecutive_explore_count = 0
+
+        if action in ("goto", "explore", "sleep", "shelter") and exec_res.action_ok:
+            self._camp.recent_temp_station = ""
+
+        if action == "shelter":
+            if exec_res.action_ok:
+                self._shelter.urgent_shelter_retry_pending = False
+                self._shelter.last_shelter_fail_reason = ""
+            elif res_reason_norm == "unsafe_shelter_ground":
+                self._shelter.last_shelter_fail_reason = "unsafe_shelter_ground"
+                if night_exposed_or_phantom or low_live_hp:
+                    self._shelter.urgent_shelter_retry_pending = True
+        elif action == "sleep" and exec_res.action_ok:
+            self._shelter.urgent_shelter_retry_pending = False
+            self._shelter.last_shelter_fail_reason = ""
+        elif self._is_sheltered(live_snap) or not night_exposed_or_phantom:
+            self._shelter.urgent_shelter_retry_pending = False
+            if action != "shelter":
+                self._shelter.last_shelter_fail_reason = ""
+
+        if is_noop_evade and (night_exposed_or_phantom or low_live_hp):
+            self._shelter.urgent_shelter_retry_pending = True
+
         if is_threat_interrupt:
             self._evade_backoff_active = False
         elif action == "evade":
@@ -1783,6 +1926,8 @@ class _PlayBrainActionsMixin:
             and (bool(self._active_plan) or is_partial_continue)
         )
         if is_threat_interrupt:
+            self._recovery_retry_pending = True
+        elif self._shelter.urgent_shelter_retry_pending:
             self._recovery_retry_pending = True
         elif is_noop_evade and self._evade_noop_streak >= 2:
             self._recovery_retry_pending = True
