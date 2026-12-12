@@ -175,6 +175,10 @@ for path in ("admission", "moderation", "longnick", "bili-account", "bili-accoun
                 "prefer_nas_media": True,
                 "allow_long_audio_keyframes": True,
                 "max_audio_seconds": 1800,
+                "colab_whisper_enabled": True,
+                "whisper_min_seconds": 900,
+                "whisper_max_seconds": 3600,
+                "whisper_model": "large-v3-turbo",
             }
             assert data["attempts_today"] == 0 and data["remote_cleanup_pending"] == 0
         elif path == "filter":
