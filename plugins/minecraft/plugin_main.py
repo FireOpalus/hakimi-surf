@@ -84,7 +84,7 @@ from hakimi_plugin_sdk.mc_common import (
     downgrade_tactical_importance,
     enrich_mc_milestone_payload,
     fmt_num,
-    is_mc_theme_text,
+    is_mc_build_inspiration_text,
     mc_args_json_schema,
     sanitize_goal_artifacts,
     sanitize_snapshot_dict,
@@ -99,6 +99,7 @@ from .play_brain import McBrainConfig, McPlayBrain, _sanitize_text
 log = logging.getLogger("hakimi_plugin_minecraft")
 
 _HEALTH_ALERT_COOLDOWN_SECONDS = 60.0
+_LOW_FOOD_EMIT_COOLDOWN_SECONDS = 300.0
 _DISPATCH_GOAL_RPC_TIMEOUT = 46.0
 
 _BRAIN_MILESTONE_EVENTS = frozenset(
@@ -240,6 +241,7 @@ class MinecraftPlugin:
         self._sync_lock = asyncio.Lock()
         self._snapshot_seq: int = 0
         self._last_health_alert_at: float = -1e9
+        self._last_low_food_emit_at: float = -1e9
         self._node_disconnect_grace_task: asyncio.Task[None] | None = None
         self._in_node_disconnect_grace: bool = False
         self._grace_prev_connected: bool = False
@@ -523,6 +525,26 @@ class MinecraftPlugin:
                         kwargs[k] = v
         await emit_fn(event_type, out_payload, **kwargs)
 
+    def _should_forward_low_food(self, event_data: dict[str, Any]) -> bool:
+        """Gate `mc_low_food` emissions so well-fed snapshots or 180s noise never flood DB/brain."""
+        raw_food = event_data.get("food")
+        if not isinstance(raw_food, (int, float)) or isinstance(raw_food, bool):
+            raw_food = self.snapshot.food
+        food: float | None = None
+        if (
+            isinstance(raw_food, (int, float))
+            and not isinstance(raw_food, bool)
+            and math.isfinite(float(raw_food))
+        ):
+            food = float(raw_food)
+        if food is not None and food >= 16.0:
+            return False
+        now = float(self.clock())
+        if now - self._last_low_food_emit_at < _LOW_FOOD_EMIT_COOLDOWN_SECONDS:
+            return False
+        self._last_low_food_emit_at = now
+        return True
+
     async def _emit_milestone(
         self,
         event_type: str,
@@ -631,22 +653,25 @@ class MinecraftPlugin:
                 explicit["event_type"]
             )
             exp_payload = dict(explicit.get("payload") or {})
-            if exp_type in {"mc_health_alert", "mc_death"}:
-                self._last_health_alert_at = float(self.clock())
-            await self._emit_milestone(
-                exp_type,
-                exp_payload,
-                importance=imp,
-                business_key=explicit.get("event_id"),
-            )
-            if exp_type == "mc_idle_disconnected":
-                await self.brain.emit_prepared_session_recap(
-                    prepared_recap, reason=prepared_recap_reason
+            if exp_type == "mc_low_food" and not self._should_forward_low_food(exp_payload):
+                exp_type = ""
+            else:
+                if exp_type in {"mc_health_alert", "mc_death"}:
+                    self._last_health_alert_at = float(self.clock())
+                await self._emit_milestone(
+                    exp_type,
+                    exp_payload,
+                    importance=imp,
+                    business_key=explicit.get("event_id"),
                 )
-                prepared_recap = None
-                await self._handle_idle_disconnected_milestone(exp_payload)
-            elif exp_type in _BRAIN_MILESTONE_EVENTS:
-                self.brain.on_milestone(exp_type, exp_payload)
+                if exp_type == "mc_idle_disconnected":
+                    await self.brain.emit_prepared_session_recap(
+                        prepared_recap, reason=prepared_recap_reason
+                    )
+                    prepared_recap = None
+                    await self._handle_idle_disconnected_milestone(exp_payload)
+                elif exp_type in _BRAIN_MILESTONE_EVENTS:
+                    self.brain.on_milestone(exp_type, exp_payload)
 
         if (
             not effective_prev_connected
@@ -683,7 +708,7 @@ class MinecraftPlugin:
             curr.connected
             and curr.health is not None
             and prev.health is not None
-            and ((prev.health > 0 and curr.health <= 0) or (prev.health > 4 and curr.health <= 4))
+            and (prev.health > 4 and 0 < curr.health <= 4)
         ):
             now = float(self.clock())
             if now - self._last_health_alert_at >= _HEALTH_ALERT_COOLDOWN_SECONDS:
@@ -779,6 +804,10 @@ class MinecraftPlugin:
             out["wearing_gold_armor"] = True
         if snap.has_water_bucket:
             out["has_water_bucket"] = True
+        if snap.is_sleeping:
+            out["is_sleeping"] = True
+        if isinstance(snap.nearby_bed_pos, tuple):
+            out["nearby_bed_pos"] = [float(v) for v in snap.nearby_bed_pos]
         if isinstance(snap.cave_entry_pos, tuple):
             out["cave_entry_pos"] = [float(v) for v in snap.cave_entry_pos]
         if isinstance(snap.last_death_pos, tuple):
@@ -1136,6 +1165,8 @@ class MinecraftPlugin:
                 }
             )
             business_key = payload.get("event_id") or frame.get("id")
+            if clean_type == "mc_low_food" and not self._should_forward_low_food(event_data):
+                return
             if clean_type in {"mc_health_alert", "mc_death"}:
                 self._last_health_alert_at = float(self.clock())
             await self._emit_milestone(
@@ -1151,6 +1182,7 @@ class MinecraftPlugin:
 
     async def _execute_disconnect_teardown(self, *, reason: str) -> None:
         self.session_intent = ""
+        self._last_low_food_emit_at = -1e9
         await self._emit_milestone(
             "mc_disconnected",
             {"activity": self.snapshot.activity},
@@ -1266,7 +1298,9 @@ class MinecraftPlugin:
             return
         topic = str(payload.get("title", ""))
         summary = str(payload.get("summary", ""))
-        if event_type == "bili_mc_inspiration" or is_mc_theme_text(f"{topic} {summary}"):
+        if event_type == "bili_mc_inspiration" or is_mc_build_inspiration_text(
+            f"{topic} {summary}"
+        ):
             await self.client.enqueue_reaction(
                 "mc.build_plan",
                 "刚刷到对胃口的 MC 视频，顺手记下想搭的建造灵感",

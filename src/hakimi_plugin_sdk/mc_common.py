@@ -154,6 +154,22 @@ MC_THEME_RE = re.compile(
 )
 
 
+_MC_NON_BUILD_CONTENT_RE = re.compile(
+    r"速通|speedrun|周榜|排行榜|榜单|测评|评测|benchmark|跑分|挑战赛|整活|沙雕|"
+    r"资讯|新闻|更新日志|快照|版本前瞻|\bbug\b|特性展示|\bpvp\b|起床战争|空岛战争|躲猫猫|"
+    r"大逃杀|联机坑队友|模组介绍|mod(?:推荐|评测|盘点)|光影对比|直播回放|切片|"
+    r"gpt[-\s]?\d|claude|gemini|deepseek|大模型|ai(?:挑战|玩|打)",
+    re.I,
+)
+_MC_BUILD_INTENT_RE = re.compile(
+    r"建筑|盖房|建房|建家|造房|小屋|木屋|别墅|城堡|基地|庄园|村庄|小镇|农场|牧场|仓库|"
+    r"储物|灯塔|风车|桥梁|塔楼|神殿|港口|花园|庇护所|营地|红石|刷铁机|刷怪塔|生电|自动机|"
+    r"分类机|熔炉组|机器教程|装饰|内饰|造景|地形改造|像素画|雕像|还原|搭建|蓝图|建筑教程|"
+    r"生存建筑|传送门(?:建筑|装饰|设计)",
+    re.I,
+)
+
+
 def is_mc_theme_text(text: str) -> bool:
     """Return True when video title/summary genuinely refers to Minecraft themes."""
     if not text:
@@ -163,6 +179,15 @@ def is_mc_theme_text(text: str) -> bool:
     if _MC_NON_MC_GAME_RE.search(text):
         return False
     return bool(MC_THEME_RE.search(text))
+
+
+def is_mc_build_inspiration_text(text: str) -> bool:
+    """Return True only for Minecraft building, base, farm, or redstone contraption videos."""
+    if not text or not is_mc_theme_text(text):
+        return False
+    if _MC_NON_BUILD_CONTENT_RE.search(text):
+        return False
+    return bool(_MC_BUILD_INTENT_RE.search(text))
 
 
 PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,16}\Z")
@@ -349,6 +374,8 @@ SNAPSHOT_FIELD_KEYS: frozenset[str] = frozenset(
         "cave_entry_pos",
         "wearing_gold_armor",
         "has_water_bucket",
+        "is_sleeping",
+        "nearby_bed_pos",
         "updated_at",
     }
 )
@@ -524,6 +551,7 @@ _ARTIFACT_ITEM_KEYS: tuple[str, ...] = (
     "threat_mob",
     "blocker_item",
     "station_type",
+    "sleep_error_detail",
 )
 _ARTIFACT_INT_KEYS: tuple[str, ...] = (
     "crafted_count",
@@ -557,6 +585,8 @@ _ARTIFACT_BOOL_KEYS: tuple[str, ...] = (
     "used_cave_breadcrumb",
     "slept",
     "placed_bed",
+    "bed_reclaimed",
+    "is_sleeping",
     "placed_chest",
     "sheltered",
     "in_shelter",
@@ -572,6 +602,8 @@ _ARTIFACT_POS_KEYS: tuple[str, ...] = (
     "bed_pos",
     "chest_pos",
     "furnace_pos",
+    "workbench_pos",
+    "farm_pos",
     "station_pos",
     "placed_pos",
     "shelter_pos",
@@ -888,6 +920,8 @@ class MinecraftSnapshot(BaseModel):
     cave_entry_pos: tuple[float, float, float] | None = None
     wearing_gold_armor: bool = False
     has_water_bucket: bool = False
+    is_sleeping: bool = False
+    nearby_bed_pos: tuple[float, float, float] | None = None
     updated_at: float = 0.0
 
     @field_validator("equipment")
@@ -932,7 +966,7 @@ class MinecraftSnapshot(BaseModel):
             raise ValueError("numeric_bool_forbidden")
         return value
 
-    @field_validator("pos", "last_death_pos", "cave_entry_pos", mode="before")
+    @field_validator("pos", "last_death_pos", "cave_entry_pos", "nearby_bed_pos", mode="before")
     @classmethod
     def _reject_bool_coords(cls, value: Any) -> Any:
         if isinstance(value, (list, tuple)) and any(isinstance(v, bool) for v in value):
@@ -1136,6 +1170,9 @@ def sanitize_snapshot_dict(
     cave_entry_pos = raw_cave_pos if isinstance(raw_cave_pos, tuple) else None
     wearing_gold_armor = bool(data.get("wearing_gold_armor")) if connected else False
     has_water_bucket = bool(data.get("has_water_bucket")) if connected else False
+    is_sleeping = bool(data.get("is_sleeping")) if connected else False
+    raw_bed_pos = normalize_pos(data.get("nearby_bed_pos"), allow_str=False) if connected else None
+    nearby_bed_pos = raw_bed_pos if isinstance(raw_bed_pos, tuple) else None
 
     return MinecraftSnapshot(
         connected=connected,
@@ -1167,6 +1204,8 @@ def sanitize_snapshot_dict(
         cave_entry_pos=cave_entry_pos,
         wearing_gold_armor=wearing_gold_armor,
         has_water_bucket=has_water_bucket,
+        is_sleeping=is_sleeping,
+        nearby_bed_pos=nearby_bed_pos,
         updated_at=updated_at,
     )
 
@@ -1390,7 +1429,7 @@ class SmeltArgs(McNoArgs):
 
 class HuntArgs(McNoArgs):
     target_mob: str = Field(default="", max_length=32)
-    count: int = Field(default=1, ge=1, le=3)
+    count: int = Field(default=1, ge=1, le=5)
 
     @field_validator("target_mob")
     @classmethod
@@ -1674,6 +1713,7 @@ __all__ = [
     "enrich_mc_milestone_payload",
     "estimate_tokens",
     "fmt_num",
+    "is_mc_build_inspiration_text",
     "is_mc_theme_text",
     "mc_args_json_schema",
     "normalize_dimension",

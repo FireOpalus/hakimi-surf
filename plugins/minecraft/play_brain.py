@@ -25,6 +25,7 @@ from .play_brain_cruise import _PlayBrainCruiseMixin
 from .play_brain_models import (
     _ACTION_LOG_LIMIT,
     _CAMP_MEMORY_STATE_KEY,
+    _CAMP_STATION_PROTECT_RADIUS,
     _COLLAPSE_WS_RE,
     _DEATH_DESPAWN_SECONDS,
     _HANDLED_MILESTONE_EVENTS,
@@ -38,6 +39,8 @@ from .play_brain_models import (
     _PROGRESSION_STAGE_LABELS,
     _PROGRESSION_STAGE_ORDER,
     _PROGRESSION_STATE_KEY,
+    _RARE_DIAMOND_PICK_BLOCKS,
+    _RARE_IRON_PICK_BLOCKS,
     _ROUTINE_RECAP_ACTIONS,
     _WAYPOINT_NAME_RE,
     _WAYPOINTS_STATE_KEY,
@@ -122,7 +125,12 @@ _CAMP_LANDMARK_ORDER: tuple[str, ...] = (
     "chest",
     "furnace",
     "workbench",
+    "farm",
     "cave_entry",
+)
+_DIM_SCOPED_WAYPOINTS = frozenset({"home", "camp_bed", "furnace", "workbench", "farm"})
+_STALE_PRE_DEATH_EVENTS = frozenset(
+    {"mc_health_alert", "mc_creeper_alert", "mc_combat_retreat", "mc_low_food"}
 )
 
 
@@ -395,13 +403,17 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._recap.session_recap_flushed = value
 
     def reset_on_death(self) -> None:
-        """Clear stale active plans, evade backoff, failure streaks, and relays on death."""
+        """Clear stale active plans, evade backoff, failure streaks, relays, and stale alerts."""
         self._nav.reset_on_death()
         self._failures.reset_on_death()
         self._shelter.reset_on_death()
+        self._camp.recent_temp_station = ""
         self._active_plan = ""
         self._chain_next_step = False
         self._recovery_retry_pending = False
+        self._pending_events = [
+            ev for ev in self._pending_events if ev.get("event_type") not in _STALE_PRE_DEATH_EVENTS
+        ]
 
     def _now(self) -> float:
         if self.config.pure_virtual_clock:
@@ -617,6 +629,23 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             return coords
         return None
 
+    @staticmethod
+    def _scope_waypoint_name(clean_name: str, dim: str) -> str:
+        if clean_name in _DIM_SCOPED_WAYPOINTS:
+            if dim == "the_nether":
+                return f"nether_{clean_name}"
+            if dim == "the_end":
+                return f"end_{clean_name}"
+        return clean_name
+
+    @staticmethod
+    def _unscope_waypoint_name(wp_name: str) -> str:
+        if wp_name.startswith("nether_"):
+            return wp_name[7:]
+        if wp_name.startswith("end_"):
+            return wp_name[4:]
+        return wp_name
+
     def record_waypoint(
         self,
         name: str,
@@ -639,6 +668,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             normalize_dimension(dimension or getattr(self.plugin.snapshot, "dimension", ""))
             or "overworld"
         )
+        clean_name = self._scope_waypoint_name(clean_name, dim)
         if (
             isinstance(updated_at, (int, float))
             and not isinstance(updated_at, bool)
@@ -674,7 +704,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             removable = [
                 (k, float(v.get("updated_at") or 0.0))
                 for k, v in self._waypoints.items()
-                if k not in _PINNED_WAYPOINTS
+                if self._unscope_waypoint_name(k) not in _PINNED_WAYPOINTS
             ]
             if not removable:
                 removable = [
@@ -775,6 +805,78 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 return "camp_bed", self.record_waypoint("camp_bed", coords, dimension=dim)
         return "home", self.record_waypoint("home", coords, dimension=dim)
 
+    def record_station_waypoint(
+        self,
+        station_wp: str,
+        pos: Any,
+        *,
+        dimension: str = "",
+        explicit_place: bool = False,
+    ) -> tuple[bool, bool]:
+        """Record camp station (`workbench`/`furnace`) without overwriting home with field ones.
+
+        Returns `(dirty, is_distant_temp)`.
+        """
+        coords = self._coerce_waypoint_pos(pos)
+        if coords is None or not station_wp:
+            return False, False
+        dim = (
+            normalize_dimension(dimension or getattr(self.plugin.snapshot, "dimension", ""))
+            or "overworld"
+        )
+        dim_prefix = "nether_" if dim == "the_nether" else "end_" if dim == "the_end" else ""
+        target_key = (
+            f"{dim_prefix}{station_wp}" if station_wp in _DIM_SCOPED_WAYPOINTS else station_wp
+        )
+        home_key = f"{dim_prefix}home" if dim_prefix else "home"
+
+        def _wp_dist(wp_key: str) -> float | None:
+            wp = self._waypoints.get(wp_key)
+            if not isinstance(wp, dict):
+                return None
+            if (normalize_dimension(wp.get("dimension") or "overworld") or "overworld") != dim:
+                return None
+            wpos = wp.get("pos")
+            if not (isinstance(wpos, list) and len(wpos) == 3):
+                return None
+            return math.dist(
+                (float(coords[0]), float(coords[1]), float(coords[2])),
+                (float(wpos[0]), float(wpos[1]), float(wpos[2])),
+            )
+
+        home_dist = _wp_dist(home_key)
+        existing_dist = _wp_dist(target_key)
+        if home_dist is not None and home_dist > _CAMP_STATION_PROTECT_RADIUS:
+            existing_near_home = False
+            ex_wp = self._waypoints.get(target_key)
+            hm_wp = self._waypoints.get(home_key)
+            if (
+                isinstance(ex_wp, dict)
+                and isinstance(hm_wp, dict)
+                and isinstance(ex_wp.get("pos"), list)
+                and isinstance(hm_wp.get("pos"), list)
+                and len(ex_wp["pos"]) == 3
+                and len(hm_wp["pos"]) == 3
+            ):
+                existing_near_home = (
+                    math.dist(
+                        (float(ex_wp["pos"][0]), float(ex_wp["pos"][1]), float(ex_wp["pos"][2])),
+                        (float(hm_wp["pos"][0]), float(hm_wp["pos"][1]), float(hm_wp["pos"][2])),
+                    )
+                    <= _CAMP_STATION_PROTECT_RADIUS
+                )
+            if existing_near_home or not explicit_place:
+                return False, True
+        elif (
+            existing_dist is not None
+            and existing_dist > _CAMP_STATION_PROTECT_RADIUS
+            and not explicit_place
+        ):
+            return False, True
+
+        dirty = self.record_waypoint(station_wp, coords, dimension=dim)
+        return dirty, False
+
     async def load_waypoints(self) -> None:
         """Best-effort load and merge persisted waypoints, chests, and progression from KV."""
         state_get = getattr(self.plugin.client, "state_get", None)
@@ -791,6 +893,13 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 clean_name = re.sub(
                     r"[^a-z0-9_]", "_", str(entry.get("name") or "").strip().lower()
                 ).strip("_")[:32]
+                entry_dim = (
+                    normalize_dimension(
+                        entry.get("dimension") or getattr(self.plugin.snapshot, "dimension", "")
+                    )
+                    or "overworld"
+                )
+                scoped_name = self._scope_waypoint_name(clean_name, entry_dim)
                 raw_ts = entry.get("updated_at")
                 loaded_ts = (
                     float(raw_ts)
@@ -800,15 +909,15 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                     and float(raw_ts) >= 0.0
                     else None
                 )
-                existing_wp = self._waypoints.get(clean_name)
+                existing_wp = self._waypoints.get(scoped_name)
                 if isinstance(existing_wp, dict):
                     existing_ts = float(existing_wp.get("updated_at") or 0.0)
                     if loaded_ts is None or existing_ts >= loaded_ts:
                         continue
                 self.record_waypoint(
-                    clean_name,
+                    scoped_name,
                     entry.get("pos"),
-                    dimension=str(entry.get("dimension") or ""),
+                    dimension=entry_dim,
                     entry_pos=entry.get("entry_pos"),
                     via=str(entry.get("via") or ""),
                     despawn_at=entry.get("despawn_at"),
@@ -1019,18 +1128,34 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in cur_pos)
         )
         now_clk = float(self.plugin.clock())
+        owned = self._owned_item_ids(snap)
+        has_iron_pick_or_better = bool(
+            owned & {"iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"}
+        )
+        has_diamond_pick_or_better = bool(owned & {"diamond_pickaxe", "netherite_pickaxe"})
+        last_death_wp = self._waypoints.get("last_death")
+        active_cave_death = (
+            isinstance(last_death_wp, dict)
+            and last_death_wp.get("via") == "cave_entry"
+            and (
+                not isinstance(last_death_wp.get("despawn_at"), (int, float))
+                or float(last_death_wp["despawn_at"]) > now_clk
+            )
+        )
+        pin_cave_entry = bool(self._underground_active or active_cave_death)
         ranked: list[tuple[int, float, dict[str, Any]]] = []
         for wp in self._waypoints.values():
             wdim = normalize_dimension(wp.get("dimension") or "overworld") or "overworld"
             if cur_dim and cur_dim != "unknown" and wdim != cur_dim:
                 continue
             wpos = wp["pos"]
-            item: dict[str, Any] = {"name": wp["name"], "pos": list(wpos)}
+            wp_name = str(wp["name"])
+            item: dict[str, Any] = {"name": wp_name, "pos": list(wpos)}
             if isinstance(wp.get("entry_pos"), list) and len(wp["entry_pos"]) == 3:
                 item["entry_pos"] = list(wp["entry_pos"])
             if wp.get("via"):
                 item["via"] = str(wp["via"])
-            if wp["name"] == "last_death" and isinstance(wp.get("despawn_at"), (int, float)):
+            if wp_name == "last_death" and isinstance(wp.get("despawn_at"), (int, float)):
                 rem = int(round(float(wp["despawn_at"]) - now_clk))
                 item["despawn_in_sec"] = max(0, rem)
             dist = 999999.0
@@ -1040,7 +1165,21 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                     (float(wpos[0]), float(wpos[1]), float(wpos[2])),
                 )
                 item["dist"] = round(dist, 1)
-            priority = 0 if wp["name"] in _PINNED_WAYPOINTS else 1
+            base_name = self._unscope_waypoint_name(wp_name)
+            if wp_name.startswith("rare_"):
+                ore_id = wp_name[5:]
+                if ore_id in _RARE_DIAMOND_PICK_BLOCKS and not has_diamond_pick_or_better:
+                    item["requires_tool"] = "diamond_pickaxe"
+                    priority = 2
+                elif ore_id in _RARE_IRON_PICK_BLOCKS and not has_iron_pick_or_better:
+                    item["requires_tool"] = "iron_pickaxe"
+                    priority = 2
+                else:
+                    priority = 1
+            elif base_name in _PINNED_WAYPOINTS or (wp_name == "cave_entry" and pin_cave_entry):
+                priority = 0
+            else:
+                priority = 1
             ranked.append((priority, dist, item))
         ranked.sort(key=lambda entry: (entry[0], entry[1]))
         return [entry[2] for entry in ranked[:8]]
@@ -1186,6 +1325,39 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
                 self._active_cave_dim = cur_dim
                 if self.record_waypoint("cave_entry", l0_cave, dimension=cur_dim):
                     dirty_l0 = True
+        raw_l0_bed = getattr(snap, "nearby_bed_pos", None)
+        if (
+            cur_dim == "overworld"
+            and bool(getattr(snap, "is_sleeping", False))
+            and raw_l0_bed is not None
+        ):
+            l0_bed = self._coerce_waypoint_pos(raw_l0_bed)
+            if l0_bed is not None:
+                already_known_bed = False
+                for bed_key in ("home", "camp_bed"):
+                    bwp = self._waypoints.get(bed_key)
+                    bdim = (
+                        normalize_dimension(bwp.get("dimension") or "overworld") or "overworld"
+                        if isinstance(bwp, dict)
+                        else ""
+                    )
+                    if (
+                        isinstance(bwp, dict)
+                        and bdim == cur_dim
+                        and isinstance(bwp.get("pos"), list)
+                        and len(bwp["pos"]) == 3
+                        and math.dist(
+                            (float(l0_bed[0]), float(l0_bed[1]), float(l0_bed[2])),
+                            (float(bwp["pos"][0]), float(bwp["pos"][1]), float(bwp["pos"][2])),
+                        )
+                        <= 4.5
+                    ):
+                        already_known_bed = True
+                        break
+                if not already_known_bed:
+                    _, bed_dirty = self.record_bed_waypoint(l0_bed, dimension=cur_dim)
+                    if bed_dirty:
+                        dirty_l0 = True
         raw_l0_death = getattr(snap, "last_death_pos", None)
         if raw_l0_death is not None:
             l0_death_coords = self._coerce_waypoint_pos(raw_l0_death)
@@ -1398,6 +1570,7 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
         self._failures.reset_on_disconnect()
         self._shelter.reset_on_disconnect()
         self._recap.reset_on_disconnect()
+        self._camp.recent_temp_station = ""
         self._last_drop_junk_at = -1e9
         self._drop_junk_cooldown_until = -1e9
         self._no_junk_cooldown_until = -1e9
@@ -1657,7 +1830,17 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             elif etype == "mc_health_alert":
                 note = "血量告急"
             elif etype == "mc_low_food":
-                note = "食物告急"
+                raw_ev_food = ev.get("food")
+                if raw_ev_food is None:
+                    raw_ev_food = getattr(self.plugin.snapshot, "food", None)
+                if (
+                    isinstance(raw_ev_food, (int, float))
+                    and not isinstance(raw_ev_food, bool)
+                    and float(raw_ev_food) >= 16.0
+                ):
+                    note = ""
+                else:
+                    note = "食物告急"
             elif etype == "mc_creeper_alert":
                 note = "遇到苦力怕预警"
             elif etype == "mc_combat_retreat":
@@ -1870,6 +2053,17 @@ class McPlayBrain(_PlayBrainCruiseMixin, _PlayBrainActionsMixin):
             return
 
         if etype in _HANDLED_MILESTONE_EVENTS:
+            if etype == "mc_low_food":
+                raw_lf_food = data.get("food")
+                if not isinstance(raw_lf_food, (int, float)) or isinstance(raw_lf_food, bool):
+                    raw_lf_food = getattr(self.plugin.snapshot, "food", None)
+                if (
+                    isinstance(raw_lf_food, (int, float))
+                    and not isinstance(raw_lf_food, bool)
+                    and math.isfinite(float(raw_lf_food))
+                    and float(raw_lf_food) >= 16.0
+                ):
+                    return
             if etype == "mc_death":
                 self.reset_on_death()
                 if data.get("pos") is not None:

@@ -1123,3 +1123,339 @@ async def test_wave2_dimension_safety_death_reset_progression_and_rate_isolation
         assert len(plugin.brain._urgent_call_times) == 1
     finally:
         await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_low_food_plugin_gating_no_1meat_churn_and_death_prune() -> None:
+    """Verify plugin mc_low_food gating, no 1-meat churn at food>=18, and death cleanup."""
+    now = [20_000.0]
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_emit(event_type: str, payload: dict[str, Any], **_kwargs: Any) -> None:
+        emitted.append((event_type, dict(payload)))
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        emit_world_event=fake_emit,
+        mark_client_connected=True,
+    )
+    try:
+        await plugin.update_snapshot(
+            connected_snapshot(
+                health=20.0,
+                food=19.0,
+                safe_food_count=0,
+                inventory_summary=["beef:1"],
+                nearby_players=[],
+            )
+        )
+        emitted.clear()
+        plugin.brain._last_reason = "explore:ok"
+
+        # 1. Well-fed (food=19 >= 16) mc_low_food is suppressed at plugin ingress & brain:
+        #    0 DB emissions, no "食物告急", _last_reason untouched.
+        await plugin._on_node_event(
+            {
+                "event": "mc.milestone",
+                "payload": {
+                    "event_type": "mc_low_food",
+                    "payload": {"food": 19.0, "health": 20.0, "safe_food_count": 0},
+                },
+            }
+        )
+        assert emitted == []
+        assert plugin.brain._pending_events == []
+        assert plugin.brain._last_reason == "explore:ok"
+        assert "食物告急" not in plugin.brain._session_milestones
+
+        # Even if called directly on _try_fast_survival_milestone with food=19 & beef:1,
+        # it does NOT escalate to L2 (1-meat churn guard) and does NOT pollute _last_reason.
+        handled_one_meat = await plugin.brain._try_fast_survival_milestone(
+            event_batch=[
+                {"event_type": "mc_low_food", "food": 19.0, "health": 20.0, "safe_food_count": 0}
+            ],
+            snap=plugin.snapshot,
+            now=now[0],
+        )
+        assert handled_one_meat is True
+        assert plugin.brain._last_reason == "explore:ok"
+        assert "食物告急" not in plugin.brain._session_milestones
+
+        # 2. Genuine low food (food=14 < 16) emits once and obeys 300s plugin cooldown.
+        await plugin._on_node_event(
+            {
+                "event": "mc.milestone",
+                "payload": {
+                    "event_type": "mc_low_food",
+                    "payload": {"food": 14.0, "health": 18.0, "safe_food_count": 0},
+                },
+            }
+        )
+        assert len([e for e in emitted if e[0] == "mc_low_food"]) == 1
+
+        now[0] += 180.0
+        await plugin._on_node_event(
+            {
+                "event": "mc.milestone",
+                "payload": {
+                    "event_type": "mc_low_food",
+                    "payload": {"food": 13.0, "health": 18.0, "safe_food_count": 0},
+                },
+            }
+        )
+        assert len([e for e in emitted if e[0] == "mc_low_food"]) == 1
+
+        now[0] += 130.0
+        await plugin._on_node_event(
+            {
+                "event": "mc.milestone",
+                "payload": {
+                    "event_type": "mc_low_food",
+                    "payload": {"food": 12.0, "health": 18.0, "safe_food_count": 0},
+                },
+            }
+        )
+        assert len([e for e in emitted if e[0] == "mc_low_food"]) == 2
+
+        # 3. Death frame (health -> 0) MUST NOT emit spurious mc_health_alert;
+        #    reset_on_death() prunes queued pre-death tactical events.
+        emitted.clear()
+        await plugin.update_snapshot(connected_snapshot(health=10.0, food=14.0))
+        await plugin.update_snapshot(connected_snapshot(health=0.0, food=14.0))
+        assert [e for e in emitted if e[0] == "mc_health_alert"] == []
+
+        plugin.brain._pending_events = [
+            {"event_type": "mc_health_alert", "health": 3.0},
+            {"event_type": "mc_low_food", "food": 10.0},
+            {"event_type": "mc_rare_find", "block": "diamond_ore"},
+        ]
+        plugin.brain.reset_on_death()
+        assert [ev["event_type"] for ev in plugin.brain._pending_events] == ["mc_rare_find"]
+    finally:
+        await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_phantom_aerial_threat_shelter_recovery_and_explore_anti_wander() -> None:
+    """Verify phantom threat, urgent night recovery, explore_streak, and L1 active_plan."""
+    from hakimi_plugin_sdk.protocol import parse_screen_decision_result
+    from plugins.minecraft.play_brain_models import _is_immediate_hostile, _parse_nearby_entity
+
+    # 1. Overhead phantom is an immediate unblocked threat up to 20m; blocked phantom is safe.
+    assert _is_immediate_hostile(_parse_nearby_entity("phantom(16m,up+8)")) is True
+    assert _is_immediate_hostile(_parse_nearby_entity("phantom(up+6)")) is True
+    assert _is_immediate_hostile(_parse_nearby_entity("phantom(16m,up+8,blocked)")) is False
+    assert _is_immediate_hostile(_parse_nearby_entity("phantom(25m,up+8)")) is False
+
+    now = [25_000.0]
+    screen_payloads: list[dict[str, Any]] = []
+    bridge_queue: list[dict[str, Any]] = []
+
+    async def fake_bridge(_action: str, _params: dict[str, Any]) -> dict[str, Any]:
+        return bridge_queue.pop(0) if bridge_queue else {"ok": True, "accepted": True}
+
+    async def fake_screen(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        screen_payloads.append(payload)
+        return make_cruise_gate_response(should_replan=False, stance="keep_current", template=None)
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        brain_config=McBrainConfig(
+            solo_cruise_interval_seconds=90.0,
+            solo_recovery_step_interval_seconds=45.0,
+            threat_interrupt_interval_seconds=12.0,
+        ),
+        bridge=fake_bridge,
+        screen=fake_screen,
+    )
+    try:
+        # 2. Night + sky_exposed + overhead phantom:
+        #    - _needs_model_judgment_on_idle escalates
+        #    - mc_health_alert escalates (never swallowed by 0-Token evade)
+        #    - retreat_eat escalates with phantom_overhead_need_shelter_or_roof
+        plugin.apply_snapshot(
+            connected_snapshot(
+                time_of_day="night",
+                sky_exposed=True,
+                in_shelter=False,
+                health=8.0,
+                food=16.0,
+                combat_mode="evade",
+                nearby_players=[],
+                nearby_entities=["phantom(14m,up+7)"],
+                inventory_summary=["stone_pickaxe:1", "wheat_seeds:6"],
+            )
+        )
+        plugin.brain._first_cruise_pending = False
+        assert (
+            plugin.brain._needs_model_judgment_on_idle(plugin.snapshot)
+            == "night_exposed_need_sleep_or_shelter"
+        )
+        handled_hp = await plugin.brain._try_fast_survival_milestone(
+            event_batch=[{"event_type": "mc_health_alert", "health": 4.0}],
+            snap=plugin.snapshot,
+            now=now[0],
+        )
+        assert handled_hp is False
+
+        retreat_screen = parse_screen_decision_result(
+            make_cruise_gate_response(should_replan=True, stance="retreat_eat", template=None)
+        )
+        outcome, hint = await plugin.brain._route_cruise_decision(
+            retreat_screen, snap=plugin.snapshot
+        )
+        assert outcome == "escalate"
+        assert hint is not None and hint["hint"] == "phantom_overhead_need_shelter_or_roof"
+
+        # 3. shelter:unsafe_shelter_ground at night -> 12s urgent retry + shelter_recovery_advice
+        bridge_queue.append({"ok": False, "accepted": True, "reason": "unsafe_shelter_ground"})
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="shelter", mode="auto", reason="遇幻翼挖掩体"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._shelter.urgent_shelter_retry_pending is True
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(12.0)
+        gen_payload = plugin.brain._build_generate_payload(
+            trigger="cruise", snap=plugin.snapshot, chat_batch=[], event_batch=[]
+        )
+        assert "shelter_recovery_advice" in gen_payload["routing_hint"]
+        assert "phantom_advice" in gen_payload["routing_hint"]
+
+        # 4. noop evade on streak=1 under night/phantom also triggers 12s urgent retry (not 90s)
+        plugin.brain._shelter.urgent_shelter_retry_pending = False
+        bridge_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "already_evading": True,
+                "threats_nearby": False,
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="evade", reason="尝试躲幻翼"),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._evade_noop_streak == 1
+        assert plugin.brain._shelter.urgent_shelter_retry_pending is True
+        assert plugin.brain._compute_cruise_interval(plugin.snapshot, now[0]) == pytest.approx(12.0)
+
+        # 5. Consecutive explore streak triggers explore_loop_advice; non-explore resets it;
+        #    active_plan clears when next_goal == "" and passes to L1 screen_if_needed.
+        plugin.apply_snapshot(
+            connected_snapshot(
+                time_of_day="day",
+                sky_exposed=True,
+                in_shelter=False,
+                health=20.0,
+                food=19.0,
+                nearby_players=[],
+                nearby_entities=[],
+                inventory_summary=["stone_pickaxe:1", "wheat_seeds:6"],
+            )
+        )
+        for _ in range(2):
+            bridge_queue.append({"ok": True, "accepted": True, "moved_blocks": 14})
+            await plugin.brain._apply_decision(
+                McBrainDecision(action="explore", reason="探索找动物", next_goal="继续找食物"),
+                snap=plugin.snapshot,
+                speaking_player="",
+                trigger="cruise",
+                input_summary="cruise",
+            )
+        assert plugin.brain._nav.consecutive_explore_count == 2
+        assert plugin.brain._active_plan == "继续找食物"
+        await plugin.brain._screen_if_needed(
+            trigger="cruise", snap=plugin.snapshot, chat_batch=[], event_batch=[]
+        )
+        assert screen_payloads[-1]["active_plan"] == "继续找食物"
+
+        gen_explore = plugin.brain._build_generate_payload(
+            trigger="cruise", snap=plugin.snapshot, chat_batch=[], event_batch=[]
+        )
+        assert gen_explore["state"]["explore_streak"] == 2
+        assert "STOP looping explore" in gen_explore["routing_hint"]["explore_loop_advice"]
+        assert "farm" in gen_explore["routing_hint"]["explore_loop_advice"]
+        assert "staircase" in gen_explore["routing_hint"]["explore_loop_advice"]
+
+        # In Nether, explore_loop_advice MUST NOT suggest Overworld farm, Y=16 iron, or OW camp
+        plugin.brain.record_waypoint("home", [0, 64, 0], dimension="overworld")
+        nether_snap = plugin.apply_snapshot(
+            connected_snapshot(
+                dimension="the_nether",
+                health=20.0,
+                food=19.0,
+                nearby_players=[],
+                inventory_summary=["stone_pickaxe:1", "wheat_seeds:6"],
+            )
+        )
+        gen_nether_explore = plugin.brain._build_generate_payload(
+            trigger="cruise", snap=nether_snap, chat_batch=[], event_batch=[]
+        )
+        nether_adv = gen_nether_explore["routing_hint"]["explore_loop_advice"]
+        assert "farm(mode='auto')" not in nether_adv
+        assert "target_y=16" not in nether_adv
+        assert "return to camp waypoints" not in nether_adv
+        assert "portal" in nether_adv
+        plugin.apply_snapshot(
+            connected_snapshot(
+                time_of_day="day",
+                sky_exposed=True,
+                in_shelter=False,
+                health=20.0,
+                food=19.0,
+                nearby_players=[],
+                nearby_entities=[],
+                inventory_summary=["stone_pickaxe:1", "wheat_seeds:6"],
+            )
+        )
+
+        # Non-explore action with empty next_goal clears stale active_plan & explore_streak
+        bridge_queue.append(
+            {
+                "ok": True,
+                "accepted": True,
+                "harvested_count": 2,
+                "planted_count": 4,
+                "farm_pos": [18, 64, -12],
+            }
+        )
+        await plugin.brain._apply_decision(
+            McBrainDecision(action="farm", mode="auto", reason="种小麦", next_goal=""),
+            snap=plugin.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert plugin.brain._nav.consecutive_explore_count == 0
+        assert plugin.brain._active_plan == ""
+        assert plugin.brain._waypoints["farm"]["pos"] == [18, 64, -12]
+
+        # 6. retreat_eat direct evade logs non-empty outcome and tracks noop streak
+        plugin.apply_snapshot(
+            connected_snapshot(
+                time_of_day="day",
+                health=10.0,
+                food=12.0,
+                combat_mode="evade",
+                inventory_summary=["cooked_beef:2"],
+                safe_food_count=2,
+                nearby_entities=["zombie(6m)"],
+                nearby_players=[],
+            )
+        )
+        plugin.brain._evade_noop_streak = 0
+        bridge_queue.append(
+            {"ok": True, "accepted": True, "already_evading": True, "threats_nearby": False}
+        )
+        out_r, _ = await plugin.brain._route_cruise_decision(retreat_screen, snap=plugin.snapshot)
+        assert out_r == "handled"
+        assert plugin.brain.recent_turns[-1]["outcome"] == "evade:already_active_no_threat"
+        assert plugin.brain._evade_noop_streak == 1
+    finally:
+        await plugin.close()
