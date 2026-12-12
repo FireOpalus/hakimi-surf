@@ -864,7 +864,7 @@ async def test_worker_auth_whitelist_cover_and_source_not_found(tmp_path: Path) 
         assert st_resp.status_code == 200
         st_json = st_resp.json()
         assert "drive_folders" not in st_json
-        assert st_json["supported_job_types"] == ["rvc_cover", "rvc_train"]
+        assert st_json["supported_job_types"] == ["rvc_cover", "rvc_train", "whisper_transcribe"]
 
         # All removed /v1/drive/* proxy endpoints MUST return 404
         assert (await client.get("/v1/drive/inbox", headers=headers)).status_code == 404
@@ -1587,7 +1587,11 @@ async def test_colab_admin_routes_and_non_blocking_module_status(settings, tmp_p
                 assert ov_json["worker"]["reachable"] is True
                 assert ov_json["worker"]["compute_units"] == 100.0
                 assert "drive_folders" not in ov_json["worker"]
-                assert ov_json["worker"]["supported_job_types"] == ["rvc_cover", "rvc_train"]
+                assert ov_json["worker"]["supported_job_types"] == [
+                    "rvc_cover",
+                    "rvc_train",
+                    "whisper_transcribe",
+                ]
                 assert cfg_w.token not in ov.text
 
                 # Subsequent GET serves the warmed cache immediately
@@ -1598,7 +1602,11 @@ async def test_colab_admin_routes_and_non_blocking_module_status(settings, tmp_p
                 assert warm_json["worker_refreshing"] is False
                 assert warm_json["worker"]["reachable"] is True
                 assert warm_json["worker"]["compute_units"] == 100.0
-                assert warm_json["worker"]["supported_job_types"] == ["rvc_cover", "rvc_train"]
+                assert warm_json["worker"]["supported_job_types"] == [
+                    "rvc_cover",
+                    "rvc_train",
+                    "whisper_transcribe",
+                ]
 
                 # Update & reset config; removed legacy fields rejected by extra="forbid"
                 for legacy_body in (
@@ -3081,7 +3089,12 @@ async def test_colab_jobs_dynamic_handler_registry_rvc_mixing_and_cli_help(
             base_url="http://127.0.0.1:12146",
         ) as client:
             st = (await client.get("/v1/status", headers=headers)).json()
-            assert st["supported_job_types"] == ["demo_whisper", "rvc_cover", "rvc_train"]
+            assert st["supported_job_types"] == [
+                "demo_whisper",
+                "rvc_cover",
+                "rvc_train",
+                "whisper_transcribe",
+            ]
 
             # Invalid payload for custom handler rejected with 400
             bad = await client.post(

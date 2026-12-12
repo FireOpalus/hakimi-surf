@@ -96,6 +96,10 @@ async def test_video_config_updates_and_resets_independently_of_account_patrol(
         "prefer_nas_media": True,
         "allow_long_audio_keyframes": True,
         "max_audio_seconds": 1800,
+        "colab_whisper_enabled": True,
+        "whisper_min_seconds": 900,
+        "whisper_max_seconds": 3600,
+        "whisper_model": "large-v3-turbo",
     }
     assert original["nas_media_ready"] is False
     desired = {
@@ -105,6 +109,10 @@ async def test_video_config_updates_and_resets_independently_of_account_patrol(
         "prefer_nas_media": False,
         "allow_long_audio_keyframes": True,
         "max_audio_seconds": 2400,
+        "colab_whisper_enabled": False,
+        "whisper_min_seconds": 900,
+        "whisper_max_seconds": 4800,
+        "whisper_model": "medium",
     }
     saved = await client.put(PATH, json=desired)
     assert saved.status_code == 200
@@ -141,6 +149,13 @@ async def test_video_config_updates_and_resets_independently_of_account_patrol(
         {"max_audio_seconds": 3601},
         {"max_audio_seconds": True},
         {"max_audio_seconds": 1200.5},
+        {"colab_whisper_enabled": "yes"},
+        {"whisper_min_seconds": 299},
+        {"whisper_min_seconds": 3601},
+        {"whisper_max_seconds": 899},
+        {"whisper_max_seconds": 7201},
+        {"whisper_min_seconds": 2000, "whisper_max_seconds": 1500},
+        {"whisper_model": "huge"},
         {"unknown": "untrusted-sensitive-input"},
     ],
 )
@@ -170,6 +185,10 @@ def test_video_env_aliases_and_policy_defaults(settings, monkeypatch):
         "prefer_nas_media": True,
         "allow_long_audio_keyframes": True,
         "max_audio_seconds": 1800,
+        "colab_whisper_enabled": True,
+        "whisper_min_seconds": 900,
+        "whisper_max_seconds": 3600,
+        "whisper_model": "large-v3-turbo",
     }
     monkeypatch.setenv("DAILY_VIDEO_WATCH_LIMIT", "unlimited")
     unlimited = Settings(

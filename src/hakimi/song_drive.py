@@ -89,6 +89,7 @@ MAX_INBOX_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_REF_VOICE_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_SONG_DOWNLOAD_BYTES = 30 * 1024 * 1024
 MAX_SONG_UPLOAD_BYTES = 30 * 1024 * 1024
+MAX_CACHE_UPLOAD_BYTES = 64 * 1024 * 1024
 REF_VOICE_EXTENSIONS: frozenset[str] = frozenset({"wav", "flac", "mp3", "m4a", "ogg", "opus"})
 
 _OAUTH_ERROR_MAP: dict[str, str] = {
@@ -1751,6 +1752,60 @@ class SongDriveStore:
             too_large_code="song_drive_file_too_large",
             app_properties=props,
         )
+
+    async def upload_cache_bytes(
+        self,
+        filename: str,
+        raw: bytes,
+        *,
+        mime_type: str = "audio/mpeg",
+        max_bytes: int = MAX_CACHE_UPLOAD_BYTES,
+        app_properties: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Upload transient cache bytes strictly into `Hakimi_Songs/cache/`."""
+        return await self._upload_role_resumable(
+            "cache",
+            filename,
+            raw,
+            mime_type=mime_type,
+            max_bytes=max_bytes,
+            hard_limit_bytes=MAX_CACHE_UPLOAD_BYTES,
+            too_large_code="song_drive_file_too_large",
+            app_properties=app_properties,
+        )
+
+    async def delete_cache_file(self, file_id: str) -> bool:
+        """Delete a transient file strictly verified to reside in `Hakimi_Songs/cache/`.
+
+        Never deletes folders, trashed items, or any object whose parent is not `cache/`.
+        Returns True when deleted, False when already absent (404).
+        """
+        await self.initialize()
+        if not self.configured():
+            raise Rejected("song_drive_not_configured")
+        fid = validate_drive_id(file_id)
+        cache_id = await self.ensure_cache_folder()
+        try:
+            await self._verify_file_in_role(fid, "cache", use_cache=False)
+        except Rejected as exc:
+            if str(exc) == "song_drive_not_found":
+                self._verified_file_cache.pop((fid, cache_id), None)
+                return False
+            raise
+
+        status, _, _ = await self._api_request(
+            "DELETE",
+            f"{DRIVE_FILES_API}/{fid}",
+            params={"supportsAllDrives": "true"},
+        )
+        self._verified_file_cache.pop((fid, cache_id), None)
+        if status in {200, 204}:
+            return True
+        if status == 404:
+            return False
+        if status == 403:
+            raise Rejected("song_drive_forbidden")
+        raise Rejected("song_drive_request_failed")
 
     async def status_overview(
         self, probe: bool = False, *, force_refresh: bool = False

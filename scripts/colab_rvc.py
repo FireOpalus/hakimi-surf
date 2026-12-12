@@ -42,6 +42,7 @@ COLAB_OAUTH_PENDING_PATH = REPO_ROOT / "secrets" / ".colab_oauth_pending.json"
 VOICE_ENV_PATH = REPO_ROOT / "secrets" / "voice-gateway.env"
 MAIN_ENV_PATH = REPO_ROOT / ".env"
 REMOTE_WORKER_PATH = REPO_ROOT / "scripts" / "colab_remote_rvc.py"
+REMOTE_WHISPER_WORKER_PATH = REPO_ROOT / "scripts" / "colab_remote_whisper.py"
 
 DATASET_DIR = REPO_ROOT / "data" / "rvc_datasets" / "hakimi_breezeblue"
 EXTRA_DRY_DIR = REPO_ROOT / "data" / "rvc_datasets" / "hakimi_extra"
@@ -1006,9 +1007,11 @@ def exec_remote_worker(
     env_vars: dict[str, str] | None = None,
     *,
     cancel_event: threading.Event | None = None,
+    remote_script_path: Path | None = None,
 ) -> str:
-    """Execute scripts/colab_remote_rvc.py on the Colab session and verify sentinel."""
+    """Execute a remote Colab worker script on the session and verify sentinel."""
     _check_cancelled(cancel_event)
+    script_path = remote_script_path if remote_script_path is not None else REMOTE_WORKER_PATH
     base_args = ["exec", "-s", session, "--timeout", "0", "--env", f"HAKIMI_COLAB_ACTION={action}"]
     secret_env: dict[str, str] = {}
     secrets_list: list[str] = []
@@ -1035,7 +1038,7 @@ def exec_remote_worker(
                 cancel_event=cancel_event,
             )
             args.extend(["--env", f"HAKIMI_SECRETS_FILE={remote_sec_path}"])
-        args.extend(["-f", str(REMOTE_WORKER_PATH)])
+        args.extend(["-f", str(script_path)])
         try:
             _, output = _run_colab(
                 args,
@@ -1084,6 +1087,10 @@ def probe_warm_session(session: str) -> dict[str, Any]:
         "    and Path('/content/rvc-venv/bin/python').exists()\n"
         "    and Path('/content/sep-venv/bin/python').exists()\n"
         ")\n"
+        "whisper_ready = (\n"
+        "    Path('/content/.hakimi_whisper_setup_done').is_file()\n"
+        "    and Path('/content/whisper-venv/bin/python').exists()\n"
+        ")\n"
         "ready = bool(rvc_ready or (sep_ready and svc_ready))\n"
         "payload = json.dumps({\n"
         "    'ok': True,\n"
@@ -1091,6 +1098,7 @@ def probe_warm_session(session: str) -> dict[str, Any]:
         "    'sep_ready': sep_ready,\n"
         "    'svc_ready': svc_ready,\n"
         "    'rvc_ready': rvc_ready,\n"
+        "    'whisper_ready': whisper_ready,\n"
         "})\n"
         "print('__HAKIMI_WARM_PROBE__=' + payload, flush=True)\n"
     )
@@ -1117,13 +1125,16 @@ def probe_warm_session(session: str) -> dict[str, Any]:
     if not parsed or not parsed.get("ok"):
         return unhealthy
     setup_ready = bool(parsed.get("setup_ready"))
-    return {
+    res: dict[str, Any] = {
         "healthy": True,
         "setup_ready": setup_ready,
         "sep_ready": bool(parsed.get("sep_ready", setup_ready)),
         "svc_ready": bool(parsed.get("svc_ready", False)),
         "rvc_ready": bool(parsed.get("rvc_ready", setup_ready)),
     }
+    if "whisper_ready" in parsed:
+        res["whisper_ready"] = bool(parsed.get("whisper_ready"))
+    return res
 
 
 def _ensure_remote_dirs(

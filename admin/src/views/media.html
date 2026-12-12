@@ -346,13 +346,22 @@
         <label><input id="video-watch-enabled" type="checkbox"> 启用受限原片分析（默认关闭）</label>
         <label><input id="video-watch-prefer-nas" type="checkbox" checked> 优先走 NAS 家宽拉流原片</label>
         <label><input id="video-watch-long-audio" type="checkbox" checked> 超长视频自动走纯音轨 + 关键帧</label>
+        <label><input id="video-watch-whisper-enabled" type="checkbox" checked> &gt;15 分钟无字幕长视频启用 Colab Whisper 转写</label>
       </div>
       <div class="bili-policy-grid">
         <label for="video-watch-seconds">原片最长时长（30～900 秒） <input id="video-watch-seconds" type="number" min="30" max="900" step="1" value="180" required></label>
         <label for="video-watch-audio-seconds">纯音轨最长时长（60～3600 秒） <input id="video-watch-audio-seconds" type="number" min="60" max="3600" step="1" value="1800" required></label>
         <label for="video-watch-limit">每日原片次数 <select id="video-watch-limit" required><option value="unlimited">不限次数</option><option value="0">0 次（暂停）</option></select></label>
+        <label for="video-watch-whisper-max-seconds">Whisper 最长时长（900～7200 秒） <input id="video-watch-whisper-max-seconds" type="number" min="900" max="7200" step="1" value="3600" required></label>
+        <label for="video-watch-whisper-model">Whisper 转写模型
+          <select id="video-watch-whisper-model">
+            <option value="large-v3-turbo" selected>large-v3-turbo（推荐 · 精度高）</option>
+            <option value="medium">medium（均衡）</option>
+            <option value="small">small（最快）</option>
+          </select>
+        </label>
       </div>
-      <p class="muted">NAS 家宽通道直拉 ≤ 40 MiB MP4（CDN 请求严格不带 Cookie），超长或超体积自动转为 16 kHz 单声道 32 kbps MP3 纯音轨 + 3×3 关键帧，离线时平滑回退本机下载或文本；无论成功失败均清理临时缓存并删除 Gemini 文件。视频与音轨输入 token 计入现有账本。</p>
+      <p class="muted">NAS 家宽通道直拉 ≤ 40 MiB MP4（CDN 请求严格不带 Cookie），超长或超体积自动转为 16 kHz 单声道 32 kbps MP3 纯音轨 + 3×3 关键帧；无字幕 &gt;15 分钟长视频在 Colab 与 Drive 就绪时自动暂存至 <code>Hakimi_Songs/cache/</code> 异步跑 Whisper 转写（完成即删除临时音频并缓存转写结果 7 天）。视频、音轨与转写输入 token 计入现有账本。</p>
       <div class="row"><button type="submit" class="primary">保存看片设置</button><button type="button" id="video-watch-reset" class="secondary">恢复 .env 看片设置</button></div>
     </form>
     <h3>最近原片尝试</h3>

@@ -710,6 +710,9 @@ class DriveFilesContext(BaseModel):
     ref_audio_name: str = Field(default="", max_length=160)
     cache_weights_file_id: str = Field(default="", max_length=128)
     cache_weights_sha256: str = Field(default="", max_length=64)
+    whisper_audio_file_id: str = Field(default="", max_length=128)
+    whisper_audio_name: str = Field(default="", max_length=160)
+    whisper_audio_sha256: str = Field(default="", max_length=64)
 
     @field_validator(
         "inbox_file_id",
@@ -717,6 +720,7 @@ class DriveFilesContext(BaseModel):
         "index_file_id",
         "ref_audio_file_id",
         "cache_weights_file_id",
+        "whisper_audio_file_id",
         mode="before",
     )
     @classmethod
@@ -727,7 +731,7 @@ class DriveFilesContext(BaseModel):
             raise ValueError("file ID must be a string")
         return validate_drive_id(value, allow_empty=True)
 
-    @field_validator("inbox_name", "ref_audio_name", mode="before")
+    @field_validator("inbox_name", "ref_audio_name", "whisper_audio_name", mode="before")
     @classmethod
     def _check_safe_names(cls, value: Any, info: Any) -> str:
         if value is None:
@@ -739,18 +743,18 @@ class DriveFilesContext(BaseModel):
             return ""
         return sanitize_filename(cleaned)
 
-    @field_validator("cache_weights_sha256", mode="before")
+    @field_validator("cache_weights_sha256", "whisper_audio_sha256", mode="before")
     @classmethod
-    def _check_sha256(cls, value: Any) -> str:
+    def _check_sha256(cls, value: Any, info: Any) -> str:
         if value is None:
             return ""
         if not isinstance(value, str):
-            raise ValueError("cache_weights_sha256 must be a string")
+            raise ValueError(f"{info.field_name} must be a string")
         cleaned = value.strip().lower()
         if not cleaned:
             return ""
         if not VALID_SHA256_RE.fullmatch(cleaned):
-            raise ValueError("invalid cache_weights_sha256")
+            raise ValueError(f"invalid {info.field_name}")
         return cleaned
 
 
@@ -792,6 +796,7 @@ class WarmSessionClaim:
     sep_ready: bool = False
     svc_ready: bool = False
     rvc_ready: bool = False
+    whisper_ready: bool = False
 
 
 @dataclass
@@ -956,7 +961,7 @@ def registered_job_types() -> tuple[str, ...]:
 
 
 # Auto-register built-in GPU job handler plugins.
-from . import rvc  # noqa: E402, F401
+from . import rvc, whisper  # noqa: E402, F401
 
 __all__ = [
     "DRIVE_FILES_API",
@@ -987,4 +992,5 @@ __all__ = [
     "reject_bool_num",
     "scrub_secret",
     "rvc",
+    "whisper",
 ]

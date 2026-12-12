@@ -226,6 +226,10 @@ def learning_source_label(mode: str, material_scope: str) -> str:
         return "公开原片学习"
     if mode == "nas_audio_keyframes":
         return "公开音画学习"
+    if mode == "whisper_keyframes":
+        return "公开长片转写学习"
+    if mode == "whisper_queued":
+        return "公开长片转写排队"
     if mode == "cn_storyboard":
         return "公开关键帧摘要"
     if mode == "text" and material_scope in {"full_subtitle", "partial_subtitle"}:
@@ -2281,6 +2285,21 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
                     label = learning_source_label(mode, scope)
 
                     self._ensure_current(epoch=epoch, allow_cooldown=stop_for_risk)
+                    if mode == "whisper_queued":
+                        async with self.state_lock:
+                            item = self.watched_index.get("items", {}).get(pick.bvid)
+                            if (
+                                item is not None
+                                and item.get("run_id") == key
+                                and item.get("status") in {"analyzing", "uncertain"}
+                            ):
+                                item["status"] = "whisper_queued"
+                                item["has_summary"] = False
+                                await self._save_watched_index()
+                        if stop_for_risk:
+                            reason = "bili_account_risk"
+                            break
+                        continue
                     summary = _sanitize_summary(raw_summary, self._secrets(), limit=1000)
                     text = f"{label} · {pick.bvid}\n{summary}"
                     learned_at = self.clock()

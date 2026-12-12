@@ -73,7 +73,9 @@ async def test_wave2_tier1_discovery_topology_and_registry_wiring(settings, stor
 
     assert ProactiveDeliveryModule.requires == ("event_ledger",)
     assert ProactiveDeliveryModule.admin_panel == "proactive"
-    assert VideoWatchModule.requires == ()
+    assert VideoWatchModule.requires == ("colab_compute", "event_ledger")
+    assert names.index("colab_compute") < names.index("video_watch")
+    assert names.index("event_ledger") < names.index("video_watch")
     assert VideoWatchModule.admin_panel == "bili-account"
 
     assert proactive_mod.ledger is registry.systems["event_ledger"].ledger
