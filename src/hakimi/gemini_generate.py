@@ -746,6 +746,7 @@ class SchemaRetryGuard:
                 sing_song=None,
                 search_query=None,
                 bili_lookup=None,
+                doodle_spec=None,
             ).model_dump_json()
             return normalized, True, False
         search_turn_only = bool(
@@ -756,6 +757,7 @@ class SchemaRetryGuard:
             and not any(str(b or "").strip() for b in parsed_actions.bubbles)
             and not parsed_actions.voice_text
             and not parsed_actions.sing_song
+            and not (parsed_actions.doodle_spec and str(parsed_actions.doodle_spec).strip())
         )
         return text, False, search_turn_only
 

@@ -956,7 +956,11 @@ def test_doc_render_env_builder_and_remote_only_env(monkeypatch, settings, store
     plugin = build_doc_render_plugin_from_env()
     assert plugin.client.config.plugin_id == "doc_render"
     assert plugin.client.config.scopes == ("actions",)
-    assert set(plugin.client.actions) == {"doc_render.read_file", "doc_render.render_card"}
+    assert set(plugin.client.actions) == {
+        "doc_render.read_file",
+        "doc_render.render_card",
+        "doc_render.render_doodle",
+    }
 
     monkeypatch.setenv("DOC_RENDER_REMOTE_ONLY", "true")
     configure_remote_bridge(None)

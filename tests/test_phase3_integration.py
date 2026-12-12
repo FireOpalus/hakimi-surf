@@ -1270,17 +1270,19 @@ async def test_e2e_wave3_all_three_remote_plugins_over_real_ws_and_fallback(
                     and bus.has_tool("web_tools", "web_tools.preview")
                     and bus.has_tool("doc_render", "doc_render.read_file")
                     and bus.has_tool("doc_render", "doc_render.render_card")
+                    and bus.has_tool("doc_render", "doc_render.render_doodle")
                     and bus.has_tool("song_finder", "song_finder.search")
                     and bus.has_tool("song_finder", "song_finder.fetch_source")
                 )
             )
 
-            # Verify /admin/api/plugins overview shows all 3 online with 2 actions each
+            # Verify /admin/api/plugins overview shows all 3 online with expected action counts
             ov = (await client.get("/admin/api/plugins")).json()
             by_id = {p["plugin_id"]: p for p in ov["plugins"]}
-            for pid in ("web_tools", "doc_render", "song_finder"):
+            expected_counts = {"web_tools": 2, "doc_render": 3, "song_finder": 2}
+            for pid, expected_count in expected_counts.items():
                 assert by_id[pid]["online"] is True
-                assert by_id[pid]["actions_count"] == 2
+                assert by_id[pid]["actions_count"] == expected_count
 
             # --- Test 1: web_tools.preview via Service.enrich() ---
             probe_msg = Message(

@@ -202,6 +202,7 @@ class _ServiceTurnFinalizeMixin:
                 actions.voice_text = None
                 actions.sing_song = None
                 actions.sing_segment = None
+                actions.doodle_spec = None
                 folded = None
         return farewell_bypass, farewell_bypass_user_ids, folded
 
@@ -353,6 +354,7 @@ class _ServiceTurnFinalizeMixin:
             or (folded or "")
             or (actions.voice_text or "")
             or song_recap
+            or ("[随手涂鸦]" if getattr(actions, "doodle_spec", None) else "")
         )
         self._record_owner_turn_recap(recap_message, reply_text)
 
