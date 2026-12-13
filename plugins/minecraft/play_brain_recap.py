@@ -12,10 +12,15 @@ from zoneinfo import ZoneInfo
 
 from .play_brain_models import (
     _COLLAPSE_WS_RE,
+    _MAX_DAILY_RECAP_CHATS,
+    _MAX_DAILY_RECAP_MILESTONES,
+    _MAX_DAILY_RECAP_PLAYERS,
     _PLAYER_NAME_RE,
     _PROGRESSION_STAGE_LABELS,
     _PROGRESSION_STAGE_ORDER,
+    _ROUTINE_DAILY_MILESTONES,
     _ROUTINE_RECAP_ACTIONS,
+    DailyRecapState,
     _clean_text,
     _is_near_duplicate_say,
     _sanitize_text,
@@ -35,6 +40,147 @@ _INTERACT_MILESTONE_LABELS: dict[str, str] = {
     "reclaim_bed": "收回床铺",
     "reclaim_station": "收回工作站",
 }
+
+
+def _merge_unique_bounded(
+    existing: Sequence[str],
+    incoming: Sequence[str],
+    *,
+    limit: int,
+    keep_tail: bool,
+) -> list[str]:
+    merged: list[str] = []
+    for item in (*existing, *incoming):
+        clean = str(item or "").strip()
+        if clean and clean not in merged:
+            merged.append(clean)
+    if len(merged) <= limit:
+        return merged
+    return merged[-limit:] if keep_tail else merged[:limit]
+
+
+def _merge_daily_milestones(
+    existing: Sequence[str],
+    incoming: Sequence[str],
+    *,
+    limit: int = _MAX_DAILY_RECAP_MILESTONES,
+) -> list[str]:
+    """Deduplicate daily milestones, prioritizing high-signal achievements over routine alerts."""
+    deduped: list[str] = []
+    for item in (*existing, *incoming):
+        clean = str(item or "").strip()
+        if clean and clean not in deduped:
+            deduped.append(clean)
+    high_signal = [m for m in deduped if m not in _ROUTINE_DAILY_MILESTONES]
+    routine = [m for m in deduped if m in _ROUTINE_DAILY_MILESTONES]
+    if len(high_signal) >= limit:
+        return high_signal[-limit:]
+    rem = limit - len(high_signal)
+    return high_signal + routine[-rem:]
+
+
+def _pick_higher_stage(stage_a: str, stage_b: str) -> str:
+    rank_a = _PROGRESSION_STAGE_ORDER.get(str(stage_a or "").strip(), -1)
+    rank_b = _PROGRESSION_STAGE_ORDER.get(str(stage_b or "").strip(), -1)
+    if rank_b > rank_a:
+        return str(stage_b or "").strip()
+    return str(stage_a or stage_b or "").strip()
+
+
+def _merge_daily_recap_state(
+    current: DailyRecapState,
+    *,
+    local_date: str,
+    duration_minutes: int,
+    stage: str,
+    players: Sequence[str],
+    chat_highlights: Sequence[str],
+    milestones: Sequence[str],
+    business_key: str,
+) -> DailyRecapState:
+    """Compute a new merged DailyRecapState for `local_date` without mutating `current`."""
+    mins = max(1, int(duration_minutes))
+    if current.date == local_date:
+        same_session = bool(business_key and current.last_business_key == business_key)
+        sess_count = (
+            max(1, int(current.session_count))
+            if same_session
+            else min(99, max(0, int(current.session_count)) + 1)
+        )
+        total_mins = (
+            min(1440, max(mins, int(current.total_minutes)))
+            if same_session
+            else min(1440, max(0, int(current.total_minutes)) + mins)
+        )
+        return DailyRecapState(
+            date=local_date,
+            session_count=sess_count,
+            total_minutes=total_mins,
+            highest_stage=_pick_higher_stage(current.highest_stage, stage),
+            players=_merge_unique_bounded(
+                current.players, players, limit=_MAX_DAILY_RECAP_PLAYERS, keep_tail=False
+            ),
+            chat_highlights=_merge_unique_bounded(
+                current.chat_highlights,
+                chat_highlights,
+                limit=_MAX_DAILY_RECAP_CHATS,
+                keep_tail=True,
+            ),
+            milestones=_merge_daily_milestones(
+                current.milestones, milestones, limit=_MAX_DAILY_RECAP_MILESTONES
+            ),
+            last_business_key=business_key or current.last_business_key,
+        )
+    return DailyRecapState(
+        date=local_date,
+        session_count=1,
+        total_minutes=min(1440, mins),
+        highest_stage=str(stage or "").strip(),
+        players=_merge_unique_bounded((), players, limit=_MAX_DAILY_RECAP_PLAYERS, keep_tail=False),
+        chat_highlights=_merge_unique_bounded(
+            (), chat_highlights, limit=_MAX_DAILY_RECAP_CHATS, keep_tail=True
+        ),
+        milestones=_merge_daily_milestones((), milestones, limit=_MAX_DAILY_RECAP_MILESTONES),
+        last_business_key=business_key,
+    )
+
+
+def _format_daily_recap_summary(daily: DailyRecapState) -> str:
+    """Render a bounded, sanitized Chinese daily rolled-up MC play recap (<= 360 chars)."""
+    stage_label = _PROGRESSION_STAGE_LABELS.get(
+        daily.highest_stage, daily.highest_stage or "木器开荒"
+    )
+    sess_cnt = max(1, int(daily.session_count))
+    total_mins = max(1, int(daily.total_minutes))
+    dur_part = f"{sess_cnt}次共{total_mins}分钟" if sess_cnt > 1 else f"{total_mins}分钟"
+
+    def _render(
+        players: Sequence[str],
+        chats: Sequence[str],
+        milestones: Sequence[str],
+    ) -> str:
+        if players:
+            header = (
+                f"MC游玩小记（{daily.date}，{dur_part}，{stage_label}，同服: {'、'.join(players)}）"
+            )
+        else:
+            header = f"MC游玩小记（{daily.date}，{dur_part}，{stage_label}）"
+        body_parts: list[str] = []
+        if chats:
+            body_parts.append(f"聊了「{' / '.join(chats)}」")
+        if milestones:
+            body_parts.append(f"见闻: {'、'.join(milestones)}")
+        raw = f"{header}：{'；'.join(body_parts)}" if body_parts else header
+        return _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(raw))).strip()
+
+    text = _render(daily.players, daily.chat_highlights, daily.milestones)
+    if len(text) > 360:
+        text = _render(daily.players[:4], daily.chat_highlights[-4:], daily.milestones[:8])
+    if len(text) > 360:
+        text = _render(daily.players[:3], daily.chat_highlights[-2:], daily.milestones[:6])
+    if len(text) > 360:
+        text = text[:359].rstrip() + "…"
+    return text
 
 
 class _PlayBrainRecapMixin:
@@ -303,10 +449,10 @@ class _PlayBrainRecapMixin:
             if note:
                 self._append_milestone(note)
 
-    def build_session_recap(
+    def _build_session_recap_with_daily(
         self, *, now: float | None = None, reason: str = "disconnect"
-    ) -> dict[str, Any] | None:
-        """Build a bounded, sanitized MC session recap payload or return None if trivial."""
+    ) -> tuple[dict[str, Any], DailyRecapState] | None:
+        """Build per-session recap + daily-rolled-up chronicle state without mutating buffers."""
         if self._session_recap_flushed:
             return None
         now_ts = self._now() if now is None else float(now)
@@ -376,9 +522,22 @@ class _PlayBrainRecapMixin:
         local_date = datetime.fromtimestamp(date_ts, tz=_SHANGHAI_TZ).strftime("%Y-%m-%d")
         started_int = int(started_wall)
         business_key = f"mc-recap:{started_int}"
-        topic = f"MC游玩:{local_date}:{started_int}"[:80]
+
+        daily_state = _merge_daily_recap_state(
+            self._progression.daily_recap,
+            local_date=local_date,
+            duration_minutes=mins,
+            stage=stage,
+            players=self._session_players,
+            chat_highlights=self._session_chat_highlights,
+            milestones=self._session_milestones,
+            business_key=business_key,
+        )
+        topic = f"MC游玩:{local_date}"[:80]
+        chronicle_dedupe_key = f"mc-recap:{local_date}"
+        chronicle_text = _format_daily_recap_summary(daily_state)
         tags = list(
-            dict.fromkeys(t for t in ("minecraft", "MC游玩", *self._session_players[:2]) if t)
+            dict.fromkeys(t for t in ("minecraft", "MC游玩", *daily_state.players[:2]) if t)
         )
         clean_reason = _sanitize_text(reason, max_tokens=16)[:32] or "disconnect"
         payload = {
@@ -392,19 +551,32 @@ class _PlayBrainRecapMixin:
             "reason": clean_reason,
             "summary": summary,
             "patrol_summary": patrol_summary,
+            "recap_date": local_date,
+            "daily_session_count": daily_state.session_count,
+            "daily_total_minutes": daily_state.total_minutes,
         }
-        return {
+        recap = {
             "summary": summary,
             "patrol_summary": patrol_summary,
             "business_key": business_key,
             "topic": topic,
+            "chronicle_text": chronicle_text,
+            "chronicle_dedupe_key": chronicle_dedupe_key,
             "tags": tags,
             "payload": payload,
         }
+        return recap, daily_state
+
+    def build_session_recap(
+        self, *, now: float | None = None, reason: str = "disconnect"
+    ) -> dict[str, Any] | None:
+        """Build a bounded, sanitized MC session recap payload or return None if trivial."""
+        built = self._build_session_recap_with_daily(now=now, reason=reason)
+        return None if built is None else built[0]
 
     def prepare_session_recap(self, *, reason: str = "disconnect") -> dict[str, Any] | None:
-        """Build recap, update persisted progression brief, and clear session recap buffers."""
-        recap = self.build_session_recap(reason=reason)
+        """Build recap, commit daily rollup & progression brief, and clear session buffers."""
+        built = self._build_session_recap_with_daily(reason=reason)
         self._session_recap_flushed = True
         self._session_started_at = None
         self._recap.session_started_wall_ts = None
@@ -412,8 +584,13 @@ class _PlayBrainRecapMixin:
         self._session_chat_highlights.clear()
         self._session_milestones.clear()
         self._recap.session_stage = ""
-        if recap is None:
+        if built is None:
             return None
+        recap, daily_state = built
+        if not self._progression.daily_recap.date or (
+            daily_state.date >= self._progression.daily_recap.date
+        ):
+            self._progression.daily_recap = daily_state
         self._progression.last_session_summary = recap["patrol_summary"]
         self._progression.last_session_at = round(float(self.plugin.clock()), 1)
         recap_stage = str(recap["payload"].get("progression_stage") or "")
@@ -437,6 +614,8 @@ class _PlayBrainRecapMixin:
                 summary=recap["summary"],
                 owner_recap=True,
                 chronicle_topic=recap["topic"],
+                chronicle_text=recap.get("chronicle_text"),
+                chronicle_dedupe_key=recap.get("chronicle_dedupe_key"),
                 chronicle_tags=recap["tags"],
             )
             return True
@@ -450,4 +629,11 @@ class _PlayBrainRecapMixin:
         return await self.emit_prepared_session_recap(recap, reason=reason)
 
 
-__all__ = ["_INTERACT_MILESTONE_LABELS", "_SHANGHAI_TZ", "_PlayBrainRecapMixin"]
+__all__ = [
+    "_INTERACT_MILESTONE_LABELS",
+    "_SHANGHAI_TZ",
+    "_PlayBrainRecapMixin",
+    "_format_daily_recap_summary",
+    "_merge_daily_milestones",
+    "_merge_daily_recap_state",
+]

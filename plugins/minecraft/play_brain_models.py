@@ -209,6 +209,22 @@ _MILESTONE_WORTHY_STAGES: frozenset[str] = frozenset(
 _ROUTINE_RECAP_ACTIONS: frozenset[str] = frozenset(
     {"observe", "look_signs", "place", "drop_junk", "evade", "sleep", "stay", "none", "idle"}
 )
+_ROUTINE_DAILY_MILESTONES: frozenset[str] = frozenset(
+    {
+        "食物告急",
+        "血量告急",
+        "残血后撤回血",
+        "搭建避险掩体",
+        "离开掩体",
+        "外出探索",
+        "长途赶路",
+        "遇到苦力怕预警",
+    }
+)
+_MAX_DAILY_RECAP_PLAYERS = 8
+_MAX_DAILY_RECAP_CHATS = 8
+_MAX_DAILY_RECAP_MILESTONES = 12
+_DAILY_RECAP_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WAYPOINT_NAME_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 _PINNED_WAYPOINTS = frozenset(
     {"home", "camp_bed", "last_death", "chest", "furnace", "workbench", "farm"}
@@ -522,6 +538,20 @@ class CampMemory:
 
 
 @dataclass
+class DailyRecapState:
+    """Persisted per-day (Asia/Shanghai) rolled-up MC play recap accumulator."""
+
+    date: str = ""
+    session_count: int = 0
+    total_minutes: int = 0
+    highest_stage: str = ""
+    players: list[str] = field(default_factory=list)
+    chat_highlights: list[str] = field(default_factory=list)
+    milestones: list[str] = field(default_factory=list)
+    last_business_key: str = ""
+
+
+@dataclass
 class ProgressionState:
     """Persistent cross-session Minecraft progression, recap brief, and build ideas."""
 
@@ -532,6 +562,7 @@ class ProgressionState:
     last_session_at: float = 0.0
     pending_build_ideas: list[str] = field(default_factory=list)
     visited_dimensions: list[str] = field(default_factory=list)
+    daily_recap: DailyRecapState = field(default_factory=DailyRecapState)
 
 
 @dataclass
@@ -699,6 +730,7 @@ __all__ = [
     "MC_PLAY_RESPONSE_SCHEMA",
     "MC_PLAY_TASK_INSTRUCTION",
     "CampMemory",
+    "DailyRecapState",
     "FailureTracker",
     "McBrainConfig",
     "McBrainDecision",
