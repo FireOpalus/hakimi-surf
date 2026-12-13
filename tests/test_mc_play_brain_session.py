@@ -170,6 +170,7 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         assert len(view1["entries"]) == 1
         chronicle1 = view1["entries"][0]
         assert chronicle1["topic"].startswith("MC游玩:")
+        assert chronicle1["topic"].count(":") == 1
         assert {"minecraft", "MC游玩", "M1haiier"} <= set(chronicle1["tags"])
         assert "diamond_ore" in chronicle1["text"]
         assert "Mallory" not in chronicle1["text"]
@@ -190,7 +191,9 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         assert len(svc.identity.owner_other_surface_recent("onebot")) == 1
         assert len((await svc.sessions.dual.view(owner_msg))["entries"]) == 1
 
-        # Session 2: unexpected disconnect snapshot (connected=False) flushes once
+        # Session 2 (same Shanghai calendar day): unexpected disconnect snapshot flushes once
+        # into global_events + identity ring, while rolling up in-place into the single daily
+        # DualMemory chronicle & Zone 2 OwnerMemory entry for that date.
         now_box[0] += 90.0
         await plugin.dispatch_goal({"action_type": "connect", "intent": "搭树屋"})
         await bus.relay_node_event(
@@ -224,10 +227,11 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         )
         await wait_until(lambda: plugin.snapshot.connected is False)
         for _ in range(40):
+            view_now = (await svc.sessions.dual.view(owner_msg))["entries"]
             if (
                 len(await _global_recap_rows()) >= 2
                 and len(svc.identity.owner_other_surface_recent("onebot")) >= 2
-                and len((await svc.sessions.dual.view(owner_msg))["entries"]) >= 2
+                and any("橡木树屋" in e.get("text", "") for e in view_now)
             ):
                 break
             await asyncio.sleep(0.02)
@@ -241,7 +245,23 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
             for ev in recap_events2
         )
         assert len(svc.identity.owner_other_surface_recent("onebot")) == 2
-        assert len((await svc.sessions.dual.view(owner_msg))["entries"]) == 2
+        entries2 = (await svc.sessions.dual.view(owner_msg))["entries"]
+        assert len(entries2) == 1
+        assert entries2[0]["topic"] == chronicle1["topic"]
+        assert "2次共" in entries2[0]["text"]
+        assert "diamond_ore" in entries2[0]["text"]
+        assert "橡木树屋" in entries2[0]["text"]
+        assert {"minecraft", "MC游玩", "M1haiier", "Alice"} <= set(entries2[0]["tags"])
+
+        # Zone 2 OwnerMemory ALSO upserts in-place to 1 daily row with heat == 2.
+        om_snap = svc.owner_memory._load_snapshot_sync()
+        assert om_snap is not None
+        mc_om = [e for e in om_snap["entries"].values() if e["source"] == "minecraft"]
+        assert len(mc_om) == 1
+        assert mc_om[0]["topic"] == chronicle1["topic"]
+        assert mc_om[0]["heat"] == 2
+        assert "diamond_ore" in mc_om[0]["text"]
+        assert "橡木树屋" in mc_om[0]["text"]
 
         # Follow-up mc.disconnect after unexpected drop emits NO duplicate recap
         await plugin.dispatch_goal({"action_type": "disconnect"})

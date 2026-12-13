@@ -489,6 +489,15 @@ class PluginBusDomainBridgeMixin:
         now = self.clock()
         raw_topic = frame.get("chronicle_topic")
         topic_arg = raw_topic if isinstance(raw_topic, str) and raw_topic.strip() else None
+        raw_ctext = frame.get("chronicle_text")
+        chronicle_text_arg = raw_ctext if isinstance(raw_ctext, str) and raw_ctext.strip() else None
+        raw_cdedupe = frame.get("chronicle_dedupe_key")
+        chronicle_dedupe_arg = (
+            sanitize_sensor_text(raw_cdedupe, self.s, max_tokens=40)[:128].strip()
+            if isinstance(raw_cdedupe, str) and raw_cdedupe.strip()
+            else None
+        )
+        effective_recap_key = chronicle_dedupe_arg or clean_key
         raw_tags = frame.get("chronicle_tags")
         clean_tags: list[str] = []
         if isinstance(raw_tags, list | tuple):
@@ -505,6 +514,7 @@ class PluginBusDomainBridgeMixin:
         if session.plugin_id not in clean_tags:
             clean_tags = clean_tags[:5] + [session.plugin_id]
 
+        source_id_val = f"plugin:{session.plugin_id}:{effective_recap_key or clean_type}"
         memory_hub = getattr(self.service, "memory_hub", None)
         if memory_hub is not None and hasattr(memory_hub, "record_experience"):
             await memory_hub.record_experience(
@@ -512,13 +522,14 @@ class PluginBusDomainBridgeMixin:
                 raw_summary,
                 visibility="owner_private",
                 event_type=clean_type,
-                dedupe_key=clean_key,
+                dedupe_key=effective_recap_key,
                 write_recap=True,
                 recap_platform=session.plugin_id,
                 write_ledger=False,
                 chronicle_topic=topic_arg,
+                chronicle_text=chronicle_text_arg,
                 chronicle_tags=clean_tags,
-                chronicle_source_id=f"plugin:{session.plugin_id}:{clean_key or clean_type}",
+                chronicle_source_id=source_id_val,
                 now=now,
             )
             return
@@ -543,6 +554,20 @@ class PluginBusDomainBridgeMixin:
         clean_topic = sanitize_sensor_text(clean_text(topic_arg), self.s, max_tokens=24)[
             :80
         ].strip()
+        if chronicle_text_arg is not None:
+            try:
+                scrubbed_ct = safe_output(
+                    clean_text(chronicle_text_arg), self._all_secrets(), limit=480
+                )
+            except Rejected:
+                scrubbed_ct = ""
+            clean_chronicle_text = (
+                sanitize_sensor_text(scrubbed_ct, self.s, max_tokens=420)[:500].strip()
+                if scrubbed_ct
+                else ""
+            )
+        else:
+            clean_chronicle_text = clean_recap
         owner_msg = owner_target(
             self.s,
             getattr(self.s, "owner_delivery_platform", "onebot"),
@@ -556,15 +581,16 @@ class PluginBusDomainBridgeMixin:
             and dual_mem is not None
             and hasattr(dual_mem, "record_chronicle")
             and clean_topic
+            and clean_chronicle_text
         ):
             try:
                 await dual_mem.record_chronicle(
                     owner_msg,
                     topic=clean_topic,
-                    text=clean_recap,
+                    text=clean_chronicle_text,
                     category="event",
                     tags=clean_tags,
-                    source_id=f"plugin:{session.plugin_id}:{clean_key or clean_type}",
+                    source_id=f"plugin:{session.plugin_id}:{effective_recap_key or clean_type}",
                     created_at=now,
                 )
             except Exception:
@@ -587,6 +613,12 @@ class PluginBusDomainBridgeMixin:
             raise Rejected("plugin_invalid_schema")
         raw_longnick = frame.get("mood_longnick")
         if raw_longnick is not None and not isinstance(raw_longnick, str):
+            raise Rejected("plugin_invalid_schema")
+        raw_chronicle_text = frame.get("chronicle_text")
+        if raw_chronicle_text is not None and not isinstance(raw_chronicle_text, str):
+            raise Rejected("plugin_invalid_schema")
+        raw_chronicle_dedupe_key = frame.get("chronicle_dedupe_key")
+        if raw_chronicle_dedupe_key is not None and not isinstance(raw_chronicle_dedupe_key, str):
             raise Rejected("plugin_invalid_schema")
 
         want_write_ledger, clean_key = self._parse_world_event_controls(frame, raw_payload)

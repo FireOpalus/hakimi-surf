@@ -271,6 +271,8 @@ class _KernelApiMixin:
         ttl_seconds: float | None = None,
         owner_recap: bool = False,
         chronicle_topic: str | None = None,
+        chronicle_text: str | None = None,
+        chronicle_dedupe_key: str | None = None,
         chronicle_tags: Sequence[str] | None = None,
         write_ledger: bool = False,
     ) -> None:
@@ -297,6 +299,10 @@ class _KernelApiMixin:
             frame["owner_recap"] = True
         if chronicle_topic is not None:
             frame["chronicle_topic"] = chronicle_topic
+        if chronicle_text is not None:
+            frame["chronicle_text"] = chronicle_text
+        if chronicle_dedupe_key is not None:
+            frame["chronicle_dedupe_key"] = chronicle_dedupe_key
         if chronicle_tags is not None:
             frame["chronicle_tags"] = list(chronicle_tags)
         if write_ledger:

@@ -11,17 +11,28 @@ from hakimi_plugin_sdk.mc_common import build_plan_dedupe_key
 
 from .play_brain_models import (
     _COLLAPSE_WS_RE,
+    _DAILY_RECAP_DATE_RE,
     _DEATH_DESPAWN_SECONDS,
+    _MAX_DAILY_RECAP_CHATS,
+    _MAX_DAILY_RECAP_MILESTONES,
+    _MAX_DAILY_RECAP_PLAYERS,
     _MAX_PENDING_BUILD_IDEAS,
     _MILESTONE_WORTHY_STAGES,
+    _PLAYER_NAME_RE,
     _PROGRESSION_STAGE_LABELS,
     _PROGRESSION_STAGE_ORDER,
     _PROGRESSION_STATE_KEY,
+    DailyRecapState,
     _clean_text,
     _sanitize_text,
     _scrub_patterns,
     normalize_dimension,
     normalize_item_alias,
+)
+from .play_brain_recap import (
+    _merge_daily_milestones,
+    _merge_unique_bounded,
+    _pick_higher_stage,
 )
 
 log = logging.getLogger("hakimi_plugin_minecraft")
@@ -243,6 +254,107 @@ class _PlayBrainProgressionMixin:
                     and nd not in self._progression.visited_dimensions
                 ):
                     self._progression.visited_dimensions.append(nd)
+        raw_daily = raw_prog.get("daily_recap")
+        if isinstance(raw_daily, dict):
+            self._apply_loaded_daily_recap(raw_daily)
+
+    def _apply_loaded_daily_recap(self, raw_daily: dict[str, Any]) -> None:
+        raw_date = str(raw_daily.get("date") or "").strip()
+        if not _DAILY_RECAP_DATE_RE.fullmatch(raw_date):
+            return
+        cur = self._progression.daily_recap
+        if cur.date and raw_date < cur.date:
+            return
+
+        raw_cnt = raw_daily.get("session_count")
+        sess_cnt = (
+            max(0, min(99, int(raw_cnt)))
+            if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool)
+            else 0
+        )
+        raw_mins = raw_daily.get("total_minutes")
+        total_mins = (
+            max(0, min(1440, int(raw_mins)))
+            if isinstance(raw_mins, int) and not isinstance(raw_mins, bool)
+            else 0
+        )
+        raw_stage = str(raw_daily.get("highest_stage") or "").strip().lower()
+        highest_stage = raw_stage if raw_stage in _PROGRESSION_STAGE_ORDER else ""
+
+        loaded_players: list[str] = []
+        raw_players = raw_daily.get("players")
+        if isinstance(raw_players, list):
+            for rp in raw_players[:_MAX_DAILY_RECAP_PLAYERS]:
+                if not isinstance(rp, str):
+                    continue
+                scrubbed = _scrub_patterns(_clean_text(rp))
+                clean_p = (
+                    scrubbed
+                    if _PLAYER_NAME_RE.fullmatch(scrubbed)
+                    else _sanitize_text(scrubbed, max_tokens=8)[:16].strip()
+                )
+                if clean_p and clean_p not in loaded_players:
+                    loaded_players.append(clean_p)
+
+        loaded_chats: list[str] = []
+        raw_chats = raw_daily.get("chat_highlights")
+        if isinstance(raw_chats, list):
+            for rc in raw_chats[-_MAX_DAILY_RECAP_CHATS:]:
+                if not isinstance(rc, str):
+                    continue
+                clean_c = _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(rc))).strip()[:100]
+                if clean_c and clean_c not in loaded_chats:
+                    loaded_chats.append(clean_c)
+
+        loaded_milestones: list[str] = []
+        raw_ms = raw_daily.get("milestones")
+        if isinstance(raw_ms, list):
+            for rm in raw_ms[:_MAX_DAILY_RECAP_MILESTONES]:
+                if not isinstance(rm, str):
+                    continue
+                clean_m = _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(rm))).strip()[:40]
+                if clean_m and clean_m not in loaded_milestones:
+                    loaded_milestones.append(clean_m)
+
+        raw_bkey = raw_daily.get("last_business_key")
+        last_bkey = (
+            _sanitize_text(raw_bkey, max_tokens=16)[:80].strip()
+            if isinstance(raw_bkey, str) and raw_bkey.strip()
+            else ""
+        )
+
+        if not cur.date or raw_date > cur.date:
+            self._progression.daily_recap = DailyRecapState(
+                date=raw_date,
+                session_count=sess_cnt,
+                total_minutes=total_mins,
+                highest_stage=highest_stage,
+                players=loaded_players,
+                chat_highlights=loaded_chats,
+                milestones=_merge_daily_milestones(
+                    (), loaded_milestones, limit=_MAX_DAILY_RECAP_MILESTONES
+                ),
+                last_business_key=last_bkey,
+            )
+            return
+
+        # Same date: merge persisted KV with live in-memory state without losing either side.
+        self._progression.daily_recap = DailyRecapState(
+            date=raw_date,
+            session_count=max(cur.session_count, sess_cnt),
+            total_minutes=max(cur.total_minutes, total_mins),
+            highest_stage=_pick_higher_stage(cur.highest_stage, highest_stage),
+            players=_merge_unique_bounded(
+                loaded_players, cur.players, limit=_MAX_DAILY_RECAP_PLAYERS, keep_tail=False
+            ),
+            chat_highlights=_merge_unique_bounded(
+                loaded_chats, cur.chat_highlights, limit=_MAX_DAILY_RECAP_CHATS, keep_tail=True
+            ),
+            milestones=_merge_daily_milestones(
+                loaded_milestones, cur.milestones, limit=_MAX_DAILY_RECAP_MILESTONES
+            ),
+            last_business_key=cur.last_business_key or last_bkey,
+        )
 
     def _has_progression_data(self) -> bool:
         p = self._progression
@@ -253,6 +365,7 @@ class _PlayBrainProgressionMixin:
             or p.last_session_summary
             or p.pending_build_ideas
             or p.visited_dimensions
+            or p.daily_recap.date
         )
 
     async def save_progression_state(self) -> bool:
@@ -261,7 +374,7 @@ class _PlayBrainProgressionMixin:
         if not callable(state_set) or not getattr(self.plugin.client, "connected", False):
             return False
         p = self._progression
-        payload = {
+        payload: dict[str, Any] = {
             "progression_stage": p.progression_stage,
             "highest_stage": p.highest_stage,
             "gear_summary": p.gear_summary,
@@ -270,6 +383,18 @@ class _PlayBrainProgressionMixin:
             "pending_build_ideas": list(p.pending_build_ideas[:_MAX_PENDING_BUILD_IDEAS]),
             "visited_dimensions": list(p.visited_dimensions[:4]),
         }
+        dr = p.daily_recap
+        if dr.date and _DAILY_RECAP_DATE_RE.fullmatch(dr.date):
+            payload["daily_recap"] = {
+                "date": dr.date,
+                "session_count": max(0, min(99, int(dr.session_count))),
+                "total_minutes": max(0, min(1440, int(dr.total_minutes))),
+                "highest_stage": dr.highest_stage,
+                "players": list(dr.players[:_MAX_DAILY_RECAP_PLAYERS]),
+                "chat_highlights": list(dr.chat_highlights[-_MAX_DAILY_RECAP_CHATS:]),
+                "milestones": list(dr.milestones[:_MAX_DAILY_RECAP_MILESTONES]),
+                "last_business_key": dr.last_business_key[:80],
+            }
         try:
             await state_set(_PROGRESSION_STATE_KEY, payload)
             return True
