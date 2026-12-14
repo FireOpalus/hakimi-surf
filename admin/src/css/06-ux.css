@@ -120,7 +120,7 @@ fieldset.danger-zone > legend {
 fieldset.danger-zone .row label { margin: 4px 14px 4px 0; color: var(--ink); }
 dialog .danger-zone { margin-top: 14px; }
 .card-danger { border-color: var(--bad-line); }
-.card-danger h2::before { background: var(--bad); }
+.card-danger h2 { color: var(--bad); }
 
 /* 表单操作行：恢复默认与清除类按钮推到行尾，远离主保存按钮 */
 .row > .push-end,

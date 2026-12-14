@@ -13,24 +13,105 @@
 </head>
 <body>
 <a href="#workspace" class="skip">跳到主要内容</a>
+<!-- 登录封面和预算卡共用同一幅夜景，两处通过 viewBox 取景。 -->
+<svg class="art-defs" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="night-sky" x2="0" y2="1">
+      <stop stop-color="#121436"/><stop offset=".32" stop-color="#28296c"/>
+      <stop offset=".61" stop-color="#554ca6"/><stop offset=".84" stop-color="#ad83df"/><stop offset="1" stop-color="#ffbead"/>
+    </linearGradient>
+    <linearGradient id="night-water" x2="0" y2="1">
+      <stop stop-color="#b79aea"/><stop offset=".2" stop-color="#6763bd"/><stop offset="1" stop-color="#1b2156"/>
+    </linearGradient>
+    <radialGradient id="moon-light">
+      <stop stop-color="#fff6d4"/><stop offset=".31" stop-color="#ffdfc6" stop-opacity=".56"/>
+      <stop offset=".57" stop-color="#ffbcd9" stop-opacity=".22"/><stop offset="1" stop-color="#ca95fc" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="moon-trail" x2="1" y2="0">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#accaff" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="stardust" patternUnits="userSpaceOnUse" width="167" height="119">
+      <path stroke="#e0eaff" stroke-width="1.6" opacity=".65" d="M8 43h.1M53 79h.1M77 29h.1M114 108h.1M127 12h.1M152 61h.1M89 93h.1"/>
+      <path stroke="#fcf6ff" stroke-width="1" opacity=".55" d="M23 20h.1M45 53h.1M46 49h.1M72 4h.1M69 82h.1M118 71h.1M158 25h.1M103 34h.1M29 108h.1M85 64h.1M5 87h.1M120 83h.1M145 99h.1M93 17h.1M124 40h.1"/>
+    </pattern>
+    <path id="night-glint" d="M0-9Q1-1 7 0Q1 1 0 9Q-1 1-7 0Q-1-1 0-9" fill="#fff8db"/>
+    <path id="night-pine" d="M0 0l-5 17 3-2-7 15 6-3-10 17 8-3-13 21 12-5-15 23 13-6-18 26 24-6v11h4V94l22 6-15-25 11 5-15-24 12 6L5 40l8 4-10-17 6 3-7-15 3 2Z"/>
+    <g id="night-grove">
+      <use href="#night-pine" transform="translate(0 19) scale(.82)"/>
+      <use href="#night-pine" transform="translate(18 50) scale(.55)"/>
+      <use href="#night-pine" transform="translate(37 3)"/>
+      <use href="#night-pine" transform="translate(56 39) scale(.61)"/>
+      <use href="#night-pine" transform="translate(75 25) scale(.76)"/>
+    </g>
+    <g id="night-lake" stroke="none">
+      <path fill="url(#night-sky)" d="M0 0h600v370H0z"/>
+      <circle fill="url(#moon-light)" cx="320" cy="222" r="183"/>
+      <path fill="url(#stardust)" d="M0 0h600v336H0z"/>
+      <use href="#night-glint" transform="translate(158 203)"/><use href="#night-glint" transform="translate(465 119) scale(.87)"/>
+      <use href="#night-glint" transform="translate(112 238) scale(.52)"/><use href="#night-glint" transform="translate(412 254) scale(.55)"/>
+      <use href="#night-glint" transform="translate(384 61) scale(.48)"/><use href="#night-glint" transform="translate(490 153) scale(.47)"/>
+      <path fill="url(#moon-trail)" d="M367 157l.6-2L552 55Z"/>
+      <path fill="url(#moon-trail)" d="M148 254l.5-1.5L255 192Z"/>
+      <circle fill="#fff6d9" cx="320" cy="222" r="52"/>
+      <path fill="#ffdba6" opacity=".32" d="M276 194a52 52 0 0 0 92 48 58 58 0 0 1-92-48"/>
+      <path fill="#ffdcda" opacity=".57" d="M219 255l73-3 41 1-60 2zM282 264l78-6 34 1-91 5zM378 230l83-5 82 4-105-1zM76 273l134-7 36 4zM175 281l101-3-37 3z"/>
+      <path fill="#8874c3" d="M0 254l77 33 22-16 64 40 43-15 11 4 26-9 59 31 39-16 25 6 63-32 24 15 11-4 51-32 85 20v91H0Z"/>
+      <path fill="#d1a5df" d="M179 308l27-12 11 4 26-9 23 12-21-6 9 10-26-9 9 5-21 2-10-5zM370 310l59-30 24 15-24-8-13 13 4-9-27 15 8-8z"/>
+      <path fill="#5f55a1" d="M0 303l64-45 51 43 25 3 40 24 68-14 75 28 38-13 26 2 63-24 33-27 10 6 38-46 69 31v101H0Z"/>
+      <path fill="#ad88ce" d="M21 292l43-34 51 43-34-18 8 13-24-29-15 23 3-15zM451 310l32-30 10 6 38-46-12 33 3-4-14 23 1-12-14 14-10-8z"/>
+      <path fill="#393a80" d="M0 274l45 24 30 3 43 20 50 9 36 14 58 3 52 16 45-8 40-10 35 3 50-30 26 3 90-46v104H0Z"/>
+      <path fill="url(#night-water)" d="M0 365h600v155H0z"/>
+      <ellipse fill="url(#moon-light)" cx="320" cy="367" rx="125" ry="68" opacity=".6"/>
+      <path fill="#ffeed3" opacity=".87" d="M250 366h139l-57 3h-46zM295 372h55l-17 2h-49zM281 378h70l-23 2h-16zM308 384h24l21 1-41 1zM288 389h49l-22 2zM308 395h39l-34 2zM290 402h45l-21 2zM304 408h39l-16 2zM301 417h34l-7 2zM306 429h26l-11 2z"/>
+      <path fill="#b8c6ff" opacity=".6" d="M130 380h110l-45 2zM206 386h57l-22 2zM153 398h127l-67 1zM265 412h35l-13 1zM103 423h142l-64 3zM188 439h116l-53 2zM347 397h43l-17 2zM391 375h85l-26 2z"/>
+      <g fill="#242762">
+        <use href="#night-grove" transform="translate(39 297) scale(.61)"/>
+        <use href="#night-grove" transform="translate(93 324) scale(.38)"/>
+        <use href="#night-grove" transform="translate(489 300) scale(.55)"/>
+        <path d="M0 314l78 24 52 16 30-2 45 9 52 6-104 6L0 376zM600 311l-91 26-48 16-52 8-32 9 223 5z"/>
+      </g>
+      <path stroke="#ffd498" stroke-width="2.3" d="M138 355h1m6 1h2m9 1h.1m16 1h3m9 3h1m261-1h2m8-3h.1m8-1h3"/>
+      <g fill="#161b48">
+        <use href="#night-grove" transform="translate(9 250) scale(1.4)"/>
+        <use href="#night-grove" transform="translate(104 344) scale(.5)"/>
+        <use href="#night-grove" transform="translate(516 268) scale(1.15)"/>
+        <path d="M0 335l133 53 47 6 31 8-88 5 26 4L0 433zM600 345l-86 31-45 4-35 16 64 4-18 8 120 13z"/>
+      </g>
+      <g fill="#0c1131">
+        <use href="#night-pine" transform="translate(43 192) scale(2.6)"/>
+        <use href="#night-pine" transform="translate(89 315) scale(1.56)"/>
+        <use href="#night-grove" transform="translate(121 396) scale(.78)"/>
+        <use href="#night-pine" transform="translate(554 181) scale(2.45)"/>
+        <use href="#night-pine" transform="translate(505 301) scale(1.36)"/>
+        <path d="M0 387l76 41 45 6 64 25 59 10 88 32 44 19H0Z"/>
+        <path d="M600 391l-53 23-40 7-42-1-37 9-54 3-53 24-31 5 13 8-72 16-66 35h435Z"/>
+        <!-- 岸边的猫 -->
+        <path d="M389 433q-8-18 3-40l5-14q-12-5-10-20l-2-16 13 10q8-3 15-1l10-13 1 20q6 12-5 20c0 17 30 28 15 51Z"/>
+        <path stroke="#0c1131" stroke-width="9" d="M431 424c28 5 41-4 36-17-3-10-14-5-10 0" fill="none"/>
+      </g>
+      <path fill="#ffcfb0" d="M385 343l13 10q8-3 15-1l10-13-9 15q-9-2-16 1l-11-9 1 13zM387 363q0 12 10 16l-5 14q-9 22-4 34 0-21 7-35l4-14q-9-3-12-15"/>
+    </g>
+  </defs>
+</svg>
 <header class="topbar">
   <div class="brand">
     <button id="menu-toggle" class="icon-button" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16 M4 12h16 M4 18h16"/></svg></button>
-    <span class="brand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg></span>
+    <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
+      <path fill="currentColor" stroke="none" d="M19 2c1 12 4 15 16 17-12 2-15 5-16 18-2-13-5-16-17-18C14 17 17 14 19 2Z"/>
+      <path fill="#f6c77e" stroke="none" d="M32 1q1 6 7 7-6 1-7 7-1-6-7-7 6-1 7-7Z"/>
+      <path stroke="#bab7ff" d="M9 21C-5 36 13 32 26 23s15-16 1-10"/>
+    </svg>
     <div class="brand-copy"><strong>洁米奈星夜</strong><small>STARRY NIGHT</small></div>
   </div>
   <div id="workspace-switch" class="workspace-switch" role="group" aria-label="选择工作区" hidden>
     <button type="button" data-workspace-target="core" aria-controls="core-nav" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg>主控台</button>
     <button type="button" data-workspace-target="modules" aria-controls="modules-nav" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5"/></svg>功能模块</button>
   </div>
-  <div class="page-meta">
-    <time id="last-updated">尚未刷新</time>
-  </div>
   <div class="topbar-actions">
     <button id="open-finder" type="button" class="finder-button" aria-label="查找模块或设置" aria-haspopup="dialog" aria-controls="module-finder" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></svg><span>查找设置</span><kbd id="finder-shortcut">Ctrl K</kbd></button>
     <span class="version">v{{VERSION}}</span>
-    <button id="theme-toggle" type="button" class="icon-button" aria-label="切换深色主题" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14a8 8 0 0 1-10-10 8 8 0 1 0 10 10"/></svg></button>
-    <button id="logout" type="button" class="secondary" hidden>退出</button>
+    <button id="theme-toggle" type="button" class="icon-button" aria-label="切换深色主题" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="moon" d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/><g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g></svg></button>
+    <button id="logout" type="button" class="secondary" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4v16h6m0-8h11m-4-4 4 4-4 4"/></svg>退出</button>
   </div>
 </header>
 <main id="workspace" tabindex="-1">
@@ -41,18 +122,23 @@
 </div>
 <section id="login" class="login" aria-labelledby="login-title">
   <div class="login-sky">
-    <div class="sky-map" aria-hidden="true"><i class="orbit outer"></i><i class="orbit"></i><i class="sky-star"></i></div>
-    <div class="sky-copy"><h1 id="login-title">洁米奈星夜</h1><p>Starry Night Console</p></div>
+    <svg class="night-scene" viewBox="0 0 600 520" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><use href="#night-lake"/></svg>
+    <h1 id="login-title">洁米奈星夜</h1>
+    <p>Starry Night Console</p>
   </div>
   <div class="login-fields">
     <h2>管理员登录</h2>
-    <p>输入管理口令进入控制台。口令只保存在当前页面内存中，刷新或关闭即失效。</p>
+    <p>请输入管理口令以访问控制台。</p>
     <form id="login-form">
       <label for="token">管理口令</label>
-      <input id="token" type="password" autocomplete="off" placeholder="ADMIN_TOKEN" aria-describedby="login-error" required>
+      <div class="token-field">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v2"/></svg>
+        <input id="token" type="password" autocomplete="off" placeholder="ADMIN_TOKEN" aria-describedby="token-hint login-error" required>
+      </div>
       <p id="login-error" role="alert" hidden></p>
-      <button type="submit" class="primary">进入控制台</button>
+      <button type="submit" class="primary">进入控制台<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16M14 6l6 6-6 6"/></svg></button>
     </form>
+    <p id="token-hint"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6zM9 12l2 2 4-5"/></svg>口令仅保存在本页内存中，刷新或关闭后失效。</p>
   </div>
 </section>
 <div id="app" hidden>
@@ -128,7 +214,7 @@
         <button id="nav-colab-compute" type="button" role="tab" data-tab="colab-compute" data-description="管理 Colab GPU 云端算力 Worker、Compute Units 预算、热机保活与通用作业队列。" aria-controls="colab-compute" aria-selected="false" tabindex="-1"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v10H7z M9 2v3 M15 2v3 M9 19v3 M15 19v3 M2 9h3 M2 15h3 M19 9h3 M19 15h3"/></svg><span>Colab 云端算力</span></button>
       </div>
     </nav>
-    <div class="sidebar-foot">统计时区 · <span id="sidebar-zone">北京时间</span></div>
+    <div class="sidebar-foot"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>统计时区 · <span id="sidebar-zone">北京时间</span></div>
   </aside>
   <button id="nav-scrim" type="button" class="nav-scrim" aria-label="关闭导航" tabindex="-1" hidden></button>
   <div class="page-content">
@@ -136,10 +222,11 @@
       <div>
         <div id="page-kicker" class="eyebrow">主控台 / 运行管理</div>
         <div class="module-name-row"><h1 id="page-title" tabindex="-1">运行概览</h1><span id="module-heading-switch" hidden></span><span id="page-dirty-badge" class="dirty-badge" hidden>有未保存修改</span></div>
-        <p id="page-description" hidden></p><time id="overview-day"></time>
+        <p id="page-description" hidden></p>
       </div>
       <button type="button" class="secondary" id="refresh-module" hidden>刷新模块状态</button>
       <div id="overview-tools">
+        <span class="overview-date"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4M17 3v4M3 10h18M8 14h1m5 0h1m-7 3h1"/></svg><time id="overview-day"></time></span>
         <button id="refresh" type="button" class="secondary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M5.5 8a7 7 0 0 1 12-2l2.5 4M18.5 16a7 7 0 0 1-12 2L4 14"/></svg>刷新概览</button>
       </div>
     </div>

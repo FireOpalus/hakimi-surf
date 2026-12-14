@@ -914,22 +914,43 @@ function resolveBudgetStopReasons(d,budget,balance){
   }
   return reasons;
 }
+const lanePreviewCount=6;
+const laneToggle=$('toggle-lanes');
+function setLanesExpanded(expanded){
+  const rows=$('lane-stats').children;
+  laneToggle.hidden=rows.length<=lanePreviewCount;
+  expanded=expanded&&!laneToggle.hidden;
+  laneToggle.setAttribute('aria-expanded',String(expanded));
+  laneToggle.textContent=expanded?'收起明细':'展开全部 '+rows.length+' 项';
+  for(let i=lanePreviewCount;i<rows.length;i++)rows[i].hidden=!expanded;
+}
+laneToggle.addEventListener('click',()=>setLanesExpanded(laneToggle.getAttribute('aria-expanded')!=='true'));
+
 function renderLanes(lanes,total){
   const rows=[...lanes].sort((a,b)=>b.amount-a.amount||b.calls-a.calls);
   $('lanes-empty').hidden=rows.length>0;
+  $('cost-breakdown').hidden=!rows.length;
+  text('cost-total',rows.length?usd(total/1e6):'');
+  // 环图和明细使用同一排序，零费用项目也保留对应的颜色位置。
+  const slices=[];
+  let offset=0;
   $('lane-stats').replaceChildren(...rows.map(item=>{
     const key=item.category||item.lane;
     const label=categoryNames[key]||laneNames[key]||key;
-    const row=el('div',undefined,'lane'),track=el('dd'),bar=el('progress');
-    bar.max=100;
-    bar.value=total>0?100*item.amount/total:0;
-    bar.setAttribute('aria-label',label+'占当日分项费用的比例');
-    track.append(bar);
-    const amount=el('dd',undefined,'lane-amount');
-    amount.append(el('span',usd(item.amount/1e6)),el('small',item.calls+' 次'));
-    row.append(el('dt',label),track,amount);
+    const share=total>0?item.amount/total:0;
+    slices.push(svgEl('circle',{
+      cx:50,cy:50,r:43,pathLength:100,
+      'stroke-dasharray':(share*100)+' 100','stroke-dashoffset':-offset
+    },'cost-part'));
+    offset+=share*100;
+    const shareLabel=share>0&&share<0.001?'<0.1%':percent.format(share);
+    const row=el('div',undefined,'lane cost-part');
+    row.append(el('dt',label),el('dd',item.calls+' 次','lane-calls'),
+      el('dd',usd(item.amount/1e6),'lane-amount'),el('dd',total>0?shareLabel:'—','lane-share'));
     return row;
   }));
+  $('cost-slices').replaceChildren(...slices);
+  setLanesExpanded(laneToggle.getAttribute('aria-expanded')==='true');
 }
 
 function stampDashboard(){
@@ -1484,7 +1505,8 @@ onLogout(()=>{
   $('overview-routing-gcp').hidden=true;
   $('overview-gcp-strip').hidden=true;
   text('gcp-bq-sql','配置 billing_table 后可预览查询 SQL。');
-  for(const id of ['overview-health-strip','lane-stats','overview-routing-pills','overview-gcp-strip','unified-balance-pills','unified-balance-strip','gcp-bq-pills','gcp-kpi-strip','gcp-mon-pills','gcp-grants-list','token-ledger','work-ledger','provider-ledger','cost-ledger','budget-periods','model-ledger','thinking-ledger','effective-cache','gcp-credits-table','gcp-mon-compare-table','gcp-mon-models-table','cloud-gcp-pills','cloud-gcp-kpis','cloud-colab-pills','cloud-colab-kpis','cloud-warm-sessions','cloud-cu-chart','cloud-gpu-breakdown','cloud-accel-stats','colab-warm-sessions','colab-cu-chart','colab-gpu-breakdown','colab-accel-stats'])$(id).replaceChildren();
+  renderLanes([],0);
+  for(const id of ['overview-health-strip','overview-routing-pills','overview-gcp-strip','unified-balance-pills','unified-balance-strip','gcp-bq-pills','gcp-kpi-strip','gcp-mon-pills','gcp-grants-list','token-ledger','work-ledger','provider-ledger','cost-ledger','budget-periods','model-ledger','thinking-ledger','effective-cache','gcp-credits-table','gcp-mon-compare-table','gcp-mon-models-table','cloud-gcp-pills','cloud-gcp-kpis','cloud-colab-pills','cloud-colab-kpis','cloud-warm-sessions','cloud-cu-chart','cloud-gpu-breakdown','cloud-accel-stats','colab-warm-sessions','colab-cu-chart','colab-gpu-breakdown','colab-accel-stats'])$(id).replaceChildren();
   for(const id of ['save-balance','clear-balance','gcp-sync-bq','gcp-sync-monitoring','gcp-save-config','gcp-reset-config','gcp-save-mon','gcp-save-sa','gcp-clear-sa','cloud-sync-bq','cloud-sync-mon'])$(id).disabled=true;
 });
 

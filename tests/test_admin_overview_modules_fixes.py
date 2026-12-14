@@ -783,6 +783,14 @@ def test_overview_health_budget_reasons_polling_and_gcp_forms():
         'month budget mismatch: ' + $('budget-month').textContent
       );
       assert($('lane-stats').textContent.includes('向量嵌入'), 'embedding lane label missing');
+      const chart = $('cost-slices');
+      assert($('cost-total').textContent === '$1.5000', 'use category totals for the chart');
+      assert(chart.children.length === 2, 'one slice per category after repeated polls');
+      const firstPct = parseFloat(chart.children[0].getAttribute('stroke-dasharray'));
+      const secondOffset = Number(chart.children[1].getAttribute('stroke-dashoffset'));
+      assert(Math.abs(firstPct - 100 * 14 / 15) < 0.001, 'incorrect share for chat');
+      assert(Math.abs(firstPct + secondOffset) < 0.001, 'second slice must start after chat');
+      assert($('lane-stats').textContent.includes('93.3%'), 'text alternative for chart missing');
 
       // C5: Specific budget stop reasons
       const noBal = {{ mode: 'none', exhausted: false }};
@@ -907,6 +915,34 @@ def test_overview_health_budget_reasons_polling_and_gcp_forms():
       );
       assert(bqPut.data.billing_project === 'edited-bq-proj', 'BQ submit sends edited project');
       assert($('gcp-mon-project').value === 'still-dirty-mon', 'BQ save preserves Mon form');
+
+      // Free calls and no traffic are distinct. A refresh must not leave stale slices.
+      const withLanes = lanes => dashboard({{
+        ...baseOverview, usage: {{ ...baseOverview.usage, categories: [], lanes }}
+      }}, {{ lightweight: true }});
+      const many = Array.from({{ length: 8 }}, (_, i) => ({{
+        lane: 'lane' + i, amount: 1 + 10000 * i, calls: i + 1
+      }}));
+      await withLanes(many);
+      const toggle = $('toggle-lanes');
+      assert(!toggle.hidden && $('lane-stats').children[6].hidden, 'collapse long breakdown');
+      assert(chart.children.length === 8, 'collapsed chart includes every category');
+      assert($('lane-stats').children[0].textContent.includes('lane7'), 'sort by amount');
+      toggle.dispatch('click');
+      await withLanes(many);
+      assert(!$('lane-stats').children[7].hidden, 'poll must preserve expanded state');
+      assert($('lane-stats').children[7].textContent.includes('<0.1%'), 'tiny nonzero share');
+      toggle.dispatch('click');
+      assert($('lane-stats').children[7].hidden, 'collapse again');
+      await withLanes([{{ lane: 'chat', amount: 0, calls: 7 }}]);
+      assert(toggle.hidden, 'single category does not need a toggle');
+      assert(!$('cost-breakdown').hidden && $('lanes-empty').hidden, 'keep zero-cost calls');
+      assert($('lane-stats').textContent.includes('7 次'), 'missing free calls');
+      assert(chart.children.length === 1, 'use lanes when categories are empty');
+      assert(parseFloat(chart.children[0].getAttribute('stroke-dasharray')) === 0, 'zero cost');
+      await withLanes([]);
+      assert($('cost-breakdown').hidden && !$('lanes-empty').hidden, 'show no-traffic state');
+      assert(!chart.children.length && !$('cost-total').textContent, 'clear previous chart');
 
       emitOk('OVERVIEW_LEDGER_FIXES_OK');
     }})().catch(err => {{
