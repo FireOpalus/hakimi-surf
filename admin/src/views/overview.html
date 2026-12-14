@@ -5,48 +5,79 @@
     <div class="stat"><dt>噪音忽略<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg></dt><dd id="stat-noise">—</dd></div>
     <div class="stat"><dt>运行时长<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg></dt><dd id="stat-uptime">—</dd></div>
   </dl>
-  <div id="overview-health-strip" class="kpi-strip" aria-label="运行健康概览"></div>
   <div class="overview-grid">
-    <article class="card budget-card">
-      <h2>今日预算</h2>
-      <div class="budget-numbers"><strong id="budget-spend">—</strong><span id="budget-limit"></span></div>
-      <div id="budget-meter" class="budget-meter"><progress id="budget" max="100" value="0" aria-label="今日预算使用比例"></progress><output id="budget-percent" for="budget">—</output></div>
-      <p id="budget-label" hidden></p>
-      <div id="overview-budget-circuit-actions" class="row" hidden>
-        <button id="overview-reset-budget-circuit" type="button" class="danger">解除预算熔断</button>
-      </div>
-      <div class="budget-foot">
-        <div><span>日预算余量</span><strong id="budget-left">—</strong></div>
-        <div><span>本月用量 / 月上限</span><strong id="budget-month">—</strong></div>
-        <div><span>本分钟入队</span><strong id="rate-label">—</strong></div>
-      </div>
-    </article>
-    <article class="card">
-      <h2>消息处理</h2>
-      <dl class="node-details">
-        <div><dt>处理中</dt><dd id="pipeline-state">—</dd></div>
-        <div><dt>图片缓存</dt><dd id="image-cache">—</dd></div>
-      </dl>
-      <div class="row between rest-row"><span id="rest-overview-badge" class="pill pill-muted status-pill">作息读取中</span><button data-open-tab="life" type="button" class="secondary">管理作息</button></div>
-    </article>
-    <article class="card">
-      <h2>费用分布</h2><dl id="lane-stats" class="lanes"></dl>
-      <p id="lanes-empty" class="muted" hidden>今天还没有 API 调用。</p>
-      <p class="overview-footnote">按用途统计当日费用，包含预留额度，联网检索费除外。</p>
-    </article>
-    <article class="card"><h2>常用设置</h2>
-      <div class="quick-actions">
-        <button type="button" class="quick-action" data-open-tab="reply-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16 M4 12h16 M4 18h16 M8 3v6 M16 9v6 M10 15v6"/></svg><span><strong>回复与联网</strong><small>调整防抖和检索</small></span><span class="action-arrow" aria-hidden="true">→</span></button>
-        <button type="button" class="quick-action" data-open-tab="memory"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h4 M2 7h3 M2 13h3"/></svg><span><strong>会话与记忆</strong><small>查看隔离会话和滚动摘要</small></span><span class="action-arrow" aria-hidden="true">→</span></button>
-        <button type="button" class="quick-action" data-open-tab="identity-center"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M17 11l2 2 4-4"/></svg><span><strong>统一身份与绑定</strong><small>跨平台账号合并与 L2 画像</small></span><span class="action-arrow" aria-hidden="true">→</span></button>
-        <button type="button" class="quick-action" data-open-tab="plugin-bus"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5 M9 8V2 M15 8V2 M18 8v5a6 6 0 0 1-12 0V8z"/></svg><span><strong>远程插件总线</strong><small>签发插件凭据与管理连接</small></span><span class="action-arrow" aria-hidden="true">→</span></button>
-        <button type="button" class="quick-action" data-open-tab="logs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5z M14 3v5h5 M8 12h8 M8 16h6"/></svg><span><strong>安全日志</strong><small>排查拦截和服务告警</small></span><span class="action-arrow" aria-hidden="true">→</span></button>
-      </div>
-    </article>
+    <div class="overview-column">
+      <article class="card budget-card">
+        <svg class="night-scene" viewBox="0 82 600 438" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><use href="#night-lake"/></svg>
+        <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 9V7H5a2 2 0 0 1 0-4h12v4M3 5v13a2 2 0 0 0 2 2h15v-4"/><path d="M21 10h-5a3 3 0 0 0 0 6h5zM16 13h.1"/></svg>今日预算</h2>
+        <div class="budget-numbers"><strong id="budget-spend">—</strong><span id="budget-limit"></span></div>
+        <div id="budget-meter" class="budget-meter"><progress id="budget" max="100" value="0" aria-label="今日预算使用比例"></progress><output id="budget-percent" for="budget">—</output></div>
+        <p id="budget-label" hidden></p>
+        <div id="overview-budget-circuit-actions" class="row" hidden>
+          <button id="overview-reset-budget-circuit" type="button" class="danger">解除预算熔断</button>
+        </div>
+        <div class="budget-foot">
+          <div><span>日预算余量</span><strong id="budget-left">—</strong></div>
+          <div><span>本月用量 / 月上限</span><strong id="budget-month">—</strong></div>
+        </div>
+      </article>
+      <article class="card costs-card">
+        <div class="overview-card-head">
+          <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3a9 9 0 1 0 11 11H10zM14 3v7h7a9 9 0 0 0-7-7Z"/></svg>费用分布</h2>
+          <button type="button" class="overview-link" data-open-tab="ledger">查看账本<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+        </div>
+        <div class="cost-breakdown" id="cost-breakdown" hidden>
+          <div class="cost-chart">
+            <svg viewBox="0 0 100 100" aria-hidden="true">
+              <circle class="cost-track" cx="50" cy="50" r="43"/>
+              <g id="cost-slices" transform="rotate(-90 50 50)"></g>
+            </svg>
+            <div><span>分项合计</span><strong id="cost-total"></strong></div>
+          </div>
+          <div class="cost-legend">
+            <dl id="lane-stats" class="lanes"></dl>
+            <button type="button" id="toggle-lanes" class="overview-link" aria-controls="lane-stats" aria-expanded="false" hidden></button>
+          </div>
+        </div>
+        <p id="lanes-empty" class="empty-state" hidden>今天还没有 API 调用。</p>
+        <p class="overview-footnote">按用途统计当日费用，包含预留额度，联网检索费除外。</p>
+      </article>
+    </div>
+    <div class="overview-column">
+      <article class="card health-card">
+        <div class="overview-card-head">
+          <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>运行状态</h2>
+          <time id="last-updated">尚未刷新</time>
+        </div>
+        <div id="overview-health-strip" aria-label="运行健康概览"></div>
+      </article>
+      <article class="card pipeline-card">
+        <div class="overview-card-head">
+          <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H9l-6 2 1.5-5A8 8 0 0 1 11 4h2a8 8 0 0 1 8 8zM8 10h8m-8 4h5"/></svg>消息处理</h2>
+          <button data-open-tab="life" type="button" class="overview-link">管理作息<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg></button>
+        </div>
+        <dl class="node-details">
+          <div><dt>本分钟入队</dt><dd id="rate-label">—</dd></div>
+          <div><dt>处理中</dt><dd id="pipeline-state">—</dd></div>
+          <div><dt>图片缓存</dt><dd id="image-cache">—</dd></div>
+          <div><dt>当前作息</dt><dd><span id="rest-overview-badge" class="pill pill-muted status-pill">作息读取中</span></dd></div>
+        </dl>
+      </article>
+    </div>
   </div>
+  <article class="card shortcuts-card">
+    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 10-12h-8z"/></svg>常用设置</h2>
+    <div class="quick-actions">
+      <button type="button" class="quick-action" data-open-tab="reply-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16 M4 12h16 M4 18h16 M8 3v6 M16 9v6 M10 15v6"/></svg><span><strong>回复与联网</strong><small>调整防抖和检索</small></span></button>
+      <button type="button" class="quick-action" data-open-tab="memory"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h4 M2 7h3 M2 13h3"/></svg><span><strong>会话与记忆</strong><small>隔离会话与滚动摘要</small></span></button>
+      <button type="button" class="quick-action" data-open-tab="identity-center"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M17 11l2 2 4-4"/></svg><span><strong>统一身份与绑定</strong><small>账号合并与 L2 画像</small></span></button>
+      <button type="button" class="quick-action" data-open-tab="plugin-bus"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22v-5 M9 8V2 M15 8V2 M18 8v5a6 6 0 0 1-12 0V8z"/></svg><span><strong>远程插件总线</strong><small>插件凭据与连接管理</small></span></button>
+      <button type="button" class="quick-action" data-open-tab="logs"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5z M14 3v5h5 M8 12h8 M8 16h6"/></svg><span><strong>安全日志</strong><small>拦截记录与服务告警</small></span></button>
+    </div>
+  </article>
   <div id="overview-routing-gcp" class="card" hidden>
     <div class="row between">
-      <h2>统一云资源与路由概览</h2>
+      <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 19a5 5 0 1 1 .6-10A6 6 0 0 1 19 11a4 4 0 0 1-1 8Z"/></svg>统一云资源与路由概览</h2>
       <div class="row">
         <button id="overview-go-routing" type="button" class="secondary" data-open-tab="api-routing">全局模型通道</button>
         <button id="overview-go-colab" type="button" class="secondary" data-open-tab="colab-compute">Colab 云端算力</button>
