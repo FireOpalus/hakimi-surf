@@ -1,4 +1,4 @@
-"""Kernel-owned static whitelist of `gemini-decision-1` decision templates.
+"""Kernel-owned static whitelist of `gemini-decision-2` decision templates.
 
 Remote plugins MUST NEVER inject free-form decision prompts, criteria, or question
 schemas over the PluginBus. Instead, a plugin references a static `template_id`

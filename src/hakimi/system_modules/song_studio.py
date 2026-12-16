@@ -811,7 +811,7 @@ class Module(SystemModule):
         pair: list[dict[str, Any]],
         verified_audio: dict[str, bytes],
     ) -> tuple[dict[str, Any], str, str, dict[str, Any]]:
-        """Run blind randomized A/B audition on the main Gemini model (never gemini-decision-1)."""
+        """Run blind randomized A/B audition on the main Gemini model (never gemini-decision-2)."""
         gateway = getattr(self.resources, "gateway", None)
         generate_fn = getattr(gateway, "generate", None) if gateway is not None else None
         if not callable(generate_fn):

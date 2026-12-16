@@ -25,6 +25,7 @@ def test_ws_configuration_rejects_example_placeholder_token(settings):
     "overrides",
     [
         {"decision_model": "unapproved-model"},
+        {"decision_model": "gemini-decision-1"},
         {"owner_thinking_level": "minimal"},
         {"summary_thinking_level": "automatic"},
         {"diary_thinking_level": "ultra"},

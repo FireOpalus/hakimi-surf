@@ -477,7 +477,7 @@ const modelFailureLabels={
   cause:{deadline:'达到本地调用时限',connect_timeout:'建立连接超时',read_timeout:'读取上游响应超时',write_timeout:'发送请求超时',pool_timeout:'等待连接池超时',sdk_timeout:'SDK 超时',timeout:'请求超时',http:'上游返回 HTTP 错误',dns:'域名解析失败',tls:'TLS 连接失败',connection:'连接失败',transport:'网络传输异常',stream_error:'上游流返回错误',circuit_open:'本地熔断冷却',unknown:'未识别的上游异常'},
   provider:{gemini_free:'Gemini Developer API（免费）',gemini_paid:'Gemini Developer API（付费）',vertex_paid:'Vertex AI'},
   serviceTier:{standard:'Standard PayGo',priority:'Priority PayGo'},
-  lane:{decision:'gemini-decision-1',hydrogen:'Hydrogen',neon:'Neon',carbon:'Carbon',memory_flex:'Hydrogen Flex',neon_flex:'Neon Flex',carbon_flex:'Carbon Flex'},
+  lane:{decision:'gemini-decision-2',hydrogen:'Hydrogen',neon:'Neon',carbon:'Carbon',memory_flex:'Hydrogen Flex',neon_flex:'Neon Flex',carbon_flex:'Carbon Flex'},
   stream:{waiting:'等待上游首个流事件',started:'已收流事件，尚无正文',partial_output:'已收到部分正文'},
   fallback:{succeeded:'回退成功',failed:'回退失败',cancelled:'回退已取消',not_dispatched:'备用请求未发出',disabled:'回退已关闭',ineligible:'此类错误跳过回退',partial_output:'已有部分正文，跳过回退'}
 };

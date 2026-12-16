@@ -392,7 +392,7 @@ async def test_hydrogen_scenarios_wire_policy_and_prices(
     assert body["generation_config"]["thinking_level"] == level
     assert body["generation_config"]["max_output_tokens"] == cap
     assert body["tools"] == [] and body["store"] is False
-    assert json.loads(requests[1].content)["model"] == "gemini-decision-1"
+    assert json.loads(requests[1].content)["model"] == "gemini-decision-2"
     assert requests[1].url.path == "/v1beta/decisions"
     assert (await store.usage())["lanes"][0]["amount"] == 535
 
