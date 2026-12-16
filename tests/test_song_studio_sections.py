@@ -502,7 +502,7 @@ async def test_analyze_song_sections_real_gateway_wire_and_updates_song(
         assert "【完整歌曲】" in text_blobs
         assert blocks[blocks.index({"type": "text", "text": "【完整歌曲】"}) + 1]["type"] == "audio"
 
-        # gemini-decision-1 never received raw audio
+        # gemini-decision-2 never received raw audio
         assert len(seen_decisions) == 1
         assert not isinstance(seen_decisions[0]["input"], list)
 

@@ -761,7 +761,7 @@ class BiliDraftStore:
         dispatched_create = False
         async with self._publish_lock:
             try:
-                # 2. Re-screen text + images outbound via gemini-decision-1 + safe_output.
+                # 2. Re-screen text + images outbound via gemini-decision-2 + safe_output.
                 scrubbed_text = self._scrub_draft_text(payload.get("text", ""))
                 topic_hint = str(payload.get("topic_hint") or "")
                 images = payload.get("images")

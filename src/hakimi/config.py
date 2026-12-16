@@ -688,7 +688,7 @@ class Settings(BaseSettings):
     global_requests_per_minute: int = Field(default=30, ge=1, le=1000)
     event_ttl_seconds: int = Field(default=240, ge=30, le=240)
 
-    decision_model: Literal["gemini-decision-1"] = "gemini-decision-1"
+    decision_model: Literal["gemini-decision-2"] = "gemini-decision-2"
     primary_model: PrimaryModel = "hydrogen"
     _thinking_scenes: dict[str, ThinkingScene] = PrivateAttr(default_factory=dict)
     neon_input_usd_per_m: Decimal = Field(default=Decimal("3"), gt=0)

@@ -56,7 +56,7 @@ async def test_registered_plugin_round_trip_and_shared_model_on_actual_wire(admi
     assert bodies[0]["model"] == "gemini-4-neon" and bodies[0]["store"] is False
     assert bodies[0]["generation_config"]["thinking_level"] == "high"
     assert bodies[0]["generation_config"]["max_output_tokens"] == 768
-    assert bodies[1]["model"] == "gemini-decision-1"
+    assert bodies[1]["model"] == "gemini-decision-2"
     await gateway.generate(
         {"rows": []},
         "archive",

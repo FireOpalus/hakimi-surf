@@ -1489,7 +1489,7 @@ async def test_song_studio_real_colab_hub_registration_and_admin_learn_gpu_e2e(
 async def test_song_studio_main_model_blind_ab_audition_real_gateway_and_anti_bias(
     settings, store, sdk_pair
 ):
-    """Verify dual-engine audition uses main model (not decision-1), blind A/B, & proactive lane."""
+    """Verify dual-engine audition uses main model (not decision-2), blind A/B, & proactive lane."""
     import json
 
     from hakimi.gemini import GeminiGateway
@@ -1706,7 +1706,7 @@ async def test_song_studio_main_model_blind_ab_audition_real_gateway_and_anti_bi
         for leaked_engine in ("yingmusic_svc", "seed_vc"):
             assert leaked_engine not in dumped_text
 
-        # 2) gemini-decision-1 was NEVER called with audio to pick a candidate (text screen only)
+        # 2) gemini-decision-2 was NEVER called with audio to pick a candidate (text screen only)
         assert len(seen_decisions) == 1
         assert not isinstance(seen_decisions[0]["input"], list)
 
