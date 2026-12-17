@@ -25,6 +25,7 @@ from .play_brain_models import (
     normalize_dimension,
     normalize_item_alias,
 )
+from .play_brain_objectives import goal_key
 
 log = logging.getLogger("hakimi_plugin_minecraft")
 
@@ -44,7 +45,11 @@ class _PlayBrainDecisionMixin:
         exec_res: _ActionExecutionResult,
         is_threat_interrupt: bool,
     ) -> None:
-        if action not in ("goto", "none", "observe") and not is_threat_interrupt:
+        if is_threat_interrupt:
+            if not self._active_plan:
+                self._active_plan = _sanitize_text(decision.next_goal, max_tokens=25)[:60]
+            return
+        if action not in ("goto", "none", "observe"):
             self._goto_relay = None
 
         clean_next_goal = _sanitize_text(decision.next_goal, max_tokens=25)[:60]
@@ -81,7 +86,9 @@ class _PlayBrainDecisionMixin:
             str(last_res.get("reason") or "").strip().lower() if isinstance(last_res, dict) else ""
         )
         is_partial_continue = exec_res.partial_progress and (
-            action == "goto" or res_reason_norm in _PARTIAL_PROGRESS_REASONS
+            action == "goto"
+            or res_reason_norm in _PARTIAL_PROGRESS_REASONS
+            or (last_res or {}).get("outcome") == "progressed"
         )
         fled = isinstance(last_res, dict) and bool(last_res.get("fled_to"))
         threats_flag = isinstance(last_res, dict) and last_res.get("threats_nearby") is True
@@ -112,7 +119,7 @@ class _PlayBrainDecisionMixin:
                 self._recent_failure_counts["evade:noop_stall"] = (prev_cnt + 1, now)
             else:
                 self._record_action_failure("evade", "evade:noop_stall", now)
-        elif exec_res.action_ok or exec_res.partial_progress:
+        elif not is_threat_interrupt and (exec_res.action_ok or exec_res.partial_progress):
             self._failures.clear_streak()
             self._clear_failures_for_action(action)
             if action != "evade":
@@ -124,7 +131,7 @@ class _PlayBrainDecisionMixin:
             # Survival interruption: re-evaluate threat/evade promptly without failure backoff.
             self._evade_noop_streak = 0
             self._threat_interrupt_pending = True
-            if action in ("goto", "explore"):
+            if action in ("goto", "explore", "mine"):
                 check_snap = snap if snap is not None else self.plugin.snapshot
                 if self._is_underground_overworld(check_snap) or self._is_underground_overworld(
                     self.plugin.snapshot
@@ -243,8 +250,23 @@ class _PlayBrainDecisionMixin:
         input_summary: str,
         chat_batch: list[tuple[str, str]] | None = None,
         event_batch: list[dict[str, Any]] | None = None,
+        chest_pos: tuple[float, float, float] | None = None,
+        survival_step: bool = False,
     ) -> None:
+        epoch = self._death_epoch
         now = self._now()
+        key = goal_key(decision, snap)
+        if (
+            trigger != "player_chat"
+            and not (decision.action == "sleep" and self._is_sheltered(snap))
+            and self._objective.blocked(key, snap, self.plugin.clock())
+        ):
+            if decision.action == "goto":
+                self._goto_relay = None
+            self._last_reason = f"stalled_here:{key}"[:60]
+            self._chain_next_step = False
+            self._recovery_retry_pending = True
+            return
         clean_say = _sanitize_chat_say(decision.say, max_len=120)
         if clean_say:
             if trigger != "player_chat" and self._is_duplicate_recent_say(clean_say, now):
@@ -259,6 +281,10 @@ class _PlayBrainDecisionMixin:
                     if p_str and p_str.lower() in say_lower:
                         self._note_player_spotted(p_str, now)
 
+        if epoch != self._death_epoch or (
+            trigger != "player_chat" and "manual_hold" in self.plugin.snapshot.reflex_modes
+        ):
+            return
         action = decision.action
         cur_dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
         ctx = _ActionContext(
@@ -266,7 +292,28 @@ class _PlayBrainDecisionMixin:
             snap=snap,
             speaking_player=speaking_player,
             cur_dim=cur_dim,
+            chest_pos=chest_pos,
+            player_command=trigger == "player_chat",
         )
+        # Persist only an action key, never the model's raw command, chat or
+        # coordinates to replay. After recovery the planner sees the interrupted
+        # objective alongside fresh state and may choose a safer alternative.
+        if (
+            key
+            and not survival_step
+            and trigger != "player_chat"
+            and self._local_survival_enabled(snap)
+            and not self._has_manual_objective()
+            and not self._objective.recovering
+        ):
+            task = self._objective
+            if task.phase in ("plan", "ready") and not self._survival_urgent(snap):
+                task.suspended = ""
+            task.phase = "plan"
+            task.target = key
+            task.count = decision.count
+            task.outcome = ""
+            self._schedule_progression_save()
         handler = self.ACTION_HANDLERS.get(action)
         exec_res = await handler(self, ctx) if handler is not None else _ActionExecutionResult()
 
@@ -275,9 +322,15 @@ class _PlayBrainDecisionMixin:
             if isinstance(exec_res.last_res, dict)
             else ""
         )
-        is_threat_interrupt = (not exec_res.action_ok) and _is_threat_interrupt_reason(
-            res_reason_norm
+        if epoch != self._death_epoch or not self.plugin.snapshot.connected:
+            # A late reply belongs to the previous life/session.
+            return
+        is_threat_interrupt = (not exec_res.action_ok) and (
+            _is_threat_interrupt_reason(res_reason_norm)
+            or (exec_res.last_res or {}).get("outcome") == "interrupted"
         )
+        if trigger != "player_chat":
+            self._observe_task_result(decision, key, snap, exec_res, is_threat_interrupt)
         is_shelter_blocked = exec_res.shelter_guarded or (
             (not exec_res.action_ok) and res_reason_norm in _SHELTER_BLOCKED_REASONS
         )

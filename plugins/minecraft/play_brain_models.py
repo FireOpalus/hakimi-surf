@@ -594,6 +594,8 @@ class McBrainConfig:
     chat_debounce_seconds: float = 0.4
     chat_cooldown_seconds: float = 2.5
     event_cooldown_seconds: float = 8.0
+    survival_tasks: bool = True
+    survival_step_interval_seconds: float = 6.0
     cruise_interval_seconds: float = 45.0
     solo_cruise_interval_seconds: float = 90.0
     evade_cruise_multiplier: float = 2.5

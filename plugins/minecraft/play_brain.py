@@ -33,8 +33,10 @@ from .play_brain_models import (
     _sanitize_text,
     normalize_dimension,
 )
+from .play_brain_objectives import SurvivalObjective
 from .play_brain_progression import _PlayBrainProgressionMixin, _stage_rank
 from .play_brain_recap import _PlayBrainRecapMixin
+from .play_brain_tasks import _PlayBrainTasksMixin
 
 if TYPE_CHECKING:
     from .plugin_main import MinecraftPlugin
@@ -67,6 +69,7 @@ _STALE_PRE_DEATH_EVENTS = frozenset(
 
 
 class McPlayBrain(
+    _PlayBrainTasksMixin,
     _PlayBrainCampMixin,
     _PlayBrainProgressionMixin,
     _PlayBrainRecapMixin,
@@ -90,6 +93,10 @@ class McPlayBrain(
         self.recent_turns: list[dict[str, Any]] = []
         self.action_log: deque[dict[str, Any]] = deque(maxlen=_ACTION_LOG_LIMIT)
 
+        self._objective = SurvivalObjective()
+        self._death_epoch = 0
+        self._vital_wait: tuple[tuple[float, float, int | None], float] | None = None
+        self._progression_lock = asyncio.Lock()
         self._nav = NavigationState()
         self._failures = FailureTracker()
         self._shelter = ShelterState()
@@ -339,6 +346,10 @@ class McPlayBrain(
 
     def reset_on_death(self) -> None:
         """Clear stale active plans, evade backoff, failure streaks, relays, and stale alerts."""
+        self._death_epoch += 1
+        self._vital_wait = None
+        self._objective.interrupt(death=True)
+        self._schedule_progression_save()
         self._nav.reset_on_death()
         self._failures.reset_on_death()
         self._shelter.reset_on_death()
@@ -397,6 +408,7 @@ class McPlayBrain(
             "brain_busy": bool(self._cycle_busy),
             "session_intent": _sanitize_text(self.plugin.session_intent, max_tokens=40),
             "active_plan": self._active_plan,
+            "survival_task": self._objective.summary(self.plugin.snapshot, self.plugin.clock()),
             "waypoints": self._telemetry_waypoints(),
             "progression_stage": self.current_progression_stage(self.plugin.snapshot),
             "pending_build_ideas": pending_ideas,
@@ -454,6 +466,8 @@ class McPlayBrain(
 
     def on_disconnect(self) -> None:
         """Clear session-scoped turns and pending triggers on disconnect."""
+        self._death_epoch += 1  # also invalidate pending replies from a disconnected session
+        self._vital_wait = None
         self.recent_turns.clear()
         self._pending_chats.clear()
         self._pending_events.clear()

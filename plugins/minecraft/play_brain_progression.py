@@ -29,6 +29,7 @@ from .play_brain_models import (
     normalize_dimension,
     normalize_item_alias,
 )
+from .play_brain_objectives import SurvivalObjective
 from .play_brain_recap import (
     _merge_daily_milestones,
     _merge_unique_bounded,
@@ -188,6 +189,15 @@ class _PlayBrainProgressionMixin:
         return len(ideas)
 
     def _apply_loaded_progression(self, raw_prog: dict[str, Any]) -> None:
+        if (
+            self._objective.phase == "idle"
+            and not self._objective.anchor
+            and not self._objective.stalled
+        ):
+            restored = SurvivalObjective.restore(raw_prog.get("survival_task"), self.plugin.clock())
+            restored.recovering |= self._objective.recovering
+            self._objective = restored
+            self._post_death_recovery_pending |= restored.recovering
         raw_stage = str(raw_prog.get("progression_stage") or "").strip().lower()
         if raw_stage in _PROGRESSION_STAGE_ORDER:
             if not self._progression.progression_stage or (
@@ -365,11 +375,20 @@ class _PlayBrainProgressionMixin:
             or p.last_session_summary
             or p.pending_build_ideas
             or p.visited_dimensions
+            or self._objective.anchor
+            or self._objective.target
+            or self._objective.suspended
+            or self._objective.recovering
+            or self._objective.stalled
             or p.daily_recap.date
         )
 
     async def save_progression_state(self) -> bool:
-        """Persist cross-session MC progression, recap summary, and build ideas to KV."""
+        """Serialize snapshots so an older background save cannot undo death recovery."""
+        async with self._progression_lock:
+            return await self._save_progression_locked()
+
+    async def _save_progression_locked(self) -> bool:
         state_set = getattr(self.plugin.client, "state_set", None)
         if not callable(state_set) or not getattr(self.plugin.client, "connected", False):
             return False
@@ -382,6 +401,7 @@ class _PlayBrainProgressionMixin:
             "last_session_at": float(p.last_session_at or 0.0),
             "pending_build_ideas": list(p.pending_build_ideas[:_MAX_PENDING_BUILD_IDEAS]),
             "visited_dimensions": list(p.visited_dimensions[:4]),
+            "survival_task": self._objective.model_dump(mode="json"),
         }
         dr = p.daily_recap
         if dr.date and _DAILY_RECAP_DATE_RE.fullmatch(dr.date):

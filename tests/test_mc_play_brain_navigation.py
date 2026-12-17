@@ -276,7 +276,9 @@ async def test_mc_goto_segmented_relay_xz_first_y_converge_chaining_and_stall_gu
         assert plugin.brain._recovery_retry_pending is False
         assert plugin.brain._chain_next_step is False
 
-        # Zero-progress ok responses also trip stall guard on 2nd stalled hop
+        # A new attempt is allowed after the local cooldown. Zero-progress ok
+        # responses also trip the stall guard on the second stalled hop.
+        now[0] += 301.0
         bridge_mode = "zero_progress_ok"
         await plugin.brain._apply_decision(
             McBrainDecision(action="goto", x=180, y=64, z=0, reason="zero_1"),

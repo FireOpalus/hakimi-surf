@@ -23,7 +23,15 @@ class _PlayBrainOutcomesMixin:
         require_steps: bool = False,
         allow_furnace_remaining: bool = False,
     ) -> bool:
-        if not isinstance(res, dict) or res.get("ok") is True:
+        if (
+            not isinstance(res, dict)
+            or res.get("outcome") in ("blocked", "interrupted")
+            or res.get("interrupted")
+        ):
+            return False
+        if res.get("outcome") == "progressed":
+            return True
+        if res.get("ok") is True and not res.get("partial"):
             return False
         reason = str(res.get("reason") or "").strip().lower()
         marked_partial = res.get("partial") is True or reason in _PARTIAL_PROGRESS_REASONS

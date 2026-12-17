@@ -141,7 +141,7 @@ async def test_mc_play_brain_evade_feedback_and_bounded_recovery_cadence() -> No
     plugin.apply_snapshot(connected_snapshot(combat_mode="evade", time_of_day="day"))
 
     try:
-        # 1st & 2nd failures schedule bounded 30s recovery; 3rd consecutive failure backs off.
+        # A third identical exploration in the same place is suppressed before dispatch.
         await plugin.brain._execute_cycle("cruise")
         assert plugin.brain._consecutive_failures == 1
         assert plugin.brain._recovery_retry_pending is True
@@ -151,8 +151,9 @@ async def test_mc_play_brain_evade_feedback_and_bounded_recovery_cadence() -> No
         assert plugin.brain._recovery_retry_pending is True
 
         await plugin.brain._execute_cycle("cruise")
-        assert plugin.brain._consecutive_failures == 3
-        assert plugin.brain._recovery_retry_pending is False
+        assert plugin.brain._consecutive_failures == 2
+        assert plugin.brain._last_reason == "stalled_here:explore"
+        assert plugin.brain._recovery_retry_pending is True
 
         # First redundant evade records already_active_no_threat; second surfaces break-out hint.
         await plugin.brain._execute_cycle("cruise")
@@ -847,8 +848,13 @@ async def test_mc_repeated_failure_anti_loop_hint_and_progressive_backoff() -> N
         plugin.brain._consecutive_cruise_skips = 5
         assert plugin.brain._needs_model_judgment_on_idle(plugin.snapshot) == ""
 
-        # 3rd identical failure: screen & Hydrogen receive recent_failures; backoff 2.0x (300s).
+        # A third proposal at the same site is vetoed even if the model repeats it.
         now[0] += 225.0
+        await plugin.brain._execute_cycle("cruise")
+        assert plugin.brain._last_reason == "stalled_here:acquire:white_bed"
+        assert len(bridge_queue) == 3
+        # Once the cooldown expires the original progressive backoff still applies.
+        now[0] += 76.0
         await plugin.brain._execute_cycle("cruise")
         assert screen_payloads[-1]["recent_failures"] == ["acquire:missing_materials:white_bed(x2)"]
         assert gen_payloads[-1]["recent_failures"] == ["acquire:missing_materials:white_bed(x2)"]

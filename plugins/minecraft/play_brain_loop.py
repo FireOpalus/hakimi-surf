@@ -310,6 +310,11 @@ class _PlayBrainLoopMixin:
         event_batch: list[dict[str, Any]],
         speaking_player: str,
     ) -> None:
+        epoch = self._death_epoch
+        if trigger != "player_chat" and "manual_hold" in snap.reflex_modes:
+            self._last_decision_at = now
+            self._last_reason = "按玩家指令原地等候"
+            return
         if trigger == "milestone_event":
             filtered_events: list[dict[str, Any]] = []
             seen_spotted: set[str] = set()
@@ -337,6 +342,8 @@ class _PlayBrainLoopMixin:
             )
             for ev_key in seen_spotted:
                 self._note_player_spotted(ev_key, now)
+            if await self._try_survival_task(snap=snap, now=now, event_batch=event_batch):
+                return
             if await self._try_fast_survival_milestone(event_batch=event_batch, snap=snap, now=now):
                 return
 
@@ -344,6 +351,8 @@ class _PlayBrainLoopMixin:
         threat_mob = self._last_threat_mob
 
         if trigger == "cruise":
+            if await self._try_survival_task(snap=snap, now=now):
+                return
             if await self._try_sheltered_night_hold(snap=snap, threat_recheck=threat_recheck):
                 self._last_decision_at = now
                 self._first_cruise_pending = False
@@ -478,6 +487,8 @@ class _PlayBrainLoopMixin:
             await self._push_status_safe()
             return
 
+        if epoch != self._death_epoch or not self.is_ready():
+            return
         self._consecutive_cruise_skips = 0
         self._unavailable_backoff_until = 0.0
         self._last_decision_at = now

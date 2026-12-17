@@ -94,6 +94,7 @@ class MinecraftPlugin(
         self.paused: bool = False
         self.enable_brain: bool = bool(enable_brain)
         self.session_intent: str = ""
+        self.planner_session = False
         self._sync_lock = asyncio.Lock()
         self._snapshot_seq: int = 0
         self._last_health_alert_at: float = -1e9
@@ -392,6 +393,7 @@ class MinecraftPlugin(
             and str(activity or "").strip() in _CONNECT_FAILED_IDLE_ACTIVITIES
         ):
             self.session_intent = ""
+            self.planner_session = False
             self._connect_pending = False
             if (
                 self.brain._session_started_at is not None
@@ -439,6 +441,7 @@ class MinecraftPlugin(
             self._connect_pending = False
             self._cancel_node_disconnect_grace()
             self.session_intent = ""
+            self.planner_session = False
         elif clear_connect_intent:
             self._clear_stale_connect_intent_if_idle(curr.activity)
 
