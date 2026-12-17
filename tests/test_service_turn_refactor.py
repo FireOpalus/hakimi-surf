@@ -1472,3 +1472,69 @@ async def test_bili_watch_direct_watched_guard_and_affection_text_only_fallback(
         assert "调试技巧" in reply_aff["text"]
     finally:
         await svc_aff.stop()
+
+
+async def test_bili_lookup_and_song_cues_are_on_demand(settings, store, message):
+    from hakimi.bot_server import assemble_chat_input
+    from hakimi.service_turn_types import _has_bilibili_natural_cue
+    from hakimi.song_schemas import natural_song_cue
+
+    # Bilibili natural cue positives & negatives
+    for pos in (
+        "帮我去B站搜一下明日方舟",
+        "BV1xx411c7mD 讲了啥",
+        "看看我的收藏夹",
+        "有UP主开播吗",
+        "帮我看看你刚说的那个视频讲了啥",
+        "小破站最近有啥好玩的",
+    ):
+        assert _has_bilibili_natural_cue(pos) is True, pos
+    for neg in ("早安", "今天中午吃啥", "帮我看看这段Python报错", "天气真不错"):
+        assert _has_bilibili_natural_cue(neg) is False, neg
+    # History BV follow-up triggers cleanly only when history has a BV/bili link
+    hist_with_bv = [{"role": "assistant", "text": "搜到一条《猫猫科普》（BV1xx411c7mD）"}]
+    assert _has_bilibili_natural_cue("点开第一个看看", history=hist_with_bv) is True
+    assert (
+        _has_bilibili_natural_cue("点开第一个看看", history=[{"role": "user", "text": "hi"}])
+        is False
+    )
+
+    # Song natural cue positives & negatives
+    for pos in (
+        "你会唱什么歌",
+        "歌单里有什么",
+        "唱一首晴天",
+        "给我唱两句",
+        "我想听小星星",
+        "唱夜曲副歌1",
+    ):
+        assert natural_song_cue(pos, song_titles=("小星星", "夜曲")) is True, pos
+    for neg in ("群里气氛真好", "今天中午吃什么", "别唱衰了", "他俩在唱双簧"):
+        assert natural_song_cue(neg, song_titles=("小星星", "夜曲")) is False, neg
+
+    # Service turn: ordinary chat omits bili_lookup_available & bili_lookup_hint
+    await store.runtime.set_rest_hours(RestHoursConfig(enabled=False))
+    seen: list[dict[str, object]] = []
+
+    class _SpyBiliGateway(FakeGateway):
+        async def generate(self, payload, subject, **kwargs):
+            await call_guard(kwargs)
+            seen.append(copy.deepcopy(payload))
+            return _action_json(bubbles=["早安喵~"])
+
+    svc = Service(settings, store, _SpyBiliGateway(), FakeBili(), FakeSender())
+    try:
+        plain = message.model_copy(update={"event_id": "evt-bili-idle", "text": "今天中午吃啥"})
+        await svc.handle_message(_make_job(store, plain, "job-bili-idle"))
+        assert seen[-1].get("bili_lookup_available") is None
+        assert "bili_lookup_hint" not in assemble_chat_input(seen[-1], plain, settings)
+
+        # Bilibili follow-up or explicit mention turns bili_lookup_available back on
+        bili_msg = message.model_copy(
+            update={"event_id": "evt-bili-cue", "text": "看看我收藏夹里最近存了啥"}
+        )
+        await svc.handle_message(_make_job(store, bili_msg, "job-bili-cue"))
+        assert seen[-1].get("bili_lookup_available") is True
+        assert "bili_lookup_hint" in assemble_chat_input(seen[-1], bili_msg, settings)
+    finally:
+        await svc.stop()

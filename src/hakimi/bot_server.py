@@ -374,7 +374,11 @@ def _attach_capability_hints(
     current_batch,
     batch_affection,
     platform: str = "onebot",
-) -> None:
+    continuation: bool = False,
+    prev: dict[str, str] | None = None,
+) -> dict[str, str]:
+    prev_map = prev or {}
+    cap_digests: dict[str, str] = {}
     if isinstance(current_batch, list) and isinstance(batch_affection, dict):
         distinct_speakers = {
             sid
@@ -389,13 +393,24 @@ def _attach_capability_hints(
             )
     raw_owner_actions = payload.get("owner_chat_actions")
     if context.verified_owner and isinstance(raw_owner_actions, list) and raw_owner_actions:
-        metadata["owner_chat_actions"] = list(raw_owner_actions)
-        metadata["owner_chat_action_hint"] = (
-            "仅当 BOISER 本轮明确要求或约你立刻执行上述模块动作时，"
-            "填 trigger_action={action_name, arguments_json}"
-            '（无参数时 arguments_json 填 "{}" 或 null），'
-            "否则必须填 null。"
-        )
+        owner_actions_val = list(raw_owner_actions)
+        owner_dig = _state_digest(owner_actions_val)
+        cap_digests["owner_actions"] = owner_dig
+        if (
+            not continuation
+            or "owner_actions" not in prev_map
+            or prev_map.get("owner_actions") != owner_dig
+        ):
+            metadata["owner_chat_actions"] = owner_actions_val
+            metadata["owner_chat_action_hint"] = (
+                "仅当 BOISER 本轮明确要求或约你立刻执行上述模块动作时，"
+                "填 trigger_action={action_name, arguments_json}"
+                '（无参数时 arguments_json 填 "{}" 或 null），'
+                "否则必须填 null。"
+            )
+    elif context.verified_owner and continuation and prev_map.get("owner_actions"):
+        metadata["owner_chat_actions"] = []
+        cap_digests["owner_actions"] = ""
     if payload.get("audio_sources") and any(
         isinstance(src, dict) and src.get("status") == "available"
         for src in payload["audio_sources"]
@@ -407,19 +422,29 @@ def _attach_capability_hints(
         )
     if payload.get("voice_reply_available"):
         if context.private_owner:
-            metadata["voice_reply_hint"] = (
+            voice_hint = (
                 "当前对话支持发送语音条：当你希望用声音回复（如对方要求发语音、早晚安、安慰撒娇或轻松吐槽）时，"
                 "可在 voice_text 填一段简短纯口播文案（<=100字，勿含链接/代码/颜文字）；"
                 '纯发语音时 bubbles 可填 [""]，文字+语音可同时填；'
                 "平时普通文字回复 voice_text 填 null，不要每句都发语音。"
             )
         else:
-            metadata["voice_reply_hint"] = (
+            voice_hint = (
                 "当前群聊支持发送语音条：当群友点名要听语音、气氛好玩或轻松吐槽时，"
                 "可偶尔在 voice_text 填一段简短纯口播文案（<=100字，勿含链接/代码/颜文字）；"
                 '纯发语音时 bubbles 可填 [""]，文字+语音可同时填；'
                 "平时普通聊天 voice_text 填 null，克制使用不要刷屏。"
             )
+        cap_digests["voice_hint"] = _attach_digest_field(
+            metadata,
+            meta_key="voice_reply_hint",
+            digest_key="voice_hint",
+            value=voice_hint,
+            continuation=continuation,
+            prev=prev_map,
+        )
+    elif continuation and prev_map.get("voice_hint"):
+        cap_digests["voice_hint"] = prev_map["voice_hint"]
     if payload.get("song_catalog"):
         metadata["song_catalog"] = list(payload["song_catalog"])
         song_full_supported = (
@@ -466,19 +491,31 @@ def _attach_capability_hints(
             "若看不到关键配图可自然让对方直接发图。"
         )
     if payload.get("web_search_available"):
-        ws_hint = (
+        ws_base = (
             "本轮支持按需联网核实：仅当对方要你去查证/搜索，或需要核实实时公开新闻、"
             "价格、版本、公开事实时，在 search_query 填一条 2~100 字的纯公开检索词"
             "（提炼事件/人物/产品/关键词，严禁包含 QQ 号、昵称、私聊内容、私人记忆或密钥）；"
             '填了 search_query 后后台会先联网核实再让你基于事实重新作答（此时 bubbles 可填 [""]）。'
             "无需联网核实的普通闲聊、已知常识或个人回忆，search_query 必须填 null。"
         )
+        ws_base_dig = _state_digest(ws_base)
         if payload.get("web_search_requested"):
-            ws_hint += (
+            metadata["web_search_hint"] = ws_base + (
                 "对方本轮已明确要求你联网核实（可能承接前文或前图话题）；"
                 "请结合上下文提炼纯公开检索词填入 search_query 以便后台立即查证。"
             )
-        metadata["web_search_hint"] = ws_hint
+            cap_digests["web_search"] = ws_base_dig
+        else:
+            cap_digests["web_search"] = _attach_digest_field(
+                metadata,
+                meta_key="web_search_hint",
+                digest_key="web_search",
+                value=ws_base,
+                continuation=continuation,
+                prev=prev_map,
+            )
+    elif continuation and prev_map.get("web_search"):
+        cap_digests["web_search"] = prev_map["web_search"]
     if payload.get("bili_lookup_available"):
         watch_only_hop = bool(
             payload.get("bili_watch_available") and payload.get("bili_lookup_findings")
@@ -583,9 +620,19 @@ def _attach_capability_hints(
             )
         metadata["doodle_hint"] = doodle_hint
     if payload.get("module_context"):
-        metadata["module_context"] = payload["module_context"]
+        cap_digests["module_ctx"] = _attach_digest_field(
+            metadata,
+            meta_key="module_context",
+            digest_key="module_ctx",
+            value=payload["module_context"],
+            continuation=continuation,
+            prev=prev_map,
+        )
+    elif continuation and prev_map.get("module_ctx"):
+        cap_digests["module_ctx"] = ""
     if payload.get("unshared_world_news"):
         metadata[_UNSHARED_NEWS_KEY] = payload["unshared_world_news"]
+    return cap_digests
 
 
 def _collect_memory_blocks(
@@ -597,6 +644,7 @@ def _collect_memory_blocks(
     continuation: bool,
     prev: dict[str, str],
     dynamic_digests: dict[str, str],
+    capability_digests: dict[str, str] | None = None,
     next_seen_nearby: list[str],
     out_state: dict | None,
 ) -> tuple[str, dict, dict]:
@@ -629,6 +677,10 @@ def _collect_memory_blocks(
         for key in ("memes", "bili", "world"):
             if dynamic_digests.get(key):
                 digests[key] = dynamic_digests[key]
+        if capability_digests:
+            for key in ("owner_actions", "module_ctx", "voice_hint", "web_search"):
+                if capability_digests.get(key):
+                    digests[key] = capability_digests[key]
         out_state["context_digests"] = digests
         out_state["seen_nearby"] = next_seen_nearby
     return out_values["summary"], out_values["bg"], out_values["dual"]  # type: ignore[return-value]
@@ -782,11 +834,51 @@ def _trim_prune_lists_and_summary(state: _TailState) -> bool:
     return True
 
 
-def _trim_drop_owner_actions(state: _TailState) -> bool:
+def _revert_digest(
+    out_state: dict | None,
+    digest_key: str,
+    *,
+    continuation: bool,
+    prev: dict[str, str],
+) -> None:
+    if out_state is None:
+        return
+    digests = out_state.get("context_digests")
+    if not isinstance(digests, dict):
+        return
+    if continuation and prev.get(digest_key):
+        digests[digest_key] = prev[digest_key]
+    else:
+        digests.pop(digest_key, None)
+
+
+def _pop_digest_meta_keys(
+    metadata: dict,
+    *keys: str,
+    digest_key: str,
+    continuation: bool,
+    prev: dict[str, str],
+    out_state: dict | None,
+    require_truthy: bool = False,
+) -> bool:
+    if not _pop_meta_keys(metadata, *keys, require_truthy=require_truthy):
+        return False
+    _revert_digest(out_state, digest_key, continuation=continuation, prev=prev)
+    return True
+
+
+def _trim_drop_owner_actions(
+    state: _TailState,
+    *,
+    continuation: bool = False,
+    prev: dict[str, str] | None = None,
+    out_state: dict | None = None,
+) -> bool:
     if "owner_chat_actions" not in state.metadata:
         return False
     state.metadata.pop("owner_chat_actions", None)
     state.metadata.pop("owner_chat_action_hint", None)
+    _revert_digest(out_state, "owner_actions", continuation=continuation, prev=prev or {})
     return True
 
 
@@ -802,7 +894,15 @@ def _build_trim_pipeline(
     meta = state.metadata
     # Trim optional background first; never move a dynamic fragment ahead of B.
     return [
-        lambda: _pop_meta_keys(meta, "module_context", require_truthy=True),
+        lambda: _pop_digest_meta_keys(
+            meta,
+            "module_context",
+            digest_key="module_ctx",
+            continuation=continuation,
+            prev=prev,
+            out_state=out_state,
+            require_truthy=True,
+        ),
         lambda: _pop_meta_keys(meta, _UNSHARED_NEWS_KEY),
         lambda: _trim_shrink_dual(state),
         lambda: _trim_clear_dual(state),
@@ -812,17 +912,43 @@ def _build_trim_pipeline(
         lambda: _trim_drop_world_state(
             state, continuation=continuation, payload=payload, prev=prev, out_state=out_state
         ),
-        lambda: _pop_meta_keys(meta, "recent_bili_surfed", require_truthy=True),
+        lambda: _pop_digest_meta_keys(
+            meta,
+            "recent_bili_surfed",
+            digest_key="bili",
+            continuation=continuation,
+            prev=prev,
+            out_state=out_state,
+            require_truthy=True,
+        ),
         lambda: _trim_halve_nearby(state),
         lambda: _truncate_file_attachments(meta, 900, truncate_fn),
         lambda: _truncate_file_attachments(meta, 350, truncate_fn),
         lambda: _trim_prune_lists_and_summary(state),
         lambda: _pop_meta_keys(meta, "jit_proactive_intent"),
-        lambda: _pop_meta_keys(meta, "voice_reply_hint"),
+        lambda: _pop_digest_meta_keys(
+            meta,
+            "voice_reply_hint",
+            digest_key="voice_hint",
+            continuation=continuation,
+            prev=prev,
+            out_state=out_state,
+        ),
         lambda: _pop_meta_keys(meta, "audio_gist_hint"),
         lambda: _pop_meta_keys(meta, "doodle_hint"),
+        lambda: _pop_meta_keys(meta, "bili_lookup_hint"),
+        lambda: _pop_digest_meta_keys(
+            meta,
+            "web_search_hint",
+            digest_key="web_search",
+            continuation=continuation,
+            prev=prev,
+            out_state=out_state,
+        ),
         lambda: _pop_meta_keys(meta, "sing_song_hint", "song_catalog", "song_full_supported"),
-        lambda: _trim_drop_owner_actions(state),
+        lambda: _trim_drop_owner_actions(
+            state, continuation=continuation, prev=prev, out_state=out_state
+        ),
     ]
 
 
@@ -946,14 +1072,17 @@ def assemble_chat_input(
         meme_labels=meme_labels,
         prev=prev,
     )
+    capability_digests: dict[str, str] = {}
     if not sandbox_mode:
-        _attach_capability_hints(
+        capability_digests = _attach_capability_hints(
             metadata,
             payload,
             context,
             current_batch=current_batch,
             batch_affection=batch_affection,
             platform=platform,
+            continuation=continuation,
+            prev=prev,
         )
 
     summary, background, dual = _collect_memory_blocks(
@@ -964,6 +1093,7 @@ def assemble_chat_input(
         continuation=continuation,
         prev=prev,
         dynamic_digests=dynamic_digests,
+        capability_digests=capability_digests,
         next_seen_nearby=next_seen_nearby,
         out_state=out_state,
     )

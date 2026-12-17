@@ -11,6 +11,7 @@ from .service_turn_types import (
     _build_web_search_audit,
     _callable_supports_kwarg,
     _has_bilibili_lookup_cue,
+    _has_bilibili_natural_cue,
     _resolve_facade,
 )
 from .url_context import extract_readable_urls
@@ -297,7 +298,20 @@ class _ServiceTurnLookupMixin:
                     )
                 if query is not None:
                     await self._execute_web_search(ctx, query, trigger=pre_trigger)
-        if can_bili_lookup and not bili_cue and "module_query_result" not in ctx.payload:
+        has_bili_natural_fn = _resolve_facade(
+            "_has_bilibili_natural_cue", _has_bilibili_natural_cue
+        )
+        bili_natural_cue = (
+            can_bili_lookup
+            and not bili_cue
+            and not explicit_web
+            and "module_query_result" not in ctx.payload
+            and has_bili_natural_fn(
+                "\n".join(filter(None, (*(m.text for m in ctx.members), raw_turn_text))),
+                history=ctx.history,
+            )
+        )
+        if bili_natural_cue:
             ctx.bili_lookup_available = True
             ctx.bili_lookup_owner_browse = can_bili_owner
             ctx.bili_watch_available = can_bili_watch
