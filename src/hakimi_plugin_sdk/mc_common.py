@@ -371,6 +371,7 @@ SNAPSHOT_FIELD_KEYS: frozenset[str] = frozenset(
         "time_of_day",
         "nearby_resources",
         "reflex_modes",
+        "manual_hold",
         "last_death_pos",
         "last_death_dimension",
         "last_death_at",
@@ -1202,6 +1203,12 @@ def sanitize_snapshot_dict(
     time_of_day = sanitize_time_of_day(data.get("time_of_day"), connected=connected)
     nearby_resources = sanitize_nearby_resources(data.get("nearby_resources"), connected=connected)
     reflex_modes = sanitize_reflex_modes(data.get("reflex_modes"), connected=connected)
+    # Node agent v2.4.1 filters newer reflex modes, but forwards top-level
+    # snapshot fields. An explicit release also clears a stale partial snapshot.
+    if connected and isinstance(data.get("manual_hold"), bool):
+        reflex_modes = [mode for mode in reflex_modes if mode != "manual_hold"]
+        if data["manual_hold"]:
+            reflex_modes = ["manual_hold", *reflex_modes[:7]]
     if connected and "in_shelter" not in data:
         in_shelter = "sheltered" in reflex_modes
     raw_death_pos = (
