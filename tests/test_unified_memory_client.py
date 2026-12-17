@@ -1094,3 +1094,43 @@ async def test_share_resonance_mirrors_owner_and_group_shares_with_zone_tokens(s
         assert server.pending_shares[group_sid]["status"] == "delivered"
     finally:
         await mc.close()
+
+
+async def test_zone1_remote_prefetch_forwards_raw_recall_and_prune_default(settings, store):
+    calls: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8")) if req.content else {}
+        calls.append({"path": req.url.path, "body": body})
+        if req.url.path.endswith("/prefetch"):
+            return httpx.Response(
+                200,
+                json={
+                    "enabled": True,
+                    "speaker_profile": {"alias": "阿明"},
+                    "chronicle_recall": ["群友约定周末开黑"],
+                    "raw_recall": ["[12-15 21:30] 群友甲: 路由开源库叫 LiteLLM"],
+                },
+            )
+        if req.url.path.endswith("/prune"):
+            return httpx.Response(
+                200,
+                json={"cold_history_slices": 0, "member_profiles": 0, "chronicle_events": 0},
+            )
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "404"}})
+
+    s = _unified_settings(settings)
+    mc = MemoryServiceClient(s, transport=httpx.MockTransport(handler))
+    try:
+        sessions = SessionManager(s, store, session_client=mc.session_client())
+        grp_msg = _msg(user_id="30000", kind="group", conv_id="40000", text="LiteLLM")
+        pre = await sessions.dual.prefetch(grp_msg, "LiteLLM", recall=True)
+        assert pre["chronicle_recall"] == ["群友约定周末开黑"]
+        assert pre["raw_recall"] == ["[12-15 21:30] 群友甲: 路由开源库叫 LiteLLM"]
+
+        res = await sessions.dual.prune_remote(grp_msg, now=1_797_000_000.0)
+        assert res == {"cold_history_slices": 0, "member_profiles": 0, "chronicle_events": 0}
+        prune_call = next(c for c in calls if c["path"].endswith("/prune"))
+        assert "cold_slice_days" not in prune_call["body"]
+    finally:
+        await mc.close()

@@ -812,6 +812,8 @@ class Zone1SessionClient:
         *,
         force: bool = False,
         retry_failed: bool = False,
+        include_unconfirmed: bool = False,
+        max_batches: int | None = None,
         epoch: int | None = None,
         messages: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -820,6 +822,10 @@ class Zone1SessionClient:
             "force": bool(force),
             "retry_failed": bool(retry_failed),
         }
+        if include_unconfirmed:
+            body["include_unconfirmed"] = True
+        if max_batches is not None:
+            body["max_batches"] = max(1, min(int(max_batches), 20))
         if epoch is not None:
             body["epoch"] = int(epoch)
         if messages is not None:
@@ -907,17 +913,18 @@ class Zone1SessionClient:
         self,
         scope: str,
         *,
-        cold_slice_days: int = 60,
+        cold_slice_days: int | None = None,
         soft_delete_days: int = 30,
         locked_tombstone_days: int = 90,
         now: float | None = None,
     ) -> dict[str, Any]:
         seg, headers = self._validate_scope(scope)
         body: dict[str, Any] = {
-            "cold_slice_days": int(cold_slice_days),
             "soft_delete_days": int(soft_delete_days),
             "locked_tombstone_days": int(locked_tombstone_days),
         }
+        if cold_slice_days is not None:
+            body["cold_slice_days"] = max(0, int(cold_slice_days))
         if now is not None:
             body["now"] = float(now)
         return await self._http.request_json(

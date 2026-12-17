@@ -1714,6 +1714,13 @@ class DualMemory:
                 "speaker_profile": dict(resp.get("speaker_profile") or {}),
                 "chronicle_recall": list(resp.get("chronicle_recall") or []),
             }
+            raw_recall = resp.get("raw_recall")
+            if isinstance(raw_recall, list):
+                cleaned_raw = [
+                    str(item)[:260] for item in raw_recall if isinstance(item, str) and item.strip()
+                ]
+                if cleaned_raw:
+                    result["raw_recall"] = cleaned_raw
             mentioned = resp.get("mentioned_profiles")
             if isinstance(mentioned, dict) and mentioned:
                 result["mentioned_profiles"] = mentioned
