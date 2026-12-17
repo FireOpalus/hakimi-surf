@@ -49,8 +49,11 @@ class _PlayBrainActionsMixin(
     """Mixin providing bridge goal dispatch, action handlers, and Layer 2 decision apply."""
 
     async def _dispatch_goal_result(self, params: dict[str, Any]) -> dict[str, Any] | None:
+        epoch = self._death_epoch
         try:
             res = await self.plugin._call_bridge("mc.dispatch_goal", params)
+            if epoch != self._death_epoch:
+                return None
             if isinstance(res, dict):
                 self.plugin.ingest_rpc_snapshot(res)
                 if getattr(self.plugin, "_pending_disconnect_drop", False):
@@ -68,8 +71,10 @@ class _PlayBrainActionsMixin(
     async def _dispatch_goal_safe(self, params: dict[str, Any]) -> bool:
         return (await self._dispatch_goal_result(params)) is not None
 
-    async def _handle_action_stay(self, _ctx: _ActionContext) -> _ActionExecutionResult:
-        res = await self._dispatch_goal_result({"action_type": "stop"})
+    async def _handle_action_stay(self, ctx: _ActionContext) -> _ActionExecutionResult:
+        # Autonomous waiting must not latch the explicit player stop switch.
+        action = "stop" if ctx.player_command else "idle"
+        res = await self._dispatch_goal_result({"action_type": action})
         action_ok = self._receipt_ok(res)
         outcome_note = (
             f"stay:{str(res['reason'])[:32]}"
@@ -106,6 +111,13 @@ class _PlayBrainActionsMixin(
         params: dict[str, Any] = {"action_type": action}
         if block:
             params["block_type"] = block
+        if (
+            action == "gather"
+            and not ctx.player_command
+            and block in ("grass_block", "dirt")
+            and self._is_night_time(ctx.snap)
+        ):
+            params["max_distance"] = 4
         if ctx.decision.count > 0:
             max_cnt = 16 if action == "mine" else 8
             params["count"] = max(1, min(max_cnt, ctx.decision.count))
@@ -185,6 +197,7 @@ class _PlayBrainActionsMixin(
         )
         return _ActionExecutionResult(
             action_ok=action_ok,
+            partial_progress=self._has_partial_progress(craft_res, count_keys=("crafted_count",)),
             outcome_note=self._format_craft_outcome(craft_res, raw_item),
             last_res=craft_res,
             waypoints_dirty=waypoints_dirty,
@@ -250,6 +263,14 @@ class _PlayBrainActionsMixin(
             params["count"] = smelt_count
         if raw_fuel:
             params["fuel_name"] = raw_fuel
+        pending = ctx.snap.pending_smelt
+        if (
+            pending
+            and not ctx.player_command
+            and smelt_mode == "smelt"
+            and pending.item_name == raw_item
+        ):
+            params["resume_only"] = True
         smelt_res = await self._dispatch_goal_result(params)
         action_ok = self._receipt_ok(smelt_res)
         partial_progress = self._has_partial_progress(
@@ -445,6 +466,8 @@ class _PlayBrainActionsMixin(
         }
         if raw_item:
             chest_params["item_name"] = raw_item
+        if ctx.chest_pos is not None:
+            chest_params["chest_pos"] = [int(v) for v in ctx.chest_pos]
         chest_res = await self._dispatch_goal_result(chest_params)
         waypoints_dirty = False
         if isinstance(chest_res, dict) and chest_res.get("chest_pos") is not None:
@@ -460,6 +483,7 @@ class _PlayBrainActionsMixin(
             self._no_junk_cooldown_until = -1e9
         return _ActionExecutionResult(
             action_ok=action_ok,
+            partial_progress=self._has_partial_progress(chest_res, count_keys=("moved_count",)),
             outcome_note=self._format_chest_outcome(chest_res, chest_mode, raw_item),
             last_res=chest_res,
             waypoints_dirty=waypoints_dirty,
@@ -616,7 +640,12 @@ class _PlayBrainActionsMixin(
             has_moved = isinstance(raw_moved, int) and not isinstance(raw_moved, bool)
             if action_ok and has_moved:
                 outcome_note = f"explored:{raw_moved}m"
-            elif (not action_ok) and res.get("partial") is True and has_moved and raw_moved >= 8:
+            elif (
+                (not action_ok)
+                and res.get("partial") is True
+                and has_moved
+                and (raw_moved >= 8 or (res.get("outcome") == "progressed" and raw_moved > 0))
+            ):
                 partial_progress = True
                 outcome_note = f"explored:{raw_moved}m(partial)"
             elif not action_ok and res.get("reason"):

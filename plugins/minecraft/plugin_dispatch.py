@@ -366,7 +366,12 @@ class _MinecraftPluginDispatchMixin:
                 params[axis] = float(val)
         return params
 
-    async def dispatch_goal(self, ticket: dict[str, Any]) -> dict[str, Any]:
+    async def dispatch_goal(
+        self,
+        ticket: dict[str, Any],
+        *,
+        planner_session: bool = False,
+    ) -> dict[str, Any]:
         """Validate and dispatch a Minecraft goal or control command, returning GoalResult dict."""
         if not self.enabled:
             return self._goal_result(ok=False, reason="module_disabled")
@@ -427,6 +432,8 @@ class _MinecraftPluginDispatchMixin:
             ok = data.get("accepted") is True
 
         if verb == "connect" and ok:
+            # Only the bus envelope supplies origin. Never infer autonomy from intent text.
+            self.planner_session = planner_session
             self.session_intent = _sanitize_text(validated.intent, max_tokens=40)[:80]
             if not self.snapshot.connected:
                 self._connect_pending = True
@@ -438,6 +445,7 @@ class _MinecraftPluginDispatchMixin:
             self._pending_disconnect_drop = False
             await self.brain.flush_session_recap(reason=recap_reason)
             self.session_intent = ""
+            self.planner_session = False
             self.brain.on_disconnect()
 
         if any(k in data for k in _STATUS_SYNC_KEYS):
@@ -499,7 +507,10 @@ class _MinecraftPluginDispatchMixin:
             goal_ticket["recap_reason"] = recap_reason
             if exit_reason:
                 goal_ticket["exit_reason"] = exit_reason
-        res = await self.dispatch_goal(goal_ticket)
+        res = await self.dispatch_goal(
+            goal_ticket,
+            planner_session=params.get("origin") == "planner",
+        )
         reason = res.get("reason")
         artifacts = res.get("artifacts") if isinstance(res.get("artifacts"), dict) else {}
         if res.get("ok"):

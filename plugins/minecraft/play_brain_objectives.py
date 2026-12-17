@@ -1,0 +1,164 @@
+"""Bounded, restartable survival objectives. Never deserialize a command or chat text."""
+
+from __future__ import annotations
+
+import math
+import re
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .play_brain_models import McBrainDecision, normalize_dimension, normalize_item_alias
+
+Coordinate = Annotated[float, Field(ge=-30_000_000, le=30_000_000, allow_inf_nan=False)]
+Height = Annotated[float, Field(ge=-64, le=320, allow_inf_nan=False)]
+Position = tuple[Coordinate, Height, Coordinate]
+GoalKey = Annotated[str, Field(pattern=r"^[a-z0-9_.,:-]{0,96}$")]
+Stage = Literal[
+    "idle", "plan", "recover", "food", "safe", "camp", "tools", "iron", "ready", "relocate"
+]
+Outcome = Literal["", "completed", "progressed", "blocked", "interrupted"]
+_LIMIT = 16
+_RETRY_SECONDS = 300.0
+_RETRY_RADIUS = 8.0
+
+
+class Blockage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: GoalKey
+    dimension: Literal["overworld", "the_nether", "the_end"]
+    pos: Position
+    failures: int = Field(default=1, ge=1, le=2, strict=True)
+    updated: float = Field(ge=0, allow_inf_nan=False)
+
+
+class SurvivalObjective(BaseModel):
+    """Anchor is the gathering point. A home waypoint still requires a confirmed bed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1] = 1
+    anchor: Position | None = None
+    phase: Stage = "idle"
+    target: GoalKey = ""
+    count: int = Field(default=0, ge=0, le=64, strict=True)
+    outcome: Outcome = ""
+    recovering: bool = Field(default=False, strict=True)
+    suspended: GoalKey = ""
+    # Two walks without any new source of food should trigger a replan,
+    # even though each individual navigation request made progress.
+    food_walks: int = Field(default=0, ge=0, le=2, strict=True)
+    last_food_walk: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    stalled: list[Blockage] = Field(default_factory=list, max_length=_LIMIT)
+
+    @classmethod
+    def restore(cls, raw: Any, now: float) -> SurvivalObjective:
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            return cls()
+        try:
+            obj = cls.model_validate(raw)
+        except ValidationError:
+            return cls()
+        obj.prune(now)
+        return obj
+
+    def prune(self, now: float) -> None:
+        self.stalled = [s for s in self.stalled if 0 <= now - s.updated < _RETRY_SECONDS]
+        if not 0 <= now - self.last_food_walk < 90:
+            self.food_walks = 0
+            self.last_food_walk = 0.0
+
+    def local(self, snap: Any, now: float) -> list[Blockage]:
+        self.prune(now)
+        if not isinstance(snap.pos, (tuple, list)) or len(snap.pos) != 3:
+            return []
+        dim = normalize_dimension(snap.dimension)
+        return [
+            s
+            for s in self.stalled
+            if dim == s.dimension and math.dist(s.pos, snap.pos) < _RETRY_RADIUS
+        ]
+
+    def blocked(self, key: str, snap: Any, now: float) -> bool:
+        return bool(key) and any(s.key == key and s.failures >= 2 for s in self.local(snap, now))
+
+    def record(self, key: str, snap: Any, now: float, outcome: Outcome) -> None:
+        if (
+            not key
+            or outcome == "interrupted"
+            or not isinstance(snap.pos, (list, tuple))
+            or len(snap.pos) != 3
+        ):
+            return
+        dim = normalize_dimension(snap.dimension)
+        if (
+            dim not in ("overworld", "the_nether", "the_end")
+            or not -64 <= snap.pos[1] <= 320
+            or max(abs(snap.pos[0]), abs(snap.pos[2])) > 30_000_000
+        ):
+            return
+        prev = next((s for s in self.local(snap, now) if s.key == key), None)
+        if prev:
+            self.stalled.remove(prev)
+        if outcome == "blocked":
+            self.stalled.append(
+                Blockage(
+                    key=key,
+                    dimension=dim,
+                    pos=prev.pos if prev else snap.pos,
+                    failures=2 if prev else 1,
+                    updated=now,
+                )
+            )
+            self.stalled = self.stalled[-_LIMIT:]
+
+    def interrupt(self, *, death: bool = False) -> None:
+        if (
+            self.target
+            and self.phase not in ("safe", "recover")
+            and self.outcome not in ("completed", "blocked")
+        ):
+            self.suspended = self.suspended or self.target
+        self.recovering |= death
+        self.outcome = "interrupted"
+
+    def summary(self, snap: Any, now: float) -> dict[str, Any]:
+        self.prune(now)
+        data = self.model_dump(
+            mode="json", exclude={"stalled", "version", "last_food_walk"}, exclude_none=True
+        )
+        if not self.food_walks:
+            data.pop("food_walks", None)
+        data["avoid_here"] = [s.key for s in self.local(snap, now) if s.failures >= 2][-5:]
+        return data
+
+
+def goal_key(decision: McBrainDecision, snap: Any) -> str:
+    """Attempts differing only by quantity, failure reason or stair length share a limit."""
+    action = decision.action
+    if action in (
+        "idle",
+        "stay",
+        "none",
+        "follow",
+        "guard",
+        "evade",
+        "observe",
+        "look_signs",
+        "give",
+        "attack",
+    ):
+        return ""
+    if action == "mine" and decision.mode == "staircase":
+        up = isinstance(snap.pos, tuple) and decision.target_y > math.floor(snap.pos[1])
+        return "mine:staircase:up" if up else "mine:staircase:down"
+    if action == "goto":
+        coords = (decision.x, decision.y, decision.z)
+        if any(abs(v) > 30_000_000 for v in coords):
+            return "goto:invalid"
+        return "goto:" + ",".join(str(round(v / 4)) for v in coords)
+    target = normalize_item_alias(decision.item_name or decision.block_type or decision.target_mob)
+    if not re.fullmatch("[a-z0-9_]{0,48}", target):
+        return ""
+    return ":".join(p for p in (action, decision.mode, target) if p)

@@ -1,0 +1,664 @@
+"""Deterministic, single-step survival controller for an unattended overworld bot."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
+
+from .play_brain_goto import _ActionExecutionResult
+from .play_brain_models import (
+    _READY_SAFE_FOODS,
+    McBrainDecision,
+    _parse_nearby_entity,
+    normalize_dimension,
+    normalize_item_alias,
+)
+from .play_brain_objectives import Outcome, Position, Stage, goal_key
+
+_FOOD_RESERVE = 4
+_CAMP_RADIUS = 8
+_COOKED = {
+    "beef": "cooked_beef",
+    "porkchop": "cooked_porkchop",
+    "mutton": "cooked_mutton",
+    "chicken": "cooked_chicken",
+    "rabbit": "cooked_rabbit",
+}
+_WILD = {
+    "cow": "cooked_beef",
+    "pig": "cooked_porkchop",
+    "chicken": "cooked_chicken",
+    "rabbit": "cooked_rabbit",
+    "sheep": "cooked_mutton",
+}
+_HARVEST = ("carrots", "potatoes", "beetroots", "wheat")
+# Match the inexpensive cap materials accepted in shelter_planning.mjs.
+_CAP_MATERIALS = frozenset(
+    {
+        "dirt",
+        "coarse_dirt",
+        "rooted_dirt",
+        "mud",
+        "moss_block",
+        "granite",
+        "diorite",
+        "andesite",
+        "tuff",
+        "sandstone",
+        "netherrack",
+        "stone",
+        "cobblestone",
+        "cobbled_deepslate",
+        "oak_planks",
+        "spruce_planks",
+        "birch_planks",
+        "jungle_planks",
+        "acacia_planks",
+        "dark_oak_planks",
+        "mangrove_planks",
+        "cherry_planks",
+    }
+)
+_IRON_PICKS = {"iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"}
+
+
+@dataclass(frozen=True)
+class Step:
+    phase: Stage
+    decision: McBrainDecision
+    chest_pos: Position | None = None
+
+
+def _step(phase: Stage, action: str, why: str, **args: Any) -> Step:
+    return Step(phase, McBrainDecision(action=action, reason=why, next_goal=why, **args))
+
+
+def _get(phase: Stage, item: str, why: str, count: int = 1) -> Step:
+    return _step(phase, "acquire", why, item_name=item, count=count)
+
+
+def _storage(pos: Position, mode: str, item: str, count: int) -> Step:
+    reason = "取营地储粮" if mode == "withdraw" else "保留随身口粮，存下多余熟食"
+    return Step(
+        "food",
+        McBrainDecision(
+            action="chest", mode=mode, item_name=item, count=count, reason=reason, next_goal=reason
+        ),
+        chest_pos=pos,
+    )
+
+
+def _go(phase: Stage, pos: Position, why: str) -> Step:
+    return _step(phase, "goto", why, x=pos[0], y=pos[1], z=pos[2])
+
+
+def _visible(snap: Any) -> set[str]:
+    return {
+        ent.name for raw in snap.nearby_entities if not (ent := _parse_nearby_entity(raw)).blocked
+    }
+
+
+class _PlayBrainTasksMixin:
+    """Re-evaluate supplies, camp and hazards before every step, including after a restart."""
+
+    def _local_survival_enabled(self, snap: Any) -> bool:
+        # A summary alone can hide equipment and cause infinite re-crafting on v2.
+        return (
+            self.config.survival_tasks
+            and snap.connected
+            and isinstance(snap.inventory_counts, dict)
+            and normalize_dimension(snap.dimension) == "overworld"
+            and isinstance(snap.pos, tuple)
+            and -64 <= snap.pos[1] <= 320
+            and max(abs(snap.pos[0]), abs(snap.pos[2])) <= 30_000_000
+            and snap.health is not None
+            and snap.health > 0
+            and snap.food is not None
+            and bool(snap.time_of_day)
+            and not snap.nearby_players
+            and not snap.guard_target
+            and "manual_hold" not in snap.reflex_modes
+            and snap.combat_mode == "evade"
+            and "跟随" not in snap.activity
+        )
+
+    def _has_manual_objective(self) -> bool:
+        return bool(self.plugin.session_intent) and not self.plugin.planner_session
+
+    def _needs_early_retreat(self, snap: Any) -> bool:
+        if self._has_immediate_hostile(snap):
+            return True
+        if snap.health > 10 and not self._is_night_time(snap):
+            return False
+        # Match the agent's extra retreat margin. Do not flee from cave
+        # mobs behind walls or neutral endermen.
+        return any(
+            ent.is_hostile
+            and not ent.blocked
+            and ent.dist_m is not None
+            and ent.dist_m <= 14
+            and (ent.dy is None or abs(ent.dy) < 4)
+            for ent in map(_parse_nearby_entity, snap.nearby_entities)
+        )
+
+    def _camp_pos(self, name: str) -> Position | None:
+        wp = self._waypoints.get(name)
+        if not wp or normalize_dimension(wp.get("dimension")) != "overworld":
+            return None
+        pos = self._extract_pos_tuple(wp.get("pos"))
+        return pos if pos and -64 <= pos[1] <= 320 else None
+
+    def _camp_sites(self, name: str, anchor: Position) -> list[str]:
+        return [
+            key
+            for key in self._waypoints
+            if (key == name or (name == "chest" and key.startswith("chest_")))
+            and (pos := self._camp_pos(key)) is not None
+            and math.dist(pos, anchor) <= _CAMP_RADIUS
+        ]
+
+    def _task_steps_for_food(self, snap: Any, *, urgent: bool) -> Iterator[Step]:
+        inv = snap.inventory_counts
+        ready = sum(inv.get(name, 0) for name in _READY_SAFE_FOODS)
+        need = max(0, _FOOD_RESERVE - ready)
+        anchor = self._objective.anchor
+        stores = self._camp_sites("chest", anchor) if anchor else []
+        if not need:
+            if ready > _FOOD_RESERVE and stores:
+                chest = self._camp_pos(stores[0])
+                if chest and math.dist(snap.pos, chest) <= _CAMP_RADIUS:
+                    kind = max(sorted(_READY_SAFE_FOODS), key=lambda i: inv.get(i, 0))
+                    yield _storage(chest, "deposit", kind, min(inv[kind], ready - _FOOD_RESERVE, 8))
+            return
+        low = snap.health <= 10 or snap.food <= 8
+        wheat = inv.get("wheat", 0) + 9 * inv.get("hay_block", 0)
+        if wheat >= 3:
+            qty = min(need, wheat // 3)
+            yield _get("food", "bread", "用随身小麦补充口粮", inv.get("bread", 0) + qty)
+        if anchor:
+            for name in stores:
+                pos = self._camp_pos(name)
+                if not pos:
+                    continue
+                for item in self._camp.chest_contents.get(name, ()):
+                    kind, _, count = item.partition(":")
+                    if kind not in _READY_SAFE_FOODS or not count.isdecimal() or int(count) <= 0:
+                        continue
+                    distance = math.dist(snap.pos, pos)
+                    if distance <= 4:
+                        yield _storage(pos, "withdraw", kind, min(need, int(count)))
+                    elif distance <= (12 if low else 48):
+                        yield _go("food", pos, "返回储粮箱")
+        for raw, cooked in _COOKED.items():
+            if inv.get(raw):
+                if low and "furnace" not in snap.nearby_resources and "furnace" not in inv:
+                    continue
+                reserve = (
+                    2
+                    if stores and not urgent and not self._camp.chest_contents.get(stores[0])
+                    else 0
+                )
+                yield _get(
+                    "food",
+                    cooked,
+                    "烤熟随身食材",
+                    inv.get(cooked, 0) + min(need + reserve, inv[raw]),
+                )
+        if "hay_block" in snap.nearby_resources:
+            yield _get("food", "bread", "收集干草制作面包", inv.get("bread", 0) + need)
+        for crop in _HARVEST:
+            if crop in snap.nearby_resources:
+                yield _step(
+                    "food",
+                    "farm",
+                    "只收割成熟作物并原地补种",
+                    mode="harvest",
+                    item_name=crop,
+                    count=4 if low else 8,
+                )
+        if "melon" in snap.nearby_resources:
+            yield _step("food", "gather", "收集可直接食用的西瓜片", block_type="melon", count=1)
+        if urgent:
+            farm = self._camp_pos("farm")
+            if farm and 5 < math.dist(farm, snap.pos) <= (12 if low else 48):
+                yield _go("food", farm, "去已知农田补给")
+        if not low and not self._has_nearby_hostile(snap):
+            visible = _visible(snap)
+            for mob, cooked in _WILD.items():
+                if mob in visible:
+                    yield _get("food", cooked, "就近补充熟食", inv.get(cooked, 0) + min(need, 2))
+        if urgent and not self._objective.food_walks:
+            yield _get("food", "bread", "在附近查找可用粮食", inv.get("bread", 0) + 1)
+
+    def _camp_steps(self, snap: Any, anchor: Position) -> Iterator[Step]:
+        inv = snap.inventory_counts
+        gear = set(inv) | set(snap.equipment.values())
+        near = math.dist(snap.pos, anchor) <= 4
+        has_pick = bool(gear & (_IRON_PICKS | {"stone_pickaxe"}))
+        has_sword = bool(gear & {"stone_sword", "iron_sword", "diamond_sword", "netherite_sword"})
+        home = self._camp_pos("home")
+        bed = next((i for i in inv if i.endswith("_bed")), "")
+        saw_sheep = "sheep" in _visible(snap)
+        enough_wool = any(n >= 3 and i.endswith("_wool") for i, n in inv.items())
+
+        def install(item: str, why: str) -> Step:
+            if item not in inv:
+                return _get("camp", item, why)
+            if not near:
+                return _go("camp", anchor, "把营地设施带回同一地点")
+            return _step("camp", "place", why, item_name=item)
+
+        if not self._camp_sites("workbench", anchor):
+            yield install("crafting_table", "在营地安放工作台")
+        if not has_pick:
+            yield _get("tools", "stone_pickaxe", "取得石镐")
+        if not has_sword:
+            yield _get("tools", "stone_sword", "准备防身武器")
+        if inv.get("torch", 0) < 4:
+            yield _get("tools", "torch", "备好照明", 4)
+        if not home and (bed or enough_wool or saw_sheep):
+            if bed:
+                yield install(bed, "在营地固定床位")
+            else:
+                yield _get("camp", "bed", "备齐同色羊毛制作床")
+        if not self._camp_sites("chest", anchor):
+            yield install("chest", "在营地安放储物箱")
+        if has_pick and not self._camp_sites("furnace", anchor):
+            yield install("furnace", "在营地安放熔炉")
+        yield from self._task_steps_for_food(snap, urgent=False)
+        if not has_pick or (snap.safe_food_count or 0) < _FOOD_RESERVE:
+            return
+        if not gear & _IRON_PICKS:
+            yield _get("iron", "iron_pickaxe", "采集并熔炼铁矿制作铁镐")
+        if "shield" not in gear:
+            yield _get("iron", "shield", "备好盾牌")
+        if not gear & {"iron_chestplate", "diamond_chestplate", "netherite_chestplate"}:
+            yield _get("iron", "iron_chestplate", "制作铁胸甲")
+
+    def _survival_steps(self, snap: Any, *, urgent: bool) -> Iterator[Step]:
+        task = self._objective
+        inv = snap.inventory_counts
+        home = self._camp_pos("home")
+        if not task.anchor and home:
+            task.anchor = home
+        anchor = task.anchor
+        if snap.in_water:
+            yield _step("safe", "explore", "优先寻找干燥的上岸点")
+            return
+        if self._is_sheltered(snap):
+            if not self._is_night_time(snap) and not self._has_immediate_hostile(snap):
+                yield _step("safe", "shelter", "白天确认安全后离开掩体", mode="exit")
+            return
+        if self._needs_early_retreat(snap):
+            yield _step("safe", "evade", "先脱离眼前威胁")
+            return
+        if self._is_night_time(snap):
+            if not self._has_nearby_hostile(snap) and (
+                snap.nearby_bed_pos or any(i.endswith("_bed") for i in inv)
+            ):
+                yield _step("safe", "sleep", "附近安全，先用床过夜")
+            if (
+                home
+                and 4 < math.dist(snap.pos, home) <= 16
+                and snap.health >= 12
+                and not self._has_nearby_hostile(snap)
+            ):
+                yield _go("safe", home, "就近返营过夜")
+            if not _CAP_MATERIALS.intersection(inv):
+                for log in inv:
+                    planks = log.removesuffix("_log") + "_planks"
+                    if log.endswith("_log") and planks in _CAP_MATERIALS:
+                        yield _step(
+                            "safe", "craft", "用随身原木制作封顶木板", item_name=planks, count=1
+                        )
+                for block in ("grass_block", "dirt"):
+                    yield _step(
+                        "safe", "gather", "在身旁取一块泥土用于封顶", block_type=block, count=1
+                    )
+                yield _step("relocate", "explore", "身旁缺少封顶材料，短程步行寻找安全地面")
+                return
+            yield _step("safe", "shelter", "入夜避险并检查掩体", mode="enter")
+            return
+        if urgent and self._has_any_safe_food(snap):
+            # Mineflayer owns eating; do not start a long movement while it is healing.
+            return
+        # A batch may outlive a goal or a Surf restart. The client verifies
+        # ownership and the exact furnace, and never reloads on this command.
+        pending = snap.pending_smelt
+        if pending and not task.recovering and not self._has_manual_objective():
+            meal = pending.item_name in _COOKED
+            distance = math.dist(snap.pos, pending.pos)
+            if (not urgent and distance <= 128) or (meal and distance <= 6):
+                if distance > 20:
+                    yield _go("recover", pending.pos, "返回上次装料的熔炉")
+                elif pending.needs_fuel:
+                    # Keep the batch in place. Making charcoal would require
+                    # another furnace and could recurse into this same batch.
+                    if snap.health > 10 and not self._has_nearby_hostile(snap):
+                        for resource in snap.nearby_resources:
+                            if resource.endswith("_log"):
+                                planks = resource.removesuffix("_log") + "_planks"
+                                yield _get(
+                                    "tools",
+                                    planks,
+                                    "制作木板给原炉补充燃料",
+                                    math.ceil(pending.count / 1.5),
+                                )
+                else:
+                    yield _step(
+                        "food" if meal else "tools",
+                        "smelt",
+                        "继续收取上一批炉料",
+                        mode="smelt",
+                        item_name=pending.item_name,
+                        count=pending.count,
+                    )
+                # If a pending batch is blocked, let the planner re-evaluate
+                # instead of starting a different recipe in the same furnace.
+                if not urgent:
+                    return
+        if urgent:
+            yield from self._task_steps_for_food(snap, urgent=True)
+            if snap.health <= 10:
+                if snap.sky_exposed is True:
+                    # The client restricts injured exploration to short no-dig walks.
+                    # A daytime shelter would be automatically unsealed by the dawn reflex.
+                    yield _step("relocate", "explore", "重伤时在附近短距离寻找食物")
+                elif self._is_underground_overworld(snap):
+                    entry = self._camp_pos("cave_entry") or snap.cave_entry_pos
+                    if entry and 3 < math.dist(snap.pos, entry) <= 12:
+                        yield _go("recover", entry, "重伤时沿已知洞口回到地表")
+                    yield _step("relocate", "explore", "沿可步行的洞道寻找出口")
+                return
+        if task.recovering and anchor and math.dist(snap.pos, anchor) > 4:
+            yield _go("recover", anchor, "复活后先返回营地")
+        if task.recovering and (not anchor or math.dist(snap.pos, anchor) <= 4):
+            task.recovering = False
+            self._post_death_recovery_pending = False
+        if self._is_underground_overworld(snap):
+            if self._is_underground_stalled(snap) or urgent or task.recovering:
+                entry = self._camp_pos("cave_entry") or snap.cave_entry_pos
+                if entry and math.dist(snap.pos, entry) > 3:
+                    yield _go("recover", entry, "沿已知洞口返回地表")
+                yield _step(
+                    "recover",
+                    "mine",
+                    "逐层确认上行高度",
+                    mode="staircase",
+                    target_y=min(320, math.floor(snap.pos[1]) + 12),
+                    count=12,
+                )
+                yield _step("relocate", "explore", "原地上行受阻，换一个安全落脚点")
+            return
+        if urgent:
+            yield _step("relocate", "explore", "附近没有口粮，换一片区域找食物")
+            return
+        if self._has_manual_objective() or self._has_active_goto_relay(snap) or task.recovering:
+            return
+        if not anchor and snap.sky_exposed is True:
+            anchor = task.anchor = snap.pos
+        if anchor:
+            yield from self._camp_steps(snap, anchor)
+        if (snap.safe_food_count or 0) < _FOOD_RESERVE:
+            yield _step("relocate", "explore", "安全食物不足，寻找新的补给点")
+        elif any(
+            s.failures >= 2 and s.key.startswith("acquire:")
+            for s in task.local(snap, self.plugin.clock())
+        ):
+            yield _step("relocate", "explore", "附近材料不足，换一片区域采集")
+
+    def _observe_task_result(
+        self,
+        decision: McBrainDecision,
+        key: str,
+        snap: Any,
+        result: _ActionExecutionResult,
+        interrupted: bool,
+    ) -> None:
+        task = self._objective
+        current = self.plugin.snapshot
+        raw = result.last_res or {}
+        outcome: Outcome = "blocked"
+        if interrupted:
+            outcome = "interrupted"
+            task.interrupt()
+        elif result.action_ok:
+            outcome = "completed"
+        elif result.partial_progress:
+            outcome = "progressed"
+        if key and outcome in ("completed", "progressed") and current.inventory_counts is not None:
+            if decision.action == "acquire" and result.action_ok:
+                item = normalize_item_alias(decision.item_name)
+                # Match only recipe substitutions the agent itself supports.
+                resolved = raw.get("item_name")
+                if (item, resolved) in (("coal", "charcoal"), ("cobblestone", "cobbled_deepslate")):
+                    item = resolved
+                if item == "bed":
+                    owned = sum(
+                        n for i, n in current.inventory_counts.items() if i.endswith("_bed")
+                    )
+                else:
+                    owned = current.inventory_counts.get(item, 0) + sum(
+                        value == item and slot != "main_hand"
+                        for slot, value in current.equipment.items()
+                    )
+                if owned < max(1, decision.count) and not (
+                    item in _READY_SAFE_FOODS and (current.food or 0) > (snap.food or 0)
+                ):
+                    outcome = "blocked"
+            elif (
+                decision.action == "acquire"
+                and result.partial_progress
+                and (
+                    snap.inventory_counts == current.inventory_counts
+                    and snap.equipment == current.equipment
+                    and (current.food or 0) <= (snap.food or 0)
+                    and not raw.get("placed_stations")
+                )
+            ):
+                outcome = "blocked"
+            elif decision.action == "place" and not raw.get("placed_pos"):
+                outcome = "blocked"
+            elif (
+                decision.action == "farm"
+                and task.phase == "food"
+                and not raw.get("harvested_count")
+            ):
+                outcome = "blocked"
+            elif decision.action == "shelter" and (
+                decision.mode == "enter"
+                and not self._is_sheltered(current)
+                or decision.mode == "exit"
+                and self._is_sheltered(current)
+            ):
+                outcome = "blocked"
+            if outcome == "blocked":
+                result.action_ok = result.partial_progress = False
+                result.outcome_note = f"{decision.action}:unverified"
+        if task.target == key and key:
+            if (
+                task.phase == "relocate"
+                and decision.action == "explore"
+                and (
+                    outcome in ("completed", "progressed")
+                    and self._survival_urgent(snap)
+                    and not self._has_any_safe_food(current)
+                )
+            ):
+                task.last_food_walk = self.plugin.clock()
+                task.food_walks = min(2, task.food_walks + 1)
+            task.outcome = outcome
+            if outcome == "completed" and task.suspended == key:
+                task.suspended = ""
+        # No RPC reply is a transport failure, not evidence that this site is unusable.
+        if (
+            key
+            and result.last_res is not None
+            and not (
+                decision.action == "smelt"
+                and current.pending_smelt
+                and current.pending_smelt.needs_fuel
+            )
+            and raw.get("reason")
+            not in (
+                "mc_rpc_timeout",
+                "mc_bridge_timeout",
+                "mc_bridge_disconnected",
+                "node_disconnected",
+                "node_not_dispatched",
+                "mc_paused",
+                "mc_goal_busy",
+            )
+        ):
+            task.record(key, snap, self.plugin.clock(), outcome)
+            self._schedule_progression_save()
+
+    def _survival_urgent(self, snap: Any) -> bool:
+        # Match the eating thresholds in the client. A healthy bot at hunger 15
+        # with food on hand will not eat yet and must not wait for a non-event.
+        return (
+            snap.health <= 10
+            or snap.food <= 14
+            or (snap.food < 18 and snap.health <= 14)
+            or (
+                (snap.food < 16 or (snap.health < 18 and snap.food < 18))
+                and not self._has_any_safe_food(snap)
+            )
+        )
+
+    async def _try_survival_task(
+        self,
+        *,
+        snap: Any,
+        now: float,
+        event_batch: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        if not self._local_survival_enabled(snap):
+            return False
+        urgent = self._survival_urgent(snap)
+        if event_batch and (
+            not urgent
+            or any(
+                ev.get("event_type") not in ("mc_low_food", "mc_health_alert") for ev in event_batch
+            )
+        ):
+            return False
+        task = self._objective
+        if self._has_manual_objective() and not (urgent or task.recovering or snap.in_water):
+            return False
+        if (
+            snap.is_sleeping
+            or snap.active_task
+            or any(
+                mode.startswith("hazard_") or mode in ("evade_active", "combat_retreat")
+                for mode in snap.reflex_modes
+            )
+        ):
+            self._last_decision_at = now
+            return True
+        # A healthy river crossing can end a segment in water. Keep the
+        # destination while the relay makes progress. Without a usable route
+        # (or in danger) the local shore search still takes priority.
+        if (
+            snap.in_water
+            and not urgent
+            and not task.recovering
+            and not self._needs_early_retreat(snap)
+            and await self._try_fast_goto_relay_continue(
+                snap=snap, now=now, threat_recheck=self._threat_interrupt_pending
+            )
+        ):
+            self._last_decision_at = now
+            self._first_cruise_pending = False
+            return True
+        if (
+            not urgent
+            and not snap.in_water
+            and not self._is_night_time(snap)
+            and not task.recovering
+            and snap.free_slots is not None
+            and snap.free_slots <= 3
+        ):
+            return False
+        if not urgent and self._is_sheltered(snap) and self._is_night_time(snap):
+            return False
+        self._unavailable_backoff_until = 0.0
+        self._first_cruise_pending = False
+        # A healthy meal and natural regeneration run in the client. Give them
+        # time to work, but never wait indefinitely on a disabled or stalled reflex.
+        healing = snap.health <= 10 and snap.food >= 18
+        eating = self._has_any_safe_food(snap) and "auto_eat" in snap.reflex_modes
+        if (
+            urgent
+            and (healing or eating)
+            and not (self._needs_early_retreat(snap) or snap.in_water or self._is_night_time(snap))
+        ):
+            vitals = (snap.health, snap.food, snap.safe_food_count)
+            if not self._vital_wait or self._vital_wait[0] != vitals:
+                self._vital_wait = (vitals, now)
+            if now - self._vital_wait[1] < (30.0 if healing else 12.0):
+                self._last_reason = "等待饱食恢复生命" if healing else "让自动进食完成补给"
+                self._last_decision_at = now
+                return True
+            return False
+        self._vital_wait = None
+        task.prune(self.plugin.clock())
+        if task.food_walks and (not urgent or self._has_any_safe_food(snap)):
+            task.food_walks = 0
+            task.last_food_walk = 0.0
+            self._schedule_progression_save()
+        for candidate in self._survival_steps(snap, urgent=urgent):
+            if candidate.phase == "relocate" and task.food_walks >= 2:
+                continue
+            decision = candidate.decision
+            key = goal_key(decision, snap)
+            if task.blocked(key, snap, self.plugin.clock()):
+                continue
+            if candidate.phase in ("recover", "safe") or urgent:
+                if (
+                    task.phase not in ("recover", "safe", "food")
+                    and task.target
+                    and task.outcome not in ("completed", "blocked")
+                ):
+                    task.suspended = task.suspended or task.target
+            task.phase = candidate.phase
+            task.target = key
+            task.count = decision.count
+            task.outcome = ""
+            self._last_decision_at = now
+            self._schedule_progression_save()
+            await self._apply_decision(
+                decision,
+                snap=snap,
+                speaking_player="",
+                trigger="milestone_event" if event_batch else "cruise",
+                input_summary=f"survival:{candidate.phase}",
+                event_batch=event_batch,
+                chest_pos=candidate.chest_pos,
+                survival_step=True,
+            )
+            self._last_decision_at = self._now()
+            return True
+        if (
+            not urgent
+            and not task.recovering
+            and task.phase not in ("ready", "plan")
+            and not (
+                self._is_sheltered(snap)
+                or self._is_night_time(snap)
+                or snap.in_water
+                or self._has_immediate_hostile(snap)
+                or self._has_active_goto_relay(snap)
+                or self._is_underground_overworld(snap)
+            )
+            and not task.local(snap, self.plugin.clock())
+        ):
+            task.phase = "ready"
+            task.target = ""
+            task.count = 0
+            task.outcome = ""
+            self._active_plan = ""
+            self._schedule_progression_save()
+        return False

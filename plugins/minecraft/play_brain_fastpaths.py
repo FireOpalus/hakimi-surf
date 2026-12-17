@@ -13,6 +13,7 @@ from .play_brain_models import (
     _is_threat_interrupt_reason,
     normalize_dimension,
 )
+from .play_brain_objectives import goal_key
 
 
 class _PlayBrainFastPathsMixin:
@@ -26,6 +27,20 @@ class _PlayBrainFastPathsMixin:
             else self.config.solo_cruise_interval_seconds
         )
         self._prune_calls(now)
+        if self._local_survival_enabled(snap) and (
+            self._survival_urgent(snap)
+            or snap.in_water
+            or self._objective.recovering
+            or (
+                not self._has_manual_objective()
+                and not self._is_sheltered(snap)
+                and (
+                    self._objective.phase not in ("idle", "ready", "plan")
+                    or self._is_night_time(snap)
+                )
+            )
+        ):
+            return min(base_interval, max(0.05, self.config.survival_step_interval_seconds))
         if self._first_cruise_pending:
             return min(
                 base_interval,
@@ -181,16 +196,26 @@ class _PlayBrainFastPathsMixin:
             z=float(target[2]),
             reason="自动续行分段前往",
         )
+        key = goal_key(decision, snap)
+        if self._objective.blocked(key, snap, self.plugin.clock()):
+            self._goto_relay = None
+            return False
         ctx = _ActionContext(decision=decision, snap=snap, speaking_player="", cur_dim=cur_dim)
+        epoch = self._death_epoch
         exec_res = await self._handle_action_goto(ctx)
+        if epoch != self._death_epoch:
+            self._goto_relay = None
+            return True
         res_reason_norm = (
             str(exec_res.last_res.get("reason") or "").strip().lower()
             if isinstance(exec_res.last_res, dict)
             else ""
         )
-        is_threat_interrupt = (not exec_res.action_ok) and _is_threat_interrupt_reason(
-            res_reason_norm
+        is_threat_interrupt = (not exec_res.action_ok) and (
+            _is_threat_interrupt_reason(res_reason_norm)
+            or (exec_res.last_res or {}).get("outcome") == "interrupted"
         )
+        self._observe_task_result(decision, key, snap, exec_res, is_threat_interrupt)
         self._update_plan_after_action(
             decision=decision,
             action="goto",
@@ -354,7 +379,7 @@ class _PlayBrainFastPathsMixin:
         clean_say = ""
         if "mc_death" in etypes:
             primary = "mc_death"
-            self.reset_on_death()
+            # on_milestone already invalidated old RPCs when the event arrived.
             self._recent_death_times.append(now)
             if (
                 not self._is_sheltered(snap)

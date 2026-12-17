@@ -1272,7 +1272,8 @@ async def test_s14_uncovered_production_torture(
                 "timeout_ms": 3200,
             },
         )
-        assert sm_part.get("ok") is True
+        assert sm_part.get("ok") is False
+        assert sm_part.get("outcome") == "progressed"
         assert sm_part.get("partial") is True, f"Expected partial smelt, got {sm_part}"
         assert (sm_part.get("remaining_in_furnace") or 0) > 0
         await asyncio.sleep(0.55)

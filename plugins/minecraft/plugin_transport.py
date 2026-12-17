@@ -13,6 +13,7 @@ from hakimi_plugin_sdk import PluginRpcError
 from hakimi_plugin_sdk.mc_common import BRIDGE_FLAG_KEYS as _BRIDGE_FLAG_KEYS
 
 from .play_brain_models import _sanitize_text
+from .play_brain_receipts import normalize_goal_receipt
 
 log = logging.getLogger("hakimi_plugin_minecraft")
 
@@ -80,6 +81,13 @@ class _MinecraftPluginTransportMixin:
         await self._push_status_and_activity()
 
     async def _call_bridge(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        before = self.snapshot.pos
+        data = await self._call_bridge_raw(action, params)
+        if action == "mc.dispatch_goal":
+            return normalize_goal_receipt(params, data, before)
+        return data
+
+    async def _call_bridge_raw(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
         rpc_timeout = _DISPATCH_GOAL_RPC_TIMEOUT if action == "mc.dispatch_goal" else 15.0
         if self.bridge_transport is not None:
             call_fn = self.bridge_transport.call
@@ -215,6 +223,7 @@ class _MinecraftPluginTransportMixin:
 
     async def _execute_disconnect_teardown(self, *, reason: str) -> None:
         self.session_intent = ""
+        self.planner_session = False
         self._last_low_food_emit_at = -1e9
         await self._emit_milestone(
             "mc_disconnected",
@@ -300,7 +309,8 @@ class _MinecraftPluginTransportMixin:
 
     async def _stop_remote_goal_best_effort(self) -> None:
         try:
-            res = await self._call_bridge("mc.dispatch_goal", {"action_type": "stop"})
+            # Cancel motion on a module switch without latching a player command.
+            res = await self._call_bridge("mc.dispatch_goal", {"action_type": "idle"})
             if not isinstance(res, dict) or not res.get("ok"):
                 log.warning("event=mc_module_stop_not_confirmed")
         except PluginRpcError:

@@ -205,6 +205,7 @@ VALID_COMBAT_MODES: frozenset[str] = frozenset({"evade", "guard"})
 VALID_REFLEX_MODES: frozenset[str] = frozenset(
     {
         "auto_eat",
+        "manual_hold",
         "shield_ready",
         "shield_raised",
         "auto_torch",
@@ -357,6 +358,8 @@ SNAPSHOT_FIELD_KEYS: frozenset[str] = frozenset(
         "recent_chat_or_sign",
         "equipment",
         "inventory_summary",
+        "inventory_counts",
+        "pending_smelt",
         "free_slots",
         "safe_food_count",
         "in_water",
@@ -561,6 +564,7 @@ _ARTIFACT_INT_KEYS: tuple[str, ...] = (
     "remaining_in_furnace",
     "collected_count",
     "uncollected_count",
+    "dug_count",
     "requested_count",
     "hunted_count",
     "attacked_count",
@@ -886,6 +890,17 @@ def enrich_mc_milestone_payload(
 # ---------------------------------------------------------------------------
 
 
+class PendingSmelt(BaseModel):
+    """Remaining items from an input transfer verified by the current MC connection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item_name: str
+    count: int = Field(ge=1, le=16, strict=True)
+    pos: tuple[float, float, float]
+    needs_fuel: bool = Field(default=False, strict=True)
+
+
 class MinecraftSnapshot(BaseModel):
     """Sanitized snapshot of the remote CN Mineflayer agent."""
 
@@ -903,6 +918,9 @@ class MinecraftSnapshot(BaseModel):
     recent_chat_or_sign: str = ""
     equipment: dict[str, str] = Field(default_factory=lambda: dict(EMPTY_EQUIPMENT))
     inventory_summary: list[str] = Field(default_factory=list, max_length=16)
+    # Full counts stay inside the controller. Only the top 16 entries go into prompts.
+    inventory_counts: dict[str, int] | None = Field(default=None, max_length=36)
+    pending_smelt: PendingSmelt | None = None
     free_slots: int | None = Field(default=None, ge=0, le=36)
     safe_food_count: int | None = Field(default=None, ge=0, le=2304)
     in_water: bool = False
@@ -940,6 +958,42 @@ class MinecraftSnapshot(BaseModel):
                 raise ValueError("invalid_equipment_item")
             normalized[slot] = raw_item
         return normalized
+
+    @field_validator("pending_smelt", mode="before")
+    @classmethod
+    def _clean_pending_smelt(cls, raw: Any) -> PendingSmelt | None:
+        if isinstance(raw, PendingSmelt):
+            raw = raw.model_dump()
+        if not isinstance(raw, dict):
+            return None
+        name = normalize_item_id(raw.get("item_name"))
+        pos = normalize_pos(raw.get("pos"))
+        count = raw.get("count")
+        if (
+            not name
+            or not isinstance(pos, tuple)
+            or not all(v.is_integer() and abs(v) <= 30_000_000 for v in pos)
+            or not -64 <= pos[1] <= 320
+            or type(count) is not int
+            or not 1 <= count <= 16
+        ):
+            return None
+        return PendingSmelt(
+            item_name=name, pos=pos, count=count, needs_fuel=raw.get("needs_fuel") is True
+        )
+
+    @field_validator("inventory_counts", mode="before")
+    @classmethod
+    def _clean_inventory_counts(cls, raw: Any) -> dict[str, int] | None:
+        if not isinstance(raw, dict) or len(raw) > 36:
+            return None
+        result = {}
+        for key, count in raw.items():
+            name = normalize_item_id(key) if isinstance(key, str) else ""
+            if not name or type(count) is not int or not 1 <= count <= 2304 or name in result:
+                return None
+            result[name] = count
+        return result
 
     @field_validator("inventory_summary")
     @classmethod
@@ -1121,7 +1175,8 @@ def sanitize_snapshot_dict(
         else None
     )
     in_water = bool(data.get("in_water")) if connected else False
-    in_shelter = bool(data.get("in_shelter")) if connected else False
+    # v3 always sends the verified value. Only older clients omit this field.
+    in_shelter = connected and data.get("in_shelter") is True
     raw_sky_exposed = data.get("sky_exposed")
     sky_exposed = raw_sky_exposed if connected and isinstance(raw_sky_exposed, bool) else None
     raw_sky_light = data.get("sky_light")
@@ -1147,6 +1202,8 @@ def sanitize_snapshot_dict(
     time_of_day = sanitize_time_of_day(data.get("time_of_day"), connected=connected)
     nearby_resources = sanitize_nearby_resources(data.get("nearby_resources"), connected=connected)
     reflex_modes = sanitize_reflex_modes(data.get("reflex_modes"), connected=connected)
+    if connected and "in_shelter" not in data:
+        in_shelter = "sheltered" in reflex_modes
     raw_death_pos = (
         normalize_pos(data.get("last_death_pos"), allow_str=False) if connected else None
     )
@@ -1187,6 +1244,8 @@ def sanitize_snapshot_dict(
         recent_chat_or_sign=recent_chat_or_sign,
         equipment=equipment,
         inventory_summary=inventory_summary,
+        inventory_counts=data.get("inventory_counts") if connected else None,
+        pending_smelt=data.get("pending_smelt") if connected else None,
         free_slots=free_slots,
         safe_food_count=safe_food_count,
         in_water=in_water,
@@ -1221,6 +1280,8 @@ def sanitize_goal_artifacts(
     if not isinstance(data, dict):
         return artifacts
 
+    if data.get("outcome") in ("completed", "progressed", "blocked", "interrupted"):
+        artifacts["outcome"] = data["outcome"]
     if "accepted" in data:
         artifacts["accepted"] = data["accepted"] is True
     if "phase" in data:

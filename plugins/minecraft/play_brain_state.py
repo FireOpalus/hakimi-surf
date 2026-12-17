@@ -21,6 +21,9 @@ from .play_brain_models import (
 _UNDERGROUND_NAV_FAIL_TOKENS = (
     "interrupted",
     "path_stuck",
+    "no_path",
+    "unsafe_mining_direction",
+    "staircase_stalled",
     "failed",
     "no_movement_progress",
     "relay_stalled",
@@ -36,8 +39,8 @@ class _PlayBrainStateMixin:
 
     @staticmethod
     def _is_sheltered(snap: Any) -> bool:
-        if bool(getattr(snap, "in_shelter", False)):
-            return True
+        if getattr(snap, "in_shelter", None) is not None:
+            return snap.in_shelter is True
         reflex = getattr(snap, "reflex_modes", ()) or ()
         if "sheltered" in reflex:
             return True
@@ -71,6 +74,9 @@ class _PlayBrainStateMixin:
     def _inventory_count(snap: Any, item_id: str) -> int:
         inv = getattr(snap, "inventory_summary", ()) or ()
         target = normalize_item_alias(item_id.strip().lower())
+        counts = getattr(snap, "inventory_counts", None)
+        if isinstance(counts, dict):
+            return counts.get(target, 0)
         total = 0
         for entry in inv:
             if isinstance(entry, str) and ":" in entry:
@@ -129,7 +135,7 @@ class _PlayBrainStateMixin:
         return ", ".join(parts)[:96]
 
     def _owned_item_ids(self, snap: Any) -> set[str]:
-        owned: set[str] = set()
+        owned: set[str] = set(getattr(snap, "inventory_counts", None) or {})
         raw_eq = getattr(snap, "equipment", None)
         if isinstance(raw_eq, dict):
             for item in raw_eq.values():
@@ -233,6 +239,8 @@ class _PlayBrainStateMixin:
             "free_slots": getattr(snap, "free_slots", None),
             "combat_mode": getattr(snap, "combat_mode", "evade"),
         }
+        if self._objective.phase != "idle" or self._objective.stalled or self._objective.recovering:
+            payload["survival_task"] = self._objective.summary(snap, self.plugin.clock())
         if snap.active_task:
             payload["active_task"] = snap.active_task
         if equipment:
@@ -521,7 +529,14 @@ class _PlayBrainStateMixin:
 
     @staticmethod
     def _receipt_ok(res: dict[str, Any] | None) -> bool:
-        return isinstance(res, dict) and res.get("ok") is True and res.get("accepted", True) is True
+        return (
+            isinstance(res, dict)
+            and res.get("ok") is True
+            and res.get("accepted", True) is True
+            and res.get("outcome", "completed") == "completed"
+            and not res.get("partial")
+            and not res.get("interrupted")
+        )
 
     def _is_bag_full_need_chest(self, snap: Any) -> bool:
         """True when inventory has <=3 free slots and drop_junk already found no droppable junk."""
@@ -581,7 +596,7 @@ class _PlayBrainStateMixin:
         self._prune_recent_failures(cur_now)
         total = len(self._nav.nav_interrupt_times)
         for key, (cnt, _ts) in self._recent_failure_counts.items():
-            if not (key.startswith("goto:") or key.startswith("explore:")):
+            if not key.startswith(("goto:", "explore:", "mine:")):
                 continue
             reason_part = key.split(":", 1)[1].lower()
             if any(tok in reason_part for tok in _UNDERGROUND_NAV_FAIL_TOKENS):
@@ -599,10 +614,18 @@ class _PlayBrainStateMixin:
     def _is_underground_stalled(self, snap: Any, now: float | None = None) -> bool:
         if not self._is_underground_overworld(snap):
             return False
-        return self._count_recent_underground_nav_failures(now) >= 2
+        return self._count_recent_underground_nav_failures(now) >= 2 or any(
+            b.failures >= 2 and b.key.startswith(("mine:staircase:up", "goto:", "explore"))
+            for b in self._objective.local(snap, self.plugin.clock())
+        )
 
-    @staticmethod
-    def _attach_underground_escape_advice(hint_payload: dict[str, Any], snap: Any) -> None:
+    def _attach_underground_escape_advice(self, hint_payload: dict[str, Any], snap: Any) -> None:
+        if self._objective.blocked("mine:staircase:up", snap, self.plugin.clock()):
+            hint_payload["underground_escape_advice"] = (
+                "No verified ascent twice here. Use the saved cave entry or move to a different "
+                "safe location before retrying. Avoid digging another staircase here."
+            )
+            return
         pos = getattr(snap, "pos", None)
         cur_y = (
             int(math.floor(float(pos[1])))

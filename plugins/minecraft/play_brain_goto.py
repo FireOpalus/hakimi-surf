@@ -23,6 +23,8 @@ class _ActionContext:
     snap: Any
     speaking_player: str
     cur_dim: str
+    chest_pos: tuple[float, float, float] | None = None
+    player_command: bool = False
 
 
 @dataclass(slots=True)
@@ -240,7 +242,7 @@ class GotoRelayHandler:
             relay["auto_continue"] = True
             brain._goto_relay = relay
             return _ActionExecutionResult(
-                action_ok=action_ok,
+                action_ok=False,
                 partial_progress=True,
                 outcome_note=partial_note,
                 last_res=goto_res,
@@ -255,12 +257,11 @@ class GotoRelayHandler:
                 last_res=goto_res,
                 relay_terminated=True,
             )
-        if action_ok:
-            relay["auto_plan"] = auto_plan
+        if effective_ok:
             brain._goto_relay = relay
             return _ActionExecutionResult(
-                action_ok=True,
-                outcome_note=partial_note,
+                action_ok=False,
+                outcome_note="goto:no_movement_progress",
                 last_res=goto_res,
             )
         brain._goto_relay = relay
@@ -380,7 +381,12 @@ class GotoRelayHandler:
         is_l0_partial = bool(
             isinstance(goto_res, dict)
             and goto_res.get("partial") is True
-            and (action_ok or res_reason == "goto_partial_progress")
+            and (
+                goto_res.get("ok") is True
+                or res_reason == "goto_partial_progress"
+                or goto_res.get("outcome") == "progressed"
+            )
+            and not goto_res.get("interrupted")
         )
         prev_start_pos = relay.get("last_start_pos")
         relay["last_start_pos"] = cur_pos
