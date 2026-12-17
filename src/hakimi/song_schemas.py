@@ -8,6 +8,7 @@ import json
 import math
 import re
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -157,6 +158,14 @@ EXPLICIT_SONG_REQUEST_RE = re.compile(
     r"sing\s+(?:a\s+song|me|for))",
     re.IGNORECASE,
 )
+NATURAL_SONG_CUE_RE = re.compile(
+    r"(?:歌单|曲库|会唱|有什么歌|有啥歌|听你唱|想听.{0,4}唱|再来一首|换一首|"
+    r"(?:用语音|给我|帮我|快|来|你)唱|"
+    r"唱(?:什么|啥|哪首|这首|那首|段|一段|个|两句|几句|完整版|全曲|主歌|副歌|桥段|尾声)|"
+    r"学歌|学唱|(?:主歌|副歌|桥段|尾声)\d*|"
+    r"sing\s+(?:a\s+song|me|for|it|that|this))",
+    re.IGNORECASE,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS song_library (
@@ -290,6 +299,23 @@ def _ext_from_filename(filename: str) -> str:
 def explicit_song_request(*texts: str) -> bool:
     """Return True when message text explicitly asks Hakimi to sing a song."""
     return any(isinstance(t, str) and t and EXPLICIT_SONG_REQUEST_RE.search(t) for t in texts)
+
+
+def natural_song_cue(*texts: str, song_titles: Iterable[str] = ()) -> bool:
+    """Return True when message text cues singing, songbook lookup, or names a known song."""
+    non_empty = [t for t in texts if isinstance(t, str) and t.strip()]
+    if not non_empty:
+        return False
+    if any(EXPLICIT_SONG_REQUEST_RE.search(t) or NATURAL_SONG_CUE_RE.search(t) for t in non_empty):
+        return True
+    folded_titles = [
+        title.strip().casefold()
+        for title in song_titles
+        if isinstance(title, str) and len(title.strip()) >= 2
+    ]
+    if not folded_titles:
+        return False
+    return any(title in text.casefold() for text in non_empty for title in folded_titles)
 
 
 def _is_allowed_song_title_char(ch: str) -> bool:

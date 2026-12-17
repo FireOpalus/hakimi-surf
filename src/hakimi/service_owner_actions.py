@@ -163,6 +163,60 @@ class _SwitchSongVersionArgs(BaseModel):
     )
 
 
+def _compact_prop_schema(prop: Any) -> Any:
+    """Keep only LLM-relevant schema cues (type/enum/items/description) to cut per-turn bloat."""
+    if not isinstance(prop, dict):
+        return prop
+    compact: dict[str, Any] = {}
+    if "type" in prop:
+        compact["type"] = prop["type"]
+    elif isinstance(prop.get("anyOf"), list):
+        types = [
+            str(branch["type"])
+            for branch in prop["anyOf"]
+            if isinstance(branch, dict) and branch.get("type")
+        ]
+        if types:
+            compact["type"] = "|".join(dict.fromkeys(types))
+    if isinstance(prop.get("enum"), list):
+        compact["enum"] = list(prop["enum"])
+    if isinstance(prop.get("items"), dict):
+        item_type = prop["items"].get("type")
+        if item_type:
+            compact["items"] = item_type
+    desc = prop.get("description")
+    if isinstance(desc, str) and desc.strip():
+        compact["description"] = desc.strip()
+    return compact or dict(prop)
+
+
+def _compact_action_arguments(raw_arguments: Any) -> tuple[dict[str, Any], list[str]]:
+    """Extract compact property specs and required field names from Pydantic or JSON-Schema args."""
+    model_json_schema = getattr(raw_arguments, "model_json_schema", None)
+    if callable(model_json_schema):
+        schema = model_json_schema()
+        raw_props = schema.get("properties", {}) if isinstance(schema, dict) else {}
+        required_args = list(schema.get("required", ())) if isinstance(schema, dict) else []
+    elif isinstance(raw_arguments, dict):
+        if isinstance(raw_arguments.get("properties"), dict) and (
+            raw_arguments.get("type") == "object"
+            or "required" in raw_arguments
+            or "additionalProperties" in raw_arguments
+        ):
+            raw_props = raw_arguments["properties"]
+            raw_req = raw_arguments.get("required", ())
+            required_args = list(raw_req) if isinstance(raw_req, (list, tuple)) else []
+        else:
+            raw_props = raw_arguments
+            required_args = []
+    else:
+        return {}, []
+    if not isinstance(raw_props, dict):
+        return {}, required_args
+    compact_props = {str(k): _compact_prop_schema(v) for k, v in raw_props.items()}
+    return compact_props, required_args
+
+
 class _ServiceOwnerActionsMixin:
     """Mixin managing owner-private chat-triggered module and song-studio actions."""
 
@@ -184,24 +238,14 @@ class _ServiceOwnerActionsMixin:
                 continue
             if spec.unavailable():
                 continue
-            model_json_schema = getattr(spec.arguments, "model_json_schema", None)
-            if callable(model_json_schema):
-                schema = model_json_schema()
-                args_props = schema.get("properties", {}) if isinstance(schema, dict) else {}
-                required_args = schema.get("required", []) if isinstance(schema, dict) else []
-            elif isinstance(spec.arguments, dict):
-                args_props = dict(spec.arguments)
-                required_args = []
-            else:
-                args_props = {}
-                required_args = []
+            args_props, required_args = _compact_action_arguments(spec.arguments)
             entry: dict[str, Any] = {
                 "action_name": spec.name,
                 "description": spec.description,
                 "arguments": args_props,
             }
             if required_args:
-                entry["required"] = list(required_args)
+                entry["required"] = required_args
             modules = getattr(self, "modules", None)
             mod = (
                 modules.get(owner_mod) if modules is not None and hasattr(modules, "get") else None
@@ -219,7 +263,7 @@ class _ServiceOwnerActionsMixin:
             and self.colab_compute.configured()
             and not any(item["action_name"] == _LEARN_SONG_ACTION_NAME for item in items)
         ):
-            schema = _LearnSongArgs.model_json_schema()
+            learn_props, learn_req = _compact_action_arguments(_LearnSongArgs)
             items.append(
                 {
                     "action_name": _LEARN_SONG_ACTION_NAME,
@@ -228,8 +272,8 @@ class _ServiceOwnerActionsMixin:
                         "（默认双引擎亲听自选；支持附带音频、直接填入主人给出的 B 站 BV 号或 "
                         "B 站/YouTube 视频链接 `source_bvid` 定向抓取原曲，或自动检索原曲）"
                     ),
-                    "arguments": schema.get("properties", {}),
-                    "required": list(schema.get("required", ())),
+                    "arguments": learn_props,
+                    "required": learn_req,
                 }
             )
             items.sort(key=lambda item: item["action_name"])
@@ -244,13 +288,13 @@ class _ServiceOwnerActionsMixin:
             and has_switchable
             and not any(item["action_name"] == _SWITCH_SONG_VERSION_ACTION_NAME for item in items)
         ):
-            switch_schema = _SwitchSongVersionArgs.model_json_schema()
+            switch_props, switch_req = _compact_action_arguments(_SwitchSongVersionArgs)
             items.append(
                 {
                     "action_name": _SWITCH_SONG_VERSION_ACTION_NAME,
                     "description": "将歌单中某首多版本曲目的当前默认播放版本切换为指定候选版",
-                    "arguments": switch_schema.get("properties", {}),
-                    "required": list(switch_schema.get("required", ())),
+                    "arguments": switch_props,
+                    "required": switch_req,
                 }
             )
             items.sort(key=lambda item: item["action_name"])

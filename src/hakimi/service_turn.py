@@ -36,6 +36,7 @@ from .attention import can_watch_video as can_watch_video
 from .audio_media import is_direct_audio as is_direct_audio
 from .bot_server import is_persona_owner as is_persona_owner
 from .commands import SingCommandReply as SingCommandReply
+from .doodle import natural_doodle_cue as natural_doodle_cue
 from .gateway import redact_excerpt as redact_excerpt
 from .generation_policy import Scenario as Scenario
 from .group_pipeline import other_mentions as other_mentions
@@ -153,6 +154,9 @@ from .service_turn_types import (
 )
 from .service_turn_types import (
     _has_bilibili_lookup_cue as _has_bilibili_lookup_cue,
+)
+from .service_turn_types import (
+    _has_bilibili_natural_cue as _has_bilibili_natural_cue,
 )
 from .service_turn_types import (
     _PreGateOutcome as _PreGateOutcome,

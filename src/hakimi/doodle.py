@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any
@@ -393,6 +394,21 @@ async def read_today_diary_mood_text(
     return day, ""
 
 
+_NATURAL_DOODLE_CUE_RE = re.compile(
+    r"(?:涂鸦|小画板|画板|简笔画|火柴人|四格(?:漫画|涂鸦)?|"
+    r"画(?:一?[张幅个只部篇组份]|出来|下来|一下|一画|画|图|小漫画|漫画|表情|自己|猫)|"
+    r"\bdoodle\b|\bdraw\s+(?:a|an|me|us|this|that|something|cat|comic|doodle|picture)\b)",
+    re.IGNORECASE,
+)
+
+
+def natural_doodle_cue(*texts: str) -> bool:
+    """Return True when user text naturally asks for a doodle, sketch, or comic."""
+    return any(
+        isinstance(item, str) and item and _NATURAL_DOODLE_CUE_RE.search(item) for item in texts
+    )
+
+
 __all__ = [
     "DOC_RENDER_DOODLE_ACTION",
     "DOC_RENDER_PLUGIN_ID",
@@ -403,6 +419,7 @@ __all__ = [
     "configure_remote_bridge",
     "doc_render_doodle_online",
     "doodle_quota_remaining",
+    "natural_doodle_cue",
     "read_today_diary_mood_text",
     "record_doodle_attempt",
     "render_doodle_async",

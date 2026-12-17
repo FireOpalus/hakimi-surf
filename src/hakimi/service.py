@@ -1058,6 +1058,18 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             return bool(mod_checker(*texts))
         return False
 
+    def _is_natural_song_cue(self, *texts: str) -> bool:
+        songs = self.songs
+        if songs is None:
+            return False
+        titles = getattr(songs, "titles", ()) or ()
+        checker = opt_attr(songs, "natural_song_cue")
+        if callable(checker):
+            return bool(checker(*texts, song_titles=titles))
+        from .song_schemas import natural_song_cue
+
+        return bool(natural_song_cue(*texts, song_titles=titles))
+
     def image_sender(self, message):
         return image_sender(self, message)
 

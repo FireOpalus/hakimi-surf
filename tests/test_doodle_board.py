@@ -820,6 +820,72 @@ async def test_freeform_doodle_command_passes_through_to_llm_and_recaps(settings
         await svc.stop()
 
 
+async def test_doodle_prompt_is_injected_on_demand_only(settings, store, message):
+    from hakimi.doodle import natural_doodle_cue
+
+    for positive in (
+        "帮我画一只猫",
+        "画个四格漫画吐槽一下",
+        "用小画板涂鸦一张",
+        "来张简笔画",
+        "你会画画吗",
+        "draw me a cat",
+    ):
+        assert natural_doodle_cue(positive) is True, positive
+    for negative in (
+        "今天中午吃啥",
+        "我在看动画片",
+        "这个视频画面好糊画质一般",
+        "推荐几本漫画",
+        "别画饼了",
+        "明天计划去图书馆",
+    ):
+        assert natural_doodle_cue(negative) is False, negative
+
+    await store.runtime.set_rest_hours(RestHoursConfig(enabled=False))
+    settings.doodle_enabled = True
+    seen_payloads: list[dict[str, Any]] = []
+
+    class _SpyGateway(FakeGateway):
+        async def generate(self, payload, subject, **kwargs):
+            await call_guard(kwargs)
+            seen_payloads.append(copy.deepcopy(payload))
+            return _action_json(bubbles=["收到喵~"])
+
+    class _ImageSender(FakeSender):
+        async def send_meme(self, msg, data_b64, *, before_send=None, as_sticker=True, **_kw):
+            del msg, data_b64, before_send, as_sticker
+            return {"message_id": 7102}
+
+    svc = Service(settings, store, _SpyGateway(), FakeBili(), _ImageSender())
+    try:
+        orig_has_tool = svc.plugin_bus.has_tool
+        svc.plugin_bus.has_tool = (  # type: ignore[method-assign]
+            lambda pid, act: (
+                (pid == "doc_render" and act == ACTION_RENDER_DOODLE) or orig_has_tool(pid, act)
+            )
+        )
+
+        # Ordinary chat: doodle_available is NOT injected (0-token idle overhead).
+        plain_msg = message.model_copy(
+            update={"event_id": "evt-doodle-plain", "text": "今天天气不错呀"}
+        )
+        await svc.handle_message(_make_job(store, plain_msg, "job-doodle-plain"))
+        assert seen_payloads[-1].get("doodle_available") is None
+        assert "doodle_hint" not in assemble_chat_input(seen_payloads[-1], plain_msg, settings)
+
+        # Natural drawing request: doodle_available IS injected without needing `/涂鸦`.
+        draw_msg = message.model_copy(
+            update={"event_id": "evt-doodle-nl", "text": "帮我画一只偷懒的小猫"}
+        )
+        await svc.handle_message(_make_job(store, draw_msg, "job-doodle-nl"))
+        assert seen_payloads[-1].get("doodle_available") is True
+        assert seen_payloads[-1].get("doodle_requested") is None
+        assert "doodle_hint" in assemble_chat_input(seen_payloads[-1], draw_msg, settings)
+    finally:
+        await svc.stop()
+
+
 # ---------------------------------------------------------------------------
 # 5. Admin API: ContentToolsConfig persistence + rate-limited doodle-preview
 # ---------------------------------------------------------------------------

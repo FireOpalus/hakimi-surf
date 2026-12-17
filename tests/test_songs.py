@@ -585,13 +585,27 @@ async def test_group_voice_policy_cooldown_prompts_and_affection(
         assert p_owner.get("voice_reply_available") is True
         assert p_owner.get("song_catalog")
 
-        # After 60s passes, normal non-owner group member gets voice & song_catalog
+        # After 60s passes, normal non-owner group chat gets voice, but song_catalog is on-demand!
         now[0] += 65.0
         p_member_ok = await _run_turn(
             grp_msg.model_copy(update={"event_id": "ev-member-ok", "text": "群里气氛真好"})
         )
         assert p_member_ok.get("voice_reply_available") is True
-        assert p_member_ok.get("song_catalog")
+        assert "song_catalog" not in p_member_ok
+
+        # Asking about songs or naming a known song title injects song_catalog on-demand.
+        p_member_song = await _run_turn(
+            grp_msg.model_copy(
+                update={"event_id": "ev-member-song", "text": "群里气氛真好，你会唱什么歌呀"}
+            )
+        )
+        assert p_member_song.get("voice_reply_available") is True
+        assert p_member_song.get("song_catalog")
+
+        p_member_title = await _run_turn(
+            grp_msg.model_copy(update={"event_id": "ev-member-title", "text": "我想听小星星"})
+        )
+        assert p_member_title.get("song_catalog")
 
         # Affection cold tier (level 2, allow_sticker=False) blocks both voice & singing
         monkeypatch.setattr("hakimi.service.random.random", lambda: 0.0)

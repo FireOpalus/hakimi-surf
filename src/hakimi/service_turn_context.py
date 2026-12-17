@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from .bot_server import is_persona_owner
-from .doodle import doc_render_doodle_online, doodle_quota_remaining
+from .doodle import doc_render_doodle_online, doodle_quota_remaining, natural_doodle_cue
 from .mentions import valid_at_targets
 from .outgoing import platform_supports_full_song, platform_supports_image
 from .service_turn_types import TurnContext, _build_silent_poke_hint, _resolve_facade
@@ -166,8 +166,10 @@ class _ServiceTurnContextMixin:
         voice_supported, _ = self.platform_voice_capability(message)
         voice_aff_ok = (not ctx.aff_active) or ctx.caps.allow_sticker
         explicit_voice_fn = _resolve_facade("explicit_voice_request", explicit_voice_request)
-        ctx.explicit_voice = explicit_voice_fn(*(m.text for m in ctx.members), message.text)
-        explicit_song = self._is_explicit_song_request(*(m.text for m in ctx.members), message.text)
+        turn_texts = (*(m.text for m in ctx.members), message.text)
+        ctx.explicit_voice = explicit_voice_fn(*turn_texts)
+        explicit_song = self._is_explicit_song_request(*turn_texts)
+        song_cue = explicit_song or self._is_natural_song_cue(*turn_texts)
         ctx.explicit_voice_bypass = (ctx.explicit_voice or explicit_song) and (
             message.kind == "private" or ctx.verified_owner_turn
         )
@@ -188,6 +190,7 @@ class _ServiceTurnContextMixin:
             voice_supported
             and not is_bot
             and voice_aff_ok
+            and song_cue
             and bool(self.songs.titles)
             and self.voice_reply.allowed_for_song(message, sandbox=ctx.sandbox)
             and cooldown_ok
@@ -208,6 +211,12 @@ class _ServiceTurnContextMixin:
             or not bool(getattr(self.s, "doodle_enabled", True))
             or self.bot_guard.known_bot(message)
             or (ctx.aff_active and not ctx.caps.allow_sticker)
+        ):
+            ctx.allow_doodle = False
+            return
+        doodle_cue_fn = _resolve_facade("natural_doodle_cue", natural_doodle_cue)
+        if not ctx.doodle_requested and not doodle_cue_fn(
+            *(m.text for m in ctx.members), message.text
         ):
             ctx.allow_doodle = False
             return

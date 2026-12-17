@@ -40,6 +40,21 @@ _BILI_BRAND_RE = re.compile(r"(?:[bB]站|哔哩哔哩|bilibili|小破站)", re.I
 _BILI_LOOKUP_VERB_RE = re.compile(
     r"(?:搜|查|找|看(?:一下|一?看|片)|热门|排行|榜单|必看|稍后再看|收藏夹|历史记录|关注|开播|直播|动态|[uU][pP]主|视频)"
 )
+_BILI_EXPLICIT_ID_RE = re.compile(
+    r"(?:\bBV[1-9A-HJ-NP-Za-km-z]{10}\b|\bav\d{4,}\b|bilibili\.com|b23\.tv)",
+    re.IGNORECASE,
+)
+_BILI_FEATURE_CUE_RE = re.compile(
+    r"(?:[uU][pP]主|阿婆主|稍后再看|收藏夹|关注动态|关注列表|直播间|谁开播|开播了吗?|"
+    r"热门榜|分区榜|排行榜|全站必看|入站必刷|弹幕|三连|投币|番剧)"
+)
+_BILI_VIDEO_CUE_RE = re.compile(
+    r"(?:(?:看|点开|帮我看|查|搜|找|翻|刷).{0,12}(?:视频|正片|那期|这期|切片|攻略|评测|榜单|热门)|"
+    r"(?:视频|正片|那期|这期).{0,10}(?:讲了啥|讲什么|说啥|说什么|内容|字幕|弹幕|热评|第?\d+[pP]))"
+)
+_BILI_HISTORY_FOLLOWUP_RE = re.compile(
+    r"(?:点开|看看|看下|看一眼|讲了啥|讲什么|说啥|说什么|第?\d+[pP]|第一个|第二个|那条|这条|那期|这期|字幕)"
+)
 
 
 def _resolve_facade(name: str, fallback: Any) -> Any:
@@ -56,6 +71,30 @@ def _has_bilibili_lookup_cue(text: str) -> bool:
     brand_re = _resolve_facade("_BILI_BRAND_RE", _BILI_BRAND_RE)
     verb_re = _resolve_facade("_BILI_LOOKUP_VERB_RE", _BILI_LOOKUP_VERB_RE)
     return bool(brand_re.search(text) and verb_re.search(text))
+
+
+def _has_bilibili_natural_cue(
+    text: str,
+    *,
+    history: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Return True when the turn mentions Bilibili/video lookup or follows up a recent BV."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    brand_re = _resolve_facade("_BILI_BRAND_RE", _BILI_BRAND_RE)
+    if (
+        _has_bilibili_lookup_cue(text)
+        or brand_re.search(text)
+        or _BILI_EXPLICIT_ID_RE.search(text)
+        or _BILI_FEATURE_CUE_RE.search(text)
+        or _BILI_VIDEO_CUE_RE.search(text)
+    ):
+        return True
+    if history and _BILI_HISTORY_FOLLOWUP_RE.search(text):
+        for item in history[-6:]:
+            if isinstance(item, dict) and _BILI_EXPLICIT_ID_RE.search(str(item.get("text", ""))):
+                return True
+    return False
 
 
 def _extract_raw_lookup_request(raw_output: str) -> tuple[str | None, bool]:

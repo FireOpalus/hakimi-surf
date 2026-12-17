@@ -776,3 +776,170 @@ async def test_owner_chat_action_requests_planner_replan(settings, store):
         assert svc.life_engine.wakeup.is_set()
     finally:
         await svc.stop()
+
+
+def test_compact_owner_action_arguments_and_continuation_capability_dedup(settings, message):
+    from hakimi.config import Settings
+    from hakimi.service_owner_actions import _compact_action_arguments, _LearnSongArgs
+
+    # 1. Remote JSON-Schema dict unwraps properties/required and strips length/title noise.
+    raw_remote = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["topic_key", "goal"],
+        "properties": {
+            "topic_key": {
+                "type": "string",
+                "title": "Topic Key",
+                "minLength": 2,
+                "maxLength": 32,
+                "description": "专题标识",
+            },
+            "goal": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 800,
+                "description": "调研目标",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["daily", "weekly"],
+                "default": "daily",
+                "description": "周期",
+            },
+        },
+    }
+    props, req = _compact_action_arguments(raw_remote)
+    assert req == ["topic_key", "goal"]
+    assert props == {
+        "topic_key": {"type": "string", "description": "专题标识"},
+        "goal": {"type": "string", "description": "调研目标"},
+        "mode": {"type": "string", "enum": ["daily", "weekly"], "description": "周期"},
+    }
+
+    # 2. Pydantic model strips auto-generated titles and collapses nullable anyOf.
+    learn_props, learn_req = _compact_action_arguments(_LearnSongArgs)
+    assert learn_req == ["title"]
+    assert learn_props["source_bvid"]["type"] == "string"
+    assert "title" not in learn_props["source_bvid"]
+    assert "maxLength" not in learn_props["source_bvid"]
+
+    class _NullableArgs(BaseModel):
+        query: str | None = Field(default=None, max_length=80, description="可选检索词")
+
+    null_props, null_req = _compact_action_arguments(_NullableArgs)
+    assert null_req == []
+    assert null_props == {"query": {"type": "string|null", "description": "可选检索词"}}
+
+    # 3. Continuation turns deduplicate unchanged owner_chat_actions, voice, web_search, module_ctx.
+    actions_v1 = [
+        {
+            "action_name": "hands.dispatch",
+            "description": "外勤调研",
+            "arguments": props,
+            "required": req,
+        }
+    ]
+    actions_v2 = [
+        *actions_v1,
+        {"action_name": "hands.close_task", "description": "关闭工单", "arguments": {}},
+    ]
+    base_payload = {
+        "current_message": "今天天气不错",
+        "current_sender": {"nickname": "BOISER", "qq": "20000"},
+        "owner_chat_actions": actions_v1,
+        "voice_reply_available": True,
+        "web_search_available": True,
+        "module_context": {"hands": "online=true active=0"},
+    }
+    st1: dict = {}
+    wire1 = assemble_chat_input(base_payload, message, settings, out_state=st1)
+    meta1 = _extract_metadata(wire1)
+    assert meta1["owner_chat_actions"] == actions_v1
+    assert "owner_chat_action_hint" in meta1
+    assert "voice_reply_hint" in meta1
+    assert "web_search_hint" in meta1
+    assert meta1["module_context"] == {"hands": "online=true active=0"}
+    for key in ("owner_actions", "voice_hint", "web_search", "module_ctx"):
+        assert st1["context_digests"].get(key)
+
+    # Turn 2 unchanged -> all 4 capability blocks omitted!
+    st2: dict = {}
+    wire2 = assemble_chat_input(
+        base_payload,
+        message,
+        settings,
+        continuation=True,
+        prev_digests=st1["context_digests"],
+        out_state=st2,
+    )
+    meta2 = _extract_metadata(wire2)
+    for omitted in (
+        "owner_chat_actions",
+        "owner_chat_action_hint",
+        "voice_reply_hint",
+        "web_search_hint",
+        "module_context",
+    ):
+        assert omitted not in meta2
+    assert st2["context_digests"] == st1["context_digests"]
+
+    # Turn 3 with web_search_requested=True re-emits web_search_hint; Turn 4 omits it again.
+    st3: dict = {}
+    wire3 = assemble_chat_input(
+        {**base_payload, "web_search_requested": True},
+        message,
+        settings,
+        continuation=True,
+        prev_digests=st2["context_digests"],
+        out_state=st3,
+    )
+    meta3 = _extract_metadata(wire3)
+    assert "明确要求你联网核实" in meta3["web_search_hint"]
+    assert "owner_chat_actions" not in meta3
+    st4: dict = {}
+    wire4 = assemble_chat_input(
+        base_payload,
+        message,
+        settings,
+        continuation=True,
+        prev_digests=st3["context_digests"],
+        out_state=st4,
+    )
+    assert "web_search_hint" not in _extract_metadata(wire4)
+
+    # Turn 5 with changed owner_chat_actions re-emits; Turn 6 with empty actions emits [] stub once.
+    st5: dict = {}
+    wire5 = assemble_chat_input(
+        {**base_payload, "owner_chat_actions": actions_v2},
+        message,
+        settings,
+        continuation=True,
+        prev_digests=st4["context_digests"],
+        out_state=st5,
+    )
+    assert _extract_metadata(wire5)["owner_chat_actions"] == actions_v2
+    st6: dict = {}
+    wire6 = assemble_chat_input(
+        {**base_payload, "owner_chat_actions": []},
+        message,
+        settings,
+        continuation=True,
+        prev_digests=st5["context_digests"],
+        out_state=st6,
+    )
+    assert _extract_metadata(wire6)["owner_chat_actions"] == []
+    assert "owner_actions" not in st6["context_digests"]
+
+    # 4. Tight budget trimming reverts digest so the next turn still emits trimmed capabilities.
+    tight_settings = Settings(_env_file=None, **{**settings.model_dump(), "chat_tail_tokens": 520})
+    st_tight: dict = {}
+    wire_tight = assemble_chat_input(
+        {**base_payload, "module_context": {"hands": "x" * 1600}},
+        message,
+        tight_settings,
+        out_state=st_tight,
+    )
+    meta_tight = _extract_metadata(wire_tight)
+    assert "module_context" not in meta_tight
+    assert "module_ctx" not in st_tight["context_digests"]
