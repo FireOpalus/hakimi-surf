@@ -657,7 +657,7 @@ requests = [
 
 [[package]]
 name = "google-genai"
-version = "3.2.0"
+version = "3.11.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -671,9 +671,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6b/fa/041ef12c71d6e150d8fb99049847388aa0d349d98a7c67614746a7b6ef65/google_genai-3.2.0.tar.gz", hash = "sha256:b848937937b7b72594e75c57f01618ca201275afaedbfd717c004434ebf592f5", size = 826292, upload-time = "2026-11-11T17:49:09.168Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0b/8c/c66b2735e6a7c4239a5adddd37382381e6b63feb4592d044c6e7b192296c/google_genai-3.11.1.tar.gz", hash = "sha256:b6f9e516e0ac2bc180dc9c9f20b34e270c0ebb7e9cde5fadb7f19ebb9f6efaa4", size = 938605, upload-time = "2026-12-16T23:33:52.895Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/72/23/28319604be07dfce63a2ed84453fb6528011fe20ed1fc2b14514c88ce285/google_genai-3.2.0-py3-none-any.whl", hash = "sha256:4d7289b050ae2fec5cf1e2b4775f59de1730a9bacd714b4b33a11075f929f0da", size = 1363836, upload-time = "2026-11-11T17:49:07.352Z" },
+    { url = "https://files.pythonhosted.org/packages/10/cc/fda763ad38307bf6863fcb561fddadd77fce35d33c64936c8b2fb6943339/google_genai-3.11.1-py3-none-any.whl", hash = "sha256:00a4c01909a578d57c6dfabfde38dc38f485b3bb20881a4b5c5adc7b88d65f54", size = 1580695, upload-time = "2026-12-16T23:33:51.03Z" },
 ]
 
 [[package]]
@@ -720,7 +720,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=44,<50" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "google-auth", specifier = ">=2.40,<3" },
-    { name = "google-genai", specifier = ">=3.2.0,<4" },
+    { name = "google-genai", specifier = ">=3.9.0,<4" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "pillow", specifier = ">=12,<13" },
     { name = "pydantic-settings", specifier = ">=2.7,<3" },

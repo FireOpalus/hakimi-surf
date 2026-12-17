@@ -31,6 +31,9 @@ from .gemini_wire import (
     COMPRESSION_INSTRUCTION,
     DIARY_INSTRUCTION,
     DIGEST_LONGNICK_RESPONSE_SCHEMA,
+    GEMINI4_CACHE_WRITE_EFFECTIVE_DATE,
+    GEMINI4_CACHE_WRITE_MIN_INPUT_TOKENS,
+    GEMINI4_CACHE_WRITE_MULTIPLIER,
     LIFE_PLAN_INSTRUCTION,
     LIFE_PLAN_RESPONSE_SCHEMA,
     OWNER_COMPANION_INSTRUCTION,
@@ -48,6 +51,7 @@ from .gemini_wire import (
     WireLedgerPost,
     WireLifeIntent,
     WireLifePlan,
+    _extract_cache_write_tokens,
     _extract_usage_fields,
     _FreeTierFallback,
     _supports_provider_kwarg,
@@ -72,6 +76,9 @@ __all__ = [
     "CallSpec",
     "DIARY_INSTRUCTION",
     "DIGEST_LONGNICK_RESPONSE_SCHEMA",
+    "GEMINI4_CACHE_WRITE_EFFECTIVE_DATE",
+    "GEMINI4_CACHE_WRITE_MIN_INPUT_TOKENS",
+    "GEMINI4_CACHE_WRITE_MULTIPLIER",
     "GenerateRequest",
     "GenerationTimeout",
     "GeminiGateway",
@@ -94,6 +101,7 @@ __all__ = [
     "WireLifeIntent",
     "WireLifePlan",
     "_FreeTierFallback",
+    "_extract_cache_write_tokens",
     "_extract_usage_fields",
     "_supports_provider_kwarg",
     "_validate_audios",
@@ -139,8 +147,8 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         vertex_chat_client: Any = None,
         embedding_client: EmbeddingClient | None = None,
     ):
-        if tuple(int(p) for p in version("google-genai").split(".")[:3]) < (3, 2, 0):
-            raise RuntimeError("google-genai >= 3.2.0 is required")
+        if tuple(int(p) for p in version("google-genai").split(".")[:3]) < (3, 9, 0):
+            raise RuntimeError("google-genai >= 3.9.0 is required")
         self.s, self.store = settings, store
         self._owned = decision_client is None and chat_client is None
         self._transports: list[httpx.AsyncClient] = []
@@ -680,9 +688,63 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         if self._owned_embeddings and getattr(self, "embeddings", None) is not None:
             await self.embeddings.close()
 
+    @staticmethod
+    def _pricing_now() -> datetime:
+        return datetime.now(UTC)
+
+    @staticmethod
+    def _is_cache_write_billable_lane(model_lane: str | None) -> bool:
+        return bool(model_lane) and model_lane not in {"decision", "embedding"}
+
+    @staticmethod
+    def _cache_write_billing_active(priced_at: datetime | None = None) -> bool:
+        ts = priced_at or datetime.now(UTC)
+        if ts.tzinfo is not None:
+            ts = ts.astimezone(UTC)
+        return ts.date().isoformat() >= GEMINI4_CACHE_WRITE_EFFECTIVE_DATE
+
+    @classmethod
+    def _cache_write_tokens(
+        cls,
+        usage: TokenUsage | None,
+        *,
+        priced_at: datetime | None = None,
+        cache_write_enabled: bool = True,
+    ) -> int:
+        if usage is None or not cls._cache_write_billing_active(priced_at):
+            return 0
+        if not cls._is_cache_write_billable_lane(usage.model_lane):
+            return 0
+        uncached = max(0, usage.input_tokens - (usage.cached_tokens or 0))
+        if usage.cache_write_tokens is not None:
+            return min(uncached, usage.cache_write_tokens)
+        if cache_write_enabled and usage.input_tokens >= GEMINI4_CACHE_WRITE_MIN_INPUT_TOKENS:
+            return uncached
+        return 0
+
+    @classmethod
+    def _cache_write_surcharge(
+        cls,
+        usage: TokenUsage | None,
+        rates: tuple[Decimal, Decimal],
+        *,
+        priced_at: datetime | None = None,
+        cache_write_enabled: bool = True,
+    ) -> Decimal:
+        write_tokens = cls._cache_write_tokens(
+            usage,
+            priced_at=priced_at,
+            cache_write_enabled=cache_write_enabled,
+        )
+        if write_tokens <= 0 or rates[0] <= 0:
+            return Decimal(0)
+        return write_tokens * rates[0] * (GEMINI4_CACHE_WRITE_MULTIPLIER - Decimal(1)) / 1_000_000
+
     def _price(self, lane: str, *, at=None) -> tuple[Decimal, Decimal]:
         if lane == "decision":
             return self.s.decision_input_usd_per_m, Decimal(0)
+        if lane == "embedding":
+            return self.s.embedding_input_usd_per_m, Decimal(0)
         if lane in FLEX_MODELS:
             base = self._price(FLEX_MODELS[lane], at=at)
             return base[0] / 2, base[1] / 2
@@ -739,6 +801,13 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
             isinstance(incoming, bool) or not isinstance(incoming, int) or cached > incoming
         ):
             cached = None
+        cache_write = optional_count(_extract_cache_write_tokens(result))
+        if cache_write is not None and (
+            isinstance(incoming, bool)
+            or not isinstance(incoming, int)
+            or cache_write > incoming - (cached or 0)
+        ):
+            cache_write = None
         level = thinking_level if thinking_level in VALID_THINKING_LEVELS else None
         try:
             return TokenUsage(
@@ -746,14 +815,19 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
                 output_tokens=outgoing,
                 cached_tokens=cached,
                 thought_tokens=optional_count(raw_thought),
-                model_lane=model_lane if model_lane in MODEL_LANES else "interaction",
+                model_lane=(
+                    model_lane
+                    if (model_lane in MODEL_LANES or model_lane == "embedding")
+                    else "interaction"
+                ),
                 thinking_level=level,
+                cache_write_tokens=cache_write,
             )
         except ValueError:
             return None
 
     def _cached_input_rate(self, model_lane: str, *, priced_at=None) -> Decimal | None:
-        if model_lane == "decision":
+        if model_lane in {"decision", "embedding"}:
             return None
         if model_lane in FLEX_MODELS:
             return self._cached_input_rate(FLEX_MODELS[model_lane], priced_at=priced_at) / 2
@@ -794,7 +868,11 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
     ):
         if actual is None:
             return None
-        if usage is None or usage.model_lane == "decision" or not usage.cached_tokens:
+        if (
+            usage is None
+            or usage.model_lane in {"decision", "embedding"}
+            or not usage.cached_tokens
+        ):
             return actual
         cached_rate = self._cached_input_rate(usage.model_lane, priced_at=priced_at)
         if cached_rate is None:
@@ -1070,6 +1148,7 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         free_fallback_eligible: bool = False,
         vertex_fallback_eligible: bool = False,
         chain_input_floor: int = 0,
+        cache_write_enabled: bool = True,
     ) -> Any:
         spec = CallSpec(
             subject=subject,
@@ -1102,5 +1181,6 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
             free_fallback_eligible=free_fallback_eligible,
             vertex_fallback_eligible=vertex_fallback_eligible,
             chain_input_floor=chain_input_floor,
+            cache_write_enabled=cache_write_enabled,
         )
         return await self._execute_call(spec)

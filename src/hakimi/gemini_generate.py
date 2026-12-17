@@ -128,6 +128,7 @@ class _PreparedGeneration:
     scope: str
     sandbox_mode: bool
     stateful_chat: bool
+    cache_write_enabled: bool
     epoch: Any
     trim_version: Any
     review: DigestReviewCredit | None
@@ -588,6 +589,7 @@ def _prepare_generation(gateway: Any, req: GenerateRequest) -> _PreparedGenerati
         scope=scope,
         sandbox_mode=sandbox_mode,
         stateful_chat=stateful_chat,
+        cache_write_enabled=stateful_chat,
         epoch=req.payload.get("session_epoch", 0),
         trim_version=req.payload.get("history_revision", 0),
         review=review,

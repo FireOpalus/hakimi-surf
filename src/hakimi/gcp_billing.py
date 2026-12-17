@@ -344,6 +344,56 @@ def _parse_point_int(point: dict[str, Any]) -> int:
     return 0
 
 
+_MONITORING_INPUT_TYPES = frozenset({"input", "prompt", "input_tokens"})
+_MONITORING_OUTPUT_TYPES = frozenset({"output", "candidates", "output_tokens"})
+_MONITORING_THOUGHT_TYPES = frozenset({"thought", "thoughts", "thought_tokens", "reasoning"})
+_MONITORING_CACHE_WRITE_TYPES = frozenset(
+    {
+        "cache_write",
+        "cache_writes",
+        "cache_write_input",
+        "cache_write_tokens",
+        "cached_write",
+        "cached_content_write",
+        "cache_creation",
+        "cache_creation_input",
+        "cache_creation_tokens",
+        "cache_creation_input_tokens",
+    }
+)
+_MONITORING_CACHE_READ_TYPES = frozenset(
+    {
+        "cached",
+        "cached_content",
+        "cached_content_read",
+        "cache_read",
+        "cache_read_input",
+        "cache_read_tokens",
+        "cached_input",
+        "cached_tokens",
+    }
+)
+
+
+def _classify_monitoring_token_type(raw_type: Any) -> str | None:
+    tok_type = str(raw_type or "").strip().lower().replace("-", "_")
+    if not tok_type:
+        return None
+    if tok_type in _MONITORING_INPUT_TYPES:
+        return "input_tokens"
+    if tok_type in _MONITORING_OUTPUT_TYPES:
+        return "output_tokens"
+    if tok_type in _MONITORING_THOUGHT_TYPES:
+        return "thought_tokens"
+    if tok_type in _MONITORING_CACHE_WRITE_TYPES or (
+        "cache" in tok_type and ("write" in tok_type or "creat" in tok_type)
+    ):
+        return "cache_write_tokens"
+    if tok_type in _MONITORING_CACHE_READ_TYPES:
+        return "cached_tokens"
+    return None
+
+
 def _classify_monitoring_drift(local_total: int, official_total: int) -> tuple[int, float, str]:
     delta_tokens = local_total - official_total
     if local_total == 0 and official_total == 0:
@@ -716,6 +766,7 @@ class GcpBillingManager:
                     "output_tokens": 0,
                     "thought_tokens": 0,
                     "cached_tokens": 0,
+                    "cache_write_tokens": 0,
                     "total_tokens": 0,
                     "by_model": [],
                 },
@@ -724,7 +775,7 @@ class GcpBillingManager:
                 "delta_tokens": None,
                 "drift_ratio": None,
             }
-        official = snap.get("official") or {}
+        official = {"cache_write_tokens": 0, **(snap.get("official") or {})}
         official_total = int(official.get("total_tokens") or 0)
         local_total = int(local_vertex.get("total_tokens") or 0)
         delta_tokens, drift_ratio, status = _classify_monitoring_drift(local_total, official_total)
@@ -1238,6 +1289,7 @@ class GcpBillingManager:
             output_tokens = 0
             thought_tokens = 0
             cached_tokens = 0
+            cache_write_tokens = 0
             by_model_map: dict[str, dict[str, int]] = {}
             for ts in all_series:
                 metric_labels = (
@@ -1250,7 +1302,7 @@ class GcpBillingManager:
                     if isinstance(ts.get("resource"), dict)
                     else {}
                 )
-                tok_type = str(metric_labels.get("type") or "").strip().lower()
+                tok_bucket = _classify_monitoring_token_type(metric_labels.get("type"))
                 model_id = (
                     str(
                         res_labels.get("model_user_id")
@@ -1268,26 +1320,24 @@ class GcpBillingManager:
                         "output_tokens": 0,
                         "thought_tokens": 0,
                         "cached_tokens": 0,
+                        "cache_write_tokens": 0,
                     },
                 )
-                if tok_type in {"input", "prompt", "input_tokens"}:
+                if tok_bucket == "input_tokens":
                     input_tokens += pts_sum
                     bucket["input_tokens"] += pts_sum
-                elif tok_type in {"output", "candidates", "output_tokens"}:
+                elif tok_bucket == "output_tokens":
                     output_tokens += pts_sum
                     bucket["output_tokens"] += pts_sum
-                elif tok_type in {"thought", "thoughts", "thought_tokens", "reasoning"}:
+                elif tok_bucket == "thought_tokens":
                     thought_tokens += pts_sum
                     bucket["thought_tokens"] += pts_sum
-                elif tok_type in {
-                    "cached",
-                    "cached_content",
-                    "cache_read",
-                    "cached_input",
-                    "cached_tokens",
-                }:
+                elif tok_bucket == "cached_tokens":
                     cached_tokens += pts_sum
                     bucket["cached_tokens"] += pts_sum
+                elif tok_bucket == "cache_write_tokens":
+                    cache_write_tokens += pts_sum
+                    bucket["cache_write_tokens"] += pts_sum
 
             by_model = []
             for model_id in sorted(by_model_map):
@@ -1307,6 +1357,7 @@ class GcpBillingManager:
                 "output_tokens": output_tokens,
                 "thought_tokens": thought_tokens,
                 "cached_tokens": cached_tokens,
+                "cache_write_tokens": cache_write_tokens,
                 "total_tokens": official_total,
                 "by_model": by_model,
             }

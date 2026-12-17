@@ -27,11 +27,18 @@ class TokenUsage:
         "embedding",
     ] = "interaction"
     thinking_level: ThinkingLevelValue | None = None
+    cache_write_tokens: int | None = None
 
     def __post_init__(self):
-        for name in ("input_tokens", "output_tokens", "cached_tokens", "thought_tokens"):
+        for name in (
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "thought_tokens",
+            "cache_write_tokens",
+        ):
             value = getattr(self, name)
-            if value is None and name in {"cached_tokens", "thought_tokens"}:
+            if value is None and name in {"cached_tokens", "thought_tokens", "cache_write_tokens"}:
                 continue
             if (
                 isinstance(value, bool)
@@ -41,6 +48,10 @@ class TokenUsage:
                 raise ValueError("Invalid observed token count")
         if self.cached_tokens is not None and self.cached_tokens > self.input_tokens:
             raise ValueError("Cached tokens cannot exceed input tokens")
+        if self.cache_write_tokens is not None:
+            max_write = self.input_tokens - (self.cached_tokens or 0)
+            if self.cache_write_tokens > max_write:
+                raise ValueError("Cache write tokens cannot exceed uncached input tokens")
         if (
             self.model_lane not in {"interaction", "embedding"}
             and self.model_lane not in MODEL_LANES

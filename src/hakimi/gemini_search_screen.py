@@ -184,6 +184,7 @@ class _GeminiSearchScreenMixin:
                         stream=False,
                         background=False,
                         automatic_continuation=False,
+                        cache_control={"mode": "off"},
                         system_instruction=SEARCH_INSTRUCTION,
                         input=untrusted_input({"public_search_question": query}),
                         tools=[{"type": "google_search", "search_types": ["web_search"]}],
@@ -216,6 +217,7 @@ class _GeminiSearchScreenMixin:
                     fallback_additional=Decimal(0),
                     call_state=call_state,
                     thinking_level=search_level,
+                    cache_write_enabled=False,
                 )
 
             google_exc: Rejected | None = None
@@ -425,6 +427,7 @@ class _GeminiSearchScreenMixin:
                 call_state = {"dispatched": False}
                 raw_holder: dict[str, Any] = {}
                 gc_thinking = "high" if read_level == "xhigh" else read_level
+                # Omit cache_control: _GenerateContentConfig_to_vertex raises ValueError.
                 gc_config = types.GenerateContentConfig(
                     system_instruction=URL_CONTEXT_INSTRUCTION,
                     max_output_tokens=1536,
@@ -474,6 +477,7 @@ class _GeminiSearchScreenMixin:
                         hasattr(self, "_vertex_fallback_available")
                         and self._vertex_fallback_available()
                     ),
+                    cache_write_enabled=True,
                 )
                 return normalized, raw_holder.get("resp")
 
@@ -488,6 +492,7 @@ class _GeminiSearchScreenMixin:
                         stream=False,
                         background=False,
                         automatic_continuation=False,
+                        cache_control={"mode": "off"},
                         system_instruction=URL_CONTEXT_INSTRUCTION,
                         input=prompt_text,
                         tools=[{"type": "url_context"}],
@@ -521,6 +526,7 @@ class _GeminiSearchScreenMixin:
                     fallback_additional=Decimal(0),
                     call_state=call_state,
                     thinking_level=read_level,
+                    cache_write_enabled=False,
                 )
 
             if use_vertex:

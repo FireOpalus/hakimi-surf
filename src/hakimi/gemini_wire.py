@@ -22,6 +22,9 @@ VERTEX_PRIORITY_PAYGO_HEADERS: dict[str, str] = {
     "X-Vertex-AI-LLM-Shared-Request-Type": "priority",
 }
 VERTEX_PRIORITY_PRICE_MULTIPLIER = Decimal("1.8")
+GEMINI4_CACHE_WRITE_MULTIPLIER = Decimal("1.25")
+GEMINI4_CACHE_WRITE_EFFECTIVE_DATE = "2027-01-12"
+GEMINI4_CACHE_WRITE_MIN_INPUT_TOKENS = 4096
 
 DIARY_INSTRUCTION = """你正在写吉米奈喵（哈基米）自己的每日冲浪观察手账，不是实时聊天回复。
 结合给定的公开巡逻摘要（public_summaries）、白名单聊天摘录（chat_excerpts）与活动计数，
@@ -410,6 +413,48 @@ def _extract_usage_fields(result: Any) -> tuple[Any, Any, Any, Any, Any] | None:
             getattr(um, "cached_content_token_count", None),
             getattr(um, "total_token_count", None),
         )
+    return None
+
+
+_USAGE_CACHE_WRITE_ATTRS = (
+    "total_cache_write_tokens",
+    "cache_write_tokens",
+    "total_cache_creation_tokens",
+    "cache_creation_tokens",
+    "cache_write_token_count",
+    "cache_creation_token_count",
+)
+_USAGE_METADATA_CACHE_WRITE_ATTRS = (
+    "cache_write_token_count",
+    "cached_content_write_token_count",
+    "cache_creation_token_count",
+    "cache_creation_input_token_count",
+    "cache_write_tokens",
+    "cache_creation_tokens",
+)
+
+
+def _read_attr_or_key(obj: Any, name: str) -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _extract_cache_write_tokens(result: Any) -> Any:
+    usage = getattr(result, "usage", None)
+    if usage is not None:
+        for name in _USAGE_CACHE_WRITE_ATTRS:
+            value = _read_attr_or_key(usage, name)
+            if value is not None:
+                return value
+        return None
+    um = getattr(result, "usage_metadata", None)
+    if um is not None:
+        for name in _USAGE_METADATA_CACHE_WRITE_ATTRS:
+            value = _read_attr_or_key(um, name)
+            if value is not None:
+                return value
+        return None
     return None
 
 
