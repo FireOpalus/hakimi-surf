@@ -288,7 +288,14 @@ async def test_critical_health_no_safe_food_at_day_breaks_bread_retry_loop() -> 
         await p.close()
 
 
-async def test_manual_stop_survives_cruise_and_milestones_but_idle_does_not_hold() -> None:
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"reflex_modes": ["manual_hold", "auto_eat"]},
+        {"reflex_modes": ["auto_eat"], "manual_hold": True},
+    ],
+)
+async def test_manual_stop_survives_cruise_and_milestones_but_idle_does_not_hold(flags) -> None:
     calls = []
 
     async def bridge(_verb: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -297,13 +304,14 @@ async def test_manual_stop_survives_cruise_and_milestones_but_idle_does_not_hold
 
     p = make_unit_mc_plugin(bridge=bridge)
     try:
-        p.apply_snapshot(solo(reflex_modes=["manual_hold", "auto_eat"]))
+        p.apply_snapshot(solo(**flags))
         assert "manual_hold" in p.snapshot.reflex_modes
         p.brain.on_milestone("mc_health_alert", {"health": 5})
         await p.brain.step_once("milestone_event")
         await p.brain.step_once("cruise")
         assert not calls
-        p.apply_snapshot(solo())
+        p.ingest_rpc_snapshot({"manual_hold": False})
+        assert p.snapshot.reflex_modes == ["auto_eat"]
         for source, player, expected in (("cruise", "", "idle"), ("player_chat", "Friend", "stop")):
             await p.brain._apply_decision(
                 McBrainDecision(action="stay"),
