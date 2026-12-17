@@ -453,6 +453,7 @@ class ProviderCascadeExecutor:
         if prepared.active_response_schema is not None:
             config_kwargs["response_mime_type"] = "application/json"
             config_kwargs["response_json_schema"] = prepared.active_response_schema
+        # Omit cache_control: _GenerateContentConfig_to_vertex raises ValueError on Vertex.
         gc_config = types.GenerateContentConfig(**config_kwargs)
         gc_contents = self._build_vertex_gc_contents(reserve_data)
         if prepared.use_stream:
@@ -493,6 +494,8 @@ class ProviderCascadeExecutor:
             },
             **extra_kwargs,
         }
+        if not prepared.cache_write_enabled:
+            kwargs["cache_control"] = {"mode": "off"}
         if wire.prev_id:
             kwargs["previous_interaction_id"] = wire.prev_id
         if prepared.active_response_schema is not None:
@@ -635,6 +638,8 @@ class ProviderCascadeExecutor:
             service_tier=vertex_tier if target.use_vertex else None,
             vertex_fallback_eligible=target.use_vertex
             and self.gateway._vertex_fallback_available(),
+            cache_write_enabled=prepared.cache_write_enabled
+            or (target.use_vertex and not target.try_interactions),
         )
 
     async def _maybe_retry_stale_chain(

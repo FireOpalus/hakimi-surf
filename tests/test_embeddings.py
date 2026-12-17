@@ -127,14 +127,16 @@ class _FakeGenAIClient:
         self.closed = True
 
 
-def _vertex_predict_response(vectors: list[list[float]], token_counts: list[int] | None = None):
-    predictions = []
-    for idx, vec in enumerate(vectors):
-        emb: dict = {"values": vec}
-        if token_counts is not None:
-            emb["statistics"] = {"token_count": float(token_counts[idx]), "truncated": False}
-        predictions.append({"embeddings": emb})
-    return {"predictions": predictions}
+def _vertex_batch_embed_response(
+    vectors: list[list[float]], *, prompt_token_count: int | None = None
+):
+    body: dict = {"embeddings": [{"values": vec} for vec in vectors]}
+    if prompt_token_count is not None:
+        body["usageMetadata"] = {
+            "promptTokenCount": prompt_token_count,
+            "totalTokenCount": prompt_token_count,
+        }
+    return body
 
 
 def _mldev_batch_response(vectors: list[list[float]]):
@@ -465,9 +467,9 @@ async def test_vertex_first_wire_contract_and_billing_settlement(settings, store
         vertex_requests.append((str(request.url), body))
         return httpx.Response(
             200,
-            json=_vertex_predict_response(
+            json=_vertex_batch_embed_response(
                 [[3.0, 4.0, 0.0, 0.0], [0.0, 0.0, 5.0, 12.0]],
-                token_counts=[10, 15],
+                prompt_token_count=25,
             ),
         )
 
@@ -499,10 +501,12 @@ async def test_vertex_first_wire_contract_and_billing_settlement(settings, store
 
         url, payload = vertex_requests[0]
         assert "us-central1-aiplatform.googleapis.com" in url
-        assert "publishers/google/models/gemini-embedding-001:predict" in url
-        assert payload["parameters"]["outputDimensionality"] == 4
-        assert payload["instances"][0]["task_type"] == "RETRIEVAL_DOCUMENT"
-        assert payload["instances"][0]["content"] == "哈基米喜欢小鱼干"
+        assert "publishers/google/models/gemini-embedding-001:batchEmbedContents" in url
+        assert len(payload["requests"]) == 2
+        assert payload["requests"][0]["embedContentConfig"]["outputDimensionality"] == 4
+        assert payload["requests"][0]["embedContentConfig"]["taskType"] == "RETRIEVAL_DOCUMENT"
+        assert payload["requests"][0]["content"]["parts"][0]["text"] == "哈基米喜欢小鱼干"
+        assert payload["requests"][1]["content"]["parts"][0]["text"] == "今天在MC挖了钻石"
 
         # Verify L2 normalization applied to output vectors.
         _, v0 = unpack_semantic_vector(blobs[0])

@@ -13,6 +13,10 @@ from decimal import Decimal
 from typing import Any, Literal
 
 from .context_budget import estimate_tokens
+from .gemini_wire import (
+    GEMINI4_CACHE_WRITE_MIN_INPUT_TOKENS,
+    GEMINI4_CACHE_WRITE_MULTIPLIER,
+)
 from .provider_diagnostics import MAX_ATTEMPTS
 from .security import Rejected
 from .store import DigestReviewCredit
@@ -55,6 +59,7 @@ class CallSpec:
     free_fallback_eligible: bool = False
     vertex_fallback_eligible: bool = False
     chain_input_floor: int = 0
+    cache_write_enabled: bool = True
 
     def keyword_args(self) -> dict[str, Any]:
         """Build keyword arguments matching `GeminiGateway._call` for transparent forwarding."""
@@ -80,6 +85,7 @@ class CallSpec:
             "attempts": self.attempts,
             "free_fallback_eligible": self.free_fallback_eligible,
             "vertex_fallback_eligible": self.vertex_fallback_eligible,
+            "cache_write_enabled": self.cache_write_enabled,
         }
         if self.digest_review is not None:
             kwargs["digest_review"] = self.digest_review
@@ -168,6 +174,7 @@ class _BudgetLease:
         *,
         serialized: str | None = None,
         byte_count: int | None = None,
+        priced_at: datetime | None = None,
     ) -> None:
         self.gateway = gateway
         self.spec = spec
@@ -175,7 +182,8 @@ class _BudgetLease:
             serialized = json.dumps(spec.input_payload, ensure_ascii=False)
         self.serialized = serialized
         self.byte_count = len(serialized.encode("utf-8")) if byte_count is None else byte_count
-        self.priced_at: datetime = datetime.now(UTC)
+        self._fixed_priced_at: datetime | None = priced_at
+        self.priced_at: datetime = priced_at or datetime.now(UTC)
         self.base_rates: tuple[Decimal, Decimal] = (Decimal(0), Decimal(0))
         self.effective_multiplier: Decimal = Decimal(1)
         self.rates: tuple[Decimal, Decimal] = (Decimal(0), Decimal(0))
@@ -193,7 +201,13 @@ class _BudgetLease:
 
     async def __aenter__(self) -> _BudgetLease:
         spec = self.spec
-        self.priced_at = datetime.now(UTC)
+        self.priced_at = (
+            self._fixed_priced_at
+            if self._fixed_priced_at is not None
+            else self.gateway._pricing_now()
+            if hasattr(self.gateway, "_pricing_now")
+            else datetime.now(UTC)
+        )
         self.base_rates = (
             spec.price_override
             if spec.price_override is not None
@@ -212,8 +226,15 @@ class _BudgetLease:
             if spec.chain_input_floor > 0
             else base_input_tokens
         )
+        reserve_input_rate = self.rates[0]
+        if (
+            spec.cache_write_enabled
+            and self.gateway._is_cache_write_billable_lane(spec.model_lane)
+            and self.gateway._cache_write_billing_active(self.priced_at)
+        ):
+            reserve_input_rate = self.rates[0] * GEMINI4_CACHE_WRITE_MULTIPLIER
         self.reserve_usd = (
-            (input_tokens_reserve + spec.image_tokens) * self.rates[0]
+            (input_tokens_reserve + spec.image_tokens) * reserve_input_rate
             + spec.output_cap * self.rates[1]
         ) / 1_000_000 + spec.additional_reserve
 
@@ -294,6 +315,12 @@ class _BudgetLease:
         elif result is not None and usage is not None:
             est_out = usage.output_tokens + min(spec.output_cap, 256)
             gross = (usage.input_tokens * active_rates[0] + est_out * active_rates[1]) / 1_000_000
+            gross += self.gateway._cache_write_surcharge(
+                usage,
+                active_rates,
+                priced_at=self.priced_at,
+                cache_write_enabled=spec.cache_write_enabled,
+            )
             disc = self.gateway._discounted(
                 gross,
                 usage,
@@ -319,7 +346,15 @@ class _BudgetLease:
                 )
                 else 0
             )
-            in_cost = (in_tokens - cached_in) * active_rates[0] + cached_in * (
+            uncached_in_rate = active_rates[0]
+            if (
+                spec.cache_write_enabled
+                and in_tokens >= GEMINI4_CACHE_WRITE_MIN_INPUT_TOKENS
+                and self.gateway._is_cache_write_billable_lane(spec.model_lane)
+                and self.gateway._cache_write_billing_active(self.priced_at)
+            ):
+                uncached_in_rate = active_rates[0] * GEMINI4_CACHE_WRITE_MULTIPLIER
+            in_cost = (in_tokens - cached_in) * uncached_in_rate + cached_in * (
                 effective_cached_rate or Decimal(0)
             )
             if spec.output_cap <= 0:
@@ -370,6 +405,13 @@ class _BudgetLease:
                 settle_rates = self.base_rates
             token_actual = self.gateway._actual(result, settle_rates)
             usage = self.gateway._usage(result, spec.model_lane, thinking_level=spec.thinking_level)
+            if token_actual is not None:
+                token_actual = token_actual + self.gateway._cache_write_surcharge(
+                    usage,
+                    settle_rates,
+                    priced_at=self.priced_at,
+                    cache_write_enabled=spec.cache_write_enabled,
+                )
             actual = token_actual
             if spec.additional_actual is not None:
                 extra = spec.additional_actual(result)
