@@ -487,8 +487,8 @@ async def test_vertex_interactions_vs_vertex_generate_content_stateless_cache_co
                 "plugin_instruction": "输出动作",
             }
 
-        # (a) Vertex Interactions: real SDK serializes cache_control={"mode": "off"},
-        #     and CallSpec receives cache_write_enabled=False.
+        # (a) Vertex Interactions: Gemini Enterprise Agent Platform rejects cache_control
+        #     with HTTP 400, so omit cache_control and keep conservative cache_write_enabled=True.
         await gw.routing.set_config(
             {
                 **gw.routing.config.model_dump(mode="json"),
@@ -500,10 +500,10 @@ async def test_vertex_interactions_vs_vertex_generate_content_stateless_cache_co
         inter_bodies = [b for p, b in vertex_requests if p.endswith("interactions")]
         assert len(inter_bodies) == 1
         assert inter_bodies[0]["store"] is False
-        assert inter_bodies[0]["cache_control"] == {"mode": "off"}
+        assert "cache_control" not in inter_bodies[0]
         gen_calls = [c for c in spy if c["audit_stage"] == "generation"]
         assert gen_calls[-1]["provider"] == "vertex_paid"
-        assert gen_calls[-1]["cache_write_enabled"] is False
+        assert gen_calls[-1]["cache_write_enabled"] is True
 
         # (b) Vertex GenerateContent: real SDK omits cache_control (no ValueError from
         #     _GenerateContentConfig_to_vertex), and CallSpec keeps cache_write_enabled=True
@@ -578,7 +578,7 @@ async def test_vertex_auto_404_and_gc_to_developer_fallback_cache_write_contract
         assert "Vertex GC" in out
         assert len(vertex_requests) == 2
         assert vertex_requests[0][0].endswith("interactions")
-        assert vertex_requests[0][1]["cache_control"] == {"mode": "off"}
+        assert "cache_control" not in vertex_requests[0][1]
         assert "generateContent" in vertex_requests[1][0]
         assert "cacheControl" not in vertex_requests[1][1]
 

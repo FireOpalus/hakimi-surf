@@ -6,7 +6,7 @@ import asyncio
 import base64
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -27,6 +27,7 @@ from .generation_policy import GenerationPlan, Scenario
 from .provider_diagnostics import MAX_ATTEMPTS, SAFETY_UPSTREAM_CODES
 from .security import Rejected
 from .streaming import StreamProgress, cancellable, upstream_http_status
+from .thinking_policy import PrimaryModel, wire_model_id
 
 _NON_CHAIN_400_CODES = SAFETY_UPSTREAM_CODES | {"INVALID_IMAGE"}
 
@@ -346,7 +347,8 @@ class ProviderCascadeExecutor:
         developer_fallback: bool,
         skip_vertex: bool,
         vertex_tier: Literal["standard", "priority"],
-    ) -> _RouteTarget:
+        model_override: PrimaryModel | None = None,
+    ) -> tuple[_RouteTarget, PrimaryModel]:
         prepared = self.prepared
         use_vertex = (
             not developer_fallback
@@ -365,7 +367,17 @@ class ProviderCascadeExecutor:
             else:
                 raise Rejected("vertex_unavailable")
 
-        model = "gemini-4-" + prepared.selected_model
+        effective_model: PrimaryModel = model_override or prepared.selected_model
+        if (
+            not use_vertex
+            and model_override is None
+            and effective_model == "helium"
+            and hasattr(self.gateway, "_developer_helium_404_cached")
+            and self.gateway._developer_helium_404_cached()
+        ):
+            effective_model = "hydrogen"
+
+        model = wire_model_id(effective_model)
         if use_vertex:
             vertex_loc = (
                 self.gateway.routing.config.vertex_location or "global"
@@ -374,34 +386,42 @@ class ProviderCascadeExecutor:
                 "static-prefix", prepared.system, f"vertex:{vertex_loc}:{model}"
             )
             proto = self.gateway.routing.config.vertex_protocol
-            return _RouteTarget(
-                use_vertex=True,
-                vertex_client=vertex_client,
-                model=model,
-                system_digest=system_digest,
-                provider_name="vertex_paid",
-                try_interactions=proto != "generate_content"
-                and not (proto == "auto" and self.vertex_interactions_404),
-                allow_404_gc_fallback=proto == "auto",
-                vertex_headers=(
-                    dict(VERTEX_PRIORITY_PAYGO_HEADERS)
-                    if vertex_tier == "priority"
-                    else dict(VERTEX_STANDARD_PAYGO_HEADERS)
+            return (
+                _RouteTarget(
+                    use_vertex=True,
+                    vertex_client=vertex_client,
+                    model=model,
+                    system_digest=system_digest,
+                    provider_name="vertex_paid",
+                    try_interactions=proto != "generate_content"
+                    and not (proto == "auto" and self.vertex_interactions_404),
+                    allow_404_gc_fallback=proto == "auto",
+                    vertex_headers=(
+                        dict(VERTEX_PRIORITY_PAYGO_HEADERS)
+                        if vertex_tier == "priority"
+                        else dict(VERTEX_STANDARD_PAYGO_HEADERS)
+                    ),
+                    price_multiplier=(
+                        VERTEX_PRIORITY_PRICE_MULTIPLIER
+                        if vertex_tier == "priority"
+                        else Decimal(1)
+                    ),
                 ),
-                price_multiplier=(
-                    VERTEX_PRIORITY_PRICE_MULTIPLIER if vertex_tier == "priority" else Decimal(1)
-                ),
+                effective_model,
             )
-        return _RouteTarget(
-            use_vertex=False,
-            vertex_client=None,
-            model=model,
-            system_digest=self.gateway.store.vault.digest("static-prefix", prepared.system),
-            provider_name="gemini_paid",
-            try_interactions=True,
-            allow_404_gc_fallback=False,
-            vertex_headers=None,
-            price_multiplier=Decimal(1),
+        return (
+            _RouteTarget(
+                use_vertex=False,
+                vertex_client=None,
+                model=model,
+                system_digest=self.gateway.store.vault.digest("static-prefix", prepared.system),
+                provider_name="gemini_paid",
+                try_interactions=True,
+                allow_404_gc_fallback=False,
+                vertex_headers=None,
+                price_multiplier=Decimal(1),
+            ),
+            effective_model,
         )
 
     def _build_vertex_gc_contents(self, reserve_data: str) -> Any:
@@ -494,7 +514,7 @@ class ProviderCascadeExecutor:
             },
             **extra_kwargs,
         }
-        if not prepared.cache_write_enabled:
+        if not prepared.cache_write_enabled and not target.use_vertex:
             kwargs["cache_control"] = {"mode": "off"}
         if wire.prev_id:
             kwargs["previous_interaction_id"] = wire.prev_id
@@ -638,8 +658,7 @@ class ProviderCascadeExecutor:
             service_tier=vertex_tier if target.use_vertex else None,
             vertex_fallback_eligible=target.use_vertex
             and self.gateway._vertex_fallback_available(),
-            cache_write_enabled=prepared.cache_write_enabled
-            or (target.use_vertex and not target.try_interactions),
+            cache_write_enabled=prepared.cache_write_enabled or target.use_vertex,
         )
 
     async def _maybe_retry_stale_chain(
@@ -742,20 +761,26 @@ class ProviderCascadeExecutor:
         vertex_tier: Literal["standard", "priority"] = "standard",
         force_no_chain: bool = False,
         dispatch_state: dict[str, bool] | None = None,
+        model_override: PrimaryModel | None = None,
     ) -> Any:
         prepared = self.prepared
         req = prepared.req
+        target, effective_model = self._resolve_route_target(
+            developer_fallback=developer_fallback,
+            skip_vertex=skip_vertex,
+            vertex_tier=vertex_tier,
+            model_override=model_override,
+        )
+        if effective_model == "hydrogen" and active_plan.model_lane in {"helium", "helium_flex"}:
+            active_plan = replace(
+                active_plan,
+                model_lane="memory_flex" if prepared.use_flex_archive else "hydrogen",
+            )
         rows = req.payload.get("recent_messages", [])
         if prepared.chat and active_plan.model_lane == "carbon":
             rows = self.gateway.prefix_runtime.carbon_history(prepared.scope, req.payload)
         self.used_lane = active_plan.model_lane
         self.used_rows = rows
-
-        target = self._resolve_route_target(
-            developer_fallback=developer_fallback,
-            skip_vertex=skip_vertex,
-            vertex_tier=vertex_tier,
-        )
         self.used_system_digest = target.system_digest
         self.used_provider = target.provider_name
 
@@ -806,6 +831,49 @@ class ProviderCascadeExecutor:
         try:
             result = await call_spec.dispatch_via(self.gateway._call)
         except Rejected as exc:
+            last_attempt = self.attempts[-1] if len(self.attempts) > before_call_attempts else None
+            if (
+                not target.use_vertex
+                and effective_model == "helium"
+                and model_override is None
+                and not wire.prev_id
+                and str(exc) == "gemini_unavailable"
+                and last_attempt is not None
+                and last_attempt.get("http_status") == 404
+                and not (progress and progress.started)
+            ):
+                if hasattr(self.gateway, "_mark_developer_helium_404"):
+                    self.gateway._mark_developer_helium_404()
+                cancel_event = req.cancel_event
+                if cancel_event is not None and cancel_event.is_set():
+                    last_attempt["fallback"] = "cancelled"
+                    raise asyncio.CancelledError from None
+                if progress is not None:
+                    progress.dispatched = False
+                    progress.error_code = None
+                try:
+                    retry_result = await self._dispatch_once(
+                        active_plan,
+                        progress,
+                        developer_fallback=developer_fallback,
+                        skip_vertex=skip_vertex,
+                        vertex_tier=vertex_tier,
+                        force_no_chain=True,
+                        dispatch_state=dispatch_state,
+                        model_override="hydrogen",
+                    )
+                except asyncio.CancelledError:
+                    last_attempt["fallback"] = "cancelled"
+                    raise
+                except BaseException:
+                    last_attempt["fallback"] = "failed"
+                    raise
+                last_attempt["fallback"] = (
+                    "succeeded"
+                    if getattr(retry_result, "status", None) == "completed"
+                    else "failed"
+                )
+                return retry_result
             return await self._maybe_retry_stale_chain(
                 exc,
                 active_plan,
@@ -819,6 +887,12 @@ class ProviderCascadeExecutor:
                 dispatch_state=dispatch_state,
             )
 
+        if (
+            not target.use_vertex
+            and effective_model == "helium"
+            and hasattr(self.gateway, "_clear_developer_helium_404")
+        ):
+            self.gateway._clear_developer_helium_404()
         await self._observe_cache_usage(result, active_plan, rows, target.system_digest)
         return result
 

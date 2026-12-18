@@ -350,7 +350,8 @@ async def test_global_primary_controls_manual_and_auto_and_waits_for_carbon(
             assert not future.done() and not calls
             gate.carbon_slots.release()
         await future
-    assert len(calls) == 1 and calls[0]["model"] == "gemini-4-" + model
+    expected_wire = "gemini-helium" if model == "helium" else "gemini-4-" + model
+    assert len(calls) == 1 and calls[0]["model"] == expected_wire
     assert calls[0]["generation_config"]["thinking_level"] == (
         "medium" if model == "carbon" else "high"
     )

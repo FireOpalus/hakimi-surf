@@ -672,10 +672,12 @@ async def test_vertex_fallback_to_gemini_and_usage_metadata_helpers(
     settings.primary_model = model
     gemini_calls = []
 
+    expected_wire = "gemini-helium" if model == "helium" else "gemini-4-" + model
+
     def gemini_handler(request):
         gemini_calls.append(request.url.path)
         if request.url.path.endswith("interactions"):
-            assert json.loads(request.content)["model"] == "gemini-4-" + model
+            assert json.loads(request.content)["model"] == expected_wire
         if request.url.path.endswith("decisions"):
             return httpx.Response(200, json=decision_response())
         resp = interaction_response()
@@ -683,7 +685,7 @@ async def test_vertex_fallback_to_gemini_and_usage_metadata_helpers(
         return httpx.Response(200, json=resp)
 
     def failing_vertex_handler(request):
-        assert "gemini-4-" + model in request.url.path
+        assert expected_wire in request.url.path
         return httpx.Response(503, json={"error": {"code": 503, "message": "vertex down"}})
 
     (dec_client, chat_client), g_transports = _client_pair(gemini_handler)
