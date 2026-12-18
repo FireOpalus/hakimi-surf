@@ -42,7 +42,7 @@ from .routing import RouteDecision, select_tier
 from .security import Rejected
 from .store import DigestReviewCredit
 from .streaming import cancellable
-from .thinking_policy import preferences, supported_level
+from .thinking_policy import PrimaryModel, preferences, supported_level, wire_model_id
 from .url_context import (
     URL_CONTEXT_INSTRUCTION,
     build_url_context_prompt,
@@ -169,17 +169,24 @@ class _GeminiSearchScreenMixin:
         retried = False
         try:
             policy = preferences(self.s)
-            search_level = supported_level(
-                policy.primary_model, policy.scene_levels.get("web.search", "medium")
+            raw_search_level = policy.scene_levels.get("web.search", "medium")
+            dev_helium_cached = bool(
+                policy.primary_model == "helium"
+                and hasattr(self, "_developer_helium_404_cached")
+                and self._developer_helium_404_cached()
+            )
+            active_search_model: PrimaryModel = (
+                "hydrogen" if dev_helium_cached else policy.primary_model
             )
 
-            async def run_google_once():
+            async def run_google_once(search_model: PrimaryModel):
                 call_state = {"dispatched": False}
+                search_level = supported_level(search_model, raw_search_level)
 
                 async def send_search():
                     call_state["dispatched"] = True
                     return await self.chat_client.aio.interactions.create(
-                        model="gemini-4-" + policy.primary_model,
+                        model=wire_model_id(search_model),
                         store=False,
                         stream=False,
                         background=False,
@@ -202,7 +209,7 @@ class _GeminiSearchScreenMixin:
                 return await self._call(
                     subject,
                     "search",
-                    policy.primary_model,
+                    search_model,
                     {"system": SEARCH_INSTRUCTION, "query": query},
                     4096,
                     min(60, self.s.generation_timeout),
@@ -222,12 +229,54 @@ class _GeminiSearchScreenMixin:
 
             google_exc: Rejected | None = None
             for attempt_idx in range(2):
+                before_attempts = len(attempts)
                 try:
-                    result = await run_google_once()
+                    result = await run_google_once(active_search_model)
+                    if active_search_model == "helium" and hasattr(
+                        self, "_clear_developer_helium_404"
+                    ):
+                        self._clear_developer_helium_404()
                     google_exc = None
                     break
                 except Rejected as exc:
                     google_exc = exc
+                    last_att = attempts[-1] if len(attempts) > before_attempts else None
+                    if (
+                        active_search_model == "helium"
+                        and str(exc) == "gemini_unavailable"
+                        and last_att is not None
+                        and last_att.get("http_status") == 404
+                    ):
+                        if hasattr(self, "_mark_developer_helium_404"):
+                            self._mark_developer_helium_404()
+                        if cancel_event is not None and cancel_event.is_set():
+                            last_att["fallback"] = "cancelled"
+                            raise asyncio.CancelledError from None
+                        await guard()
+                        active_search_model = "hydrogen"
+                        try:
+                            result = await run_google_once(active_search_model)
+                            last_att["fallback"] = "succeeded"
+                            google_exc = None
+                            break
+                        except asyncio.CancelledError:
+                            last_att["fallback"] = "cancelled"
+                            raise
+                        except Rejected as fb_exc:
+                            last_att["fallback"] = "failed"
+                            google_exc = fb_exc
+                            if attempt_idx == 0 and self._is_transient_search_retryable(
+                                fb_exc, attempts
+                            ):
+                                backoff = float(getattr(self, "_search_retry_backoff", 0.6))
+                                if backoff > 0:
+                                    await cancellable(
+                                        lambda delay=backoff: asyncio.sleep(delay), cancel_event
+                                    )
+                                await guard()
+                                retried = True
+                                continue
+                            break
                     if attempt_idx == 0 and self._is_transient_search_retryable(exc, attempts):
                         if cancel_event is not None and cancel_event.is_set():
                             raise asyncio.CancelledError from None
@@ -390,7 +439,7 @@ class _GeminiSearchScreenMixin:
         succeeded = False
         try:
             policy = preferences(self.s)
-            model_name = "gemini-4-" + policy.primary_model
+            model_name = wire_model_id(policy.primary_model)
             read_level = supported_level(policy.primary_model, "low")
             prompt_text = build_url_context_prompt(clean_urls, context_hint=context_hint)
             timeout_sec = min(45, self.s.generation_timeout)
@@ -481,13 +530,14 @@ class _GeminiSearchScreenMixin:
                 )
                 return normalized, raw_holder.get("resp")
 
-            async def run_developer_once():
+            async def run_developer_once(dev_model: PrimaryModel):
                 call_state = {"dispatched": False}
+                dev_level = supported_level(dev_model, "low")
 
                 async def send_dev():
                     call_state["dispatched"] = True
                     return await self.chat_client.aio.interactions.create(
-                        model=model_name,
+                        model=wire_model_id(dev_model),
                         store=False,
                         stream=False,
                         background=False,
@@ -497,7 +547,7 @@ class _GeminiSearchScreenMixin:
                         input=prompt_text,
                         tools=[{"type": "url_context"}],
                         generation_config={
-                            "thinking_level": read_level,
+                            "thinking_level": dev_level,
                             "max_output_tokens": 1536,
                             "tool_choice": "auto",
                             "thinking_summaries": "none",
@@ -510,7 +560,7 @@ class _GeminiSearchScreenMixin:
                 return await self._call(
                     subject,
                     "search",
-                    policy.primary_model,
+                    dev_model,
                     {"system": URL_CONTEXT_INSTRUCTION, "urls": clean_urls},
                     1536,
                     timeout_sec,
@@ -525,7 +575,7 @@ class _GeminiSearchScreenMixin:
                     fallback_media_tokens=2048,
                     fallback_additional=Decimal(0),
                     call_state=call_state,
-                    thinking_level=read_level,
+                    thinking_level=dev_level,
                     cache_write_enabled=False,
                 )
 
@@ -570,14 +620,66 @@ class _GeminiSearchScreenMixin:
 
             if result is None:
                 dev_exc: Rejected | None = None
+                dev_helium_cached = bool(
+                    policy.primary_model == "helium"
+                    and hasattr(self, "_developer_helium_404_cached")
+                    and self._developer_helium_404_cached()
+                )
+                active_dev_model: PrimaryModel = (
+                    "hydrogen" if dev_helium_cached else policy.primary_model
+                )
                 for attempt_idx in range(2):
+                    before_dev = len(attempts)
                     try:
-                        result = await run_developer_once()
+                        result = await run_developer_once(active_dev_model)
+                        if active_dev_model == "helium" and hasattr(
+                            self, "_clear_developer_helium_404"
+                        ):
+                            self._clear_developer_helium_404()
                         used_backend = "gemini_paid"
                         dev_exc = None
                         break
                     except Rejected as exc:
                         dev_exc = exc
+                        last_dev = attempts[-1] if len(attempts) > before_dev else None
+                        if (
+                            active_dev_model == "helium"
+                            and str(exc) == "gemini_unavailable"
+                            and last_dev is not None
+                            and last_dev.get("http_status") == 404
+                        ):
+                            if hasattr(self, "_mark_developer_helium_404"):
+                                self._mark_developer_helium_404()
+                            if cancel_event is not None and cancel_event.is_set():
+                                last_dev["fallback"] = "cancelled"
+                                raise asyncio.CancelledError from None
+                            await guard()
+                            active_dev_model = "hydrogen"
+                            try:
+                                result = await run_developer_once(active_dev_model)
+                                last_dev["fallback"] = "succeeded"
+                                used_backend = "gemini_paid"
+                                dev_exc = None
+                                break
+                            except asyncio.CancelledError:
+                                last_dev["fallback"] = "cancelled"
+                                raise
+                            except Rejected as fb_exc:
+                                last_dev["fallback"] = "failed"
+                                dev_exc = fb_exc
+                                if attempt_idx == 0 and self._is_transient_search_retryable(
+                                    fb_exc, attempts
+                                ):
+                                    backoff = float(getattr(self, "_search_retry_backoff", 0.6))
+                                    if backoff > 0:
+                                        await cancellable(
+                                            lambda delay=backoff: asyncio.sleep(delay),
+                                            cancel_event,
+                                        )
+                                    await guard()
+                                    retried = True
+                                    continue
+                                break
                         if attempt_idx == 0 and self._is_transient_search_retryable(exc, attempts):
                             if cancel_event is not None and cancel_event.is_set():
                                 raise asyncio.CancelledError from None

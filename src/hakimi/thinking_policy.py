@@ -47,6 +47,12 @@ PRIMARY_MODELS = {
     "neon": "Neon",
     "carbon": "Carbon",
 }
+WIRE_MODELS: dict[PrimaryModel, str] = {
+    "hydrogen": "gemini-4-hydrogen",
+    "helium": "gemini-helium",
+    "neon": "gemini-4-neon",
+    "carbon": "gemini-4-carbon",
+}
 FLEX_MODELS = {
     "memory_flex": "hydrogen",
     "helium_flex": "helium",
@@ -56,6 +62,10 @@ FLEX_MODELS = {
 GENERATION_LANES = frozenset((*PRIMARY_MODELS, *FLEX_MODELS))
 MODEL_LANES = GENERATION_LANES | {"decision"}
 INTERACTION_LANES = GENERATION_LANES | {"interaction"}
+
+
+def wire_model_id(model: PrimaryModel) -> str:
+    return WIRE_MODELS[model]
 
 
 def supported_level(model: PrimaryModel, level: str) -> str:

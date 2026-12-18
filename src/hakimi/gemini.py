@@ -172,6 +172,8 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         self._vertex_circuits: dict[str, _VertexCircuitState] = {}
         self._vertex_circuit_epoch: int = 0
         self._vertex_probe_seq: int = 0
+        self._developer_helium_404_ttl_seconds: float = 600.0
+        self._developer_helium_404_until: float = 0.0
         self.files_client = files_client
         self._owned_files = files_client is None
         self.flex_client = chat_client
@@ -239,6 +241,23 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
 
     def _vertex_fallback_available(self) -> bool:
         return bool(self.routing.config.vertex_fallback_to_gemini and self.chat_client is not None)
+
+    def _developer_helium_404_cached(self) -> bool:
+        until = self._developer_helium_404_until
+        if until <= 0.0:
+            return False
+        if time.monotonic() >= until:
+            self._developer_helium_404_until = 0.0
+            return False
+        return True
+
+    def _mark_developer_helium_404(self) -> None:
+        self._developer_helium_404_until = time.monotonic() + max(
+            0.0, float(self._developer_helium_404_ttl_seconds)
+        )
+
+    def _clear_developer_helium_404(self) -> None:
+        self._developer_helium_404_until = 0.0
 
     @staticmethod
     def _vertex_circuit_route(model_lane: str) -> str:
