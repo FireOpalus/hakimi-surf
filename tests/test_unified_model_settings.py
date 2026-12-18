@@ -74,6 +74,27 @@ async def test_registered_plugin_round_trip_and_shared_model_on_actual_wire(admi
             url, json={"primary_model": "neon", "levels": {"greenhouse.report": "xhigh"}}
         )
     ).is_success
+    assert (
+        await client.put(
+            url, json={"primary_model": "helium", "levels": {"greenhouse.report": "xhigh"}}
+        )
+    ).is_success
+    await gateway.generate({"readings": "dry"}, "test-helium", scenario="greenhouse.report")
+    assert bodies[-2]["model"] == "gemini-4-helium" and bodies[-2]["store"] is False
+    assert bodies[-2]["generation_config"]["thinking_level"] == "xhigh"
+    await gateway.generate(
+        {"rows": []},
+        "archive-helium",
+        scenario="memory_compression",
+        budget_lane="memory",
+        memory_archive=True,
+    )
+    assert bodies[-2]["service_tier"] == "flex" and bodies[-2]["model"] == "gemini-4-helium"
+    assert bodies[-1]["model"] == "gemini-decision-2"
+    helium_flex = await svc.store.one(
+        "SELECT estimated_amount FROM ledger_usage WHERE model_lane='helium_flex'"
+    )
+    assert helium_flex[0] == 263  # 100 input and 50 total output tokens, at Helium Flex rates.
     assert (await client.put(url, json={"primary_model": "carbon", "levels": {}})).is_success
     assert generation_plan(svc.s, "greenhouse.report").thinking_level == "high"
     assert (

@@ -691,6 +691,9 @@ class Settings(BaseSettings):
     decision_model: Literal["gemini-decision-2"] = "gemini-decision-2"
     primary_model: PrimaryModel = "hydrogen"
     _thinking_scenes: dict[str, ThinkingScene] = PrivateAttr(default_factory=dict)
+    helium_input_usd_per_m: Decimal = Field(default=Decimal("1.50"), gt=0)
+    helium_cached_input_usd_per_m: Decimal = Field(default=Decimal("0.075"), ge=0)
+    helium_output_usd_per_m: Decimal = Field(default=Decimal("7.50"), gt=0)
     neon_input_usd_per_m: Decimal = Field(default=Decimal("3"), gt=0)
     neon_cached_input_usd_per_m: Decimal = Field(default=Decimal("0.15"), ge=0)
     neon_output_usd_per_m: Decimal = Field(default=Decimal("15"), gt=0)
@@ -908,6 +911,8 @@ class Settings(BaseSettings):
         if set(self.bot_reply_thresholds) & {self.owner_qq_id, self.onebot_self_id}:
             raise ValueError("bot_reply_thresholds must exclude OWNER_QQ_ID and assistant itself")
         if self.chat_cached_input_usd_per_m > self.chat_input_usd_per_m:
+            raise ValueError("cached input price must not exceed standard input price")
+        if self.helium_cached_input_usd_per_m > self.helium_input_usd_per_m:
             raise ValueError("cached input price must not exceed standard input price")
         if self.send_delay_max < self.send_delay_min:
             raise ValueError("send_delay_max must be >= send_delay_min")

@@ -665,7 +665,7 @@ async def test_vertex_interactions_auto_404_generate_content_and_usage_metadata(
         await _close_clients([dec_client, chat_client, *v_clients], g_transports + v_transports)
 
 
-@pytest.mark.parametrize("model", ["hydrogen", "neon", "carbon"])
+@pytest.mark.parametrize("model", ["hydrogen", "helium", "neon", "carbon"])
 async def test_vertex_fallback_to_gemini_and_usage_metadata_helpers(
     settings, store, message, model
 ):

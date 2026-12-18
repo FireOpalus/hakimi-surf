@@ -1370,7 +1370,7 @@ async function ledger({forceColabRefresh=false,refreshColab=true,forceForms=fals
   if(balVal)accountBalanceState=balVal;
   const tz=usageZoneFromDash(d);
   const usage=d.usage,periods=[['today','今日 '+zoneLabel(tz)],['month','本月 '+zoneLabel(tz)],['lifetime','累计可追溯']];
-  const modelLabels={hydrogen:'Hydrogen',neon:'Neon',carbon:'Carbon',memory_flex:'Hydrogen Flex',neon_flex:'Neon Flex',carbon_flex:'Carbon Flex',decision:'Decisions',unknown:'历史未归属（Gemini）'};
+  const modelLabels={hydrogen:'Hydrogen',helium:'Helium',neon:'Neon',carbon:'Carbon',memory_flex:'Hydrogen Flex',helium_flex:'Helium Flex',neon_flex:'Neon Flex',carbon_flex:'Carbon Flex',decision:'Decisions',unknown:'历史未归属（Gemini）'};
   const thinkingStatLabels={low:'low · 轻量',medium:'medium · 均衡',high:'high · 深入',xhigh:'xhigh · 最高',minimal:'minimal · 极简',none:'none · 无思考（门卫）',unknown:'历史未记录档位'};
   const fmtProv=p=>App.views.providerBadge?App.views.providerBadge(p):pill(p||'—','muted');
   table('token-ledger',['范围','API 尝试 / 有用量','输入','缓存输入','输出','思考','观测缓存 / Interactions 输入'],periods.map(([key,label])=>{const t=usage.token_usage?.[key];if(!t)return[label,'未知','未知','未知','未知','未知','未知'];const cache=t.cache_hit_ratio===null||t.cache_hit_ratio===undefined?'未知':(100*t.cache_hit_ratio).toFixed(1)+'%';return[label,t.calls+' / '+t.known_usage_calls+(t.unknown_usage_calls?'（'+t.unknown_usage_calls+' 次用量未知）':''),t.known_usage_calls?t.input_tokens:'未知',t.cache_known_calls?t.cached_tokens:'未知',t.known_usage_calls?t.output_tokens:'未知',t.thought_known_calls?t.thought_tokens:'未知',cache+(t.cache_coverage_complete===false?'（下界）':'')+' · 覆盖 '+t.cache_known_calls+'/'+t.interaction_calls+' 次 Interactions'];}));
