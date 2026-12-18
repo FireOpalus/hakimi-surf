@@ -66,7 +66,7 @@ from .provider_routing import ProviderRoutingManager
 from .security import Rejected
 from .store import DigestReviewCredit, Store
 from .streaming import StreamProgress, upstream_http_status
-from .thinking_policy import FLEX_MODELS, MODEL_LANES
+from .thinking_policy import FLEX_MODELS, MODEL_LANES, PRIMARY_MODELS
 from .usage_accounting import VALID_THINKING_LEVELS, TokenUsage
 from .video_files import VideoFiles, run_guard
 
@@ -342,7 +342,7 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
             return None
         if model_lane == "decision":
             return "decision"
-        if model_lane in {"hydrogen", "neon", "carbon"}:
+        if model_lane in PRIMARY_MODELS:
             return model_lane
         return model_lane or None
 
@@ -748,6 +748,8 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
         if lane in FLEX_MODELS:
             base = self._price(FLEX_MODELS[lane], at=at)
             return base[0] / 2, base[1] / 2
+        if lane == "helium":
+            return self.s.helium_input_usd_per_m, self.s.helium_output_usd_per_m
         if lane == "neon":
             return self.s.neon_input_usd_per_m, self.s.neon_output_usd_per_m
         if lane == "carbon":
@@ -831,6 +833,8 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
             return None
         if model_lane in FLEX_MODELS:
             return self._cached_input_rate(FLEX_MODELS[model_lane], priced_at=priced_at) / 2
+        if model_lane == "helium":
+            return self.s.helium_cached_input_usd_per_m
         if model_lane == "neon":
             return self.s.neon_cached_input_usd_per_m
         if model_lane == "carbon":

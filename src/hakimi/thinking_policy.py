@@ -40,9 +40,19 @@ class ThinkingConfig(BaseModel):
         return cls(**{scene: getattr(settings, field) for scene, field in SETTING_FIELDS.items()})
 
 
-PrimaryModel = Literal["hydrogen", "neon", "carbon"]
-PRIMARY_MODELS = {"hydrogen": "Hydrogen", "neon": "Neon", "carbon": "Carbon"}
-FLEX_MODELS = {"memory_flex": "hydrogen", "neon_flex": "neon", "carbon_flex": "carbon"}
+PrimaryModel = Literal["hydrogen", "helium", "neon", "carbon"]
+PRIMARY_MODELS = {
+    "hydrogen": "Hydrogen",
+    "helium": "Helium",
+    "neon": "Neon",
+    "carbon": "Carbon",
+}
+FLEX_MODELS = {
+    "memory_flex": "hydrogen",
+    "helium_flex": "helium",
+    "neon_flex": "neon",
+    "carbon_flex": "carbon",
+}
 GENERATION_LANES = frozenset((*PRIMARY_MODELS, *FLEX_MODELS))
 MODEL_LANES = GENERATION_LANES | {"decision"}
 INTERACTION_LANES = GENERATION_LANES | {"interaction"}

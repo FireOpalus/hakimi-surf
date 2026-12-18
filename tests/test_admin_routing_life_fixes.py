@@ -422,12 +422,28 @@ def test_routing_reply_fixes_runtime() -> None:
           thinking_level: 'high',
           model_lane: 'neon',
           scores: {{}}
+        }},
+        {{
+          id: 'aud-grp-3',
+          at: 1795780802,
+          source: 'production',
+          surface: 'group',
+          platform: 'onebot',
+          group_id: '40001',
+          user_id_mask: '…9999',
+          excerpt: 'HELIUM_GROUP_TEXT',
+          result: 'chat',
+          reason: 'explicit_request',
+          thinking_level: 'xhigh',
+          model_lane: 'helium',
+          scores: {{}}
         }}
       ];
       await decisionAudit();
       const auditTxt1 = $('decision-audit').textContent;
       assert(auditTxt1.includes('Hydrogen/medium'), 'Hydrogen lane missing: ' + auditTxt1);
       assert(auditTxt1.includes('Neon/high'), 'Neon lane missing: ' + auditTxt1);
+      assert(auditTxt1.includes('Helium/xhigh'), 'Helium lane missing: ' + auditTxt1);
       assert(!auditTxt1.includes('PRIVATE_SECRET_TEXT'), 'private excerpt masked by default');
       assert(auditTxt1.includes('[私聊摘录已遮罩]'), 'private mask placeholder missing');
       assert(auditTxt1.includes('GROUP_PUBLIC_TEXT'), 'group excerpt remains visible');

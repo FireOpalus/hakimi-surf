@@ -129,7 +129,7 @@ ssh -N -L 127.0.0.1:12141:127.0.0.1:12143 你的用户名@服务器IP
 后台做出的绝大部分修改都会加密保存在 SQLite 中，**无需重启立即生效**，并可一键恢复回 `.env` 初始值：
 - **运行总览与统一云资源视图**：实时查看各业务维度（`usage.categories`）用量与前缀缓存命中率，聚合展示 GCP 账单赠金对账、Colab CU 14/30 日趋势与热保活会话；
 - **世界引擎与社交排程**：管理夜间休眠、白天小憩、共享 `SocialScheduleOptions`（`social_presence`）、跨平台 Owner 投递、MC 三层大脑控制与 30 步动作流水、跨日待办账本（`event_ledger`）；
-- **模型、思考档位与联网**：全局切换 Hydrogen / Neon / Carbon 主模型与各插件声明的思考场景；查看 Google Search 月用量与 DeepSeek 加密备用配置；
+- **模型、思考档位与联网**：全局切换 Hydrogen / Helium / Neon / Carbon 主模型与各插件声明的思考场景；查看 Google Search 月用量与 DeepSeek 加密备用配置；
 - **跨平台准入、身份与社区治理**：支持 QQ 与 Telegram 群策略标签及 Telegram 实时热配置（群白名单、主动冒泡、私聊白名单、群记忆镜像）；管理统一身份档案、7 阶好感度、跨平台「讨厌鬼小黑屋」与待审批告状；
 - **歌单工坊、表情库与伴随服务**：异步非阻塞加载 Drive 歌单收件箱/参考干声/多版本候选试听与切播；批量拖拽上传表情包；热切换 Voice Gateway STT/TTS 并在线试听；管理 7 个远程插件凭据与一次性 Token。
 
@@ -152,7 +152,7 @@ Drive 凭据与隔离文件夹配置齐全后，每两小时及当日收尾同�
 
 - 在「世界引擎 → 世界作息与调度」设置入睡、起床时间和 Owner 私聊例外。定时睡眠每 4 分钟恢复 1 点精力。白天由哈基米参考当前精力和无聊度，自主选择活动、清醒空闲或小憩。小憩前 10 分钟每 1 分钟恢复 1 点精力，10–30 分钟每 2 分钟恢复 1 点，30 分钟后每 6 分钟恢复 1 点（每日最多 2 次、冷却 3 小时、入睡前 2 小时不再小憩），可同时安排醒来后的活动，并为当日日报预留时间。
 - **今日行程**随 Bot 的本地日期更新。启用定时睡眠时，起床即做一次全日规划。关闭定时睡眠时，每个本地自然日从零点开始可规划。晨间规划默认用 `medium`，在「模型与思考 → 世界引擎与公共服务」可选 `high`。
-- 「模型与思考」按插件声明装载场景。Hydrogen 和 Neon 支持到 `xhigh`，Carbon 支持到 `high`。单独切换主模型会保留之前的场景偏好，后台只列出当前模型及场景支持的档位。[Google 思考档位说明](https://aistudio.google.com/docs/thinking#thinking-levels)
+- 「模型与思考」按插件声明装载场景。Hydrogen、Helium 和 Neon 支持到 `xhigh`，Carbon 支持到 `high`。单独切换主模型会保留之前的场景偏好，后台只列出当前模型及场景支持的档位。[Google 思考档位说明](https://aistudio.google.com/docs/thinking#thinking-levels)
 - **七日观测与回执**：管理台按实际运行日记录规划次数、本地省下的付费规划调用和下次行动；跨平台日报与主动发言记录生成、入队及平台确认回执时间。
 
 ### 常用维护与验证命令
@@ -234,7 +234,7 @@ flowchart LR
 | `src/hakimi/app.py` / `service.py` / `service_turn.py` / `service_delivery.py` | FastAPI 入口、Webhook/WS 鉴权、会话串行编排、事件驱动出站投递与 ACK 回执 |
 | `src/hakimi/social.py` / `social_presence.py` / `social_chat_config.py` / `platform_hooks.py` | 跨平台寻址与 Owner 判定、统一主动发言 `social.speak`、远程社交热配置与未知平台 fail-closed 策略钩子 |
 | `src/hakimi/commands.py` / `moderation.py` / `identity.py` / `affection.py` | 协议层确定性指令路由、跨平台小黑屋与告状审批、统一身份 `/bind` 合并及 7 阶好感度权限门控 |
-| `src/hakimi/gemini.py` / `gemini_generate.py` / `provider_routing.py` / `gateway.py` | `Decisions` 安全/接话门卫、Hydrogen / Neon / Carbon 流式生成、Vertex/Developer 双通道与续链 |
+| `src/hakimi/gemini.py` / `gemini_generate.py` / `provider_routing.py` / `gateway.py` | `Decisions` 安全/接话门卫、Hydrogen / Helium / Neon / Carbon 流式生成、Vertex/Developer 双通道与续链 |
 | `src/hakimi/session_manager.py` / `dual_memory.py` / `memory_hub.py` / `memory_compressor.py` | 分会话加密库（只读零锁路径）、14k 折半归档、Hydrogen Flex 双轨提炼与统一记忆中枢 |
 | `src/hakimi/media.py` / `media_turn.py` / `audio_media.py` / `memes.py` / `file_reader.py` / `text_card.py` | 图片高清缩放切片、QQ/TG 语音 16 kHz MP3 转码直传 Gemini、本地表情包库及富文档/卡片渲染回退 |
 | `src/hakimi/songs.py` / `song_drive.py` / `colab_compute.py` / `scripts/colab_*` | 歌单工坊（双引擎 SVC/RVC 多版本切播、猫猫原声亲听）、独立 Drive 主存与宿主机 Colab GPU Worker |

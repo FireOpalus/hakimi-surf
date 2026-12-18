@@ -326,7 +326,7 @@ async def test_safe_observer_is_retained_but_rejected_and_sandbox_text_are_not(
     await svc.compressor.close()
 
 
-@pytest.mark.parametrize("model", ["hydrogen", "neon", "carbon"])
+@pytest.mark.parametrize("model", ["hydrogen", "helium", "neon", "carbon"])
 async def test_global_primary_controls_manual_and_auto_and_waits_for_carbon(
     settings, store, message, sdk_pair, model
 ):
@@ -375,8 +375,15 @@ async def test_carbon_provider_503_never_replays_hydrogen(settings, store, messa
 
 
 async def test_carbon_cold_12_warm_anchor_epoch_reset_and_exact_price(
-    settings, store, message, sdk_pair
+    settings, store, message, sdk_pair, monkeypatch
 ):
+    from datetime import UTC, datetime
+
+    monkeypatch.setattr(
+        GeminiGateway,
+        "_pricing_now",
+        staticmethod(lambda: datetime(2026, 12, 1, tzinfo=UTC)),
+    )
     calls = []
 
     def handler(request):
@@ -409,7 +416,7 @@ async def test_carbon_cold_12_warm_anchor_epoch_reset_and_exact_price(
     assert "19|user" not in wire3 and "20|user" in wire3
     rows = await store.all("SELECT * FROM ledger_usage WHERE model_lane='carbon'")
     assert len(rows) == 3
-    assert rows[0]["estimated_amount"] == 548  # 20*2 + 80*.1 + (20+30)*10 microdollars.
+    assert rows[0]["estimated_amount"] == 1096  # 20*4 + 80*.2 + (20+30)*20 microdollars.
     assert all(
         c["model"] == "gemini-4-carbon" and c["generation_config"]["thinking_level"] == "medium"
         for c in calls

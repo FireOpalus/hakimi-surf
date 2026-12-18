@@ -234,11 +234,20 @@ def test_cache_write_effective_date_uses_utc_boundary():
     "model_lane,price_mult,expected_base_in,expected_cached_in,expected_out",
     [
         ("hydrogen", Decimal("1"), Decimal("1.50"), Decimal("0.075"), Decimal("7.50")),
+        ("helium", Decimal("1"), Decimal("1.50"), Decimal("0.075"), Decimal("7.50")),
         ("neon", Decimal("1"), Decimal("3.00"), Decimal("0.15"), Decimal("15.00")),
         ("carbon", Decimal("1"), Decimal("4.00"), Decimal("0.20"), Decimal("20.00")),
         ("memory_flex", Decimal("1"), Decimal("0.75"), Decimal("0.0375"), Decimal("3.75")),
+        ("helium_flex", Decimal("1"), Decimal("0.75"), Decimal("0.0375"), Decimal("3.75")),
         (
             "hydrogen",
+            Decimal("1.8"),
+            Decimal("2.70"),
+            Decimal("0.135"),
+            Decimal("13.50"),
+        ),
+        (
+            "helium",
             Decimal("1.8"),
             Decimal("2.70"),
             Decimal("0.135"),
