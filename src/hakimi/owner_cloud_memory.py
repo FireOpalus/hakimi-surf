@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -25,15 +26,21 @@ from .reply_style import trim_complete_text
 from .security import CREDENTIAL_RE, ROLE_TAG_RE, Rejected, Vault, clean_text, redact_secrets
 from .social import bound_owner
 from .vector_codec import (
+    DEFAULT_EMBEDDING_DIM,
+    DEFAULT_EMBEDDING_MODEL,
     BackfillItem,
+    build_titled_doc_text,
     cosine_similarity_blobs,
     hybrid_score,
+    is_gemini_embedding_2,
     is_semantic_blob,
     resolve_vector_similarity,
     run_vector_backfill,
     seal_vector_blob,
     try_open_vector_blob,
 )
+
+log = logging.getLogger("hakimi")
 
 MAX_FILE_BYTES = 262_144
 MAX_PINNED_CHARS = 1800
@@ -52,6 +59,12 @@ _CLOUD_CACHE_SCHEMA = (
     """
     CREATE INDEX IF NOT EXISTS idx_cloud_chunk_embeddings_updated
         ON cloud_chunk_embeddings(updated_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS cloud_embed_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
     """,
 )
 
@@ -210,7 +223,7 @@ class OwnerCloudMemory:
             if vault is not None
             else None
         )
-        self.embedder = embedder
+        self._embedder = embedder
         self._cache_path = (
             Path(cache_path)
             if cache_path is not None
@@ -227,6 +240,124 @@ class OwnerCloudMemory:
         self._latest_tag: str = ""
         self._chunk_vectors: dict[str, bytes] = {}
         self._cache_fp: tuple[int, ...] | None = None
+        self._loaded_spec: str | None = None
+        if embedder is not None and self._cache_path.exists():
+            try:
+                self.ensure_embedding_spec(embedder)
+            except (Rejected, sqlite3.Error, OSError):
+                pass
+
+    @property
+    def embedder(self) -> Any:
+        return self._embedder
+
+    @embedder.setter
+    def embedder(self, value: Any) -> None:
+        self._embedder = value
+        if value is not None and self._cache_path.exists():
+            try:
+                self.ensure_embedding_spec(value)
+            except (Rejected, sqlite3.Error, OSError):
+                pass
+
+    def _active_embedding_spec(self, embedder: Any = None) -> tuple[str, str]:
+        """Return ``(spec_str, model_name)`` for the active embedding configuration."""
+        active = embedder if embedder is not None else self._embedder
+        src_settings = getattr(active, "s", None) or getattr(active, "settings", None) or self.s
+        model = (
+            str(getattr(src_settings, "embedding_model", "") or "").strip()
+            or str(getattr(self.s, "embedding_model", "") or "").strip()
+            or DEFAULT_EMBEDDING_MODEL
+        )
+        raw_dim = getattr(src_settings, "embedding_dim", None)
+        if not isinstance(raw_dim, int) or isinstance(raw_dim, bool) or raw_dim <= 0:
+            raw_dim = getattr(self.s, "embedding_dim", DEFAULT_EMBEDDING_DIM)
+        dim = int(raw_dim or DEFAULT_EMBEDDING_DIM)
+        query_task = (
+            str(getattr(src_settings, "embedding_query_task", "") or "").strip()
+            or str(getattr(self.s, "embedding_query_task", "") or "").strip()
+            or "question answering"
+        )
+        return f"{model}:{dim}:{query_task}:v2", model
+
+    def _ensure_embedding_spec_locked(self, embedder: Any = None) -> bool:
+        """Invalidate local cloud cache vectors if stored embedding spec differs from active."""
+        self._check_cache_path_safe()
+        if not self._cache_path.exists():
+            return False
+        active_spec, active_model = self._active_embedding_spec(embedder)
+        ro_uri = f"{self._cache_path.absolute().as_uri()}?mode=ro"
+        try:
+            ro_conn = sqlite3.connect(ro_uri, uri=True, isolation_level=None, timeout=5.0)
+            try:
+                ro_conn.execute("PRAGMA busy_timeout=5000")
+                row = ro_conn.execute(
+                    "SELECT value FROM cloud_embed_meta WHERE key='embedding_spec'"
+                ).fetchone()
+                if row is not None and str(row[0]) == active_spec:
+                    return False
+            finally:
+                ro_conn.close()
+        except sqlite3.Error:
+            pass
+
+        conn = sqlite3.connect(self._cache_path, isolation_level=None, timeout=5.0)
+        should_clear = False
+        row_count = 0
+        stored_spec: str | None = None
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA secure_delete=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in _CLOUD_CACHE_SCHEMA:
+                conn.execute(stmt)
+            meta_row = conn.execute(
+                "SELECT value FROM cloud_embed_meta WHERE key='embedding_spec'"
+            ).fetchone()
+            stored_spec = str(meta_row[0]) if meta_row is not None else None
+            if stored_spec == active_spec:
+                conn.execute("COMMIT")
+                return False
+            row_count = int(
+                conn.execute("SELECT COUNT(*) FROM cloud_chunk_embeddings").fetchone()[0] or 0
+            )
+            should_clear = (stored_spec is not None) or (
+                row_count > 0 and is_gemini_embedding_2(active_model)
+            )
+            if should_clear:
+                conn.execute("DELETE FROM cloud_chunk_embeddings")
+            conn.execute(
+                "INSERT INTO cloud_embed_meta(key, value) VALUES ('embedding_spec', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (active_spec,),
+            )
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        self._cache_fp = self._cache_fingerprint()
+        self._loaded_spec = active_spec
+        if should_clear:
+            self._chunk_vectors = {}
+            log.info(
+                "event=owner_cloud_embed_cache_invalidated cleared_rows=%d "
+                "previous_spec=%s active_spec=%s",
+                row_count,
+                stored_spec or "legacy_unversioned",
+                active_spec,
+            )
+            return True
+        return False
+
+    def ensure_embedding_spec(self, embedder: Any = None) -> bool:
+        """Ensure local cloud cache matches active embedding spec; return True if cleared."""
+        with self._lock:
+            return self._ensure_embedding_spec_locked(embedder=embedder)
 
     def _get_vault(self) -> Vault:
         if self._vault is None:
@@ -273,33 +404,64 @@ class OwnerCloudMemory:
         except Rejected:
             self._chunk_vectors = {}
             self._cache_fp = None
+            self._loaded_spec = None
             return
         if fp is None:
             self._chunk_vectors = {}
             self._cache_fp = None
+            self._loaded_spec = None
             return
-        if fp == self._cache_fp and self._chunk_vectors:
+        active_spec, active_model = self._active_embedding_spec()
+        if fp == self._cache_fp and self._loaded_spec == active_spec and self._chunk_vectors:
             return
         wanted = {chunk["chunk_hash"] for chunk in self._chunks if chunk.get("chunk_hash")}
-        if not wanted:
-            self._chunk_vectors = {}
-            self._cache_fp = fp
-            return
         vault = self._get_vault()
         uri = f"{self._cache_path.absolute().as_uri()}?mode=ro"
         loaded: dict[str, bytes] = {}
+        stale = False
+        rows: list[tuple[Any, Any]] = []
         try:
             conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
             try:
                 conn.execute("PRAGMA busy_timeout=5000")
-                rows = conn.execute(
-                    "SELECT chunk_sha256, vector_blob FROM cloud_chunk_embeddings"
-                ).fetchall()
+                stored_spec: str | None = None
+                try:
+                    meta_row = conn.execute(
+                        "SELECT value FROM cloud_embed_meta WHERE key='embedding_spec'"
+                    ).fetchone()
+                    if meta_row is not None:
+                        stored_spec = str(meta_row[0])
+                except sqlite3.OperationalError:
+                    stored_spec = None
+                row_count = int(
+                    conn.execute("SELECT COUNT(*) FROM cloud_chunk_embeddings").fetchone()[0] or 0
+                )
+                stale = (stored_spec is not None and stored_spec != active_spec) or (
+                    stored_spec is None and row_count > 0 and is_gemini_embedding_2(active_model)
+                )
+                if not stale and wanted:
+                    rows = conn.execute(
+                        "SELECT chunk_sha256, vector_blob FROM cloud_chunk_embeddings"
+                    ).fetchall()
             finally:
                 conn.close()
         except sqlite3.Error:
             self._chunk_vectors = {}
             self._cache_fp = None
+            self._loaded_spec = None
+            return
+        if stale:
+            try:
+                self._ensure_embedding_spec_locked(embedder=self._embedder)
+            except (sqlite3.Error, OSError, Rejected):
+                self._chunk_vectors = {}
+                self._cache_fp = fp
+                self._loaded_spec = active_spec
+            return
+        if not wanted:
+            self._chunk_vectors = {}
+            self._cache_fp = fp
+            self._loaded_spec = active_spec
             return
         for chunk_hash, blob in rows:
             if chunk_hash not in wanted:
@@ -309,8 +471,11 @@ class OwnerCloudMemory:
                 loaded[str(chunk_hash)] = raw_vec
         self._chunk_vectors = loaded
         self._cache_fp = fp
+        self._loaded_spec = active_spec
 
-    def cache_embeddings(self, mapping: dict[str, bytes]) -> int:
+    def cache_embeddings(
+        self, mapping: dict[str, bytes], *, embedding_spec: str | None = None
+    ) -> int:
         """Persist Vault-sealed semantic vectors keyed by chunk SHA-256 into local cache DB."""
         clean_items = [
             (str(k).strip(), bytes(v))
@@ -321,6 +486,8 @@ class OwnerCloudMemory:
             return 0
         with self._lock:
             self._check_cache_path_safe()
+            default_spec, active_model = self._active_embedding_spec()
+            active_spec = embedding_spec or default_spec
             self._cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
                 self._cache_path.parent.chmod(0o700)
@@ -331,6 +498,7 @@ class OwnerCloudMemory:
             self._cache_path.chmod(0o600)
             vault = self._get_vault()
             now_ts = time.time()
+            cleared_stale = False
             conn = sqlite3.connect(self._cache_path, isolation_level=None, timeout=5.0)
             try:
                 conn.execute("PRAGMA journal_mode=WAL")
@@ -340,6 +508,21 @@ class OwnerCloudMemory:
                 conn.execute("BEGIN IMMEDIATE")
                 for stmt in _CLOUD_CACHE_SCHEMA:
                     conn.execute(stmt)
+                meta_row = conn.execute(
+                    "SELECT value FROM cloud_embed_meta WHERE key='embedding_spec'"
+                ).fetchone()
+                stored_spec = str(meta_row[0]) if meta_row is not None else None
+                if stored_spec is not None and stored_spec != active_spec:
+                    conn.execute("DELETE FROM cloud_chunk_embeddings")
+                    cleared_stale = True
+                elif stored_spec is None:
+                    existing_count = int(
+                        conn.execute("SELECT COUNT(*) FROM cloud_chunk_embeddings").fetchone()[0]
+                        or 0
+                    )
+                    if existing_count > 0 and is_gemini_embedding_2(active_model):
+                        conn.execute("DELETE FROM cloud_chunk_embeddings")
+                        cleared_stale = True
                 for chunk_hash, raw_vec in clean_items:
                     sealed = seal_vector_blob(vault, f"owner-cloud-embed:{chunk_hash}", raw_vec)
                     conn.execute(
@@ -354,29 +537,43 @@ class OwnerCloudMemory:
                     "ORDER BY updated_at DESC LIMIT ?)",
                     (MAX_CACHED_EMBEDDINGS,),
                 )
+                conn.execute(
+                    "INSERT INTO cloud_embed_meta(key, value) VALUES ('embedding_spec', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (active_spec,),
+                )
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
+            if cleared_stale:
+                self._chunk_vectors.clear()
             for chunk_hash, raw_vec in clean_items:
                 self._chunk_vectors[chunk_hash] = raw_vec
             self._cache_fp = self._cache_fingerprint()
+            self._loaded_spec = active_spec
         return len(clean_items)
 
     async def sync_embeddings(self, embedder: Any = None, *, limit: int = 40) -> int:
         """Compute and Vault-seal semantic embeddings for uncached read-only cloud chunks."""
-        active = embedder if embedder is not None else self.embedder
+        active = embedder if embedder is not None else self._embedder
         if active is None or not self.s.enable_antigravity_memory or limit <= 0:
             return 0
         bounded = max(1, min(int(limit), 100))
+        await asyncio.to_thread(self.ensure_embedding_spec, active)
+        active_spec, active_model = self._active_embedding_spec(active)
         with self._lock:
             self._rebuild_if_needed()
             missing = [
                 BackfillItem(
                     item_id=chunk["chunk_hash"],
-                    text=f"{chunk['title']} {chunk['text']}".strip(),
+                    text=build_titled_doc_text(
+                        active_model,
+                        chunk.get("title"),
+                        chunk.get("text", ""),
+                    ),
                 )
                 for chunk in self._chunks
                 if chunk.get("chunk_hash") and chunk["chunk_hash"] not in self._chunk_vectors
@@ -387,6 +584,7 @@ class OwnerCloudMemory:
             lambda updates: asyncio.to_thread(
                 self.cache_embeddings,
                 {u.item_id: u.vector for u in updates},
+                embedding_spec=active_spec,
             ),
             limit=bounded,
             subject="owner_cloud_memory",

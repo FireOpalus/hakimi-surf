@@ -23,11 +23,17 @@ from hakimi.dual_memory import vector as legacy_vector
 from hakimi.embeddings import (
     DEFAULT_EMBEDDING_DIM,
     DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_VERTEX_EMBEDDING_LOCATION,
     LEGACY_HASH_BYTES,
     LEGACY_HASH_DIM,
     SEMANTIC_MAGIC,
     EmbeddingClient,
+    build_titled_doc_text,
     cosine_similarity_blobs,
+    doc_doc_cos_threshold,
+    format_embedding_wire_text,
+    is_gemini_embedding_2,
+    is_global_only_embedding_model,
     is_semantic_blob,
     pack_semantic_vector,
     unpack_semantic_vector,
@@ -150,7 +156,8 @@ def _mldev_batch_response(vectors: list[list[float]]):
 
 def test_vector_codec_constants_and_pack_unpack_roundtrip():
     assert SEMANTIC_MAGIC == b"E1"
-    assert DEFAULT_EMBEDDING_MODEL == "gemini-embedding-001"
+    assert DEFAULT_EMBEDDING_MODEL == "gemini-embedding-2"
+    assert DEFAULT_VERTEX_EMBEDDING_LOCATION == "global"
     assert DEFAULT_EMBEDDING_DIM == 768
 
     blob = pack_semantic_vector([3.0, 4.0])
@@ -310,12 +317,114 @@ def test_cosine_similarity_optional_numpy_fast_path(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_gemini_embedding_2_helpers_and_prefixes():
+    assert is_gemini_embedding_2("gemini-embedding-2") is True
+    assert is_gemini_embedding_2("publishers/google/models/gemini-embedding-2") is True
+    assert is_gemini_embedding_2("models/gemini-embedding-2-preview") is True
+    assert is_gemini_embedding_2("gemini-embedding-001") is False
+    assert is_gemini_embedding_2("") is False
+
+    assert is_global_only_embedding_model("gemini-embedding-2") is True
+    assert is_global_only_embedding_model("publishers/google/models/gemini-embedding-2") is True
+    assert is_global_only_embedding_model("gemini-embedding-2-preview") is False
+    assert is_global_only_embedding_model("gemini-embedding-001") is False
+
+    assert doc_doc_cos_threshold(0.78, "gemini-embedding-2") == 0.75
+    assert doc_doc_cos_threshold(0.78, "gemini-embedding-001") == 0.78
+    assert doc_doc_cos_threshold(0.88, "gemini-embedding-2") == 0.85
+
+    # build_titled_doc_text
+    assert build_titled_doc_text("gemini-embedding-2", None, "") == ""
+    assert (
+        build_titled_doc_text("gemini-embedding-2", "阿尔吉侬 | 契约", "一起听歌")
+        == "title: 阿尔吉侬 契约 | text: 一起听歌"
+    )
+    assert (
+        build_titled_doc_text("gemini-embedding-2", None, "无标题正文")
+        == "title: none | text: 无标题正文"
+    )
+    assert (
+        build_titled_doc_text("gemini-embedding-2", "仅标题", "") == "title: 仅标题 | text: 仅标题"
+    )
+    assert (
+        build_titled_doc_text("gemini-embedding-001", "阿尔吉侬 | 契约", "一起听歌")
+        == "阿尔吉侬 契约 一起听歌"
+    )
+    assert len(build_titled_doc_text("gemini-embedding-2", "t", "a" * 20000)) == 12000
+
+    # format_embedding_wire_text: emb2 prefixes + idempotency + 001 no-op
+    q_wire = format_embedding_wire_text(
+        "猫猫喜欢吃什么", model="gemini-embedding-2", task_type="RETRIEVAL_QUERY"
+    )
+    assert q_wire == "task: question answering | query: 猫猫喜欢吃什么"
+    assert (
+        format_embedding_wire_text(q_wire, model="gemini-embedding-2", task_type="RETRIEVAL_QUERY")
+        == q_wire
+    )
+    assert (
+        format_embedding_wire_text(
+            "猫猫喜欢吃什么",
+            model="gemini-embedding-2",
+            task_type="RETRIEVAL_QUERY",
+            query_task="search result",
+        )
+        == "task: search result | query: 猫猫喜欢吃什么"
+    )
+    sim_wire = format_embedding_wire_text(
+        "相似文本", model="gemini-embedding-2", task_type="SEMANTIC_SIMILARITY"
+    )
+    assert sim_wire == "task: sentence similarity | query: 相似文本"
+    assert (
+        format_embedding_wire_text(
+            sim_wire, model="gemini-embedding-2", task_type="SEMANTIC_SIMILARITY"
+        )
+        == sim_wire
+    )
+    doc_wire = format_embedding_wire_text(
+        "正文内容", model="gemini-embedding-2", task_type="RETRIEVAL_DOCUMENT"
+    )
+    assert doc_wire == "title: none | text: 正文内容"
+    titled = build_titled_doc_text("gemini-embedding-2", "小本本", "永恒契约")
+    assert (
+        format_embedding_wire_text(
+            titled, model="gemini-embedding-2", task_type="RETRIEVAL_DOCUMENT"
+        )
+        == titled
+    )
+    # Legacy 001 stays strictly unprefixed.
+    assert (
+        format_embedding_wire_text(
+            "猫猫喜欢吃什么", model="gemini-embedding-001", task_type="RETRIEVAL_QUERY"
+        )
+        == "猫猫喜欢吃什么"
+    )
+    assert (
+        format_embedding_wire_text(
+            "正文内容", model="gemini-embedding-001", task_type="RETRIEVAL_DOCUMENT"
+        )
+        == "正文内容"
+    )
+
+
 def test_embedding_settings_aliases_and_validation(tmp_path, monkeypatch):
+    default_s = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data_default",
+        gemini_api_key="paid-env-secret-abcdef",
+        encryption_key="MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+    )
+    assert default_s.embedding_model == "gemini-embedding-2"
+    assert default_s.embedding_dim == 768
+    assert default_s.vertex_embedding_location == "global"
+    assert default_s.embedding_input_usd_per_m == Decimal("0.20")
+    assert default_s.embedding_query_task == "question answering"
+
     monkeypatch.setenv("EMBEDDING_ENABLED", "false")
     monkeypatch.setenv("EMBEDDING_MODEL", "gemini-embedding-001")
     monkeypatch.setenv("EMBEDDING_DIM", "512")
+    monkeypatch.setenv("EMBEDDING_QUERY_TASK", "search result")
     monkeypatch.setenv("VERTEX_EMBEDDING_LOCATION", "europe-west4")
-    monkeypatch.setenv("EMBEDDING_INPUT_USD_PER_M", "0.20")
+    monkeypatch.setenv("EMBEDDING_INPUT_USD_PER_M", "0.15")
 
     s = Settings(
         _env_file=None,
@@ -326,8 +435,9 @@ def test_embedding_settings_aliases_and_validation(tmp_path, monkeypatch):
     assert s.embedding_enabled is False
     assert s.embedding_model == "gemini-embedding-001"
     assert s.embedding_dim == 512
+    assert s.embedding_query_task == "search result"
     assert s.vertex_embedding_location == "europe-west4"
-    assert s.embedding_input_usd_per_m == Decimal("0.20")
+    assert s.embedding_input_usd_per_m == Decimal("0.15")
 
     # TokenUsage accepts model_lane="embedding".
     tu = TokenUsage(input_tokens=42, output_tokens=0, model_lane="embedding", thinking_level="none")
@@ -355,13 +465,19 @@ async def test_vertex_embedding_location_resolution_and_client_building(settings
     routing = ProviderRoutingManager(store)
     await routing.initialize()
     embedder = EmbeddingClient(settings, store, routing=routing)
+    no_routing_embedder = EmbeddingClient(settings, store, routing=None)
+    no_routing_embedder.routing = None
     try:
-        # Default vertex_location='global' -> resolves to 'us-central1' for embeddings.
-        assert routing.config.vertex_location == "global"
-        assert routing.effective_vertex_embedding_location() == "us-central1"
-        assert embedder.effective_vertex_embedding_location() == "us-central1"
+        assert embedder.max_text_chars == 14000
+        assert embedder.max_batch_bytes == 48_000
 
-        # Non-global routing location is inherited unless vertex_embedding_location is pinned.
+        # 1. Default GA gemini-embedding-2 always resolves to 'global' unless explicitly overridden.
+        assert settings.embedding_model == "gemini-embedding-2"
+        assert routing.config.vertex_location == "global"
+        assert routing.effective_vertex_embedding_location() == "global"
+        assert embedder.effective_vertex_embedding_location() == "global"
+        assert no_routing_embedder.effective_vertex_embedding_location() == "global"
+
         await routing.set_config(
             ProviderRoutingConfig(
                 vertex_enabled=True,
@@ -369,9 +485,28 @@ async def test_vertex_embedding_location_resolution_and_client_building(settings
                 vertex_location="europe-west4",
             )
         )
-        assert routing.effective_vertex_embedding_location() == "europe-west4"
+        assert routing.effective_vertex_embedding_location() == "global"
+        assert embedder.effective_vertex_embedding_location() == "global"
 
-        # Multi-regional endpoints ('us', 'eu') 404 on gemini-embedding-001 -> map to regions.
+        # Service account client builds against global aiplatform.googleapis.com.
+        await routing.update_credentials(
+            ProviderCredentialsUpdate(gcp_service_account_json=_make_sa_json())
+        )
+        embedder.reload_provider_clients()
+        v_global = embedder._get_vertex_client()
+        assert v_global is not None
+        assert v_global._api_client.vertexai is True
+        assert v_global._api_client.location == "global"
+        assert "aiplatform.googleapis.com" in v_global._api_client._http_options.base_url
+        assert "us-central1-aiplatform" not in v_global._api_client._http_options.base_url
+
+        # 2. Legacy gemini-embedding-001 STILL maps global/us -> us-central1, eu -> europe-west4,
+        #    and preserves concrete regional locations.
+        settings.embedding_model = "gemini-embedding-001"
+        assert "vertex_embedding_location" not in settings.model_fields_set
+        assert routing.effective_vertex_embedding_location() == "europe-west4"
+        assert embedder.effective_vertex_embedding_location() == "europe-west4"
+
         await routing.set_config(
             ProviderRoutingConfig(
                 vertex_enabled=True,
@@ -392,7 +527,6 @@ async def test_vertex_embedding_location_resolution_and_client_building(settings
         assert routing.effective_vertex_embedding_location() == "europe-west4"
         assert embedder.effective_vertex_embedding_location() == "europe-west4"
 
-        # Switching routing back to global falls back to us-central1.
         await routing.set_config(
             ProviderRoutingConfig(
                 vertex_enabled=True,
@@ -401,21 +535,19 @@ async def test_vertex_embedding_location_resolution_and_client_building(settings
             )
         )
         assert routing.effective_vertex_embedding_location() == "us-central1"
+        assert embedder.effective_vertex_embedding_location() == "us-central1"
+        assert no_routing_embedder.effective_vertex_embedding_location() == "us-central1"
 
-        # Service account client builds against us-central1-aiplatform.googleapis.com.
-        await routing.update_credentials(
-            ProviderCredentialsUpdate(gcp_service_account_json=_make_sa_json())
-        )
-        embedder.reload_provider_clients()
-        v_client = embedder._get_vertex_client()
-        assert v_client is not None
-        assert v_client._api_client.vertexai is True
-        assert v_client._api_client.location == "us-central1"
-        assert (
-            "us-central1-aiplatform.googleapis.com" in v_client._api_client._http_options.base_url
-        )
+        # Preview model also follows legacy regional fallbacks.
+        settings.embedding_model = "gemini-embedding-2-preview"
+        assert routing.effective_vertex_embedding_location() == "us-central1"
+        assert no_routing_embedder.effective_vertex_embedding_location() == "us-central1"
 
-        # Explicit vertex_embedding_location overrides even a regional vertex_location.
+        # Restore GA gemini-embedding-2 before testing explicit override.
+        settings.embedding_model = "gemini-embedding-2"
+        assert routing.effective_vertex_embedding_location() == "global"
+
+        # 3. Explicit vertex_embedding_location overrides even GA gemini-embedding-2.
         settings.vertex_embedding_location = "asia-northeast1"
         await routing.set_config(
             ProviderRoutingConfig(
@@ -429,6 +561,7 @@ async def test_vertex_embedding_location_resolution_and_client_building(settings
             ProviderCredentialsUpdate(vertex_api_key="vertex-key-test-123456")
         )
         assert routing.effective_vertex_embedding_location() == "asia-northeast1"
+        assert no_routing_embedder.effective_vertex_embedding_location() == "asia-northeast1"
         embedder.reload_provider_clients()
         v_key_client = embedder._get_vertex_client()
         assert v_key_client is not None
@@ -446,6 +579,7 @@ async def test_vertex_embedding_location_resolution_and_client_building(settings
         assert "generativelanguage.googleapis.com" in dev_client._api_client._http_options.base_url
     finally:
         await embedder.close()
+        await no_routing_embedder.close()
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +611,7 @@ async def test_vertex_first_wire_contract_and_billing_settlement(settings, store
         dev_requests.append(str(request.url))
         return httpx.Response(200, json=_mldev_batch_response([[1.0, 0.0, 0.0, 0.0]]))
 
-    v_client, v_transport = _mock_vertex_genai_client(vertex_handler)
+    v_client, v_transport = _mock_vertex_genai_client(vertex_handler, location="global")
     d_client, d_transport = _mock_dev_genai_client(dev_handler)
     embedder = EmbeddingClient(
         settings,
@@ -500,13 +634,21 @@ async def test_vertex_first_wire_contract_and_billing_settlement(settings, store
         assert len(dev_requests) == 0
 
         url, payload = vertex_requests[0]
-        assert "us-central1-aiplatform.googleapis.com" in url
-        assert "publishers/google/models/gemini-embedding-001:batchEmbedContents" in url
+        assert "https://aiplatform.googleapis.com/" in url
+        assert (
+            "locations/global/publishers/google/models/gemini-embedding-2:batchEmbedContents" in url
+        )
         assert len(payload["requests"]) == 2
         assert payload["requests"][0]["embedContentConfig"]["outputDimensionality"] == 4
         assert payload["requests"][0]["embedContentConfig"]["taskType"] == "RETRIEVAL_DOCUMENT"
-        assert payload["requests"][0]["content"]["parts"][0]["text"] == "哈基米喜欢小鱼干"
-        assert payload["requests"][1]["content"]["parts"][0]["text"] == "今天在MC挖了钻石"
+        assert (
+            payload["requests"][0]["content"]["parts"][0]["text"]
+            == "title: none | text: 哈基米喜欢小鱼干"
+        )
+        assert (
+            payload["requests"][1]["content"]["parts"][0]["text"]
+            == "title: none | text: 今天在MC挖了钻石"
+        )
 
         # Verify L2 normalization applied to output vectors.
         _, v0 = unpack_semantic_vector(blobs[0])
@@ -518,8 +660,8 @@ async def test_vertex_first_wire_contract_and_billing_settlement(settings, store
         assert ledger_row["lane"] == "memory"
         assert ledger_row["subject"] == "embeddings"
         assert ledger_row["status"] == "settled"
-        # 25 tokens * $0.15 / 1M = $0.00000375 -> ceil to 4 microdollars
-        assert ledger_row["amount"] == 4
+        # 25 tokens * $0.20 / 1M = $0.000005 -> 5 microdollars
+        assert ledger_row["amount"] == 5
 
         prov_row = await store.one("SELECT provider FROM ledger_provider")
         assert prov_row["provider"] == "vertex_paid"
@@ -591,10 +733,14 @@ async def test_vertex_404_falls_back_to_developer_api_with_zero_vertex_charge(se
         dev_url, dev_body = dev_requests[0]
         assert (
             "generativelanguage.googleapis.com/v1beta/models/"
-            "gemini-embedding-001:batchEmbedContents" in dev_url
+            "gemini-embedding-2:batchEmbedContents" in dev_url
         )
         assert dev_body["requests"][0]["taskType"] == "RETRIEVAL_QUERY"
         assert dev_body["requests"][0]["outputDimensionality"] == 4
+        assert (
+            dev_body["requests"][0]["content"]["parts"][0]["text"]
+            == "task: question answering | query: 查询猫猫喜欢吃什么"
+        )
 
         # Vertex 404 settled at $0 (non-billable); Developer call settled via bounded fallback.
         rows = await store.all(
@@ -622,6 +768,10 @@ async def test_vertex_404_falls_back_to_developer_api_with_zero_vertex_charge(se
         assert blob2 is not None
         assert vertex_calls == 1
         assert len(dev_requests) == 2
+        assert (
+            dev_requests[1][1]["requests"][0]["content"]["parts"][0]["text"]
+            == "task: sentence similarity | query: 再来一次"
+        )
     finally:
         await embedder.close()
         await _close_mock(v_client, v_transport)
@@ -714,8 +864,15 @@ async def test_disabled_empty_whitespace_secret_scrub_and_batch_chunking(setting
         assert len(received_batches) == 2
         assert len(received_batches[0]) == 2
         assert len(received_batches[1]) == 1
-        assert secret_val not in received_batches[0][0]
-        assert "[REDACTED]" in received_batches[0][0]
+        # Multi-item batch on gemini-embedding-2 wraps contents as list[types.Content]
+        assert all(isinstance(item, types.Content) for item in received_batches[0])
+        first_text = received_batches[0][0].parts[0].text
+        assert secret_val not in first_text
+        assert "[REDACTED]" in first_text
+        assert first_text.startswith("title: none | text: ")
+        # Single-item batch stays list[str]
+        assert isinstance(received_batches[1][0], str)
+        assert received_batches[1][0] == "title: none | text: third item"
 
         # Disabled returns [None, ...] with 0 additional calls.
         settings.embedding_enabled = False
@@ -850,3 +1007,68 @@ async def test_gemini_gateway_exposes_and_closes_embedding_client(settings, stor
         await _close_mock(c1, t1)
         await _close_mock(c2, t2)
     assert dev_tr.is_closed is True
+
+
+async def test_emb2_batch_content_wrapping_count_mismatch_and_legacy_001_unprefixed(
+    settings, store
+):
+    settings.embedding_dim = 4
+    seen_calls: list[dict] = []
+
+    async def fake_dev(*, model, contents, config):
+        batch = list(contents)
+        seen_calls.append({"model": model, "contents": batch, "config": config})
+        return types.EmbedContentResponse(
+            embeddings=[
+                types.ContentEmbedding(values=[float(i + 1), 1.0, 0.0, 0.0])
+                for i in range(len(batch))
+            ]
+        )
+
+    # 1. gemini-embedding-2: multi-item wraps as Content, titled docs are not double-prefixed,
+    #    queries get question answering prefix.
+    d_client = _FakeGenAIClient(fake_dev)
+    embedder = EmbeddingClient(settings, store, developer_client=d_client)
+    try:
+        titled = build_titled_doc_text("gemini-embedding-2", "双黑洞星图", "高维拓扑投影")
+        blobs = await embedder.embed_texts(
+            [titled, "普通无标题文档"], task_type="RETRIEVAL_DOCUMENT"
+        )
+        assert len(blobs) == 2 and all(b is not None for b in blobs)
+        assert all(isinstance(c, types.Content) for c in seen_calls[0]["contents"])
+        assert (
+            seen_calls[0]["contents"][0].parts[0].text == "title: 双黑洞星图 | text: 高维拓扑投影"
+        )
+        assert seen_calls[0]["contents"][1].parts[0].text == "title: none | text: 普通无标题文档"
+
+        q_blob = await embedder.embed_one("星图是什么", task_type="RETRIEVAL_QUERY")
+        assert q_blob is not None
+        assert seen_calls[1]["contents"] == ["task: question answering | query: 星图是什么"]
+
+        # 2. Legacy gemini-embedding-001 stays unprefixed and sends plain list[str].
+        settings.embedding_model = "gemini-embedding-001"
+        blobs_001 = await embedder.embed_texts(["文档A", "文档B"], task_type="RETRIEVAL_DOCUMENT")
+        assert len(blobs_001) == 2 and all(b is not None for b in blobs_001)
+        assert seen_calls[2]["contents"] == ["文档A", "文档B"]
+
+        q_001 = await embedder.embed_one("查询A", task_type="RETRIEVAL_QUERY")
+        assert q_001 is not None
+        assert seen_calls[3]["contents"] == ["查询A"]
+    finally:
+        await embedder.close()
+
+    # 3. Count mismatch (e.g. fused single vector returned for 2 inputs) is cleanly rejected.
+    settings.embedding_model = "gemini-embedding-2"
+
+    async def bad_count_dev(*, model, contents, config):
+        return types.EmbedContentResponse(
+            embeddings=[types.ContentEmbedding(values=[1.0, 0.0, 0.0, 0.0])]
+        )
+
+    bad_client = _FakeGenAIClient(bad_count_dev)
+    bad_embedder = EmbeddingClient(settings, store, developer_client=bad_client)
+    try:
+        res = await bad_embedder.embed_texts(["第一条", "第二条"])
+        assert res == [None, None]
+    finally:
+        await bad_embedder.close()

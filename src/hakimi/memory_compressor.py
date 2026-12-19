@@ -14,7 +14,13 @@ from .dual_memory import EXTRACTION_INSTRUCTION, FLEX_CAPACITY_DELAYS, parse_ext
 from .generation_policy import Scenario
 from .memory_client import MemoryServiceError
 from .security import Rejected, configured_secrets
-from .vector_codec import embed_texts_safe, supports_kwarg
+from .vector_codec import (
+    DEFAULT_EMBEDDING_MODEL,
+    build_titled_doc_text,
+    embed_texts_safe,
+    is_gemini_embedding_2,
+    supports_kwarg,
+)
 from .work_usage import model_work
 
 MAX_RATE_LIMIT_RETRIES = 2
@@ -384,8 +390,21 @@ class MemoryCompressor:
                     and embedder is not None
                     and _supports_kwarg(self.sessions.dual.commit, "embeddings")
                 ):
+                    embed_model = (
+                        str(
+                            getattr(getattr(embedder, "s", None), "embedding_model", "") or ""
+                        ).strip()
+                        or str(getattr(self.s, "embedding_model", "") or "").strip()
+                        or DEFAULT_EMBEDDING_MODEL
+                    )
                     doc_texts = [
-                        f"{fact.text} {' '.join(fact.tags)}".strip()
+                        build_titled_doc_text(
+                            embed_model,
+                            fact.topic,
+                            f"{fact.text} {' '.join(fact.tags)}".strip(),
+                        )
+                        if is_gemini_embedding_2(embed_model)
+                        else f"{fact.text} {' '.join(fact.tags)}".strip()
                         for fact in extraction.chronicles
                     ]
                     chronicle_embeddings = await embed_texts_safe(

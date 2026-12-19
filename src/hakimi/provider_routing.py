@@ -12,6 +12,7 @@ from .bot_server import is_persona_owner
 from .config import Settings
 from .models import Message
 from .security import Rejected, set_runtime_secret_bucket
+from .vector_codec import DEFAULT_EMBEDDING_MODEL, is_global_only_embedding_model
 
 SESSION_KEY_RE = re.compile(r"^(?:onebot:[1-9][0-9]{0,19}|qq:[A-Za-z0-9_-]{1,128})$")
 ONEBOT_TARGET_RE = re.compile(r"^[1-9][0-9]{0,19}$")
@@ -349,21 +350,29 @@ class ProviderRoutingManager:
         return self.config.default_private_privacy
 
     def effective_vertex_embedding_location(self) -> str:
-        """Resolve a regional Vertex location for embedding models.
+        """Resolve a Vertex location for the active embedding model.
 
-        Multi-regional Vertex endpoints (``us``, ``eu``) return 404 on ``gemini-embedding-001``,
-        so non-regional values map to concrete regions unless explicitly overridden via Settings.
+        GA ``gemini-embedding-2`` targets Vertex ``global`` unless explicitly overridden via
+        Settings. Legacy ``gemini-embedding-001`` and ``*-preview`` models return 404 on
+        multi-regional endpoints (``global``, ``us``, ``eu``) and map to concrete regions.
         """
         explicit = (getattr(self.s, "vertex_embedding_location", "") or "").strip()
         fields_set = getattr(self.s, "model_fields_set", set())
         if explicit and "vertex_embedding_location" in fields_set:
             return explicit
+        model_name = (
+            getattr(self.s, "embedding_model", DEFAULT_EMBEDDING_MODEL) or DEFAULT_EMBEDDING_MODEL
+        )
+        if is_global_only_embedding_model(model_name):
+            return "global"
         loc = (self.config.vertex_location or "").strip().lower()
         if loc in _VERTEX_EMBEDDING_REGION_FALLBACKS:
             return _VERTEX_EMBEDDING_REGION_FALLBACKS[loc]
         if loc and "-" in loc:
             return loc
-        return explicit or "us-central1"
+        if explicit and "-" in explicit:
+            return explicit
+        return "us-central1"
 
     def hydrogen_provider_for(self, message: Message | None = None) -> Literal["gemini", "vertex"]:
         if self.config.vertex_enabled and self.has_vertex_credentials():

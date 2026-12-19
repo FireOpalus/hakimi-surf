@@ -13,7 +13,7 @@ import sys
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -23,13 +23,17 @@ from .security import Rejected
 from .social import bound_owner, chat_module
 from .social_chat_config import cached_remote_chat_config, load_remote_chat_config
 from .vector_codec import (
+    DEFAULT_EMBEDDING_MODEL,
     BackfillItem,
     BackfillUpdate,
+    build_titled_doc_text,
     cosine_similarity_blobs,
+    doc_doc_cos_threshold,
     embed_one_safe,
     embed_texts_safe,
     hash_vector_192,
     hybrid_score,
+    is_gemini_embedding_2,
     is_semantic_blob,
     lexical_overlap_norm,
     open_vector_blob,
@@ -264,6 +268,29 @@ class DualMemory:
     @property
     def is_remote(self) -> bool:
         return self.session_client is not None
+
+    def _embedding_model(self, embedder: Any = None) -> str:
+        active = embedder if embedder is not None else self.embedder
+        src_settings = getattr(active, "s", None) or getattr(active, "settings", None) or self.s
+        return (
+            str(getattr(src_settings, "embedding_model", "") or "").strip()
+            or str(getattr(self.s, "embedding_model", "") or "").strip()
+            or DEFAULT_EMBEDDING_MODEL
+        )
+
+    def _build_chronicle_embed_text(
+        self,
+        *,
+        topic: str | None,
+        text: str,
+        tags: Sequence[str] = (),
+        embedder: Any = None,
+    ) -> str:
+        body = f"{text} {' '.join(t for t in tags if isinstance(t, str))}".strip()
+        model = self._embedding_model(embedder)
+        if is_gemini_embedding_2(model):
+            return build_titled_doc_text(model, topic, body)
+        return body
 
     def canonical_scope(self, message) -> str:
         return canonical_session_scope(message, self.s.namespace)
@@ -1215,7 +1242,10 @@ class DualMemory:
                     ]
             elif (embedder := self.embedder) is not None:
                 doc_texts = [
-                    f"{fact.text} {' '.join(fact.tags)}".strip() for fact in extraction.chronicles
+                    self._build_chronicle_embed_text(
+                        topic=fact.topic, text=fact.text, tags=fact.tags, embedder=embedder
+                    )
+                    for fact in extraction.chronicles
                 ]
                 sem_embeddings = await embed_texts_safe(
                     embedder,
@@ -1304,6 +1334,7 @@ class DualMemory:
             existing_ids = {r[0] for r in existing}
             locked_rows = [r for r in existing if r[2]]
             tombstone_cache: dict[str, tuple[set[int], bytes]] = {}
+            sem_tombstone_gate = doc_doc_cos_threshold(0.78, self._embedding_model())
             for fact_idx, fact in enumerate(extraction.chronicles):
                 if any(seq not in rows for seq in fact.evidence_seqs) or any(
                     len(t) > 40 for t in fact.tags
@@ -1337,7 +1368,10 @@ class DualMemory:
                         blocked = True
                         break
                     if is_semantic_blob(old_vec):
-                        if fact_sem_vec is not None and similarity(old_vec, fact_sem_vec) >= 0.78:
+                        if (
+                            fact_sem_vec is not None
+                            and similarity(old_vec, fact_sem_vec) >= sem_tombstone_gate
+                        ):
                             blocked = True
                             break
                     else:
@@ -1475,7 +1509,9 @@ class DualMemory:
         if sem_vec is None and embedding is None and (embedder := self.embedder) is not None:
             sem_vec = await embed_one_safe(
                 embedder,
-                f"{clean_text} {' '.join(clean_tags)}".strip(),
+                self._build_chronicle_embed_text(
+                    topic=clean_topic, text=clean_text, tags=clean_tags, embedder=embedder
+                ),
                 task_type="RETRIEVAL_DOCUMENT",
                 budget_lane="memory",
                 subject=self.sessions.key(message)[:16],
@@ -1495,6 +1531,7 @@ class DualMemory:
                 existing = await cur.fetchall()
             existing_ids = {r[0] for r in existing}
             text_vec = vector(clean_text)
+            sem_tombstone_gate = doc_doc_cos_threshold(0.78, self._embedding_model())
             for old_id, _blob, locked, deleted, old_vector in existing:
                 if not locked:
                     continue
@@ -1503,7 +1540,10 @@ class DualMemory:
                 if deleted:
                     old_raw = open_vector_blob(self.vault, key + ":v:" + old_id, old_vector)
                     if is_semantic_blob(old_raw):
-                        if sem_vec is not None and similarity(old_raw, sem_vec) >= 0.78:
+                        if (
+                            sem_vec is not None
+                            and similarity(old_raw, sem_vec) >= sem_tombstone_gate
+                        ):
                             return False
                     elif similarity(old_raw, text_vec) >= 0.78:
                         return False
@@ -1944,7 +1984,7 @@ class DualMemory:
         return [item[2] for item in hits[:bounded_limit]]
 
     async def _select_backfill_candidates(
-        self, message, limit: int
+        self, message, limit: int, *, embedder: Any = None
     ) -> tuple[str, list[BackfillItem]] | None:
         path = self.sessions.path(message)
         self.sessions._check_not_symlink(path)
@@ -1974,7 +2014,12 @@ class DualMemory:
                         data = self.vault.open(key + ":e:" + ident, blob)
                     except Exception:
                         continue
-                    doc_text = f"{data.get('text', '')} {' '.join(data.get('tags', []))}".strip()
+                    doc_text = self._build_chronicle_embed_text(
+                        topic=str(data.get("topic") or ""),
+                        text=str(data.get("text") or ""),
+                        tags=data.get("tags") or (),
+                        embedder=embedder,
+                    )
                     if doc_text:
                         targets.append(
                             BackfillItem(item_id=ident, text=doc_text, meta=float(updated))
@@ -2011,7 +2056,7 @@ class DualMemory:
             return 0
         if embedder is None or limit <= 0:
             return 0
-        selected = await self._select_backfill_candidates(message, limit)
+        selected = await self._select_backfill_candidates(message, limit, embedder=embedder)
         if selected is None:
             return 0
         session_key, targets = selected
