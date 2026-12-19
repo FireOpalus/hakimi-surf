@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from time import monotonic
 from typing import Any, Literal
 
 import httpx
@@ -210,11 +209,16 @@ class _MinecraftPluginTransportMixin:
                 snap.is_sleeping,
                 snap.health,
                 snap.food,
+                snap.time_of_day,
+                snap.recent_chat_or_sign,
                 tuple(snap.nearby_players),
                 tuple(snap.reflex_modes),
             )
-            now = monotonic()
-            if report == self._last_snapshot_report and now - self._last_snapshot_report_at < 0.25:
+            now = float(self.clock())
+            if (
+                report == self._last_snapshot_report
+                and 0 <= now - self._last_snapshot_report_at < 0.25
+            ):
                 return
             self._last_snapshot_report = report
             self._last_snapshot_report_at = now

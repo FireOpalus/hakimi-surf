@@ -141,13 +141,14 @@ class _PlayBrainTasksMixin:
             return True
         if snap.health > 10 and not self._is_night_time(snap):
             return False
-        # Match the agent's extra retreat margin. Do not flee from cave
-        # mobs behind walls or neutral endermen.
+        # Stay strictly inside the agent's 14.0m float retreat margin because
+        # perception rounds distances to integers (14m covers up to 14.49m).
+        # Do not flee from cave mobs behind walls or neutral endermen.
         return any(
             ent.is_hostile
             and not ent.blocked
             and ent.dist_m is not None
-            and ent.dist_m <= 14
+            and ent.dist_m < 14
             and (ent.dy is None or abs(ent.dy) < 4)
             for ent in map(_parse_nearby_entity, snap.nearby_entities)
         )
@@ -316,6 +317,23 @@ class _PlayBrainTasksMixin:
         yield from self._task_steps_for_food(snap, urgent=False)
         if not has_pick or (snap.safe_food_count or 0) < _FOOD_RESERVE:
             return
+        iron_need = (
+            3
+            if not gear & _IRON_PICKS
+            else 1
+            if "shield" not in gear
+            else 8
+            if not gear & {"iron_chestplate", "diamond_chestplate", "netherite_chestplate"}
+            else 0
+        )
+        if (
+            iron_need > 0
+            and inv.get("raw_iron", 0) + inv.get("iron_ingot", 0) >= iron_need
+            and self._camp_sites("furnace", anchor)
+            and self._camp_sites("workbench", anchor)
+            and 4 < math.dist(snap.pos, anchor) <= 64
+        ):
+            yield _go("iron", anchor, "带着铁矿返回营地熔炉冶炼")
         if not gear & _IRON_PICKS:
             yield _get("iron", "iron_pickaxe", "采集并熔炼铁矿制作铁镐")
         if "shield" not in gear:
@@ -341,7 +359,9 @@ class _PlayBrainTasksMixin:
             or snap.pickaxe_uses <= 3 * steps + max(24, 3 * depth + 6)
             or (picks < 2 and not _has_pick_materials(inv))
         ):
-            if self._is_underground_overworld(snap) and not _has_pick_materials(inv):
+            if self._is_underground_overworld(snap) and not _has_pick_materials(
+                inv, table="crafting_table" in snap.nearby_resources
+            ):
                 return _step("recover", "stay", "缺少返程工具，暂停向深处挖掘").decision
             return _get(
                 "tools", "stone_pickaxe", "下矿前留足返程镐", inv.get("stone_pickaxe", 0) + 1
@@ -374,7 +394,9 @@ class _PlayBrainTasksMixin:
         entry = snap.cave_entry_pos or self._camp_pos("cave_entry")
         if entry and (math.dist(entry, pos) > 128 or not -64 <= entry[1] <= 320):
             entry = None
-        can_craft = _has_pick_materials(snap.inventory_counts)
+        can_craft = _has_pick_materials(
+            snap.inventory_counts, table="crafting_table" in snap.nearby_resources
+        )
         tools = snap.pickaxe_uses
         if not cave:
             # Require both a deep, dark location and a real risk of losing the
@@ -454,6 +476,15 @@ class _PlayBrainTasksMixin:
         if task.cave and not self._has_manual_objective() and self._is_underground_overworld(snap):
             if urgent and self._has_any_safe_food(snap):
                 return
+            if urgent:
+                wheat = inv.get("wheat", 0) + 9 * inv.get("hay_block", 0)
+                if wheat >= 3:
+                    yield _get("food", "bread", "用随身小麦补充口粮", inv.get("bread", 0) + 1)
+                elif "furnace" in snap.nearby_resources or "furnace" in inv:
+                    for raw, cooked in _COOKED.items():
+                        if inv.get(raw):
+                            yield _get("food", cooked, "烤熟随身食材", inv.get(cooked, 0) + 1)
+                            break
             for step in self._cave_exit_steps(snap, task.cave):
                 yield Step(step.phase, step.decision, cave_exit=True)
             return
@@ -554,7 +585,16 @@ class _PlayBrainTasksMixin:
                     count=12,
                 )
                 yield _step("relocate", "explore", "原地上行受阻，换一个安全落脚点")
-            return
+                return
+            shallow_overhang = (
+                not self._active_plan
+                and snap.sky_light is not None
+                and snap.sky_light >= 8
+                and snap.pos[1] > 50
+                and (not snap.cave_entry_pos or snap.cave_entry_pos[1] - snap.pos[1] < 6)
+            )
+            if not shallow_overhang:
+                return
         if urgent:
             yield _step("relocate", "explore", "附近没有口粮，换一片区域找食物")
             return

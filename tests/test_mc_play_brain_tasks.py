@@ -48,11 +48,10 @@ def cave_snapshot(**changes: Any) -> dict[str, Any]:
     )
 
 
-async def test_snapshot_burst_preserves_local_motion_and_immediate_transitions(monkeypatch) -> None:
+async def test_snapshot_burst_preserves_local_motion_and_immediate_transitions() -> None:
     reports = []
     statuses = []
     now = [0.0]
-    monkeypatch.setattr("plugins.minecraft.plugin_transport.monotonic", lambda: now[0])
 
     async def sent(*args, **kw):
         pass
@@ -61,7 +60,14 @@ async def test_snapshot_burst_preserves_local_motion_and_immediate_transitions(m
         reports.append((task, kw.get("disconnected")))
 
     async def status(payload, **kw):
-        statuses.append((payload.get("pos"), payload.get("health")))
+        statuses.append(
+            (
+                payload.get("pos"),
+                payload.get("health"),
+                payload.get("time_of_day"),
+                payload.get("recent_chat_or_sign"),
+            )
+        )
 
     p = make_unit_mc_plugin(
         kv_store={}, push_status=status, emit_world_event=sent, clock=lambda: now[0]
@@ -80,6 +86,14 @@ async def test_snapshot_burst_preserves_local_motion_and_immediate_transitions(m
         await observe(pos=[42, 64, 3], active_task="goto")
         await observe(health=9, active_task="goto")
         assert list(statuses[1][0]) == [42, 64, 3] and statuses[2][1] == 9
+        now[0] += 0.05
+        await observe(health=9, active_task="goto", time_of_day="sunset")
+        assert statuses[-1][2] == "sunset"
+        now[0] += 0.05
+        await observe(
+            health=9, active_task="goto", time_of_day="sunset", recent_chat_or_sign="Friend: hi"
+        )
+        assert statuses[-1][3] == "Friend: hi"
         assert reports == [("goto", False)]
         now[0] += 5
         await observe(health=9, active_task="goto")
@@ -1186,6 +1200,9 @@ def test_stairs_surface_claim_requires_consistent_snapshot(
     ("options", "expected"),
     [
         ({"nearby_entities": ["zombie(11m)"]}, "evade"),
+        ({"nearby_entities": ["creeper(13m)"]}, "evade"),
+        ({"nearby_entities": ["creeper(14m)"]}, "gather"),
+        ({"nearby_entities": ["creeper(14m)"], "inventory_counts": {"dirt": 1}}, "shelter"),
         (
             {"time_of_day": "day", "health": 0.2, "food": 15, "nearby_entities": ["zombie(11m)"]},
             "evade",
@@ -1235,5 +1252,99 @@ async def test_empty_night_changes_location_after_both_dirt_sources_fail() -> No
             "explore",
         ]
         assert all(c["max_distance"] == 4 for c in calls[:4])
+    finally:
+        await p.close()
+
+
+async def test_shallow_overhang_returns_iron_to_camp_while_deep_cave_stays_idle() -> None:
+    p = make_unit_mc_plugin()
+    try:
+        items = reserve_camp(p, bread=4, raw_iron=8)
+        overhang = solo(
+            pos=[-8.5, 63.0, 0.5],
+            sky_exposed=False,
+            sky_light=12,
+            inventory_counts=items,
+            safe_food_count=4,
+        )
+        p.apply_snapshot(overhang)
+        steps = list(p.brain._survival_steps(p.snapshot, urgent=False))
+        assert steps[0].phase == "iron"
+        assert steps[0].decision.action == "goto"
+        assert (steps[0].decision.x, steps[0].decision.y, steps[0].decision.z) == (0.0, 64.0, 0.0)
+        assert steps[1].decision.action == "acquire"
+        assert steps[1].decision.item_name == "iron_pickaxe"
+
+        for blocked_override in (
+            {"sky_light": 2},
+            {"pos": [-8.5, 40.0, 0.5]},
+            {"cave_entry_pos": [0.0, 70.0, 0.0]},
+        ):
+            p.apply_snapshot({**overhang, **blocked_override})
+            assert list(p.brain._survival_steps(p.snapshot, urgent=False)) == []
+
+        p.apply_snapshot(overhang)
+        p.brain._active_plan = "继续探矿"
+        assert list(p.brain._survival_steps(p.snapshot, urgent=False)) == []
+    finally:
+        await p.close()
+
+
+async def test_cave_exit_starving_crafts_in_bag_rations_before_falling_back_to_exit() -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def bridge(_verb: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        calls.append(params)
+        return {"ok": False, "outcome": "blocked", "reason": "no_crafting_table"}
+
+    p = make_unit_mc_plugin(bridge=bridge)
+    try:
+        p.apply_snapshot(
+            cave_snapshot(
+                food=7,
+                safe_food_count=0,
+                inventory_counts={"wheat": 3, "cobblestone": 64},
+            )
+        )
+        for _ in range(3):
+            await p.brain.step_once("cruise")
+        assert [c["action_type"] for c in calls] == ["acquire", "acquire", "goto"]
+        assert calls[0]["item_name"] == "bread"
+        assert calls[1]["item_name"] == "bread"
+        assert calls[2]["walk_only"] is True
+        assert [calls[2][k] for k in ("x", "y", "z")] == [10.0, 60.0, 2.0]
+
+        p.apply_snapshot(
+            cave_snapshot(
+                food=7,
+                safe_food_count=0,
+                inventory_counts={"beef": 2, "furnace": 1, "cobblestone": 64},
+            )
+        )
+        cook_step = next(p.brain._survival_steps(p.snapshot, urgent=True))
+        assert cook_step.cave_exit is False
+        assert cook_step.decision.action == "acquire"
+        assert cook_step.decision.item_name == "cooked_beef"
+    finally:
+        await p.close()
+
+
+async def test_underground_workbench_enables_cave_exit_and_mining_pick_craft() -> None:
+    p = make_unit_mc_plugin()
+    try:
+        bag = {"oak_planks": 2, "cobblestone": 3}
+        p.apply_snapshot(cave_snapshot(inventory_counts=bag, nearby_resources=[]))
+        p.brain._update_cave_exit(p.snapshot)
+        assert p.brain._objective.cave is not None
+        assert p.brain._objective.cave.can_craft is False
+        descent = McBrainDecision(action="mine", mode="staircase", target_y=10, count=6)
+        assert p.brain._prepare_mining(p.snapshot, descent).action == "stay"
+
+        p.apply_snapshot(cave_snapshot(inventory_counts=bag, nearby_resources=["crafting_table"]))
+        p.brain._update_cave_exit(p.snapshot)
+        assert p.brain._objective.cave is not None
+        assert p.brain._objective.cave.can_craft is True
+        prep = p.brain._prepare_mining(p.snapshot, descent)
+        assert prep.action == "acquire" and prep.item_name == "stone_pickaxe"
     finally:
         await p.close()
