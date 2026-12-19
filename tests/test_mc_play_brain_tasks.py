@@ -514,6 +514,79 @@ async def test_death_in_flight_discards_late_success_and_resumes_after_restart()
         await q.close()
 
 
+@pytest.mark.parametrize("racing", [False, True])
+async def test_dawn_exit_does_not_repeat_an_observed_ascent(racing: bool) -> None:
+    now = [100.0]
+    calls = []
+    bank = solo(pos=[-129.6, 63, 43.5])
+
+    async def bridge(_verb, params):
+        calls.append(params)
+        return {"ok": False, "reason": "not_in_shelter", "snapshot": bank}
+
+    p = make_unit_mc_plugin(bridge=bridge, clock=lambda: now[0])
+    try:
+        inside = solo(pos=[-129.4, 61, 42.5], sky_exposed=False, in_shelter=True)
+        p.apply_snapshot(inside)
+        stale = p.snapshot
+        now[0] += 2
+        p.apply_snapshot(bank)
+        assert not p.just_left_shelter()
+        p.apply_status({"health": 20})
+        p.ingest_rpc_snapshot({"snapshot": {"food": 20}})
+        p.ingest_rpc_snapshot({"activity": "待机"})
+        assert not p.just_left_shelter()
+        if not racing:
+            p.apply_status({"snapshot": bank})
+            assert p.just_left_shelter()
+        now[0] += 6
+        await p.brain._apply_decision(
+            McBrainDecision(action="shelter", mode="exit", reason="天亮退出掩体"),
+            snap=stale,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert len(calls) == int(racing)
+        assert p.brain.recent_turns[-1]["outcome"] == "shelter:already_outside"
+        assert not p.brain._objective.stalled
+        assert p.brain._consecutive_failures == 0
+        now[0] += 30
+        assert not p.just_left_shelter()
+    finally:
+        await p.close()
+
+
+async def test_dawn_exit_requires_dry_stable_ascent_in_the_same_session() -> None:
+    p = make_unit_mc_plugin()
+    try:
+        for change in (
+            {"pos": [0.4, 61, 0.5]},
+            {"pos": [0.4, 63, 0.5]},
+            {"pos": [10, 63, 0.5]},
+            {"in_water": True},
+            {"sky_exposed": None},
+            {"active_task": "shelter"},
+            {"dimension": "the_nether"},
+            {"time_of_day": "night"},
+        ):
+            p.apply_snapshot(solo(pos=[0.4, 61, 0.5], sky_exposed=False, in_shelter=True))
+            for _ in range(2):
+                p.apply_snapshot(solo(**{"pos": [0.4, 63, 1.5], **change}))
+            assert not p.just_left_shelter(), change
+        p.apply_snapshot(solo(pos=[0.4, 61, 0.5], sky_exposed=False, in_shelter=True))
+        p.apply_snapshot(solo(pos=[0.4, 63, 1.5], active_task="shelter"))
+        p.apply_snapshot(solo(pos=[0.4, 63, 1.5]))
+        assert not p.just_left_shelter()
+        p.apply_snapshot(solo(pos=[0.4, 61, 0.5], sky_exposed=False, in_shelter=True))
+        p.apply_status({"connected": False})
+        for _ in range(2):
+            p.apply_snapshot(solo(pos=[0.4, 63, 1.5]))
+        assert not p.just_left_shelter()
+    finally:
+        await p.close()
+
+
 async def test_interrupt_wins_over_partial_progress_and_false_shelter_flag() -> None:
     async def bridge(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         return {
@@ -818,6 +891,37 @@ def reserve_camp(p: Any, **stock: int) -> dict[str, int]:
     for name in ("workbench", "furnace", "chest"):
         p.brain.record_waypoint(name, [2, 64, 1], dimension="overworld")
     return items
+
+
+async def test_unripe_field_waits_after_one_scan_but_new_food_or_hunger_can_interrupt() -> None:
+    now = [1000.0]
+    calls = []
+
+    async def bridge(_verb, params):
+        calls.append(params)
+        return {"ok": False, "outcome": "blocked", "reason": "no_ripe_crops"}
+
+    p = make_unit_mc_plugin(bridge=bridge, clock=lambda: now[0])
+    try:
+        reserve_camp(p)
+        p.brain.record_waypoint("farm", [2, 63, 0], dimension="overworld")
+        p.ingest_rpc_snapshot({"snapshot": {"nearby_resources": ["wheat"]}})
+        assert await p.brain._try_survival_task(snap=p.snapshot, now=now[0])
+        now[0] += 6
+        assert not await p.brain._try_survival_task(snap=p.snapshot, now=now[0])
+        assert len(calls) == 1 and calls[0]["crop"] == "wheat"
+        task = p.brain._objective
+        key = "farm:harvest:wheat"
+        assert task.summary(p.snapshot, now[0])["avoid_here"] == [key]
+        assert task.stalled[0].failures == 1
+        assert not task.blocked("farm:harvest:carrots", p.snapshot, now[0])
+        for change in ({"food": 9}, {"safe_food_count": 0}, {"pos": (21, 64, 0)}):
+            assert not task.blocked(key, p.snapshot.model_copy(update=change), now[0])
+        now[0] += 300
+        assert await p.brain._try_survival_task(snap=p.snapshot, now=now[0])
+        assert len(calls) == 2
+    finally:
+        await p.close()
 
 
 async def test_partial_reserve_walks_stop_across_cells_and_new_food_still_wins() -> None:

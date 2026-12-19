@@ -32,6 +32,16 @@ class Blockage(BaseModel):
     failures: int = Field(default=1, ge=1, le=2, strict=True)
     updated: float = Field(ge=0, allow_inf_nan=False)
 
+    def should_wait(self, snap: Any) -> bool:
+        # A crop scan already checked every ripe target in reach. With food
+        # in reserve, give this field time to grow instead of retrying in 6 s.
+        return self.failures >= 2 or (
+            self.key.startswith("farm:harvest:")
+            and (getattr(snap, "safe_food_count", None) or 0) > 0
+            and (getattr(snap, "health", None) or 0) > 10
+            and (getattr(snap, "food", None) or 0) >= 16
+        )
+
 
 class CaveExit(BaseModel):
     """Only objective and observations survive a reconnect, never executable commands."""
@@ -99,7 +109,9 @@ class SurvivalObjective(BaseModel):
         ]
 
     def blocked(self, key: str, snap: Any, now: float) -> bool:
-        return bool(key) and any(s.key == key and s.failures >= 2 for s in self.local(snap, now))
+        return bool(key) and any(
+            s.key == key and s.should_wait(snap) for s in self.local(snap, now)
+        )
 
     def record(self, key: str, snap: Any, now: float, outcome: Outcome) -> None:
         if (
@@ -155,7 +167,7 @@ class SurvivalObjective(BaseModel):
             data["leaving_cave"] = True
         if not self.food_walks:
             data.pop("food_walks", None)
-        data["avoid_here"] = [s.key for s in self.local(snap, now) if s.failures >= 2][-5:]
+        data["avoid_here"] = [s.key for s in self.local(snap, now) if s.should_wait(snap)][-5:]
         return data
 
 

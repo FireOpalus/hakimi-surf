@@ -101,6 +101,9 @@ class MinecraftPlugin(
         self._last_snapshot_report_at = -1e9
         self._last_activity_report: tuple[str, bool, float] | None = None
         self._evaded_blaze_at: float | None = None
+        self._shelter_origin: tuple[float, tuple[float, float, float]] | None = None
+        self._shelter_landing: tuple[float, float, float] | None = None
+        self._confirmed_dawn_exit = False
         self._last_health_alert_at: float = -1e9
         self._last_low_food_emit_at: float = -1e9
         self._node_disconnect_grace_task: asyncio.Task[None] | None = None
@@ -206,15 +209,61 @@ class MinecraftPlugin(
     def _sanitize_snapshot(self, raw: dict[str, Any] | MinecraftSnapshot) -> MinecraftSnapshot:
         return sanitize_snapshot_dict(raw, now=float(self.clock()))
 
-    def apply_snapshot(
+    def _observe_shelter_exit(self, snap: MinecraftSnapshot, *, observed_pos: bool) -> None:
+        # The client can independently unseal at dawn while a brain decision
+        # is pending. An open roof alone is insufficient evidence of ascent.
+        if (
+            not snap.connected
+            or snap.dimension != "overworld"
+            or not snap.pos
+            or (snap.health or 0) <= 0
+            or self.paused
+            or "manual_hold" in snap.reflex_modes
+        ):
+            self._shelter_origin = None
+        elif snap.in_shelter and observed_pos and not snap.active_task:
+            self._shelter_origin = (self.clock(), snap.pos)
+        elif self._shelter_origin:
+            start, pos = self._shelter_origin
+            if not 0 <= self.clock() - start <= 30 or math.dist(pos, snap.pos) > 6:
+                self._shelter_origin = None
+            elif (
+                not snap.in_shelter
+                and snap.time_of_day in ("sunrise", "day")
+                and not snap.active_task
+                and not snap.in_water
+                and snap.sky_exposed is True
+                and snap.pos[1] >= pos[1] + 0.95
+                and any(math.floor(snap.pos[i]) != math.floor(pos[i]) for i in (0, 2))
+            ):
+                # Partial receipts can inherit the last position. Only new
+                # coordinates can corroborate a landing.
+                if observed_pos:
+                    self._confirmed_dawn_exit = bool(
+                        self._shelter_landing and math.dist(self._shelter_landing, snap.pos) < 0.1
+                    )
+                    self._shelter_landing = snap.pos
+                return
+        self._shelter_landing = None
+        self._confirmed_dawn_exit = False
+
+    def just_left_shelter(self) -> bool:
+        return bool(
+            self._confirmed_dawn_exit
+            and self._shelter_origin
+            and not self.paused
+            and 0 <= self.clock() - self._shelter_origin[0] <= 30
+        )
+
+    def _store_snapshot(
         self,
-        raw: dict[str, Any] | MinecraftSnapshot,
+        sanitized: MinecraftSnapshot,
         *,
         observe_brain: bool = True,
+        partial: bool = False,
+        observed_pos: bool = True,
     ) -> MinecraftSnapshot:
-        """Sanitize and store a remote Mineflayer snapshot synchronously."""
-        self._update_bridge_flags(raw)
-        sanitized = self._sanitize_snapshot(raw)
+        self._observe_shelter_exit(sanitized, observed_pos=observed_pos)
         self.snapshot = sanitized
         if (
             not sanitized.connected
@@ -230,11 +279,22 @@ class MinecraftPlugin(
             for ent in map(_parse_nearby_entity, sanitized.nearby_entities)
         ):
             self._evaded_blaze_at = self.clock()
-        self._has_snapshot = True
+        if not partial or sanitized.connected:
+            self._has_snapshot = True
         self._snapshot_seq += 1
         if observe_brain:
             self.brain.observe_snapshot(sanitized)
         return sanitized
+
+    def apply_snapshot(
+        self,
+        raw: dict[str, Any] | MinecraftSnapshot,
+        *,
+        observe_brain: bool = True,
+    ) -> MinecraftSnapshot:
+        """Sanitize and store a remote Mineflayer snapshot synchronously."""
+        self._update_bridge_flags(raw)
+        return self._store_snapshot(self._sanitize_snapshot(raw), observe_brain=observe_brain)
 
     def ingest_rpc_snapshot(self, data: dict[str, Any] | None) -> MinecraftSnapshot:
         """Synchronously apply bridge flags and snapshot returned in an RPC receipt."""
@@ -254,13 +314,17 @@ class MinecraftPlugin(
             for flag in _BRIDGE_FLAG_KEYS:
                 if flag in data and flag not in merged_snap:
                     merged_snap[flag] = data[flag]
-            curr = self.apply_snapshot(merged_snap)
+            curr = self._store_snapshot(
+                self._sanitize_snapshot(merged_snap), observed_pos="pos" in raw_snap
+            )
         else:
             stripped = {k: v for k, v in data.items() if k not in _NON_SNAPSHOT_KEYS}
             snapshot_fields = {k: v for k, v in stripped.items() if k in _SNAPSHOT_FIELD_KEYS}
             if snapshot_fields:
                 merged = {**self.snapshot.model_dump(), **snapshot_fields}
-                curr = self.apply_snapshot(merged)
+                curr = self._store_snapshot(
+                    self._sanitize_snapshot(merged), observed_pos="pos" in snapshot_fields
+                )
         if curr is None:
             return self.snapshot
         if curr.connected:
@@ -289,28 +353,20 @@ class MinecraftPlugin(
         return True
 
     def apply_status(self, raw: dict[str, Any]) -> MinecraftSnapshot:
-        """Apply bridge status flags and optional snapshot without altering _has_snapshot."""
+        """Apply bridge status flags and any full or partial snapshot."""
         if not isinstance(raw, dict):
             return self.snapshot
         self._update_bridge_flags(raw)
         nested = raw.get("snapshot")
         if isinstance(nested, dict):
-            sanitized = self._sanitize_snapshot(nested)
-            self.snapshot = sanitized
-            self._has_snapshot = True
-            self._snapshot_seq += 1
-            self.brain.observe_snapshot(sanitized)
-            return sanitized
+            return self._store_snapshot(self._sanitize_snapshot(nested))
         stripped = {k: v for k, v in raw.items() if k not in _NON_SNAPSHOT_KEYS}
         snapshot_fields = {k: v for k, v in stripped.items() if k in _SNAPSHOT_FIELD_KEYS}
         if snapshot_fields:
             merged = {**self.snapshot.model_dump(), **snapshot_fields}
-            sanitized = self._sanitize_snapshot(merged)
-            self.snapshot = sanitized
-            self._snapshot_seq += 1
-            if sanitized.connected:
-                self._has_snapshot = True
-            self.brain.observe_snapshot(sanitized)
+            self._store_snapshot(
+                self._sanitize_snapshot(merged), partial=True, observed_pos="pos" in snapshot_fields
+            )
         return self.snapshot
 
     def _macro_importance(

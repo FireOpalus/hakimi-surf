@@ -657,9 +657,18 @@ class _PlayBrainActionsMixin(
         shelter_mode = (
             ctx.decision.mode if ctx.decision.mode in ("auto", "enter", "exit") else "auto"
         )
+        auto_exit = shelter_mode == "exit" and not ctx.player_command
+        if auto_exit and self.plugin.just_left_shelter():
+            return _ActionExecutionResult(action_ok=True, outcome_note="shelter:already_outside")
         shelter_res = await self._dispatch_goal_result(
             {"action_type": "shelter", "mode": shelter_mode}
         )
+        if (
+            auto_exit
+            and (shelter_res or {}).get("reason") == "not_in_shelter"
+            and self.plugin.just_left_shelter()
+        ):
+            return _ActionExecutionResult(action_ok=True, outcome_note="shelter:already_outside")
         return _ActionExecutionResult(
             action_ok=self._receipt_ok(shelter_res),
             outcome_note=self._format_shelter_outcome(shelter_res, shelter_mode),
