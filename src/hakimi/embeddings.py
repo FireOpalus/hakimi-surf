@@ -30,9 +30,17 @@ from .security import Rejected, clean_text, configured_secrets
 from .store import Store
 from .usage_accounting import TokenUsage
 from .vector_codec import (
+    DEFAULT_EMBEDDING_DIM,
+    DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_VERTEX_EMBEDDING_LOCATION,
     LEGACY_HASH_BYTES,
     LEGACY_HASH_DIM,
     SEMANTIC_MAGIC,
+    build_titled_doc_text,
+    doc_doc_cos_threshold,
+    format_embedding_wire_text,
+    is_gemini_embedding_2,
+    is_global_only_embedding_model,
     is_semantic_blob,
     pack_semantic_vector,
     unpack_semantic_vector,
@@ -47,10 +55,6 @@ from .work_usage import model_work
 
 _np = _codec_np
 
-DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
-DEFAULT_EMBEDDING_DIM = 768
-DEFAULT_VERTEX_EMBEDDING_LOCATION = "us-central1"
-
 EmbeddingTaskType = Literal["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY", "SEMANTIC_SIMILARITY"]
 VALID_TASK_TYPES = frozenset({"RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY", "SEMANTIC_SIMILARITY"})
 
@@ -58,9 +62,10 @@ _NON_BILLABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404, 409, 413, 422, 429}
 _COOLDOWN_HTTP_STATUSES = frozenset({401, 403, 404, 429})
 _DEFAULT_COOLDOWN_SECONDS = 60.0
 _SAFE_PURPOSE_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+_LEGACY_VERTEX_EMBEDDING_FALLBACK_LOCATION = "us-central1"
 _VERTEX_EMBEDDING_REGION_FALLBACKS = {
-    "global": DEFAULT_VERTEX_EMBEDDING_LOCATION,
-    "us": DEFAULT_VERTEX_EMBEDDING_LOCATION,
+    "global": _LEGACY_VERTEX_EMBEDDING_FALLBACK_LOCATION,
+    "us": _LEGACY_VERTEX_EMBEDDING_FALLBACK_LOCATION,
     "eu": "europe-west4",
 }
 
@@ -73,7 +78,12 @@ __all__ = [
     "LEGACY_HASH_BYTES",
     "LEGACY_HASH_DIM",
     "SEMANTIC_MAGIC",
+    "build_titled_doc_text",
     "cosine_similarity_blobs",
+    "doc_doc_cos_threshold",
+    "format_embedding_wire_text",
+    "is_gemini_embedding_2",
+    "is_global_only_embedding_model",
     "is_semantic_blob",
     "pack_semantic_vector",
     "unpack_semantic_vector",
@@ -107,8 +117,8 @@ class EmbeddingClient:
         developer_client: Any = None,
         timeout: float = 20.0,
         max_batch_size: int = 32,
-        max_text_chars: int = 8000,
-        max_batch_bytes: int = 24_000,
+        max_text_chars: int = 14000,
+        max_batch_bytes: int = 48_000,
     ) -> None:
         self.s = settings
         self.store = store
@@ -144,19 +154,26 @@ class EmbeddingClient:
         self._slots = asyncio.Semaphore(max(1, min(4, workers)))
 
     def effective_vertex_embedding_location(self) -> str:
-        """Resolve a concrete regional Vertex endpoint for embedding models."""
+        """Resolve the Vertex endpoint location for the active embedding model."""
         if self.routing is not None:
             return self.routing.effective_vertex_embedding_location()
         explicit = (getattr(self.s, "vertex_embedding_location", "") or "").strip()
         fields_set = getattr(self.s, "model_fields_set", set())
         if explicit and "vertex_embedding_location" in fields_set:
             return explicit
+        model_name = (
+            getattr(self.s, "embedding_model", DEFAULT_EMBEDDING_MODEL) or DEFAULT_EMBEDDING_MODEL
+        )
+        if is_global_only_embedding_model(model_name):
+            return "global"
         loc = (getattr(self.s, "vertex_location", "") or "").strip().lower()
         if loc in _VERTEX_EMBEDDING_REGION_FALLBACKS:
             return _VERTEX_EMBEDDING_REGION_FALLBACKS[loc]
         if loc and "-" in loc:
             return loc
-        return explicit or DEFAULT_VERTEX_EMBEDDING_LOCATION
+        if explicit and "-" in explicit:
+            return explicit
+        return _LEGACY_VERTEX_EMBEDDING_FALLBACK_LOCATION
 
     def _should_use_vertex(self) -> bool:
         if self.routing is not None:
@@ -545,15 +562,32 @@ class EmbeddingClient:
 
         Returns ``(vectors_or_None, budget_blocked)``.
         """
-        rate = Decimal(str(getattr(self.s, "embedding_input_usd_per_m", Decimal("0.15"))))
+        rate = Decimal(str(getattr(self.s, "embedding_input_usd_per_m", Decimal("0.20"))))
         if not rate.is_finite() or rate < 0:
-            rate = Decimal("0.15")
+            rate = Decimal("0.20")
+
+        model_name = (
+            getattr(self.s, "embedding_model", DEFAULT_EMBEDDING_MODEL) or DEFAULT_EMBEDDING_MODEL
+        )
+        dim = int(getattr(self.s, "embedding_dim", DEFAULT_EMBEDDING_DIM) or DEFAULT_EMBEDDING_DIM)
+        query_task = (
+            getattr(self.s, "embedding_query_task", "question answering") or "question answering"
+        )
+        wire_texts = [
+            format_embedding_wire_text(
+                t,
+                model=model_name,
+                task_type=task_type,
+                query_task=query_task,
+            )
+            for t in texts
+        ]
 
         # Conservative upper bound: 2 tokens/UTF-8 byte + 32 overhead per item avoids overrun.
-        reserve_tokens = sum(max(32, len(t.encode("utf-8")) * 2 + 32) for t in texts)
+        reserve_tokens = sum(max(32, len(t.encode("utf-8")) * 2 + 32) for t in wire_texts)
         reserve_usd = (Decimal(reserve_tokens) * rate) / Decimal(1_000_000)
 
-        est_tokens = sum(max(1, estimate_tokens(t)) for t in texts)
+        est_tokens = sum(max(1, estimate_tokens(t)) for t in wire_texts)
         est_usd = (Decimal(est_tokens) * rate) / Decimal(1_000_000)
         floor = Decimal("0.000001") if reserve_usd > 0 else Decimal(0)
         fallback_usd = min(reserve_usd, max(floor, est_usd))
@@ -572,13 +606,14 @@ class EmbeddingClient:
         except Exception:
             return None, True
 
-        model_name = (
-            getattr(self.s, "embedding_model", DEFAULT_EMBEDDING_MODEL) or DEFAULT_EMBEDDING_MODEL
-        )
-        dim = int(getattr(self.s, "embedding_dim", DEFAULT_EMBEDDING_DIM) or DEFAULT_EMBEDDING_DIM)
         config = types.EmbedContentConfig(
             task_type=task_type,
             output_dimensionality=dim,
+        )
+        wire_contents: Any = (
+            [types.Content(parts=[types.Part(text=t)]) for t in wire_texts]
+            if (is_gemini_embedding_2(model_name) and len(wire_texts) > 1)
+            else wire_texts
         )
 
         try:
@@ -586,7 +621,7 @@ class EmbeddingClient:
                 async with asyncio.timeout(self.timeout):
                     resp = await client.aio.models.embed_content(
                         model=model_name,
-                        contents=texts,
+                        contents=wire_contents,
                         config=config,
                     )
         except asyncio.CancelledError:
@@ -657,7 +692,7 @@ class EmbeddingClient:
                 provider=provider,
             )
 
-        packed = self._extract_vectors(resp, len(texts))
+        packed = self._extract_vectors(resp, len(wire_texts))
         if packed is None:
             return None, False
         self._note_provider_success(provider)

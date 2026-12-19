@@ -745,7 +745,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("EMBEDDING_ENABLED", "HAKIMI_EMBEDDING_ENABLED"),
     )
     embedding_model: str = Field(
-        default="gemini-embedding-001",
+        default="gemini-embedding-2",
         max_length=128,
         pattern=r"^[A-Za-z0-9._:/-]{1,128}$",
         validation_alias=AliasChoices("EMBEDDING_MODEL", "HAKIMI_EMBEDDING_MODEL"),
@@ -756,8 +756,13 @@ class Settings(BaseSettings):
         le=3072,
         validation_alias=AliasChoices("EMBEDDING_DIM", "HAKIMI_EMBEDDING_DIM"),
     )
+    embedding_query_task: str = Field(
+        default="question answering",
+        max_length=64,
+        validation_alias=AliasChoices("EMBEDDING_QUERY_TASK", "HAKIMI_EMBEDDING_QUERY_TASK"),
+    )
     vertex_embedding_location: str = Field(
-        default="us-central1",
+        default="global",
         max_length=64,
         pattern=r"^$|^[a-z0-9-]{1,64}$",
         validation_alias=AliasChoices(
@@ -765,7 +770,7 @@ class Settings(BaseSettings):
         ),
     )
     embedding_input_usd_per_m: Decimal = Field(
-        default=Decimal("0.15"),
+        default=Decimal("0.20"),
         ge=0,
         le=100,
         validation_alias=AliasChoices(

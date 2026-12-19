@@ -391,7 +391,7 @@ async def test_decision_and_embedding_lanes_are_exempt_from_cache_write_surcharg
         assert emb_usage.model_lane == "embedding"
         assert GeminiGateway._cache_write_surcharge(
             emb_usage,
-            (Decimal("0.15"), Decimal("0")),
+            (Decimal("0.20"), Decimal("0")),
             priced_at=_AT_CUTOVER,
             cache_write_enabled=True,
         ) == Decimal(0)
@@ -415,8 +415,8 @@ async def test_decision_and_embedding_lanes_are_exempt_from_cache_write_surcharg
             "SELECT l.status, l.amount, u.model_lane FROM ledger l "
             "JOIN ledger_usage u ON u.id=l.id ORDER BY l.rowid DESC LIMIT 1"
         )
-        # 10,000 * $0.15 / 1e6 = 1,500 microdollars (1.0x, no 1.25x surcharge).
-        assert tuple(emb_row) == ("settled", 1_500, "embedding")
+        # 10,000 * $0.20 / 1e6 = 2,000 microdollars (1.0x, no 1.25x surcharge).
+        assert tuple(emb_row) == ("settled", 2_000, "embedding")
     finally:
         await gw.close()
 

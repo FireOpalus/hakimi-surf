@@ -27,18 +27,12 @@ from .memory_client import MemoryServiceError, Zone2OwnerClient
 from .modules.base import sanitize_sensor_text
 from .security import Rejected, Vault, clean_text, configured_secrets, redact_secrets, safe_output
 from .vector_codec import (
-    LEGACY_HASH_BYTES as LEGACY_HASH_BYTES,
-)
-from .vector_codec import (
-    LEGACY_HASH_DIM as LEGACY_HASH_DIM,
-)
-from .vector_codec import (
-    SEMANTIC_MAGIC as SEMANTIC_MAGIC,
-)
-from .vector_codec import (
+    DEFAULT_EMBEDDING_MODEL,
     BackfillItem,
+    build_titled_doc_text,
     hash_vector_192,
     hybrid_score,
+    is_gemini_embedding_2,
     lexical_overlap_norm,
     resolve_vector_similarity,
     run_vector_backfill,
@@ -46,6 +40,15 @@ from .vector_codec import (
     supports_kwarg,
     tokenize_legacy_terms,
     try_open_vector_blob,
+)
+from .vector_codec import (
+    LEGACY_HASH_BYTES as LEGACY_HASH_BYTES,
+)
+from .vector_codec import (
+    LEGACY_HASH_DIM as LEGACY_HASH_DIM,
+)
+from .vector_codec import (
+    SEMANTIC_MAGIC as SEMANTIC_MAGIC,
 )
 from .vector_codec import (
     cosine_similarity_blobs as cosine_similarity_blobs,
@@ -564,6 +567,38 @@ class OwnerMemoryStore:
             "raw_dedupe_key": raw_dedupe,
         }
 
+    def _embedding_model(self, embedder: Any = None) -> str:
+        active = embedder if embedder is not None else self.embedder
+        src_settings = getattr(active, "s", None) or getattr(active, "settings", None) or self.s
+        return (
+            str(getattr(src_settings, "embedding_model", "") or "").strip()
+            or str(getattr(self.s, "embedding_model", "") or "").strip()
+            or DEFAULT_EMBEDDING_MODEL
+        )
+
+    def _build_embed_doc_text(
+        self,
+        *,
+        topic: str,
+        text: str,
+        tags: Sequence[str] = (),
+        entities: Sequence[str] = (),
+        embedder: Any = None,
+    ) -> str:
+        model = self._embedding_model(embedder)
+        body = " ".join(
+            part
+            for part in (
+                text,
+                " ".join(t for t in tags if isinstance(t, str)),
+                " ".join(e for e in entities if isinstance(e, str)),
+            )
+            if part
+        ).strip()
+        if is_gemini_embedding_2(model):
+            return build_titled_doc_text(model, topic, body)
+        return " ".join(part for part in (topic, body) if part).strip()
+
     def _seal_vector(self, entry_id: str, raw_vec: bytes) -> bytes:
         return seal_vector_blob(self.vault, f"owner-memory:v:{entry_id}", raw_vec)
 
@@ -847,15 +882,11 @@ class OwnerMemoryStore:
 
         resolved_embedding = embedding if is_semantic_blob(embedding) else None
         if resolved_embedding is None and self.embedder is not None:
-            doc_text = " ".join(
-                part
-                for part in (
-                    prepared["topic"],
-                    prepared["text"],
-                    " ".join(prepared["tags"]),
-                    " ".join(prepared["entities"]),
-                )
-                if part
+            doc_text = self._build_embed_doc_text(
+                topic=prepared["topic"],
+                text=prepared["text"],
+                tags=prepared["tags"],
+                entities=prepared["entities"],
             )
             resolved_embedding = await embed_one_safe(
                 self.embedder,
@@ -1268,7 +1299,9 @@ class OwnerMemoryStore:
             for item in hits
         ]
 
-    def _select_backfill_candidates_sync(self, limit: int) -> list[BackfillItem]:
+    def _select_backfill_candidates_sync(
+        self, limit: int, *, embedder: Any = None
+    ) -> list[BackfillItem]:
         with self._thread_lock:
             self._check_not_symlink()
             if not self.db_path.exists():
@@ -1294,16 +1327,13 @@ class OwnerMemoryStore:
                 continue
             if not isinstance(data, dict):
                 continue
-            doc_text = " ".join(
-                part
-                for part in (
-                    str(data.get("topic") or ""),
-                    str(data.get("text") or ""),
-                    " ".join(t for t in (data.get("tags") or ()) if isinstance(t, str)),
-                    " ".join(e for e in (data.get("entities") or ()) if isinstance(e, str)),
-                )
-                if part
-            ).strip()
+            doc_text = self._build_embed_doc_text(
+                topic=str(data.get("topic") or ""),
+                text=str(data.get("text") or ""),
+                tags=data.get("tags") or (),
+                entities=data.get("entities") or (),
+                embedder=embedder,
+            )
             if doc_text:
                 candidates.append(
                     BackfillItem(item_id=eid, text=doc_text, meta=float(row["updated_at"]))
@@ -1345,7 +1375,9 @@ class OwnerMemoryStore:
             return 0
         return await run_vector_backfill(
             embedder,
-            lambda: asyncio.to_thread(self._select_backfill_candidates_sync, limit),
+            lambda: asyncio.to_thread(
+                self._select_backfill_candidates_sync, limit, embedder=embedder
+            ),
             lambda updates: asyncio.to_thread(
                 self._apply_backfill_sync,
                 [(u.item_id, u.vector, float(u.meta)) for u in updates],

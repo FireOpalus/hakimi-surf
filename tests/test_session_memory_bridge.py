@@ -202,6 +202,120 @@ async def test_dual_memory_record_chronicle_locks_tombstones_and_disabled(settin
             assert (await cur.fetchone())[0] == 2
 
 
+async def test_dual_memory_emb2_titled_docs_and_model_aware_tombstone_gate(
+    settings, store, message
+):
+    from hakimi.embeddings import pack_semantic_vector
+
+    recorded_texts: list[str] = []
+
+    class _CaptureEmbedder:
+        def __init__(self, s):
+            self.s = s
+
+        async def embed_one(self, text: str, **_kwargs) -> bytes:
+            recorded_texts.append(text)
+            return pack_semantic_vector([1.0, 0.0, 0.0, 0.0])
+
+        async def embed_texts(self, texts, **_kwargs) -> list[bytes]:
+            items = list(texts)
+            recorded_texts.extend(items)
+            return [pack_semantic_vector([1.0, 0.0, 0.0, 0.0]) for _ in items]
+
+    # 1. gemini-embedding-2 formats chronicle docs with title prefix while Vault stays clean,
+    #    and uses 0.75 doc-doc tombstone cosine gate (blocks cos=0.76, allows cos=0.72).
+    s_emb2 = settings.model_copy(update={"embedding_model": "gemini-embedding-2"})
+    sessions_2 = SessionManager(s_emb2, store)
+    dual_2 = sessions_2.dual
+    dual_2.embedder = _CaptureEmbedder(s_emb2)
+
+    tomb_vec = pack_semantic_vector([1.0, 0.0, 0.0, 0.0])
+    cos_076_vec = pack_semantic_vector([0.76, 0.649923, 0.0, 0.0])
+    cos_072_vec = pack_semantic_vector([0.72, 0.693974, 0.0, 0.0])
+
+    assert (
+        await dual_2.record_chronicle(
+            message,
+            topic="星图约定",
+            text="周五一起调试双黑洞可视化",
+            tags=["星图"],
+            created_at=1_795_100_000.0,
+        )
+        is True
+    )
+    assert recorded_texts == ["title: 星图约定 | text: 周五一起调试双黑洞可视化 星图"]
+    view = await dual_2.view(message)
+    assert view["entries"][0]["text"] == "周五一起调试双黑洞可视化"
+    assert "title:" not in view["entries"][0]["text"]
+
+    # Delete & lock entry so it becomes a semantic tombstone with tomb_vec.
+    await dual_2.edit(message, view["entries"][0]["id"], version=view["version"], action="delete")
+
+    # On gemini-embedding-2 (gate 0.75): cos=0.76 is BLOCKED, cos=0.72 is ALLOWED.
+    assert (
+        await dual_2.record_chronicle(
+            message,
+            topic="相似改写",
+            text="完全不同的措辞测试0.76拦截",
+            created_at=1_795_100_100.0,
+            embedding=cos_076_vec,
+        )
+        is False
+    )
+    assert (
+        await dual_2.record_chronicle(
+            message,
+            topic="低相似度新事件",
+            text="完全不同的措辞测试0.72放行",
+            created_at=1_795_100_200.0,
+            embedding=cos_072_vec,
+        )
+        is True
+    )
+
+    # 2. On legacy gemini-embedding-001 (gate 0.78): cos=0.76 is ALLOWED, cos=0.80 is BLOCKED.
+    s_001 = settings.model_copy(update={"embedding_model": "gemini-embedding-001"})
+    msg_001 = message.model_copy(update={"conversation_id": "20001", "user_id": "20001"})
+    sessions_001 = SessionManager(s_001, store)
+    dual_001 = sessions_001.dual
+    cos_080_vec = pack_semantic_vector([0.80, 0.60, 0.0, 0.0])
+
+    assert (
+        await dual_001.record_chronicle(
+            msg_001,
+            topic="旧模型约定",
+            text="旧模型测试条目",
+            created_at=1_795_100_000.0,
+            embedding=tomb_vec,
+        )
+        is True
+    )
+    view_001 = await dual_001.view(msg_001)
+    await dual_001.edit(
+        msg_001, view_001["entries"][0]["id"], version=view_001["version"], action="delete"
+    )
+    assert (
+        await dual_001.record_chronicle(
+            msg_001,
+            topic="旧模型0.76放行",
+            text="不同措辞",
+            created_at=1_795_100_100.0,
+            embedding=cos_076_vec,
+        )
+        is True
+    )
+    assert (
+        await dual_001.record_chronicle(
+            msg_001,
+            topic="旧模型0.80拦截",
+            text="高相似改写",
+            created_at=1_795_100_200.0,
+            embedding=cos_080_vec,
+        )
+        is False
+    )
+
+
 async def test_plugin_bus_world_event_owner_recap_bridge_and_scrubbing(settings):
     s = settings.model_copy(
         update={

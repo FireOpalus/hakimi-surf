@@ -39,6 +39,10 @@ LEGACY_HASH_DIM = 192
 LEGACY_HASH_BYTES = LEGACY_HASH_DIM * 4
 _MAX_SEMANTIC_DIM = 0xFFFF
 
+DEFAULT_EMBEDDING_MODEL = "gemini-embedding-2"
+DEFAULT_EMBEDDING_DIM = 768
+DEFAULT_VERTEX_EMBEDDING_LOCATION = "global"
+
 DEFAULT_SEMANTIC_WEIGHT = 0.78
 DEFAULT_SEMANTIC_LEX_WEIGHT = 0.22
 DEFAULT_LEGACY_WEIGHT = 0.55
@@ -53,18 +57,26 @@ __all__ = [
     "BackfillItem",
     "BackfillUpdate",
     "DEFAULT_DECAY_SECONDS",
+    "DEFAULT_EMBEDDING_DIM",
+    "DEFAULT_EMBEDDING_MODEL",
     "DEFAULT_LEGACY_LEX_WEIGHT",
     "DEFAULT_LEGACY_WEIGHT",
     "DEFAULT_SEMANTIC_LEX_WEIGHT",
     "DEFAULT_SEMANTIC_WEIGHT",
+    "DEFAULT_VERTEX_EMBEDDING_LOCATION",
     "LEGACY_HASH_BYTES",
     "LEGACY_HASH_DIM",
     "SEMANTIC_MAGIC",
+    "build_titled_doc_text",
     "cosine_similarity_blobs",
+    "doc_doc_cos_threshold",
     "embed_one_safe",
     "embed_texts_safe",
+    "format_embedding_wire_text",
     "hash_vector_192",
     "hybrid_score",
+    "is_gemini_embedding_2",
+    "is_global_only_embedding_model",
     "is_semantic_blob",
     "lexical_overlap_norm",
     "make_fernet",
@@ -80,6 +92,74 @@ __all__ = [
     "try_open_vector_blob",
     "unpack_semantic_vector",
 ]
+
+
+# ---------------------------------------------------------------------------
+# Gemini Embedding 2 model detection, thresholds, and inline wire prefixes
+# ---------------------------------------------------------------------------
+
+
+def is_gemini_embedding_2(model: str) -> bool:
+    """Return True for any Gemini Embedding 2 model name (GA or preview)."""
+    return str(model or "").strip().lower().split("/")[-1].startswith("gemini-embedding-2")
+
+
+def is_global_only_embedding_model(model: str) -> bool:
+    """Return True for GA Gemini Embedding 2 models served on Vertex ``global``."""
+    norm = str(model or "").strip().lower().split("/")[-1]
+    return norm.startswith("gemini-embedding-2") and not norm.endswith("-preview")
+
+
+def doc_doc_cos_threshold(base_001: float, model: str, *, delta: float = -0.03) -> float:
+    """Adjust a doc-doc cosine threshold calibrated on 001 for gemini-embedding-2."""
+    return round(base_001 + delta, 4) if is_gemini_embedding_2(model) else base_001
+
+
+def build_titled_doc_text(
+    model: str,
+    title: str | None,
+    body: str,
+    *,
+    max_chars: int = 12000,
+) -> str:
+    """Format a document with title/body using Gemini Embedding 2 inline syntax when enabled."""
+    body_clean = str(body or "").strip()
+    title_raw = " ".join(str(title or "").replace("|", " ").split()).strip()
+    if not title_raw and not body_clean:
+        return ""
+    if is_gemini_embedding_2(model):
+        ct = title_raw or "none"
+        cb = body_clean or ct
+        return f"title: {ct} | text: {cb}"[:max_chars]
+    return " ".join(p for p in (title_raw, body_clean) if p)[:max_chars]
+
+
+def format_embedding_wire_text(
+    text: str,
+    *,
+    model: str,
+    task_type: str,
+    title: str | None = None,
+    query_task: str = "question answering",
+) -> str:
+    """Format wire text with Gemini Embedding 2 inline task/title prefixes (idempotent)."""
+    raw = str(text or "").strip()
+    if not raw or not is_gemini_embedding_2(model):
+        return raw
+    tt = str(task_type or "").strip().upper()
+    if tt == "RETRIEVAL_QUERY":
+        if raw.startswith("task: ") and " | query: " in raw[:96]:
+            return raw
+        qt = (query_task or "question answering").strip() or "question answering"
+        return f"task: {qt} | query: {raw}"
+    if tt == "SEMANTIC_SIMILARITY":
+        if raw.startswith("task: ") and " | query: " in raw[:96]:
+            return raw
+        return f"task: sentence similarity | query: {raw}"
+    if raw.startswith("title: ") and " | text: " in raw[:240]:
+        return raw
+    ct = " ".join(str(title or "").replace("|", " ").split()).strip() or "none"
+    return f"title: {ct} | text: {raw}"
 
 
 # ---------------------------------------------------------------------------

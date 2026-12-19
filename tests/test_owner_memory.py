@@ -1042,3 +1042,131 @@ def test_dual_memory_and_memory_hub_resolve_service_embedder_and_gateway_embeddi
     assert late_hub.owner_memory.embedder is None
     late_svc.ai = SimpleNamespace(embeddings=emb_gateway)
     assert late_hub.owner_memory.embedder is emb_gateway
+
+
+@pytest.mark.sqlite_durable
+async def test_owner_cloud_cache_auto_invalidates_on_embedding_spec_change(
+    settings, message, tmp_path
+):
+    mem_dir = _populate_memory(tmp_path, settings.gemini_api_key.get_secret_value())
+    before_snap = _snapshot_tree(mem_dir)
+
+    s_001 = settings.model_copy(
+        update={
+            "enable_antigravity_memory": True,
+            "antigravity_memory_dir": mem_dir,
+            "embedding_model": "gemini-embedding-001",
+        }
+    )
+    emb_001 = _TopicEmbedder(
+        [
+            (("阿尔吉侬", "algernon"), 42),
+            (("凯撒之物", "caesar"), 43),
+            (("莱塔尼亚", "黑键"), 44),
+        ]
+    )
+    emb_001.s = s_001
+    loader_001 = OwnerCloudMemory(s_001)
+    synced_001 = await loader_001.sync_embeddings(emb_001, limit=40)
+    assert synced_001 >= 4
+    cache_path = s_001.data_dir / "owner_cloud_embed_cache.sqlite3"
+    assert cache_path.exists()
+
+    # Verify legacy 001 did NOT emit emb2 title prefix.
+    assert emb_001.calls and not any(
+        txt.startswith("title: ") for _, batch in emb_001.calls for txt in batch
+    )
+
+    # Simulate legacy unversioned cache DB (drop cloud_embed_meta while keeping 001 rows).
+    conn = sqlite3.connect(cache_path)
+    try:
+        conn.execute("DROP TABLE cloud_embed_meta")
+        conn.commit()
+        old_count = conn.execute("SELECT COUNT(*) FROM cloud_chunk_embeddings").fetchone()[0]
+        assert old_count == synced_001
+    finally:
+        conn.close()
+
+    # Switch to gemini-embedding-2: ensure_embedding_spec + sync_embeddings must clear stale 001
+    # rows, record v2 spec in cloud_embed_meta, and re-embed all chunks with titled syntax.
+    s_emb2 = s_001.model_copy(update={"embedding_model": "gemini-embedding-2"})
+    emb_2 = _TopicEmbedder(
+        [
+            (("阿尔吉侬", "algernon"), 42),
+            (("凯撒之物", "caesar"), 43),
+            (("莱塔尼亚", "黑键"), 44),
+        ]
+    )
+    emb_2.s = s_emb2
+    loader_emb2 = OwnerCloudMemory(s_emb2)
+    assert loader_emb2.ensure_embedding_spec(emb_2) is True
+    # Second check on matching spec is a no-op (returns False).
+    assert loader_emb2.ensure_embedding_spec(emb_2) is False
+
+    conn = sqlite3.connect(cache_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM cloud_chunk_embeddings").fetchone()[0] == 0
+        spec_val = conn.execute(
+            "SELECT value FROM cloud_embed_meta WHERE key='embedding_spec'"
+        ).fetchone()[0]
+        assert spec_val == "gemini-embedding-2:768:question answering:v2"
+    finally:
+        conn.close()
+
+    synced_2 = await loader_emb2.sync_embeddings(emb_2, limit=40)
+    assert synced_2 == synced_001
+    assert all(
+        txt.startswith("title: ") and " | text: " in txt
+        for _, batch in emb_2.calls
+        for txt in batch
+    )
+
+    # Changing query_task invalidates cached vectors automatically on load/sync too.
+    s_emb2_alt = s_emb2.model_copy(update={"embedding_query_task": "search result"})
+    loader_alt = OwnerCloudMemory(s_emb2_alt)
+    st_alt = loader_alt.status()
+    assert st_alt["cached_embeddings"] == 0
+    conn = sqlite3.connect(cache_path)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM cloud_chunk_embeddings").fetchone()[0] == 0
+        assert (
+            conn.execute(
+                "SELECT value FROM cloud_embed_meta WHERE key='embedding_spec'"
+            ).fetchone()[0]
+            == "gemini-embedding-2:768:search result:v2"
+        )
+    finally:
+        conn.close()
+
+    # CRITICAL REDLINE: Antigravity_Memory remains 100% untouched byte-for-byte.
+    assert _snapshot_tree(mem_dir) == before_snap
+
+
+async def test_owner_memory_titled_doc_embedding_keeps_vault_and_query_clean(settings, tmp_path):
+    now = 1_800_000_000.0
+    vault = Vault(settings.encryption_key.get_secret_value())
+    emb = _TopicEmbedder([(("冰岛梦", "极光"), 11)])
+    emb.s = settings
+    om = OwnerMemoryStore(settings, vault, embedder=emb, clock=lambda: now)
+    try:
+        eid = await om.record(
+            "chat:onebot",
+            "冰岛梦",
+            "想和哈基米去看极光",
+            tags=["旅行"],
+            entities=["冰岛"],
+            now=now,
+        )
+        assert eid is not None
+        assert emb.calls[0][0] == "RETRIEVAL_DOCUMENT"
+        assert emb.calls[0][1] == ["title: 冰岛梦 | text: 想和哈基米去看极光 旅行 冰岛"]
+
+        # Recall passes raw unprefixed query to embedder (embedder handles wire query prefix).
+        hits = await om.recall("极光", now=now + 10)
+        assert len(hits) == 1
+        assert hits[0]["topic"] == "冰岛梦"
+        assert hits[0]["text"] == "想和哈基米去看极光"
+        assert "title:" not in hits[0]["text"]
+        assert emb.calls[1] == ("RETRIEVAL_QUERY", ["极光"])
+    finally:
+        await om.close()
