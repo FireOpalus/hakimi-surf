@@ -15,7 +15,7 @@ from .play_brain_models import (
     normalize_dimension,
     normalize_item_alias,
 )
-from .play_brain_objectives import Outcome, Position, Stage, goal_key
+from .play_brain_objectives import CaveExit, Outcome, Position, Stage, goal_key
 
 _FOOD_RESERVE = 4
 _CAMP_RADIUS = 8
@@ -69,6 +69,7 @@ class Step:
     phase: Stage
     decision: McBrainDecision
     chest_pos: Position | None = None
+    cave_exit: bool = False
 
 
 def _step(phase: Stage, action: str, why: str, **args: Any) -> Step:
@@ -98,6 +99,14 @@ def _visible(snap: Any) -> set[str]:
     return {
         ent.name for raw in snap.nearby_entities if not (ent := _parse_nearby_entity(raw)).blocked
     }
+
+
+def _has_pick_materials(inv: dict[str, int], *, table: bool = False) -> bool:
+    """Only budget items already in the bag. An unseen log or table is not a reserve."""
+    wood = sum(n for i, n in inv.items() if i.endswith("_planks"))
+    wood += 4 * sum(n for i, n in inv.items() if i.endswith("_log"))
+    need = (0 if table or inv.get("crafting_table") else 4) + (0 if inv.get("stick", 0) >= 2 else 2)
+    return wood >= need and max(inv.get("cobblestone", 0), inv.get("cobbled_deepslate", 0)) >= 3
 
 
 class _PlayBrainTasksMixin:
@@ -250,7 +259,21 @@ class _PlayBrainTasksMixin:
                 return _go("camp", anchor, "把营地设施带回同一地点")
             return _step("camp", "place", why, item_name=item)
 
-        if not self._camp_sites("workbench", anchor):
+        # A logging trip can leave the table outside the client's search radius.
+        # Return to the last dry approach rather than looking for another log
+        # just to build a duplicate table or walking to a buried station.
+        origin = self._objective.tool_origin
+        table_near = "crafting_table" in snap.nearby_resources
+        if (
+            not has_pick
+            and not table_near
+            and origin
+            and 5 < math.dist(snap.pos, origin) <= 64
+            and _has_pick_materials(inv, table=True)
+            and not _has_pick_materials(inv)
+        ):
+            yield _go("tools", origin, "带着木料返回刚才的工作台")
+        if not self._camp_sites("workbench", anchor) and not table_near:
             yield install("crafting_table", "在营地安放工作台")
         if not has_pick:
             yield _get("tools", "stone_pickaxe", "取得石镐")
@@ -277,6 +300,117 @@ class _PlayBrainTasksMixin:
         if not gear & {"iron_chestplate", "diamond_chestplate", "netherite_chestplate"}:
             yield _get("iron", "iron_chestplate", "制作铁胸甲")
 
+    def _prepare_mining(self, snap: Any, decision: McBrainDecision) -> McBrainDecision:
+        """Before an autonomous descent, budget the next cut AND an upward staircase."""
+        if decision.mode not in ("branch", "staircase") or snap.pickaxe_uses is None:
+            return decision
+        y = math.floor(snap.pos[1])
+        if decision.mode == "staircase" and decision.target_y > y:
+            return decision
+        inv = snap.inventory_counts
+        steps = min(decision.count or 6, 16)
+        depth = max(0, (snap.cave_entry_pos[1] if snap.cave_entry_pos else 63) - y)
+        if decision.mode == "staircase":
+            depth += steps
+        picks = sum(n for i, n in inv.items() if i.endswith("_pickaxe"))
+        if (
+            not picks
+            or snap.pickaxe_uses <= 3 * steps + max(24, 3 * depth + 6)
+            or (picks < 2 and not _has_pick_materials(inv))
+        ):
+            if self._is_underground_overworld(snap) and not _has_pick_materials(inv):
+                return _step("recover", "stay", "缺少返程工具，暂停向深处挖掘").decision
+            return _get(
+                "tools", "stone_pickaxe", "下矿前留足返程镐", inv.get("stone_pickaxe", 0) + 1
+            ).decision
+        if (snap.safe_food_count or 0) < _FOOD_RESERVE:
+            return _get("food", "bread", "下矿前先备好口粮", inv.get("bread", 0) + 1).decision
+        if inv.get("torch", 0) < 4:
+            return _get("tools", "torch", "下矿前备好照明", 4).decision
+        return decision
+
+    def _update_cave_exit(self, snap: Any) -> None:
+        task = self._objective
+        cave = task.cave
+        if snap.sky_exposed is True and not snap.in_water and not self._is_sheltered(snap):
+            if cave:
+                task.cave = None
+                self._goto_relay = None
+                self._schedule_progression_save()
+            return
+        if (
+            not self._is_underground_overworld(snap)
+            or snap.in_water
+            or snap.pos is None
+            or snap.inventory_counts is None
+            or snap.exit_terrain is None
+            or self._has_manual_objective()
+        ):
+            return
+        pos = tuple(math.floor(v) for v in snap.pos)
+        entry = snap.cave_entry_pos or self._camp_pos("cave_entry")
+        if entry and (math.dist(entry, pos) > 128 or not -64 <= entry[1] <= 320):
+            entry = None
+        can_craft = _has_pick_materials(snap.inventory_counts)
+        tools = snap.pickaxe_uses
+        if not cave:
+            # Require both a deep, dark location and a real risk of losing the
+            # return route. Never infer a cave merely from a roof or nightfall.
+            depth = max(0, (entry[1] if entry else 63) - pos[1])
+            if (
+                snap.sky_light is None
+                or snap.sky_light > 4
+                or (pos[1] > 50 and (not entry or depth < 6))
+                or (
+                    not self._is_underground_stalled(snap)
+                    and (tools is None or tools > max(24, 3 * depth + 6))
+                )
+            ):
+                return
+            task.cave = CaveExit(
+                entry=entry,
+                pos=pos,
+                terrain=snap.exit_terrain,
+                tools=tools or 0,
+                can_craft=can_craft,
+            )
+            self._goto_relay = None
+            self._schedule_progression_save()
+            return
+        if (
+            cave.pos != pos
+            or cave.terrain != snap.exit_terrain
+            or cave.tools != (tools or 0)
+            or cave.can_craft != can_craft
+        ):
+            if pos[1] > cave.pos[1]:
+                cave.tried_move = False
+            if cave.can_craft != can_craft or (tools or 0) > cave.tools:
+                cave.tried_craft = False
+            cave.pos, cave.terrain = pos, snap.exit_terrain
+            cave.tools, cave.can_craft = tools or 0, can_craft
+            cave.blocked_steps = 0
+            self._schedule_progression_save()
+
+    def _cave_exit_steps(self, snap: Any, cave: CaveExit) -> Iterator[Step]:
+        if snap.exit_terrain is None:
+            return
+        if cave.entry and not cave.tried_walk and math.dist(snap.pos, cave.entry) > 3:
+            yield _go("recover", cave.entry, "先沿已有通道步行返回洞口")
+        if not cave.tried_craft and cave.can_craft and not cave.tools:
+            yield _get("recover", "stone_pickaxe", "用现有材料补一把返程石镐")
+        if cave.blocked_steps < 2 and snap.health > 10 and snap.food > 8:
+            yield _step(
+                "recover",
+                "mine",
+                "确认安全落脚点后向上走一层",
+                mode="staircase",
+                target_y=min(320, math.floor(snap.pos[1]) + 12),
+                count=1,
+            )
+        if not cave.tried_move:
+            yield _step("recover", "explore", "沿现有通道短距离寻找另一个出口")
+
     def _survival_steps(self, snap: Any, *, urgent: bool) -> Iterator[Step]:
         task = self._objective
         inv = snap.inventory_counts
@@ -293,6 +427,12 @@ class _PlayBrainTasksMixin:
             return
         if self._needs_early_retreat(snap):
             yield _step("safe", "evade", "先脱离眼前威胁")
+            return
+        if task.cave and not self._has_manual_objective() and self._is_underground_overworld(snap):
+            if urgent and self._has_any_safe_food(snap):
+                return
+            for step in self._cave_exit_steps(snap, task.cave):
+                yield Step(step.phase, step.decision, cave_exit=True)
             return
         if self._is_night_time(snap):
             if not self._has_nearby_hostile(snap) and (
@@ -416,6 +556,7 @@ class _PlayBrainTasksMixin:
         snap: Any,
         result: _ActionExecutionResult,
         interrupted: bool,
+        cave_exit: bool = False,
     ) -> None:
         task = self._objective
         current = self.plugin.snapshot
@@ -479,6 +620,23 @@ class _PlayBrainTasksMixin:
                 result.outcome_note = f"{decision.action}:unverified"
         if task.target == key and key:
             if (
+                decision.action == "acquire"
+                and decision.item_name == "stone_pickaxe"
+                and not interrupted
+                and task.phase == "tools"
+            ):
+                if outcome == "completed":
+                    task.tool_origin = None
+                elif (
+                    snap.sky_exposed is True
+                    and not snap.in_water
+                    and snap.pos
+                    and current.pos
+                    and "crafting_table" in snap.nearby_resources
+                    and math.dist(snap.pos, current.pos) > 5
+                ):
+                    task.tool_origin = snap.pos
+            if (
                 task.phase == "relocate"
                 and decision.action == "explore"
                 and (
@@ -512,7 +670,22 @@ class _PlayBrainTasksMixin:
                 "mc_goal_busy",
             )
         ):
-            task.record(key, snap, self.plugin.clock(), outcome)
+            if cave_exit and task.cave and not interrupted:
+                cave = task.cave
+                if decision.action == "goto":
+                    cave.tried_walk = True
+                    self._goto_relay = None
+                elif decision.action == "acquire":
+                    cave.tried_craft = True
+                elif decision.action == "mine":
+                    cave.blocked_steps = (
+                        min(2, cave.blocked_steps + 1) if outcome == "blocked" else 0
+                    )
+                elif decision.action == "explore":
+                    cave.tried_move = True
+                self._update_cave_exit(current)
+            else:
+                task.record(key, snap, self.plugin.clock(), outcome)
             self._schedule_progression_save()
 
     def _survival_urgent(self, snap: Any) -> bool:
@@ -573,8 +746,10 @@ class _PlayBrainTasksMixin:
             self._last_decision_at = now
             self._first_cruise_pending = False
             return True
+        self._update_cave_exit(snap)
         if (
             not urgent
+            and not task.cave
             and not snap.in_water
             and not self._is_night_time(snap)
             and not task.recovering
@@ -614,7 +789,7 @@ class _PlayBrainTasksMixin:
                 continue
             decision = candidate.decision
             key = goal_key(decision, snap)
-            if task.blocked(key, snap, self.plugin.clock()):
+            if not candidate.cave_exit and task.blocked(key, snap, self.plugin.clock()):
                 continue
             if candidate.phase in ("recover", "safe") or urgent:
                 if (
@@ -638,8 +813,13 @@ class _PlayBrainTasksMixin:
                 event_batch=event_batch,
                 chest_pos=candidate.chest_pos,
                 survival_step=True,
+                cave_exit=candidate.cave_exit,
             )
             self._last_decision_at = self._now()
+            return True
+        if task.cave and not urgent and not snap.in_water and self._is_underground_overworld(snap):
+            self._last_reason = "安全出口受阻，等待位置、地形或补给改变"
+            self._last_decision_at = now
             return True
         if (
             not urgent

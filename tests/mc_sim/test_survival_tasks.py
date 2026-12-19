@@ -98,6 +98,36 @@ async def _session(
             await ctrl.close()
 
 
+async def test_single_log_after_ascent_is_saved_for_sticks(server: SimServerProcess) -> None:
+    """A full vein hides the table from a mixed scan. Logging takes it out of range."""
+    blocks = [
+        {"name": "coal_ore", "x": x, "y": 61, "z": z} for x in range(-4, 5) for z in range(-3, 4)
+    ]
+    blocks.extend(
+        [
+            {"name": "crafting_table", "x": 9, "y": 64, "z": 0},
+            {"name": "oak_log", "x": -20, "y": 64, "z": 0},
+            {"name": "oak_leaves", "x": -20, "y": 65, "z": 0},
+        ]
+    )
+    bag = {"cobblestone": 128, "oak_planks": 1, "torch": 3, "bread": 3, "stone_sword": 1}
+    items = [{"name": name, "count": count} for name, count in bag.items()]
+    async with _session(server, preset="empty", blocks=blocks, items=items) as sim:
+        sim.plugin.session_intent = "完善营地"
+        sim.plugin.planner_session = True
+        assert "crafting_table" in sim.plugin.snapshot.nearby_resources
+        for _ in range(6):
+            state = await sim.tick()
+            inv = state["bot"]["inventoryCounts"]
+            assert not inv.get("crafting_table")
+            if inv.get("stone_pickaxe"):
+                break
+        assert inv.get("stone_pickaxe") == 1
+        assert inv.get("oak_planks") == 3 and inv.get("stick") == 2
+        assert not sim.tried_model
+        assert not state["invariants"]["metrics"]["protectedBlocksBroken"]
+
+
 @pytest.mark.parametrize("seed", [11, 42, 73, 108])
 async def test_survive_three_days_without_a_model(server: SimServerProcess, seed: int) -> None:
     """No synthetic policy, inventory gifts, operator goals, death suppression or model calls."""

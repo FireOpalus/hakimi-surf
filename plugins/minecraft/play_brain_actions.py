@@ -132,6 +132,10 @@ class _PlayBrainActionsMixin(
             if ctx.decision.target_y != _TARGET_Y_UNSET and -64 <= ctx.decision.target_y <= 320:
                 requested_target_y = ctx.decision.target_y
                 params["target_y"] = requested_target_y
+            if ctx.cave_exit and self._objective.cave:
+                params.update(escape_only=True, timeout_ms=34500)
+                if self._objective.cave.entry:
+                    params["exit_hint"] = list(self._objective.cave.entry)
         gather_res = await self._dispatch_goal_result(params)
         action_ok = self._receipt_ok(gather_res)
         res_dir = (
@@ -220,9 +224,25 @@ class _PlayBrainActionsMixin(
                 shelter_guarded=True,
             )
         acq_count = max(1, min(16, ctx.decision.count if ctx.decision.count > 0 else 1))
-        acq_res = await self._dispatch_goal_result(
-            {"action_type": "acquire", "item_name": raw_item, "count": acq_count}
-        )
+        params: dict[str, Any] = {
+            "action_type": "acquire",
+            "item_name": raw_item,
+            "count": acq_count,
+        }
+        snap = ctx.snap
+        if (
+            raw_item == "stone_pickaxe"
+            and not ctx.player_command
+            and not ctx.cave_exit
+            and self._local_survival_enabled(snap)
+            and not self._has_manual_objective()
+            and snap.sky_exposed is True
+            and snap.pickaxe_uses == 0
+            and snap.inventory_counts.get("oak_sapling")
+            and (snap.inventory_counts.get("bone") or snap.inventory_counts.get("bone_meal"))
+        ):
+            params["grow_wood"] = True
+        acq_res = await self._dispatch_goal_result(params)
         action_ok = self._receipt_ok(acq_res)
         partial_progress = self._has_partial_progress(
             acq_res, count_keys=("acquired_count",), require_steps=True
@@ -511,7 +531,7 @@ class _PlayBrainActionsMixin(
             self._no_junk_cooldown_until = -1e9
         elif isinstance(drop_res, dict):
             res_reason = str(drop_res.get("reason") or "").strip().lower()
-            if res_reason == "no_junk_to_drop":
+            if res_reason in ("no_junk_to_drop", "junk_recollected", "no_clear_toss"):
                 self._drop_junk_cooldown_until = now + max(
                     float(self.config.drop_junk_cooldown_seconds),
                     float(self.config.drop_junk_no_junk_cooldown_seconds),
@@ -631,7 +651,10 @@ class _PlayBrainActionsMixin(
 
     async def _handle_action_simple_goal(self, ctx: _ActionContext) -> _ActionExecutionResult:
         action = ctx.decision.action
-        res = await self._dispatch_goal_result({"action_type": action})
+        params: dict[str, Any] = {"action_type": action}
+        if action == "explore" and ctx.cave_exit:
+            params.update(walk_only=True, timeout_ms=12000)
+        res = await self._dispatch_goal_result(params)
         action_ok = self._receipt_ok(res)
         partial_progress = False
         outcome_note = ""

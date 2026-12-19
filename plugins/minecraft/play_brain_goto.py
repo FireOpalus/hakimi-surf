@@ -25,6 +25,7 @@ class _ActionContext:
     cur_dim: str
     chest_pos: tuple[float, float, float] | None = None
     player_command: bool = False
+    cave_exit: bool = False
 
 
 @dataclass(slots=True)
@@ -364,6 +365,8 @@ class GotoRelayHandler:
         }
         if is_segmented and cur_horiz > y_horiz_thresh:
             goto_params["xz_only"] = True
+        if ctx.cave_exit:
+            goto_params.update(walk_only=True, timeout_ms=12000)
         goto_res = await brain._dispatch_goal_result(goto_params)
         action_ok = brain._receipt_ok(goto_res)
         res_reason = str(goto_res.get("reason") or "").strip() if isinstance(goto_res, dict) else ""

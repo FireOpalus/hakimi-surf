@@ -33,6 +33,22 @@ class Blockage(BaseModel):
     updated: float = Field(ge=0, allow_inf_nan=False)
 
 
+class CaveExit(BaseModel):
+    """Only objective and observations survive a reconnect, never executable commands."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entry: Position | None = None
+    pos: Position
+    terrain: int | None = Field(default=None, ge=0, le=0xFFFFFFFF, strict=True)
+    tools: int = Field(default=0, ge=0, le=100_000)
+    can_craft: bool = False
+    tried_walk: bool = False
+    tried_craft: bool = False
+    blocked_steps: int = Field(default=0, ge=0, le=2)
+    tried_move: bool = False
+
+
 class SurvivalObjective(BaseModel):
     """Anchor is the gathering point. A home waypoint still requires a confirmed bed."""
 
@@ -45,6 +61,8 @@ class SurvivalObjective(BaseModel):
     count: int = Field(default=0, ge=0, le=64, strict=True)
     outcome: Outcome = ""
     recovering: bool = Field(default=False, strict=True)
+    cave: CaveExit | None = None
+    tool_origin: Position | None = None
     suspended: GoalKey = ""
     # Two walks without any new source of food should trigger a replan,
     # even though each individual navigation request made progress.
@@ -121,13 +139,20 @@ class SurvivalObjective(BaseModel):
         ):
             self.suspended = self.suspended or self.target
         self.recovering |= death
+        if death:
+            self.cave = None
+            self.tool_origin = None
         self.outcome = "interrupted"
 
     def summary(self, snap: Any, now: float) -> dict[str, Any]:
         self.prune(now)
         data = self.model_dump(
-            mode="json", exclude={"stalled", "version", "last_food_walk"}, exclude_none=True
+            mode="json",
+            exclude={"stalled", "version", "last_food_walk", "cave", "tool_origin"},
+            exclude_none=True,
         )
+        if self.cave:
+            data["leaving_cave"] = True
         if not self.food_walks:
             data.pop("food_walks", None)
         data["avoid_here"] = [s.key for s in self.local(snap, now) if s.failures >= 2][-5:]

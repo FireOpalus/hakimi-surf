@@ -97,6 +97,8 @@ class MinecraftPlugin(
         self.planner_session = False
         self._sync_lock = asyncio.Lock()
         self._snapshot_seq: int = 0
+        self._last_snapshot_report: tuple[Any, ...] | None = None
+        self._last_snapshot_report_at = -1e9
         self._last_health_alert_at: float = -1e9
         self._last_low_food_emit_at: float = -1e9
         self._node_disconnect_grace_task: asyncio.Task[None] | None = None

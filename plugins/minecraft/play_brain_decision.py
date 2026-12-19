@@ -252,12 +252,22 @@ class _PlayBrainDecisionMixin:
         event_batch: list[dict[str, Any]] | None = None,
         chest_pos: tuple[float, float, float] | None = None,
         survival_step: bool = False,
+        cave_exit: bool = False,
     ) -> None:
         epoch = self._death_epoch
         now = self._now()
+        if (
+            decision.action == "mine"
+            and trigger != "player_chat"
+            and not survival_step
+            and self._local_survival_enabled(snap)
+            and not self._has_manual_objective()
+        ):
+            decision = self._prepare_mining(snap, decision)
         key = goal_key(decision, snap)
         if (
             trigger != "player_chat"
+            and not cave_exit
             and not (decision.action == "sleep" and self._is_sheltered(snap))
             and self._objective.blocked(key, snap, self.plugin.clock())
         ):
@@ -294,6 +304,7 @@ class _PlayBrainDecisionMixin:
             cur_dim=cur_dim,
             chest_pos=chest_pos,
             player_command=trigger == "player_chat",
+            cave_exit=cave_exit,
         )
         # Persist only an action key, never the model's raw command, chat or
         # coordinates to replay. After recovery the planner sees the interrupted
@@ -330,7 +341,7 @@ class _PlayBrainDecisionMixin:
             or (exec_res.last_res or {}).get("outcome") == "interrupted"
         )
         if trigger != "player_chat":
-            self._observe_task_result(decision, key, snap, exec_res, is_threat_interrupt)
+            self._observe_task_result(decision, key, snap, exec_res, is_threat_interrupt, cave_exit)
         is_shelter_blocked = exec_res.shelter_guarded or (
             (not exec_res.action_ok) and res_reason_norm in _SHELTER_BLOCKED_REASONS
         )

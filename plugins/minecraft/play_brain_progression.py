@@ -376,6 +376,8 @@ class _PlayBrainProgressionMixin:
             or p.pending_build_ideas
             or p.visited_dimensions
             or self._objective.anchor
+            or self._objective.cave
+            or self._objective.tool_origin
             or self._objective.target
             or self._objective.suspended
             or self._objective.recovering

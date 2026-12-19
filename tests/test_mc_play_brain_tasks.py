@@ -30,6 +30,250 @@ def solo(**kwargs: Any) -> dict[str, Any]:
     )
 
 
+def cave_snapshot(**changes: Any) -> dict[str, Any]:
+    return solo(
+        **{
+            "inventory_counts": {"bread": 3, "cobblestone": 64, "dirt": 8, "oak_planks": 1},
+            "pos": [0.5, 25, 0.5],
+            "sky_exposed": False,
+            "sky_light": 0,
+            "cave_entry_pos": [10, 60, 2],
+            "pickaxe_uses": 0,
+            "exit_terrain": 443,
+            "safe_food_count": 3,
+            "free_slots": 2,
+            "time_of_day": "night",
+            **changes,
+        }
+    )
+
+
+async def test_snapshot_burst_preserves_local_motion_and_immediate_transitions(monkeypatch) -> None:
+    reports = []
+    now = [0.0]
+    monkeypatch.setattr("plugins.minecraft.plugin_transport.monotonic", lambda: now[0])
+
+    async def sent(*args, **kw):
+        pass
+
+    async def activity(task, **kw):
+        reports.append((task, kw.get("disconnected")))
+
+    p = make_unit_mc_plugin(kv_store={}, push_status=sent, emit_world_event=sent)
+    p.client.report_activity = activity
+
+    async def observe(**changes):
+        await p._on_node_event({"event": "mc.snapshot", "payload": solo(**changes)})
+
+    try:
+        for x in range(40):
+            await observe(pos=[x, 64, 3], active_task="goto")
+        assert p.snapshot.pos == (39, 64, 3)
+        assert reports == [("goto", False)]
+        now[0] += 0.25
+        await observe(pos=[42, 64, 3], active_task="goto")
+        await observe(health=9, active_task="goto")
+        await observe(active_task="mine")
+        await observe(connected=False)
+        assert reports[1:] == [("goto", False), ("goto", False), ("mine", False), ("", True)]
+    finally:
+        await p.close()
+
+
+async def test_cave_exit_outlives_night_and_restart_and_waits_for_real_change() -> None:
+    now = [1000.0]
+    kv: dict[str, Any] = {}
+    calls = []
+    location = cave_snapshot()
+
+    async def bridge(_verb: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        calls.append(params)
+        if params["action_type"] == "mine":
+            # False progress without a new landing must count against the retry limit.
+            return {"ok": True, "steps_completed": 1, "direction": "up", "snapshot": location}
+        return {"ok": False, "reason": "path_stuck", "snapshot": location}
+
+    p = make_unit_mc_plugin(clock=lambda: now[0], node_call=bridge, kv_store=kv)
+    try:
+        p.apply_snapshot(location)
+        await p.brain.step_once("cruise")
+        assert calls[0]["action_type"] == "goto" and calls[0]["walk_only"]
+        assert await p.brain.save_progression_state()
+    finally:
+        await p.close()
+    q = make_unit_mc_plugin(clock=lambda: now[0], node_call=bridge, kv_store=kv)
+    try:
+        await q.brain.load_waypoints()
+        location.update(cave_entry_pos=None, time_of_day="day")
+        q.apply_snapshot(location)
+        for _ in range(6):
+            now[0] += 1200
+            await q.brain.step_once("cruise")
+        assert [c["action_type"] for c in calls] == ["goto", "mine", "mine", "explore"]
+        assert calls[1] == {
+            "action_type": "mine",
+            "mode": "staircase",
+            "count": 1,
+            "target_y": 37,
+            "timeout_ms": 34500,
+            "escape_only": True,
+            "exit_hint": [10, 60, 2],
+        }
+        assert calls[3]["walk_only"]
+        location.update(exit_terrain=444)
+        q.apply_snapshot(location)
+        await q.brain.step_once("cruise")
+        assert len(calls) == 5 and calls[-1]["escape_only"]
+        q.apply_snapshot(cave_snapshot(sky_exposed=True, sky_light=15, pos=[5, 65, 3]))
+        q.brain._update_cave_exit(q.snapshot)
+        assert q.brain._objective.cave is None
+    finally:
+        await q.close()
+
+
+async def test_cave_exit_crafts_only_with_local_materials_and_respects_interrupts() -> None:
+    calls = []
+
+    async def bridge(_verb: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        calls.append(params)
+        if len(calls) == 1:
+            return {"ok": False, "reason": "mc_rpc_timeout"}
+        if params["action_type"] == "acquire":
+            return {"ok": False, "reason": "no_crafting_table"}
+        if len(calls) < 6:
+            return {"ok": False, "interrupted": True, "reason": "mc_goal_cancelled"}
+        return {
+            "ok": False,
+            "partial": True,
+            "direction": "up",
+            "steps_completed": 1,
+            "snapshot": {"pos": [1, 26, 0], "exit_terrain": 555},
+        }
+
+    p = make_unit_mc_plugin(node_call=bridge, kv_store={})
+    try:
+        pos = cave_snapshot(cave_entry_pos=None, inventory_counts={"oak_log": 2, "cobblestone": 5})
+        p.apply_snapshot(pos)
+        for _ in range(6):
+            await p.brain.step_once("cruise")
+        assert [c["action_type"] for c in calls] == ["acquire"] * 2 + ["mine"] * 4
+        assert calls[0]["item_name"] == "stone_pickaxe"
+        cave = p.brain._objective.cave
+        assert cave and cave.blocked_steps == 0 and cave.pos[1] == 26
+        p.apply_snapshot(cave_snapshot(reflex_modes=["manual_hold"]))
+        await p.brain.step_once("cruise")
+        p.apply_snapshot(cave_snapshot(reflex_modes=["hazard_water"]))
+        await p.brain.step_once("cruise")
+        assert len(calls) == 6
+        p.brain._objective.interrupt(death=True)
+        assert p.brain._objective.cave is None
+    finally:
+        await p.close()
+
+
+@pytest.mark.parametrize(
+    ("changes", "needed"),
+    [
+        ({"pickaxe_uses": 80}, True),
+        ({"pickaxe_uses": 200}, False),
+        ({"pickaxe_uses": True}, False),
+        ({"exit_terrain": -1}, False),
+        ({"exit_terrain": None}, False),
+        ({"pos": [0, 64, 0]}, False),
+        ({"sky_light": 10}, False),
+        ({"in_shelter": True}, False),
+    ],
+)
+async def test_cave_exit_requires_verified_depth_and_durability(changes, needed) -> None:
+    p = make_unit_mc_plugin()
+    try:
+        p.apply_snapshot(cave_snapshot(**changes))
+        p.brain._update_cave_exit(p.snapshot)
+        assert bool(p.brain._objective.cave) == needed
+    finally:
+        await p.close()
+
+
+async def test_return_to_dry_workbench_approach_after_gathering_last_log() -> None:
+    calls = []
+    bag = {"cobblestone": 64, "oak_planks": 1, "oak_sapling": 2, "bone": 2}
+    start = solo(inventory_counts=bag, pickaxe_uses=0, nearby_resources=["crafting_table"])
+    wood = {**bag, "oak_log": 1}
+
+    async def bridge(_verb: str, params: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        calls.append(params)
+        if len(calls) == 1:
+            return {
+                "ok": False,
+                "partial": True,
+                "reason": "missing_materials",
+                "steps_completed": ["gather:oak_logx1"],
+                "snapshot": solo(pos=[12, 83, 15], inventory_counts=wood, pickaxe_uses=0),
+            }
+        if len(calls) == 2:
+            return {"ok": True, "snapshot": {**start, "inventory_counts": wood}}
+        return {
+            "ok": True,
+            "item_name": "stone_pickaxe",
+            "acquired_count": 1,
+            "snapshot": {**start, "inventory_counts": {"stone_pickaxe": 1}, "pickaxe_uses": 131},
+        }
+
+    p = make_unit_mc_plugin(node_call=bridge, kv_store={})
+    try:
+        p.apply_snapshot(start)
+        for _ in range(3):
+            await p.brain.step_once("cruise")
+        assert [c["action_type"] for c in calls] == ["acquire", "goto", "acquire"]
+        assert calls[0]["grow_wood"] and calls[0]["item_name"] == "stone_pickaxe"
+        assert [calls[1][k] for k in ("x", "y", "z")] == start["pos"]
+        assert p.brain._objective.tool_origin is None and p.snapshot.pickaxe_uses == 131
+    finally:
+        await p.close()
+
+
+@pytest.mark.parametrize(
+    ("picks", "uses", "bread", "torch", "expected"),
+    [
+        (1, 131, 5, 4, "stone_pickaxe"),
+        (2, 30, 5, 4, "stone_pickaxe"),
+        (2, 250, 1, 4, "bread"),
+        (2, 250, 4, 1, "torch"),
+        (2, 250, 4, 4, "mine"),
+    ],
+)
+async def test_preflight_only_for_automatic_descent(picks, uses, bread, torch, expected) -> None:
+    calls = []
+
+    async def bridge(_verb, params):
+        calls.append(params)
+        return {"ok": False, "reason": "path_stuck"}
+
+    p = make_unit_mc_plugin(bridge=bridge)
+    try:
+        p.apply_snapshot(
+            solo(
+                inventory_counts={"stone_pickaxe": picks, "torch": torch, "bread": bread},
+                pickaxe_uses=uses,
+                safe_food_count=bread,
+            )
+        )
+        for trigger, target in (("cruise", 20), ("player_chat", 20), ("cruise", 80)):
+            await p.brain._apply_decision(
+                McBrainDecision(action="mine", mode="staircase", target_y=target, count=8),
+                snap=p.snapshot,
+                trigger=trigger,
+                speaking_player="",
+                input_summary="plan",
+            )
+        assert [c.get("item_name", c["action_type"]) for c in calls] == [expected, "mine", "mine"]
+        if expected == "stone_pickaxe":
+            assert calls[0]["count"] == picks + 1
+        assert all("escape_only" not in c for c in calls)
+    finally:
+        await p.close()
+
+
 async def test_legacy_staircase_trace_two_stalls_then_change_route_and_persist() -> None:
     now = [1000.0]
     kv: dict[str, Any] = {}

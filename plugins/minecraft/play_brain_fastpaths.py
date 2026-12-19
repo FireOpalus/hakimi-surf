@@ -300,7 +300,7 @@ class _PlayBrainFastPathsMixin:
             self._last_reason = "cruise_fast:drop_junk"
         else:
             res_reason = str((res or {}).get("reason") or "failed").strip().lower()
-            if res_reason == "no_junk_to_drop":
+            if res_reason in ("no_junk_to_drop", "junk_recollected", "no_clear_toss"):
                 self._drop_junk_cooldown_until = now + max(
                     float(self.config.drop_junk_cooldown_seconds),
                     float(self.config.drop_junk_no_junk_cooldown_seconds),

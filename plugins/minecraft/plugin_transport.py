@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+from time import monotonic
 from typing import Any, Literal
 
 import httpx
@@ -170,6 +171,7 @@ class _MinecraftPluginTransportMixin:
         return False
 
     async def _on_connect(self, welcome: dict[str, Any]) -> None:
+        self._last_snapshot_report = None
         if "enabled" in welcome:
             self.enabled = bool(welcome["enabled"])
         await self.brain.load_waypoints()
@@ -187,7 +189,34 @@ class _MinecraftPluginTransportMixin:
         event_name = frame.get("event")
         payload = frame.get("payload") if isinstance(frame.get("payload"), dict) else {}
         if event_name == "mc.snapshot":
-            await self.update_snapshot(payload)
+            snap = await self.update_snapshot(payload)
+            # Always process local state and milestones. Movement bursts can
+            # otherwise fill the shared FIFO with status + activity pairs
+            # and disconnect the plugin in the middle of an action.
+            report = (
+                snap.connected,
+                self.bridge_ready,
+                self.paused,
+                self.mc_enabled,
+                self.mc_configured,
+                snap.active_task,
+                snap.dimension,
+                snap.in_water,
+                snap.in_shelter,
+                snap.sky_exposed,
+                snap.combat_mode,
+                snap.guard_target,
+                snap.is_sleeping,
+                snap.health,
+                snap.food,
+                tuple(snap.nearby_players),
+                tuple(snap.reflex_modes),
+            )
+            now = monotonic()
+            if report == self._last_snapshot_report and now - self._last_snapshot_report_at < 0.25:
+                return
+            self._last_snapshot_report = report
+            self._last_snapshot_report_at = now
             await self._push_status_and_activity()
         elif event_name == "mc.milestone":
             raw_type = payload.get("event_type") or payload.get("type") or "mc_milestone"
@@ -281,6 +310,7 @@ class _MinecraftPluginTransportMixin:
                 await self._stop_remote_goal_best_effort()
             return
         self.node_online = False
+        self._last_snapshot_report = None
         self.bridge_ready = False
         was_connected = self.snapshot.connected or self._grace_prev_connected
         if was_connected:
@@ -318,6 +348,7 @@ class _MinecraftPluginTransportMixin:
 
     async def _on_switch(self, enabled: bool) -> None:
         self.enabled = bool(enabled)
+        self._last_snapshot_report = None
         self.brain.on_state_change()
         if not self.enabled:
             if self.client.connected:

@@ -359,6 +359,8 @@ SNAPSHOT_FIELD_KEYS: frozenset[str] = frozenset(
         "equipment",
         "inventory_summary",
         "inventory_counts",
+        "pickaxe_uses",
+        "exit_terrain",
         "pending_smelt",
         "free_slots",
         "safe_food_count",
@@ -921,6 +923,8 @@ class MinecraftSnapshot(BaseModel):
     inventory_summary: list[str] = Field(default_factory=list, max_length=16)
     # Full counts stay inside the controller. Only the top 16 entries go into prompts.
     inventory_counts: dict[str, int] | None = Field(default=None, max_length=36)
+    pickaxe_uses: int | None = None
+    exit_terrain: int | None = None
     pending_smelt: PendingSmelt | None = None
     free_slots: int | None = Field(default=None, ge=0, le=36)
     safe_food_count: int | None = Field(default=None, ge=0, le=2304)
@@ -995,6 +999,12 @@ class MinecraftSnapshot(BaseModel):
                 return None
             result[name] = count
         return result
+
+    @field_validator("pickaxe_uses", "exit_terrain", mode="before")
+    @classmethod
+    def _clean_exit_measurement(cls, raw: Any, info: Any) -> int | None:
+        limit = 100_000 if info.field_name == "pickaxe_uses" else 0xFFFFFFFF
+        return raw if type(raw) is int and 0 <= raw <= limit else None
 
     @field_validator("inventory_summary")
     @classmethod
@@ -1252,6 +1262,8 @@ def sanitize_snapshot_dict(
         equipment=equipment,
         inventory_summary=inventory_summary,
         inventory_counts=data.get("inventory_counts") if connected else None,
+        pickaxe_uses=data.get("pickaxe_uses") if connected else None,
+        exit_terrain=data.get("exit_terrain") if connected else None,
         pending_smelt=data.get("pending_smelt") if connected else None,
         free_slots=free_slots,
         safe_food_count=safe_food_count,
