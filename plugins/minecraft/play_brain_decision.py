@@ -305,6 +305,7 @@ class _PlayBrainDecisionMixin:
             chest_pos=chest_pos,
             player_command=trigger == "player_chat",
             cave_exit=cave_exit,
+            survival_step=survival_step,
         )
         # Persist only an action key, never the model's raw command, chat or
         # coordinates to replay. After recovery the planner sees the interrupted

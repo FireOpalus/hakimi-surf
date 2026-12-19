@@ -172,6 +172,7 @@ class _MinecraftPluginTransportMixin:
 
     async def _on_connect(self, welcome: dict[str, Any]) -> None:
         self._last_snapshot_report = None
+        self._last_activity_report = None
         if "enabled" in welcome:
             self.enabled = bool(welcome["enabled"])
         await self.brain.load_waypoints()
@@ -311,6 +312,7 @@ class _MinecraftPluginTransportMixin:
             return
         self.node_online = False
         self._last_snapshot_report = None
+        self._last_activity_report = None
         self.bridge_ready = False
         was_connected = self.snapshot.connected or self._grace_prev_connected
         if was_connected:
@@ -349,6 +351,7 @@ class _MinecraftPluginTransportMixin:
     async def _on_switch(self, enabled: bool) -> None:
         self.enabled = bool(enabled)
         self._last_snapshot_report = None
+        self._last_activity_report = None
         self.brain.on_state_change()
         if not self.enabled:
             if self.client.connected:

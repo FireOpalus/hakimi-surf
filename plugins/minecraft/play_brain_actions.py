@@ -342,6 +342,31 @@ class _PlayBrainActionsMixin(
         }
         if raw_mob:
             attack_params["target_mob"] = raw_mob
+        # Ranged evasion can put a visible blaze 26 blocks away, outside the
+        # default 16-block search. Reacquire once after a retreat, only for a
+        # deliberate, equipped solo hunt. Never initiate combat here.
+        seen = self.plugin._evaded_blaze_at
+        snap = ctx.snap
+        if (
+            raw_mob == "blaze"
+            and attack_params["count"] == 1
+            and not ctx.player_command
+            and ctx.cur_dim == "the_nether"
+            and seen is not None
+            and 0 <= self.plugin.clock() - seen <= 8
+            and snap.combat_mode == "evade"
+            and "evade_active" not in snap.reflex_modes
+            and not self._has_immediate_hostile(snap)
+            and not snap.nearby_players
+            and (snap.health or 0) >= 16
+            and (snap.food or 0) >= 16
+            and snap.wearing_gold_armor
+            and snap.equipment.get("off_hand") == "shield"
+            and snap.equipment.get("chest")
+            and any(k.endswith("_sword") for k in snap.inventory_counts or {})
+        ):
+            attack_params["max_distance"] = 32
+            self.plugin._evaded_blaze_at = None
         attack_res = await self._dispatch_goal_result(attack_params)
         action_ok = self._receipt_ok(attack_res)
         partial_progress = self._has_partial_progress(
@@ -369,19 +394,42 @@ class _PlayBrainActionsMixin(
         }
         if raw_crop:
             farm_params["crop"] = raw_crop
+        sowing = ctx.survival_step and farm_mode == "auto" and raw_crop == "wheat"
+        if sowing:
+            farm_params.update(radius=16, walk_only=True)
         farm_res = await self._dispatch_goal_result(farm_params)
         action_ok = self._receipt_ok(farm_res)
         partial_progress = self._has_partial_progress(
             farm_res, count_keys=("harvested_count", "planted_count")
         )
+        if (
+            sowing
+            and (action_ok or partial_progress)
+            and not (farm_res or {}).get("harvested_count")
+        ):
+            before = ctx.snap.inventory_counts
+            after = self.plugin.snapshot.inventory_counts
+            if not (
+                farm_res
+                and farm_res.get("planted_count")
+                and self._extract_pos_tuple(farm_res.get("farm_pos"))
+                and before is not None
+                and after is not None
+                and after.get("wheat_seeds", 0) < before.get("wheat_seeds", 0)
+            ):
+                return _ActionExecutionResult(outcome_note="farm:unverified", last_res=farm_res)
         waypoints_dirty = False
         if (
             (action_ok or partial_progress)
             and isinstance(farm_res, dict)
             and farm_res.get("farm_pos") is not None
         ):
+            farm = self._camp_pos("farm") if ctx.cur_dim == "overworld" else None
+            plot = self._extract_pos_tuple(farm_res["farm_pos"])
+            distant = ctx.survival_step and farm and plot and math.dist(farm, plot) > 48
+            name = "farm_outpost" if distant else "farm"
             waypoints_dirty = self.record_waypoint(
-                "farm", farm_res.get("farm_pos"), dimension=ctx.cur_dim
+                name, farm_res["farm_pos"], dimension=ctx.cur_dim
             )
         return _ActionExecutionResult(
             action_ok=action_ok,
@@ -652,7 +700,9 @@ class _PlayBrainActionsMixin(
     async def _handle_action_simple_goal(self, ctx: _ActionContext) -> _ActionExecutionResult:
         action = ctx.decision.action
         params: dict[str, Any] = {"action_type": action}
-        if action == "explore" and ctx.cave_exit:
+        if action == "explore" and (
+            ctx.cave_exit or (ctx.survival_step and self._objective.phase == "food")
+        ):
             params.update(walk_only=True, timeout_ms=12000)
         res = await self._dispatch_goal_result(params)
         action_ok = self._receipt_ok(res)

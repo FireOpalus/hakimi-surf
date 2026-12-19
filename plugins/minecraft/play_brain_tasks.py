@@ -168,6 +168,14 @@ class _PlayBrainTasksMixin:
             and math.dist(pos, anchor) <= _CAMP_RADIUS
         ]
 
+    def _nearest_farm(self, snap: Any) -> Position | None:
+        plots = (self._camp_pos("farm"), self._camp_pos("farm_outpost"))
+        return min(
+            (pos for pos in plots if pos),
+            key=lambda pos: math.dist(snap.pos, pos),
+            default=None,
+        )
+
     def _task_steps_for_food(self, snap: Any, *, urgent: bool) -> Iterator[Step]:
         inv = snap.inventory_counts
         ready = sum(inv.get(name, 0) for name in _READY_SAFE_FOODS)
@@ -229,15 +237,30 @@ class _PlayBrainTasksMixin:
                 )
         if "melon" in snap.nearby_resources:
             yield _step("food", "gather", "收集可直接食用的西瓜片", block_type="melon", count=1)
-        if urgent:
-            farm = self._camp_pos("farm")
-            if farm and 5 < math.dist(farm, snap.pos) <= (12 if low else 48):
-                yield _go("food", farm, "去已知农田补给")
+        farm = self._nearest_farm(snap)
+        farm_dist = math.dist(farm, snap.pos) if farm else math.inf
+        if farm and 5 < farm_dist <= (12 if low else 48):
+            yield _go("food", farm, "去已知农田补给")
         if not low and not self._has_nearby_hostile(snap):
             visible = _visible(snap)
             for mob, cooked in _WILD.items():
                 if mob in visible:
                     yield _get("food", cooked, "就近补充熟食", inv.get(cooked, 0) + min(need, 2))
+            # Do not roam indefinitely to top up a partial reserve. An equipped
+            # solo bot can start a small plot on a safe bank. Leave a growing
+            # field alone, and keep the original camp waypoint on distant trips.
+            if (
+                not urgent
+                and ready
+                and (farm_dist <= 5 or farm_dist > 48)
+                and snap.sky_exposed is True
+                and not any(crop in snap.nearby_resources for crop in _HARVEST)
+                and inv.get("wheat_seeds", 0) >= 3
+                and any(name.endswith("_hoe") and count for name, count in inv.items())
+            ):
+                yield _step(
+                    "food", "farm", "在水边播种补充口粮", mode="auto", item_name="wheat", count=3
+                )
         if urgent and not self._objective.food_walks:
             yield _get("food", "bread", "在附近查找可用粮食", inv.get("bread", 0) + 1)
 
@@ -542,7 +565,14 @@ class _PlayBrainTasksMixin:
         if anchor:
             yield from self._camp_steps(snap, anchor)
         if (snap.safe_food_count or 0) < _FOOD_RESERVE:
-            yield _step("relocate", "explore", "安全食物不足，寻找新的补给点")
+            farm = self._nearest_farm(snap)
+            if (
+                not farm
+                or math.dist(farm, snap.pos) > 16
+                or not self._has_any_safe_food(snap)
+                or "wheat" not in snap.nearby_resources
+            ):
+                yield _step("food", "explore", "安全食物不足，寻找新的补给点")
         elif any(
             s.failures >= 2 and s.key.startswith("acquire:")
             for s in task.local(snap, self.plugin.clock())
@@ -606,6 +636,8 @@ class _PlayBrainTasksMixin:
                 decision.action == "farm"
                 and task.phase == "food"
                 and not raw.get("harvested_count")
+                # Auto wheat receipts are checked before recording the plot.
+                and decision.mode != "auto"
             ):
                 outcome = "blocked"
             elif decision.action == "shelter" and (
@@ -637,12 +669,18 @@ class _PlayBrainTasksMixin:
                 ):
                     task.tool_origin = snap.pos
             if (
-                task.phase == "relocate"
-                and decision.action == "explore"
+                decision.action == "explore"
+                and outcome in ("completed", "progressed")
                 and (
-                    outcome in ("completed", "progressed")
-                    and self._survival_urgent(snap)
-                    and not self._has_any_safe_food(current)
+                    (
+                        task.phase == "food"
+                        and (current.safe_food_count or 0) <= (snap.safe_food_count or 0)
+                    )
+                    or (
+                        task.phase == "relocate"
+                        and self._survival_urgent(snap)
+                        and not self._has_any_safe_food(current)
+                    )
                 )
             ):
                 task.last_food_walk = self.plugin.clock()
@@ -780,12 +818,19 @@ class _PlayBrainTasksMixin:
             return False
         self._vital_wait = None
         task.prune(self.plugin.clock())
-        if task.food_walks and (not urgent or self._has_any_safe_food(snap)):
+        if task.food_walks and (
+            (snap.safe_food_count or 0) >= _FOOD_RESERVE
+            or (urgent and self._has_any_safe_food(snap))
+        ):
             task.food_walks = 0
             task.last_food_walk = 0.0
             self._schedule_progression_save()
         for candidate in self._survival_steps(snap, urgent=urgent):
-            if candidate.phase == "relocate" and task.food_walks >= 2:
+            if (
+                task.food_walks >= 2
+                and candidate.decision.action == "explore"
+                and (candidate.phase == "food" or (candidate.phase == "relocate" and urgent))
+            ):
                 continue
             decision = candidate.decision
             key = goal_key(decision, snap)
@@ -821,6 +866,8 @@ class _PlayBrainTasksMixin:
             self._last_reason = "安全出口受阻，等待位置、地形或补给改变"
             self._last_decision_at = now
             return True
+        if task.food_walks >= 2 and (snap.safe_food_count or 0) < _FOOD_RESERVE:
+            return False
         if (
             not urgent
             and not task.recovering

@@ -37,7 +37,7 @@ from hakimi_plugin_sdk.mc_common import (
     sanitize_snapshot_dict,
 )
 
-from .play_brain import McBrainConfig, McPlayBrain, _sanitize_text
+from .play_brain import McBrainConfig, McPlayBrain, _parse_nearby_entity, _sanitize_text
 from .plugin_dispatch import _ACTION_SPECS, _MinecraftPluginDispatchMixin
 from .plugin_status import _MinecraftPluginStatusMixin
 from .plugin_transport import (
@@ -99,6 +99,8 @@ class MinecraftPlugin(
         self._snapshot_seq: int = 0
         self._last_snapshot_report: tuple[Any, ...] | None = None
         self._last_snapshot_report_at = -1e9
+        self._last_activity_report: tuple[str, bool, float] | None = None
+        self._evaded_blaze_at: float | None = None
         self._last_health_alert_at: float = -1e9
         self._last_low_food_emit_at: float = -1e9
         self._node_disconnect_grace_task: asyncio.Task[None] | None = None
@@ -214,6 +216,20 @@ class MinecraftPlugin(
         self._update_bridge_flags(raw)
         sanitized = self._sanitize_snapshot(raw)
         self.snapshot = sanitized
+        if (
+            not sanitized.connected
+            or sanitized.dimension != "the_nether"
+            or sanitized.nearby_players
+            or self.paused
+            or "manual_hold" in sanitized.reflex_modes
+            or (sanitized.health or 0) < 16
+        ):
+            self._evaded_blaze_at = None
+        elif "evade_active" in sanitized.reflex_modes and any(
+            ent.name == "blaze" and not ent.blocked and ent.dist_m is not None
+            for ent in map(_parse_nearby_entity, sanitized.nearby_entities)
+        ):
+            self._evaded_blaze_at = self.clock()
         self._has_snapshot = True
         self._snapshot_seq += 1
         if observe_brain:
@@ -267,6 +283,7 @@ class MinecraftPlugin(
         self._connect_pending = False
         self._cancel_node_disconnect_grace()
         await self._execute_disconnect_teardown(reason=reason)
+        self._last_activity_report = None
         if self.client.connected:
             await self.client.report_activity("", disconnected=True)
         return True

@@ -26,6 +26,7 @@ class _ActionContext:
     chest_pos: tuple[float, float, float] | None = None
     player_command: bool = False
     cave_exit: bool = False
+    survival_step: bool = False
 
 
 @dataclass(slots=True)

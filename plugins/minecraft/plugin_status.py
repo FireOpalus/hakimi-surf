@@ -11,6 +11,7 @@ from hakimi_plugin_sdk.mc_common import fmt_num, serialize_pos
 from .play_brain_models import _sanitize_text
 
 _fmt_num = fmt_num
+_ACTIVITY_HEARTBEAT_SECONDS = 5.0
 
 
 class _MinecraftPluginStatusMixin:
@@ -285,6 +286,18 @@ class _MinecraftPluginStatusMixin:
         else:
             task = ""
             disconnected = not snap.connected
+        # The world activity lease lasts 40 s. Each renewal writes to the
+        # store on the same FIFO as milestones. Only status needs every change
+        # in vitals or position. Publish task/connection transitions at once.
+        last = self._last_activity_report
+        now = self.clock()
+        if (
+            last
+            and last[:2] == (task, disconnected)
+            and 0 <= now - last[2] < _ACTIVITY_HEARTBEAT_SECONDS
+        ):
+            return
         await self.client.report_activity(
             task, updated_at=snap.updated_at, disconnected=disconnected
         )
+        self._last_activity_report = (task, disconnected, now)

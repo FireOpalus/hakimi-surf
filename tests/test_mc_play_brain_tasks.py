@@ -50,6 +50,7 @@ def cave_snapshot(**changes: Any) -> dict[str, Any]:
 
 async def test_snapshot_burst_preserves_local_motion_and_immediate_transitions(monkeypatch) -> None:
     reports = []
+    statuses = []
     now = [0.0]
     monkeypatch.setattr("plugins.minecraft.plugin_transport.monotonic", lambda: now[0])
 
@@ -59,7 +60,12 @@ async def test_snapshot_burst_preserves_local_motion_and_immediate_transitions(m
     async def activity(task, **kw):
         reports.append((task, kw.get("disconnected")))
 
-    p = make_unit_mc_plugin(kv_store={}, push_status=sent, emit_world_event=sent)
+    async def status(payload, **kw):
+        statuses.append((payload.get("pos"), payload.get("health")))
+
+    p = make_unit_mc_plugin(
+        kv_store={}, push_status=status, emit_world_event=sent, clock=lambda: now[0]
+    )
     p.client.report_activity = activity
 
     async def observe(**changes):
@@ -73,9 +79,106 @@ async def test_snapshot_burst_preserves_local_motion_and_immediate_transitions(m
         now[0] += 0.25
         await observe(pos=[42, 64, 3], active_task="goto")
         await observe(health=9, active_task="goto")
+        assert list(statuses[1][0]) == [42, 64, 3] and statuses[2][1] == 9
+        assert reports == [("goto", False)]
+        now[0] += 5
+        await observe(health=9, active_task="goto")
         await observe(active_task="mine")
         await observe(connected=False)
-        assert reports[1:] == [("goto", False), ("goto", False), ("mine", False), ("", True)]
+        assert reports[1:] == [("goto", False), ("mine", False), ("", True)]
+    finally:
+        await p.close()
+
+
+async def test_activity_heartbeat_survives_reconnect_and_failed_send() -> None:
+    reports = []
+
+    async def sent(*args, **kw):
+        pass
+
+    async def activity(task, **kw):
+        reports.append((task, kw.get("disconnected")))
+        if len(reports) == 1:
+            raise ConnectionError("closed")
+
+    p = make_unit_mc_plugin(kv_store={}, push_status=sent, emit_world_event=sent, clock=lambda: 2.0)
+    p.client.report_activity = activity
+    try:
+        p.apply_snapshot(solo(active_task="mine"))
+        with pytest.raises(ConnectionError):
+            await p._push_status_and_activity()
+        for _ in range(50):
+            await p._push_status_and_activity()
+        assert reports == [("mine", False), ("mine", False)]
+        await p._on_node_state(False)
+        p.apply_snapshot(solo(active_task="mine"))
+        await p._push_status_and_activity()
+        assert reports[-2:] == [("", True), ("mine", False)]
+    finally:
+        await p.close()
+
+
+async def test_explicit_blaze_hunt_can_reacquire_once_after_a_safe_retreat() -> None:
+    now = [100.0]
+    calls = []
+
+    async def bridge(_verb, params):
+        calls.append(params)
+        return {"ok": False, "reason": "mob_not_found"}
+
+    p = make_unit_mc_plugin(bridge=bridge, clock=lambda: now[0])
+
+    def nether(**changes):
+        p.apply_snapshot(
+            solo(
+                **{
+                    "dimension": "the_nether",
+                    "wearing_gold_armor": True,
+                    "equipment": {"off_hand": "shield", "chest": "iron_chestplate"},
+                    "inventory_counts": {"stone_sword": 1},
+                    **changes,
+                }
+            )
+        )
+
+    async def hunt():
+        await p.brain._apply_decision(
+            McBrainDecision(action="attack", target_mob="blaze", count=1, reason="获取烈焰棒"),
+            snap=p.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        return calls[-1].get("max_distance")
+
+    def retreat(sighting="blaze(7m)"):
+        nether(reflex_modes=["evade_active"], nearby_entities=[sighting])
+
+    try:
+        nether()
+        assert await hunt() is None
+        retreat()
+        nether()
+        assert await hunt() == 32
+        assert await hunt() is None
+        for change in (
+            {"health": 9},
+            {"nearby_players": ["friend"]},
+            {"equipment": {}},
+            {"reflex_modes": ["evade_active"]},
+        ):
+            retreat()
+            nether(**change)
+            assert await hunt() is None
+        for sighting in ("blaze(5m,blocked)", "skeleton(8m)"):
+            p.apply_snapshot(solo())
+            retreat(sighting)
+            nether()
+            assert await hunt() is None
+        retreat()
+        now[0] += 9
+        nether()
+        assert await hunt() is None
     finally:
         await p.close()
 
@@ -704,6 +807,126 @@ async def test_failed_foraging_in_different_cells_replans_and_reacts_to_new_food
         await p.brain.step_once("cruise")
         assert calls[-1]["action_type"] == "farm" and calls[-1]["crop"] == "carrots"
         assert calls[-1]["mode"] == "harvest"
+    finally:
+        await p.close()
+
+
+def reserve_camp(p: Any, **stock: int) -> dict[str, int]:
+    items = {"bread": 3, "stone_pickaxe": 1, "stone_sword": 1, "torch": 4, **stock}
+    p.apply_snapshot(solo(inventory_counts=items, safe_food_count=items["bread"]))
+    p.brain._objective.anchor = (0, 64, 0)
+    for name in ("workbench", "furnace", "chest"):
+        p.brain.record_waypoint(name, [2, 64, 1], dimension="overworld")
+    return items
+
+
+async def test_partial_reserve_walks_stop_across_cells_and_new_food_still_wins() -> None:
+    now = [1000.0]
+    calls = []
+
+    async def bridge(_verb: str, params: dict[str, Any]) -> dict[str, Any]:
+        calls.append(params)
+        if params["action_type"] == "explore":
+            return {
+                "ok": True,
+                "outcome": "completed",
+                "moved_blocks": 20,
+                "snapshot": {"pos": [len(calls) * 20, 64, 0]},
+            }
+        return {"ok": False, "outcome": "blocked", "reason": "no_ripe_crops"}
+
+    p = make_unit_mc_plugin(bridge=bridge, clock=lambda: now[0])
+    try:
+        items = reserve_camp(p)
+        br = p.brain
+        for _ in range(2):
+            assert await br._try_survival_task(snap=p.snapshot, now=now[0])
+            now[0] += 7
+        assert not await br._try_survival_task(snap=p.snapshot, now=now[0])
+        assert [call["action_type"] for call in calls] == ["explore", "explore"]
+        assert all(call["walk_only"] and call["timeout_ms"] == 12000 for call in calls)
+        assert br._objective.food_walks == 2 and br._objective.phase == "food"
+        assert SurvivalObjective.restore(br._objective.model_dump(), now[0]).food_walks == 2
+        assert SurvivalObjective.restore(br._objective.model_dump(), now[0] + 91).food_walks == 0
+        p.ingest_rpc_snapshot({"snapshot": {"in_water": True}})
+        assert await br._try_survival_task(snap=p.snapshot, now=now[0])
+        assert calls[-1] == {"action_type": "explore"} and br._objective.phase == "safe"
+        p.ingest_rpc_snapshot({"snapshot": {"in_water": False, "nearby_resources": ["carrots"]}})
+        assert await br._try_survival_task(snap=p.snapshot, now=now[0])
+        assert calls[-1]["action_type"] == "farm" and calls[-1]["crop"] == "carrots"
+        p.ingest_rpc_snapshot(
+            {"snapshot": {"safe_food_count": 4, "inventory_counts": {**items, "bread": 4}}}
+        )
+        await br._try_survival_task(snap=p.snapshot, now=now[0])
+        assert br._objective.food_walks == 0
+    finally:
+        await p.close()
+
+
+async def test_partial_reserve_prefers_nearest_known_farm_to_sowing_or_roaming() -> None:
+    p = make_unit_mc_plugin()
+    try:
+        reserve_camp(p, wheat_seeds=15, stone_hoe=1)
+        br = p.brain
+        br.record_waypoint("farm", [200, 64, 0], dimension="overworld")
+        br.record_waypoint("farm_outpost", [24, 64, 0], dimension="overworld")
+        steps = list(br._survival_steps(p.snapshot, urgent=False))
+        assert steps[0].decision.action == "goto" and steps[0].decision.x == 24
+        assert all(step.decision.mode != "auto" for step in steps)
+        p.ingest_rpc_snapshot({"snapshot": {"pos": [24, 64, 0]}})
+        assert next(br._survival_steps(p.snapshot, urgent=False)).decision.mode == "auto"
+        p.ingest_rpc_snapshot({"snapshot": {"sky_exposed": False}})
+        assert all(
+            s.decision.mode != "auto" for s in br._task_steps_for_food(p.snapshot, urgent=False)
+        )
+    finally:
+        await p.close()
+
+
+@pytest.mark.parametrize("consumed", [True, False])
+async def test_wheat_plot_requires_seed_consumption_and_preserves_home_farm(consumed: bool) -> None:
+    calls = []
+
+    async def bridge(_verb: str, params: dict[str, Any]) -> dict[str, Any]:
+        calls.append(params)
+        return {
+            "ok": True,
+            "outcome": "completed",
+            "planted_count": 3,
+            "tilled_count": 3,
+            "farm_pos": [10, 63, 0],
+            "snapshot": {
+                "pos": [9, 64, 0],
+                "inventory_counts": {**items, "wheat_seeds": 12 if consumed else 15},
+                "nearby_resources": ["wheat"] if consumed else [],
+            },
+        }
+
+    p = make_unit_mc_plugin(bridge=bridge)
+    try:
+        items = reserve_camp(p, wheat_seeds=15, stone_hoe=1)
+        br = p.brain
+        br.record_waypoint("farm", [200, 64, 0], dimension="overworld")
+        assert await br._try_survival_task(snap=p.snapshot, now=p.clock())
+        assert calls == [
+            {
+                "action_type": "farm",
+                "mode": "auto",
+                "crop": "wheat",
+                "count": 3,
+                "radius": 16,
+                "walk_only": True,
+            }
+        ]
+        assert br._camp_pos("farm") == (200, 64, 0)
+        if consumed:
+            assert br._objective.outcome == "completed"
+            assert br._camp_pos("farm_outpost") == (10, 63, 0)
+            for step in br._survival_steps(p.snapshot, urgent=False):
+                assert step.decision.action != "explore" and step.decision.mode != "auto"
+        else:
+            assert br._objective.outcome == "blocked"
+            assert br._camp_pos("farm_outpost") is None
     finally:
         await p.close()
 
