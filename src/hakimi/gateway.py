@@ -99,6 +99,8 @@ _WEB_SEARCH_PROVIDERS = {
     "brave",
     "duckduckgo",
     "url_context",
+    "fxtwitter",
+    "vxtwitter",
 }
 _WEB_SEARCH_FALLBACKS = {"deepseek", "google"}
 

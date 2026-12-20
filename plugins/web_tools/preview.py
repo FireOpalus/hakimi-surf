@@ -3,13 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
+
+from hakimi_plugin_sdk.x_tweet import (
+    XTweetPreview,
+    XTweetRef,
+    parse_fxtwitter_payload,
+    parse_vxtwitter_payload,
+    parse_x_tweet_url,
+)
 
 from .ssrf import (
     REDIRECT_STATUSES,
@@ -29,6 +41,8 @@ PREVIEW_MAX_URLS = 2
 PREVIEW_MAX_HOPS = 4
 PREVIEW_MAX_RAW_BYTES = 32_768
 PREVIEW_MAX_DECODED_BYTES = 65_536
+X_TWEET_MAX_RAW_BYTES = 131_072
+X_TWEET_MAX_DECODED_BYTES = 262_144
 PREVIEW_DEFAULT_BUDGET_SECONDS = 1.8
 PREVIEW_MIN_BUDGET_SECONDS = 0.2
 PREVIEW_MAX_BUDGET_SECONDS = 5.0
@@ -38,6 +52,11 @@ PREVIEW_BLOCKED_SUFFIXES = (".bilibili.com",)
 
 PREVIEW_HEADERS = {
     "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+    "Accept-Encoding": "gzip, deflate, identity",
+    "User-Agent": "Mozilla/5.0 (compatible; HakimiPreview/1.4)",
+}
+X_TWEET_HEADERS = {
+    "Accept": "application/json",
     "Accept-Encoding": "gzip, deflate, identity",
     "User-Agent": "Mozilla/5.0 (compatible; HakimiPreview/1.4)",
 }
@@ -112,7 +131,7 @@ def _decode_html_bytes(raw: bytes, content_type: str) -> str:
 
 @dataclass(frozen=True)
 class PreviewOutcome:
-    previews: list[dict[str, str]]
+    previews: list[dict[str, Any]]
     ssrf_blocked_count: int
     total_urls: int
     oversized_count: int = 0
@@ -129,22 +148,132 @@ def _validate_preview_url(url: str) -> str:
     )
 
 
+async def _fetch_x_tweet_endpoint(
+    client: httpx.AsyncClient,
+    api_url: str,
+    ref: XTweetRef,
+    parser: Callable[[Any, XTweetRef], XTweetPreview | None],
+    *,
+    pre_check_dns: bool,
+    dns_resolver: DnsResolver | None,
+) -> dict[str, Any] | None:
+    current = api_url
+    for _ in range(2):
+        _validate_preview_url(current)
+        if pre_check_dns:
+            parsed = urlsplit(current)
+            port = parsed.port or (80 if parsed.scheme.lower() == "http" else 443)
+            await resolve_public_ips(parsed.hostname or "", port, resolver=dns_resolver)
+
+        async with client.stream("GET", current, headers=X_TWEET_HEADERS) as response:
+            if response.status_code in REDIRECT_STATUSES:
+                location = response.headers.get("Location", "").strip()
+                if not location:
+                    return None
+                next_url = urljoin(current, location)
+                _validate_preview_url(next_url)
+                current = next_url
+                continue
+
+            ctype = response.headers.get("Content-Type", "").lower()
+            if response.status_code != 200 or not any(
+                token in ctype for token in ("application/json", "text/json", "+json")
+            ):
+                return None
+
+            raw = await read_bounded_body(
+                response,
+                max_raw_bytes=X_TWEET_MAX_RAW_BYTES,
+                max_decoded_bytes=X_TWEET_MAX_DECODED_BYTES,
+                strict_size=True,
+            )
+            if not raw:
+                return None
+            try:
+                payload = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                return None
+            parsed_tweet = parser(payload, ref)
+            return parsed_tweet.to_preview_dict() if parsed_tweet is not None else None
+    return None
+
+
+async def _fetch_x_tweet_preview(
+    client: httpx.AsyncClient,
+    ref: XTweetRef,
+    *,
+    budget: float,
+    pre_check_dns: bool,
+    dns_resolver: DnsResolver | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Fetch a public single X/Twitter status via FixTweet with VxTwitter fallback."""
+    total_budget = max(0.2, float(budget))
+    deadline = time.monotonic() + total_budget
+    primary_budget = min(max(0.4, total_budget * 0.65), 3.0, total_budget)
+    providers = (
+        ("fxtwitter", ref.fxtwitter_api_url, parse_fxtwitter_payload, primary_budget),
+        ("vxtwitter", ref.vxtwitter_api_url, parse_vxtwitter_payload, None),
+    )
+    saw_oversized = False
+    for name, api_url, parser_fn, slot_budget in providers:
+        remaining = deadline - time.monotonic()
+        if remaining < 0.15:
+            break
+        step_budget = min(remaining, slot_budget) if slot_budget is not None else remaining
+        try:
+            async with asyncio.timeout(step_budget):
+                item = await _fetch_x_tweet_endpoint(
+                    client,
+                    api_url,
+                    ref,
+                    parser_fn,
+                    pre_check_dns=pre_check_dns,
+                    dns_resolver=dns_resolver,
+                )
+            if item is not None:
+                return item, None
+        except SsrfBlockedError:
+            log.info("event=web_tools_preview_ssrf_blocked provider=%s", name)
+            return None, "ssrf"
+        except BodyTooLargeError:
+            saw_oversized = True
+            log.info("event=web_tools_preview_body_too_large provider=%s", name)
+        except TimeoutError:
+            log.debug("event=web_tools_x_preview_timeout provider=%s", name)
+        except Exception as exc:
+            log.debug(
+                "event=web_tools_x_preview_error provider=%s type=%s", name, type(exc).__name__
+            )
+    return None, ("oversized" if saw_oversized else None)
+
+
 async def _fetch_single_preview(
     client: httpx.AsyncClient,
     url: str,
     *,
+    budget: float = PREVIEW_DEFAULT_BUDGET_SECONDS,
     pre_check_dns: bool,
     dns_resolver: DnsResolver | None,
-) -> tuple[dict[str, str] | None, str | None]:
+) -> tuple[dict[str, Any] | None, str | None]:
     """Fetch one URL with hop-by-hop redirect SSRF enforcement.
 
     Returns `(preview_dict_or_none, failure_kind)` where `failure_kind` is
     `"ssrf"`, `"oversized"`, or `None`.
     """
     current = url
+    deadline = time.monotonic() + max(0.2, float(budget))
     try:
         for _ in range(PREVIEW_MAX_HOPS):
             _validate_preview_url(current)
+            tweet_ref = parse_x_tweet_url(current)
+            if tweet_ref is not None:
+                return await _fetch_x_tweet_preview(
+                    client,
+                    tweet_ref,
+                    budget=max(0.2, deadline - time.monotonic()),
+                    pre_check_dns=pre_check_dns,
+                    dns_resolver=dns_resolver,
+                )
             if pre_check_dns:
                 parsed = urlsplit(current)
                 port = parsed.port or (80 if parsed.scheme.lower() == "http" else 443)
@@ -204,12 +333,13 @@ async def _fetch_single_preview_bounded(
     budget: float,
     pre_check_dns: bool,
     dns_resolver: DnsResolver | None,
-) -> tuple[dict[str, str] | None, str | None]:
+) -> tuple[dict[str, Any] | None, str | None]:
     try:
         async with asyncio.timeout(budget):
             return await _fetch_single_preview(
                 client,
                 url,
+                budget=budget,
                 pre_check_dns=pre_check_dns,
                 dns_resolver=dns_resolver,
             )
@@ -257,7 +387,7 @@ async def preview_urls(
             return_exceptions=True,
         )
 
-    previews: list[dict[str, str]] = []
+    previews: list[dict[str, Any]] = []
     ssrf_count = 0
     oversized_count = 0
     for entry in raw_results:

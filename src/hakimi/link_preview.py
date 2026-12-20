@@ -1,16 +1,30 @@
 """Bounded public-web title probe; validates every redirect hop and pins public DNS."""
 
 import asyncio
+import json
 import logging
 import os
 import re
+import time
 import zlib
+from collections.abc import Iterable
 from contextlib import nullcontext
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urljoin
 
 import aiohttp
+
+from hakimi_plugin_sdk.x_tweet import (
+    X_MAX_MEDIA_URLS,
+    X_SUMMARY_MAX_CHARS,
+    X_TWEET_PROVIDERS,
+    XTweetRef,
+    normalize_x_media_url,
+    parse_fxtwitter_payload,
+    parse_vxtwitter_payload,
+    parse_x_tweet_url,
+)
 
 from .media import PublicResolver
 from .net_safety import REDIRECT_STATUSES, validate_public_url
@@ -50,14 +64,12 @@ def _bus_has_preview_tool(plugin_bus: Any) -> bool:
     return False
 
 
-def _parse_remote_previews(raw_data: Any) -> list[dict[str, str]]:
-    if not isinstance(raw_data, dict):
-        return []
-    raw_items = raw_data.get("previews")
-    if not isinstance(raw_items, list):
-        return []
+def sanitize_previews_for_prompt(
+    previews: Iterable[Any], *, limit: int = 2
+) -> list[dict[str, str]]:
+    """Strip internal metadata so prompts/gatekeeper only see `{title, description}`."""
     out: list[dict[str, str]] = []
-    for item in raw_items[:2]:
+    for item in previews:
         if not isinstance(item, dict):
             continue
         title = _clean_preview_text(str(item.get("title") or ""), 120)
@@ -65,6 +77,58 @@ def _parse_remote_previews(raw_data: Any) -> list[dict[str, str]]:
             continue
         description = _clean_preview_text(str(item.get("description") or ""), 160)
         out.append({"title": title, "description": description})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _parse_remote_previews(raw_data: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_data, dict):
+        return []
+    raw_items = raw_data.get("previews")
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_items[:2]:
+        if not isinstance(item, dict):
+            continue
+        title = _clean_preview_text(str(item.get("title") or ""), 120)
+        if not title:
+            continue
+        description = _clean_preview_text(str(item.get("description") or ""), 160)
+        entry: dict[str, Any] = {"title": title, "description": description}
+        raw_tweet_id = str(item.get("x_tweet_id") or "").strip()
+        raw_summary = str(item.get("x_summary") or "").strip()
+        raw_provider = str(item.get("provider") or "").strip().lower()
+        if (
+            re.fullmatch(r"[0-9]{1,25}", raw_tweet_id)
+            and raw_summary
+            and raw_provider in X_TWEET_PROVIDERS
+        ):
+            raw_url = str(item.get("url") or "").strip()
+            parsed_ref = parse_x_tweet_url(raw_url)
+            canonical_url = (
+                parsed_ref.canonical_url
+                if parsed_ref is not None
+                else f"https://x.com/i/status/{raw_tweet_id}"
+            )
+            media_urls: list[str] = []
+            raw_media = item.get("x_media_urls")
+            if isinstance(raw_media, list):
+                for raw_media_url in raw_media:
+                    clean_media = normalize_x_media_url(raw_media_url)
+                    if clean_media and clean_media not in media_urls:
+                        media_urls.append(clean_media)
+                        if len(media_urls) >= X_MAX_MEDIA_URLS:
+                            break
+            entry.update(
+                url=canonical_url,
+                x_tweet_id=raw_tweet_id,
+                x_summary=raw_summary[:X_SUMMARY_MAX_CHARS],
+                x_media_urls=media_urls,
+                provider=raw_provider,
+            )
+        out.append(entry)
     return out
 
 
@@ -128,16 +192,23 @@ def public_url(url):
     )
 
 
-def _decode_html(raw: bytes, encoding: str, content_type: str) -> str:
+def _decode_bytes(raw: bytes, encoding: str, *, max_length: int = 65536) -> bytes:
     enc = encoding.strip().lower()
     if enc == "gzip":
-        raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, max_length=65536)
-    elif enc == "deflate":
+        return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, max_length=max_length)
+    if enc == "deflate":
         try:
-            raw = zlib.decompressobj().decompress(raw, max_length=65536)
+            return zlib.decompressobj().decompress(raw, max_length=max_length)
         except zlib.error:
-            raw = zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, max_length=65536)
-    elif enc not in {"", "identity"}:
+            return zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, max_length=max_length)
+    if enc in {"", "identity"}:
+        return raw[:max_length]
+    return b""
+
+
+def _decode_html(raw: bytes, encoding: str, content_type: str) -> str:
+    decoded = _decode_bytes(raw, encoding, max_length=65536)
+    if not decoded:
         return ""
     charset = "utf-8"
     match = re.search(r"charset=([a-z0-9_\-]+)", content_type, re.I)
@@ -145,7 +216,7 @@ def _decode_html(raw: bytes, encoding: str, content_type: str) -> str:
         candidate = match[1].lower()
         if candidate in {"gbk", "gb2312", "gb18030"}:
             charset = "gb18030"
-    return raw.decode(charset, "replace")
+    return decoded.decode(charset, "replace")
 
 
 def _extract_urls(text: str) -> list[str]:
@@ -218,13 +289,72 @@ async def preview_links(
         "Accept-Encoding": "gzip, deflate, identity",
         "User-Agent": "Mozilla/5.0 (compatible; HakimiPreview/1.4)",
     }
+    x_headers = {
+        "Accept": "application/json",
+        "Accept-Encoding": "gzip, deflate, identity",
+        "User-Agent": "Mozilla/5.0 (compatible; HakimiPreview/1.4)",
+    }
+
+    async def fetch_x_tweet(client, ref: XTweetRef, remaining_budget: float):
+        deadline = time.monotonic() + max(0.2, float(remaining_budget))
+        primary_budget = min(max(0.4, float(remaining_budget) * 0.65), 3.0)
+        for api_url, parser_fn, slot in (
+            (ref.fxtwitter_api_url, parse_fxtwitter_payload, primary_budget),
+            (ref.vxtwitter_api_url, parse_vxtwitter_payload, None),
+        ):
+            left = deadline - time.monotonic()
+            if left < 0.15:
+                break
+            step_budget = min(left, slot) if slot is not None else left
+            try:
+                async with asyncio.timeout(step_budget):
+                    current_api = api_url
+                    for _ in range(2):
+                        if not public_url(current_api):
+                            break
+                        async with client.get(
+                            current_api, allow_redirects=False, headers=x_headers
+                        ) as response:
+                            if response.status in REDIRECT_STATUSES:
+                                location = response.headers.get("Location", "").strip()
+                                if not location:
+                                    break
+                                current_api = urljoin(current_api, location)
+                                continue
+                            ctype = response.headers.get("Content-Type", "").lower()
+                            if response.status != 200 or not any(
+                                tok in ctype for tok in ("application/json", "text/json", "+json")
+                            ):
+                                break
+                            raw = await response.content.read(131_072)
+                            decoded = _decode_bytes(
+                                raw,
+                                response.headers.get("Content-Encoding", "identity"),
+                                max_length=262_144,
+                            )
+                            if not decoded:
+                                break
+                            payload = json.loads(decoded.decode("utf-8", "replace"))
+                            parsed_tweet = parser_fn(payload, ref)
+                            if parsed_tweet is not None:
+                                return parsed_tweet.to_preview_dict()
+                            break
+            except Exception:
+                continue
+        return None
 
     async def fetch(client, url):
         current = url
+        deadline = time.monotonic() + max(0.2, float(budget_seconds))
         try:
             for _ in range(4):
                 if not public_url(current):
                     return None
+                tweet_ref = parse_x_tweet_url(current)
+                if tweet_ref is not None:
+                    return await fetch_x_tweet(
+                        client, tweet_ref, max(0.2, deadline - time.monotonic())
+                    )
                 async with client.get(current, allow_redirects=False, headers=headers) as response:
                     if response.status in REDIRECT_STATUSES:
                         location = response.headers.get("Location", "").strip()

@@ -11,6 +11,7 @@ from typing import Any
 
 from .bot_server import is_persona_owner
 from .gateway import redact_excerpt
+from .link_preview import sanitize_previews_for_prompt
 from .security import Rejected, authorize, owner
 from .service_turn_types import TurnContext, _resolve_facade
 
@@ -71,8 +72,9 @@ class _ServiceTurnScreenMixin:
             key: ctx.payload[key]
             for key in ("current_message", "current_sender", "surface", "directly_addressed")
         }
-        if previews:
-            current["web_preview_untrusted"] = previews[:2]
+        prompt_previews = sanitize_previews_for_prompt(previews, limit=2)
+        if prompt_previews:
+            current["web_preview_untrusted"] = prompt_previews
         authorize_fn = _resolve_facade("authorize", authorize)
         if not authorize_fn(message, self.s) or self.store.runtime.is_resting_for(message):
             return None
@@ -125,8 +127,9 @@ class _ServiceTurnScreenMixin:
                 if m.context_status
             ],
         }
-        if ctx.previews:
-            payload["web_preview_untrusted"] = ctx.previews[:2]
+        prompt_previews = sanitize_previews_for_prompt(ctx.previews, limit=2)
+        if prompt_previews:
+            payload["web_preview_untrusted"] = prompt_previews
         if ctx.image_sources:
             payload["image_sources"] = ctx.image_sources
         if ctx.audio_sources:

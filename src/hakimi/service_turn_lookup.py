@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
-from .security import Rejected
+from hakimi_plugin_sdk.x_tweet import (
+    X_TWEET_PROVIDERS,
+    XTweetRef,
+    normalize_x_media_url,
+    parse_x_tweet_url,
+)
+
+from .link_preview import preview_links, sanitize_previews_for_prompt
+from .media import ImageLoader
+from .models import ImageRef
+from .output_links import fact_text
+from .security import Rejected, configured_secrets, safe_output
 from .service_turn_types import (
     _SEARCH_RETHROW_ERRORS,
     TurnContext,
@@ -190,6 +202,191 @@ class _ServiceTurnLookupMixin:
             )
         await self._message_guard(ctx)
 
+    async def _load_x_tweet_images(
+        self, ctx: TurnContext, entries: list[dict[str, Any]]
+    ) -> list[Any]:
+        remaining_slots = max(0, int(ctx.img_limit) - len(ctx.images))
+        if (
+            remaining_slots <= 0
+            or not getattr(self.s, "images_enabled", False)
+            or getattr(self, "images", None) is None
+        ):
+            return []
+        existing_urls = {
+            ref.url
+            for m in (*ctx.members, ctx.message)
+            for ref in getattr(m, "images", ()) or ()
+            if getattr(ref, "url", "")
+        }
+        refs: list[ImageRef] = []
+        seen: set[str] = set()
+        cap = min(2, remaining_slots)
+        for entry in entries:
+            raw_urls = entry.get("x_media_urls")
+            if not isinstance(raw_urls, list):
+                continue
+            for raw_url in raw_urls:
+                clean_url = normalize_x_media_url(raw_url)
+                if not clean_url or clean_url in seen or clean_url in existing_urls:
+                    continue
+                seen.add(clean_url)
+                refs.append(ImageRef(url=clean_url, origin="推文配图", is_card_preview=True))
+                if len(refs) >= cap:
+                    break
+            if len(refs) >= cap:
+                break
+        if not refs:
+            return []
+        try:
+            if hasattr(self.images, "load_results"):
+                loaded = await self.images.load_results(
+                    refs,
+                    **(
+                        {"scope": self.store.session_scope(ctx.message)}
+                        if isinstance(self.images, ImageLoader)
+                        else {}
+                    ),
+                )
+            elif hasattr(self.images, "load"):
+                loaded = await self.images.load(refs)
+            else:
+                return []
+        except Exception:
+            return []
+        tweet_images = [img for img in loaded if img is not None][:remaining_slots]
+        if ctx.aff_active and ctx.caps.low_res_images_only and tweet_images:
+            tweet_images = [dataclasses.replace(i, resolution="low") for i in tweet_images]
+        return tweet_images
+
+    async def _resolve_x_tweet_urls(
+        self, ctx: TurnContext, x_refs: list[tuple[str, XTweetRef]]
+    ) -> tuple[str, list[str], str, str]:
+        """Resolve X/Twitter status URLs via `web_tools.preview` (FixTweet/VxTwitter).
+
+        Returns `(rendered_findings, unresolved_urls, provider_name, blocked_reason)`.
+        """
+        by_tweet_id: dict[str, dict[str, Any]] = {}
+        for preview in ctx.previews:
+            if (
+                isinstance(preview, dict)
+                and isinstance(preview.get("x_tweet_id"), str)
+                and preview.get("x_tweet_id")
+                and isinstance(preview.get("x_summary"), str)
+                and preview.get("x_summary")
+            ):
+                by_tweet_id.setdefault(preview["x_tweet_id"], preview)
+
+        missing_urls = [url for url, ref in x_refs if ref.tweet_id not in by_tweet_id]
+        if missing_urls:
+            preview_fn = _resolve_facade("preview_links", preview_links)
+            try:
+                fetched = await preview_fn(
+                    "",
+                    getattr(self, "preview_slots", None),
+                    budget_seconds=5.0,
+                    plugin_bus=getattr(self, "plugin_bus", None),
+                    extra_urls=missing_urls,
+                )
+            except Exception:
+                fetched = []
+            added_any = False
+            for item in fetched or ():
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("x_tweet_id"), str)
+                    and item.get("x_tweet_id")
+                    and isinstance(item.get("x_summary"), str)
+                    and item.get("x_summary")
+                ):
+                    tid = item["x_tweet_id"]
+                    if tid not in by_tweet_id:
+                        by_tweet_id[tid] = item
+                        ctx.previews.append(item)
+                        added_any = True
+            if added_any:
+                prompt_previews = sanitize_previews_for_prompt(ctx.previews, limit=2)
+                if prompt_previews:
+                    ctx.payload["web_preview_untrusted"] = prompt_previews
+
+        resolved_entries: list[dict[str, Any]] = []
+        unresolved_urls: list[str] = []
+        seen_ids: set[str] = set()
+        for url, ref in x_refs:
+            entry = by_tweet_id.get(ref.tweet_id)
+            if entry is not None:
+                if ref.tweet_id not in seen_ids:
+                    seen_ids.add(ref.tweet_id)
+                    resolved_entries.append(entry)
+            else:
+                unresolved_urls.append(url)
+
+        if not resolved_entries:
+            return "", unresolved_urls, "", ""
+
+        raw_combined = "\n\n".join(
+            str(entry.get("x_summary", "")).strip()
+            for entry in resolved_entries
+            if str(entry.get("x_summary", "")).strip()
+        )
+        secrets = configured_secrets(self.s)
+        body = safe_output(fact_text(raw_combined), secrets, limit=1200)
+        if not body:
+            return "", [url for url, _ in x_refs], "", ""
+        rendered = f"{body}\n参考页面：x.com"
+
+        tweet_images = await self._load_x_tweet_images(ctx, resolved_entries)
+        await self._message_guard(ctx)
+
+        rethrow_errors = _resolve_facade("_SEARCH_RETHROW_ERRORS", _SEARCH_RETHROW_ERRORS)
+        if hasattr(self.ai, "screen"):
+            try:
+                screen_kwargs: dict[str, Any] = {
+                    "purpose": "source",
+                    "budget_lane": "search",
+                    "before_call": ctx.guard,
+                }
+                if tweet_images:
+                    screen_kwargs["images"] = [i.gate() for i in tweet_images]
+                await self.ai.screen(
+                    {"untrusted_url_context_result": rendered},
+                    ctx.job["subject"],
+                    **screen_kwargs,
+                )
+            except Rejected as exc:
+                if str(exc) in rethrow_errors:
+                    raise
+                blocked_ids = {entry.get("x_tweet_id") for entry in resolved_entries}
+                ctx.previews = [
+                    p
+                    for p in ctx.previews
+                    if not (isinstance(p, dict) and p.get("x_tweet_id") in blocked_ids)
+                ]
+                prompt_previews = sanitize_previews_for_prompt(ctx.previews, limit=2)
+                if prompt_previews:
+                    ctx.payload["web_preview_untrusted"] = prompt_previews
+                else:
+                    ctx.payload.pop("web_preview_untrusted", None)
+                return "", unresolved_urls, "", str(exc)
+            await self._message_guard(ctx)
+
+        if tweet_images:
+            ctx.late_images = True
+            for img in tweet_images:
+                ctx.images.append(img)
+                ctx.image_sources.append(
+                    {
+                        "sender": "X 推文配图",
+                        "origin": "分享链接 / 推文配图",
+                        "image_number": len(ctx.images),
+                        "status": "available",
+                    }
+                )
+            ctx.payload["image_sources"] = ctx.image_sources
+
+        provider_raw = str(resolved_entries[0].get("provider") or "").strip().lower()
+        provider = provider_raw if provider_raw in X_TWEET_PROVIDERS else "fxtwitter"
+        return rendered, unresolved_urls, provider, ""
+
     async def _prepare_lookup_and_search(self, ctx: TurnContext) -> bool:
         message = ctx.message
         allow_lookup = not ctx.sandbox and not self.bot_guard.known_bot(message)
@@ -242,13 +439,68 @@ class _ServiceTurnLookupMixin:
             if not controller.config.enabled:
                 ctx.payload["url_context_status"] = "disabled"
             else:
-                preview_titles = [
-                    str(p.get("title", "")).strip()
-                    for p in ctx.previews
-                    if isinstance(p, dict) and str(p.get("title", "")).strip()
-                ]
-                hint = " / ".join(preview_titles[:2]) or raw_turn_text[:160]
-                await self._execute_url_context(ctx, turn_urls, context_hint=hint)
+                x_refs: list[tuple[str, XTweetRef]] = []
+                other_urls: list[str] = []
+                for url in turn_urls:
+                    ref = parse_x_tweet_url(url)
+                    if ref is not None:
+                        x_refs.append((url, ref))
+                    else:
+                        other_urls.append(url)
+
+                x_rendered = ""
+                x_provider = ""
+                x_blocked_reason = ""
+                unresolved_x_urls: list[str] = []
+                if x_refs:
+                    (
+                        x_rendered,
+                        unresolved_x_urls,
+                        x_provider,
+                        x_blocked_reason,
+                    ) = await self._resolve_x_tweet_urls(ctx, x_refs)
+
+                remaining_urls = [*other_urls, *unresolved_x_urls]
+                build_audit_fn = _resolve_facade("_build_web_search_audit", _build_web_search_audit)
+                if remaining_urls:
+                    preview_titles = [
+                        str(p.get("title", "")).strip()
+                        for p in ctx.previews
+                        if isinstance(p, dict) and str(p.get("title", "")).strip()
+                    ]
+                    hint = " / ".join(preview_titles[:2]) or raw_turn_text[:160]
+                    await self._execute_url_context(ctx, remaining_urls, context_hint=hint)
+                    if x_rendered:
+                        existing_findings = str(
+                            ctx.payload.get("url_context_findings") or ""
+                        ).strip()
+                        ctx.payload["url_context_findings"] = (
+                            f"{x_rendered}\n\n{existing_findings}"
+                            if existing_findings
+                            else x_rendered
+                        )
+                        ctx.payload["url_context_status"] = "grounded"
+                elif x_rendered:
+                    ctx.payload["url_context_findings"] = x_rendered
+                    ctx.payload["url_context_status"] = "grounded"
+                    await self.store.runtime.filters.record_generation(
+                        ctx.audit_id,
+                        web_search=build_audit_fn(
+                            "grounded", "url_context", {"provider": x_provider}
+                        ),
+                    )
+                elif x_blocked_reason:
+                    ctx.payload["url_context_status"] = "unreadable"
+                    self.record("url_context_failed")
+                    await self.store.runtime.filters.record_generation(
+                        ctx.audit_id,
+                        web_search=build_audit_fn(
+                            "unavailable",
+                            "url_context",
+                            {"provider": "fxtwitter"},
+                            reason=x_blocked_reason,
+                        ),
+                    )
         elif (
             allow_lookup
             and (not ctx.aff_active or ctx.caps.allow_search)
