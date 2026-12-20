@@ -612,6 +612,8 @@ class _PlayBrainCruiseMixin(_PlayBrainStateMixin, _PlayBrainFastPathsMixin):
         max_chats = max(0, int(getattr(self.config, "max_recent_chats", 3)))
         if max_chats and self._session_chat_highlights:
             payload["recent_chats"] = list(self._session_chat_highlights[-max_chats:])
+        if self._self_memories:
+            payload["self_memories"] = list(self._self_memories[:5])
         if self._active_plan:
             payload["active_plan"] = self._active_plan
         recent_failures = self._recent_failures_summary()

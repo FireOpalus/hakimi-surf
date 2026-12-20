@@ -91,8 +91,9 @@ def test_merge_daily_recap_state_idempotency_rollover_and_formatting() -> None:
     assert s1.total_minutes == 90
     assert s1.highest_stage == "stone"
     txt1 = _format_daily_recap_summary(s1)
-    assert txt1.startswith("MC游玩小记(2026-12-13,90分钟,石器阶段,同服: M1haiier)")
-    assert "挖矿iron_ore" in txt1
+    assert txt1.startswith("2026-12-13 我在 MC 和M1haiier联机玩了90分钟(石器阶段)")
+    assert "挖矿铁矿" in txt1
+    assert "iron_ore" not in txt1
 
     # Re-applying the exact same business_key does not double-count minutes or sessions.
     s1_dup = _merge_daily_recap_state(
@@ -124,10 +125,12 @@ def test_merge_daily_recap_state_idempotency_rollover_and_formatting() -> None:
     assert s2.highest_stage == "iron"
     assert s2.players == ["M1haiier", "Alice"]
     txt2 = _format_daily_recap_summary(s2)
-    expected_prefix = "MC游玩小记(2026-12-13,2次共149分钟,铁器阶段,同服: M1haiier、Alice)"
+    expected_prefix = "2026-12-13 我在 MC 和M1haiier、Alice联机玩了2次共149分钟(铁器阶段)"
     assert txt2.startswith(expected_prefix)
-    assert "挖矿iron_ore" in txt2
+    assert "挖矿铁矿" in txt2
+    assert "熔炼铁锭" in txt2
     assert "晋升铁器阶段" in txt2
+    assert "iron_ore" not in txt2
     assert len(txt2) <= 360
 
     # Session 3 on same date drops briefly back to stone gear -> highest_stage stays iron!
@@ -264,24 +267,26 @@ async def test_daily_rollup_survives_plugin_restart_via_kv_and_preserves_privacy
     assert kw1["business_key"].startswith("mc-recap:")
     assert kw2["business_key"].startswith("mc-recap:")
 
-    # Durable topic & chronicle_dedupe_key stay stable per Shanghai calendar date!
-    assert kw1["chronicle_topic"] == "MC游玩:2026-12-13"
-    assert kw2["chronicle_topic"] == "MC游玩:2026-12-13"
+    # Durable proposition topic & chronicle_dedupe_key stay stable per Shanghai calendar date!
+    assert kw1["chronicle_topic"] and "M1haiier" in kw1["chronicle_topic"]
+    assert kw2["chronicle_topic"] and "M1haiier" in kw2["chronicle_topic"]
     assert kw1["chronicle_dedupe_key"] == "mc-recap:2026-12-13"
     assert kw2["chronicle_dedupe_key"] == "mc-recap:2026-12-13"
 
     # Second emission carries the merged daily rollup across container restart!
     assert "2次共150分钟" in kw2["chronicle_text"]
-    assert "挖矿iron_ore" in kw2["chronicle_text"]
-    assert "熔炼iron_ingot" in kw2["chronicle_text"]
+    assert "挖矿铁矿" in kw2["chronicle_text"]
+    assert "熔炼铁锭" in kw2["chronicle_text"]
+    assert "iron_ore" not in kw2["chronicle_text"]
+    assert "iron_ingot" not in kw2["chronicle_text"]
     assert "CHAT_ALPHA" in kw2["chronicle_text"]
     assert kw2["chronicle_tags"] == ["minecraft", "MC游玩", "M1haiier"]
     assert pl2["daily_session_count"] == 2
     assert pl2["daily_total_minutes"] == 150
 
-    # Public patrol_summary NEVER leaks private player chat from session 1 or session 2.
-    assert "CHAT_ALPHA" not in pl1["patrol_summary"]
-    assert "CHAT_ALPHA" not in pl2["patrol_summary"]
+    # Public patrol_summary NEVER leaks private player chat (and is omitted for routine chores).
+    assert "CHAT_ALPHA" not in pl1.get("patrol_summary", "")
+    assert "CHAT_ALPHA" not in pl2.get("patrol_summary", "")
 
 
 @pytest.mark.asyncio
@@ -344,12 +349,12 @@ async def test_e2e_multi_session_daily_rollup_day_rollover_and_milestone_preserv
         )
         await wait_until(
             lambda: (
-                any(e["topic"] == "MC游玩:2026-12-13" for e in _owner_mc_entries())
-                and any(e["topic"] == "MC里程碑:铁器阶段" for e in _owner_mc_entries())
+                any("2026-12-13" in e["text"] for e in _owner_mc_entries())
+                and any("铁器阶段" in e["topic"] for e in _owner_mc_entries())
             )
         )
 
-        # Day 1 Session 2 (12:00 -> 13:00): merges into same MC游玩:2026-12-13 fact (heat=2)
+        # Day 1 Session 2 (12:00 -> 13:00): merges into same daily fact (heat=2)
         now_box[0] = _ts_shanghai(2026, 12, 13, 12, 0)
         await bus.relay_node_event(
             {
@@ -378,12 +383,10 @@ async def test_e2e_multi_session_daily_rollup_day_rollover_and_milestone_preserv
             }
         )
         await wait_until(
-            lambda: any(
-                e["topic"] == "MC游玩:2026-12-13" and e["heat"] == 2 for e in _owner_mc_entries()
-            )
+            lambda: any("2026-12-13" in e["text"] and e["heat"] == 2 for e in _owner_mc_entries())
         )
 
-        # Day 1 Session 3 (18:00 -> 19:30): merges into same MC游玩:2026-12-13 fact (heat=3)
+        # Day 1 Session 3 (18:00 -> 19:30): merges into same daily fact (heat=3)
         now_box[0] = _ts_shanghai(2026, 12, 13, 18, 0)
         await bus.relay_node_event(
             {
@@ -412,12 +415,10 @@ async def test_e2e_multi_session_daily_rollup_day_rollover_and_milestone_preserv
             }
         )
         await wait_until(
-            lambda: any(
-                e["topic"] == "MC游玩:2026-12-13" and e["heat"] == 3 for e in _owner_mc_entries()
-            )
+            lambda: any("2026-12-13" in e["text"] and e["heat"] == 3 for e in _owner_mc_entries())
         )
 
-        # Day 2 Session 1 (next day 09:00 -> 10:00): creates distinct MC游玩:2026-12-14 fact!
+        # Day 2 Session 1 (next day 09:00 -> 10:00): high-signal diamond find creates 2nd fact!
         now_box[0] = _ts_shanghai(2026, 12, 14, 9, 0)
         await bus.relay_node_event(
             {
@@ -432,10 +433,10 @@ async def test_e2e_multi_session_daily_rollup_day_rollover_and_milestone_preserv
         )
         await wait_until(lambda: plugin.snapshot.connected is True)
         plugin.brain._record_turn_recap(
-            action="explore",
+            action="mine",
             action_ok=True,
-            outcome_note="explored",
-            last_res={"ok": True},
+            outcome_note="mine:diamond_orex2",
+            last_res={"ok": True, "block": "diamond_ore"},
         )
         now_box[0] += 60 * 60.0
         await bus.relay_node_event(
@@ -445,37 +446,31 @@ async def test_e2e_multi_session_daily_rollup_day_rollover_and_milestone_preserv
                 "payload": {"connected": False, "bridge_ready": True},
             }
         )
-        await wait_until(
-            lambda: any(e["topic"] == "MC游玩:2026-12-14" for e in _owner_mc_entries())
-        )
+        await wait_until(lambda: any("2026-12-14" in e["text"] for e in _owner_mc_entries()))
 
-        # Verify final Zone 2 OwnerMemory rows: exactly 1 milestone + 2 daily facts (NOT 5!).
-        mc_entries = {e["topic"]: e for e in _owner_mc_entries()}
-        assert set(mc_entries.keys()) == {
-            "MC里程碑:铁器阶段",
-            "MC游玩:2026-12-13",
-            "MC游玩:2026-12-14",
-        }
-        day1 = mc_entries["MC游玩:2026-12-13"]
+        # Verify final standalone OwnerMemory rows: exactly 1 milestone + 2 daily facts (NOT 5!).
+        mc_entries = _owner_mc_entries()
+        assert len(mc_entries) == 3
+        milestone = next(e for e in mc_entries if "铁器阶段" in e["topic"] and "解锁" in e["topic"])
+        assert milestone["topic"] == "MC解锁铁器阶段"
+        day1 = next(e for e in mc_entries if "2026-12-13" in e["text"])
         assert day1["heat"] == 3
         assert "3次共240分钟" in day1["text"]
-        assert "挖矿iron_ore" in day1["text"]
-        assert "合成shield" in day1["text"]
-        assert "熔炼cooked_beef" in day1["text"]
+        assert "挖矿铁矿" in day1["text"]
+        assert "合成盾牌" in day1["text"]
+        assert "熔炼熟牛肉" in day1["text"]
+        assert "iron_ore" not in day1["text"]
         assert {"minecraft", "MC游玩", "M1haiier"} <= set(day1["tags"])
 
-        day2 = mc_entries["MC游玩:2026-12-14"]
+        day2 = next(e for e in mc_entries if "2026-12-14" in e["text"])
         assert day2["heat"] == 1
         assert "60分钟" in day2["text"]
-        assert "外出探索" in day2["text"]
+        assert "挖矿钻石矿" in day2["text"]
+        assert "diamond_ore" not in day2["text"]
 
-        # Verify Zone 1 DualMemory chronicle also holds exactly 3 entries (1 milestone + 2 days).
+        # Verify P1 isolation: Zone 1 Owner DualMemory chronicle has ZERO autonomous MC pollution!
         dual_topics = {e["topic"] for e in (await svc.sessions.dual.view(owner_msg))["entries"]}
-        assert dual_topics == {
-            "MC里程碑:铁器阶段",
-            "MC游玩:2026-12-13",
-            "MC游玩:2026-12-14",
-        }
+        assert dual_topics == set()
 
         # Verify global_events still kept all 4 individual per-session mc_session_recap pulses!
         async with svc.store.lock:

@@ -105,6 +105,12 @@ class Settings(BaseSettings):
             "HAKIMI_MEMORY_OWNER_TOKEN", "HAKIMI_TOKEN_SURF_OWNER", "MEMORY_OWNER_TOKEN"
         ),
     )
+    memory_self_token: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices(
+            "HAKIMI_MEMORY_SELF_TOKEN", "HAKIMI_TOKEN_SURF_SELF", "MEMORY_SELF_TOKEN"
+        ),
+    )
     memory_session_token: SecretStr = Field(
         default=SecretStr(""),
         validation_alias=AliasChoices(
@@ -116,6 +122,12 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices(
             "HAKIMI_MEMORY_WORLD_TOKEN", "HAKIMI_TOKEN_SURF_WORLD", "MEMORY_WORLD_TOKEN"
         ),
+    )
+    mc_memory_domain_scope: str = Field(
+        default="minecraft:server:main",
+        max_length=128,
+        pattern=r"^[A-Za-z0-9_.:-]{1,128}$",
+        validation_alias=AliasChoices("HAKIMI_MC_MEMORY_DOMAIN_SCOPE", "MC_MEMORY_DOMAIN_SCOPE"),
     )
     memory_timeout_seconds: float = Field(
         default=3.0,
@@ -579,6 +591,14 @@ class Settings(BaseSettings):
             raise ValueError("remote memory_service_url requires HTTPS")
         return raw.rstrip("/")
 
+    @field_validator("mc_memory_domain_scope", mode="before")
+    @classmethod
+    def _validate_mc_memory_domain_scope(cls, value: Any) -> str:
+        if value is None:
+            return "minecraft:server:main"
+        raw = str(value).strip()
+        return raw or "minecraft:server:main"
+
     @property
     def unified_memory_enabled(self) -> bool:
         return bool(self.memory_service_url)
@@ -867,6 +887,21 @@ class Settings(BaseSettings):
             values.setdefault("onebot_http_access_token", values.pop("onebot_access_token"))
         super().__init__(**values)
 
+    def _sync_self_secret_bucket(self) -> None:
+        tok = self.memory_self_token.get_secret_value().strip()
+        buckets = dict(self._runtime_secret_buckets)
+        if tok:
+            buckets["memory_self"] = (tok,)
+        else:
+            buckets.pop("memory_self", None)
+        self._runtime_secret_buckets = buckets
+
+    def model_copy(self, *, update: Any = None, deep: bool = False) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        copied._runtime_secret_buckets = dict(copied._runtime_secret_buckets)
+        copied._sync_self_secret_bucket()
+        return copied
+
     @model_validator(mode="after")
     def check_secrets_and_destinations(self) -> Self:
         CompressionConfig.from_settings(self)
@@ -985,6 +1020,7 @@ class Settings(BaseSettings):
             raise ValueError(
                 "remote OneBot APIs require HTTPS; 'onebot' is a private Docker service"
             )
+        self._sync_self_secret_bucket()
         return self
 
 

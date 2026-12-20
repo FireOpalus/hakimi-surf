@@ -1,9 +1,11 @@
 """Zone-scoped async HTTP client adapter for the unified ``hakimi-memory`` service.
 
-Enforces strict capability separation across the three physical security zones:
+Enforces strict capability separation across the four physical security zones:
 - Zone 2 (``Zone2OwnerClient``): holds ``owner_token`` ONLY; minted exclusively via
   ``MemoryServiceClient.owner_client(cap)`` after verifying ``MemoryCapability`` (or explicit
   ``system_trusted=True`` for verified kernel/admin paths).
+- Zone S (``ZoneSSelfClient``): holds ``self_token`` ONLY; physically never holds or references
+  ``owner_token``. Stores and recalls Hakimi's independent Self experiences.
 - Zone 1 (``Zone1SessionClient``): holds ``session_token`` ONLY; physically never holds or
   references ``owner_token``. Sends canonical ``scope`` + ``X-Hakimi-Session-Scope`` header.
 - Zone 0 (``Zone0WorldClient``): holds ``world_token`` ONLY; physically refuses
@@ -88,6 +90,98 @@ def _encode_vector_b64(raw: bytes | None) -> str | None:
     if not raw or not isinstance(raw, (bytes, bytearray, memoryview)):
         return None
     return base64.b64encode(bytes(raw)).decode("ascii")
+
+
+def _build_self_experience_payload(
+    *,
+    source: str,
+    topic: str,
+    text: str,
+    event_type: str = "experience",
+    domain_scope: str = "",
+    visibility_tier: str = "self_personal",
+    raw_summary: str = "",
+    category: str = "experience",
+    tags: Sequence[str] = (),
+    entities: Sequence[str] = (),
+    participants: Sequence[str] = (),
+    chat_highlights: Sequence[str] = (),
+    public_summary: str | None = None,
+    project_to_public: bool = True,
+    tainted_by_owner: bool = False,
+    lineage_id: str | None = None,
+    dedupe_key: str | None = None,
+    supersedes_topic: str | None = None,
+    valid_from: float | None = None,
+    valid_until: float | None = None,
+    embedding: bytes | None = None,
+    public_embedding: bytes | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    tier = "self_social" if visibility_tier == "self_social" else "self_personal"
+    payload: dict[str, Any] = {
+        "source": str(source or "hakimi_surf").strip()[:64] or "hakimi_surf",
+        "event_type": str(event_type or "experience").strip()[:64] or "experience",
+        "domain_scope": str(domain_scope or "").strip()[:128],
+        "visibility_tier": tier,
+        "topic": str(topic or "").strip()[:120] or "experience",
+        "text": str(text or "").strip()[:2000],
+        "raw_summary": str(raw_summary or "").strip()[:1000],
+        "category": str(category or "experience").strip()[:32] or "experience",
+        "tags": [str(item) for item in list(tags)[:16]],
+        "entities": [str(item) for item in list(entities)[:24]],
+        "participants": [str(item) for item in list(participants)[:32]],
+        "chat_highlights": [str(item) for item in list(chat_highlights)[:32]],
+        "public_summary": (
+            str(public_summary).strip()[:600] if public_summary is not None else None
+        ),
+        "project_to_public": bool(project_to_public),
+        "tainted_by_owner": bool(tainted_by_owner),
+        "lineage_id": str(lineage_id).strip()[:128] if lineage_id else None,
+        "dedupe_key": str(dedupe_key).strip()[:256] if dedupe_key else None,
+        "supersedes_topic": (str(supersedes_topic).strip()[:120] if supersedes_topic else None),
+        "valid_from": float(valid_from) if valid_from is not None else None,
+        "valid_until": float(valid_until) if valid_until is not None else None,
+        "now": float(now) if now is not None else None,
+    }
+    emb_b64 = _encode_vector_b64(embedding)
+    if emb_b64 is not None:
+        payload["embedding_b64"] = emb_b64
+    pub_emb_b64 = _encode_vector_b64(public_embedding)
+    if pub_emb_b64 is not None:
+        payload["public_embedding_b64"] = pub_emb_b64
+    return payload
+
+
+def _build_self_recall_payload(
+    query: str = "",
+    *,
+    caller_domain: str = "",
+    include_all_domains: bool = False,
+    categories: Sequence[str] | None = None,
+    sources: Sequence[str] | None = None,
+    limit: int = 6,
+    query_vector: bytes | None = None,
+    include_superseded: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "query": str(query or "")[:2000],
+        "caller_domain": str(caller_domain or "").strip()[:128],
+        "include_all_domains": bool(include_all_domains),
+        "limit": max(1, min(int(limit), 50)),
+        "include_superseded": bool(include_superseded),
+    }
+    if categories is not None:
+        payload["categories"] = [str(item) for item in categories]
+    if sources is not None:
+        payload["sources"] = [str(item) for item in sources]
+    qvec_b64 = _encode_vector_b64(query_vector)
+    if qvec_b64 is not None:
+        payload["query_vector_b64"] = qvec_b64
+    if now is not None:
+        payload["now"] = float(now)
+    return payload
 
 
 def _iso_utc_and_local_date(ts: float | None, tz_name: str) -> tuple[str | None, str | None]:
@@ -473,6 +567,91 @@ class Zone2OwnerClient:
             payload["now"] = float(now)
         return await self._http.request_json("POST", "/v1/recall", json_body=payload)
 
+    async def recall_self(
+        self,
+        query: str = "",
+        *,
+        caller_domain: str = "",
+        include_all_domains: bool = True,
+        categories: Sequence[str] | None = None,
+        sources: Sequence[str] | None = None,
+        limit: int = 4,
+        query_vector: bytes | None = None,
+        include_superseded: bool = False,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Recall independent Self experiences via Owner-authorized ``POST /v1/self/recall``."""
+        payload = _build_self_recall_payload(
+            query,
+            caller_domain=caller_domain,
+            include_all_domains=include_all_domains,
+            categories=categories,
+            sources=sources,
+            limit=limit,
+            query_vector=query_vector,
+            include_superseded=include_superseded,
+            now=now,
+        )
+        resp = await self._http.request_json("POST", "/v1/self/recall", json_body=payload)
+        items = resp.get("items")
+        return list(items) if isinstance(items, list) else []
+
+    async def record_self_experience(
+        self,
+        *,
+        source: str,
+        topic: str,
+        text: str,
+        event_type: str = "experience",
+        domain_scope: str = "",
+        visibility_tier: str = "self_personal",
+        raw_summary: str = "",
+        category: str = "experience",
+        tags: Sequence[str] = (),
+        entities: Sequence[str] = (),
+        participants: Sequence[str] = (),
+        chat_highlights: Sequence[str] = (),
+        public_summary: str | None = None,
+        project_to_public: bool = True,
+        tainted_by_owner: bool = False,
+        lineage_id: str | None = None,
+        dedupe_key: str | None = None,
+        supersedes_topic: str | None = None,
+        valid_from: float | None = None,
+        valid_until: float | None = None,
+        embedding: bytes | None = None,
+        public_embedding: bytes | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Fallback writer for ``POST /v1/self/experiences`` when only ``owner_token`` is set."""
+        payload = _build_self_experience_payload(
+            source=source,
+            topic=topic,
+            text=text,
+            event_type=event_type,
+            domain_scope=domain_scope,
+            visibility_tier=visibility_tier,
+            raw_summary=raw_summary,
+            category=category,
+            tags=tags,
+            entities=entities,
+            participants=participants,
+            chat_highlights=chat_highlights,
+            public_summary=public_summary,
+            project_to_public=project_to_public,
+            tainted_by_owner=tainted_by_owner,
+            lineage_id=lineage_id,
+            dedupe_key=dedupe_key,
+            supersedes_topic=supersedes_topic,
+            valid_from=valid_from,
+            valid_until=valid_until,
+            embedding=embedding,
+            public_embedding=public_embedding,
+            now=now,
+        )
+        self._status_cache = None
+        return await self._http.request_json("POST", "/v1/self/experiences", json_body=payload)
+
     async def probe_resonance(
         self,
         query_text: str,
@@ -661,6 +840,102 @@ class Zone2OwnerClient:
                 "boost_step": float(boost_step),
             },
         )
+
+
+class ZoneSSelfClient:
+    """Zone S (independent Self) client holding ONLY ``self_token`` (NEVER ``owner_token``)."""
+
+    def __init__(self, transport: _ZoneHttpTransport) -> None:
+        self._http = transport
+
+    @property
+    def zone(self) -> str:
+        return "self"
+
+    async def status(self) -> dict[str, Any]:
+        return await self._http.request_json("GET", "/v1/self/status")
+
+    async def record_experience(
+        self,
+        *,
+        source: str,
+        topic: str,
+        text: str,
+        event_type: str = "experience",
+        domain_scope: str = "",
+        visibility_tier: str = "self_personal",
+        raw_summary: str = "",
+        category: str = "experience",
+        tags: Sequence[str] = (),
+        entities: Sequence[str] = (),
+        participants: Sequence[str] = (),
+        chat_highlights: Sequence[str] = (),
+        public_summary: str | None = None,
+        project_to_public: bool = True,
+        tainted_by_owner: bool = False,
+        lineage_id: str | None = None,
+        dedupe_key: str | None = None,
+        supersedes_topic: str | None = None,
+        valid_from: float | None = None,
+        valid_until: float | None = None,
+        embedding: bytes | None = None,
+        public_embedding: bytes | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        payload = _build_self_experience_payload(
+            source=source,
+            topic=topic,
+            text=text,
+            event_type=event_type,
+            domain_scope=domain_scope,
+            visibility_tier=visibility_tier,
+            raw_summary=raw_summary,
+            category=category,
+            tags=tags,
+            entities=entities,
+            participants=participants,
+            chat_highlights=chat_highlights,
+            public_summary=public_summary,
+            project_to_public=project_to_public,
+            tainted_by_owner=tainted_by_owner,
+            lineage_id=lineage_id,
+            dedupe_key=dedupe_key,
+            supersedes_topic=supersedes_topic,
+            valid_from=valid_from,
+            valid_until=valid_until,
+            embedding=embedding,
+            public_embedding=public_embedding,
+            now=now,
+        )
+        return await self._http.request_json("POST", "/v1/self/experiences", json_body=payload)
+
+    async def recall(
+        self,
+        query: str = "",
+        *,
+        caller_domain: str = "",
+        include_all_domains: bool = False,
+        categories: Sequence[str] | None = None,
+        sources: Sequence[str] | None = None,
+        limit: int = 6,
+        query_vector: bytes | None = None,
+        include_superseded: bool = False,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        payload = _build_self_recall_payload(
+            query,
+            caller_domain=caller_domain,
+            include_all_domains=include_all_domains,
+            categories=categories,
+            sources=sources,
+            limit=limit,
+            query_vector=query_vector,
+            include_superseded=include_superseded,
+            now=now,
+        )
+        resp = await self._http.request_json("POST", "/v1/self/recall", json_body=payload)
+        items = resp.get("items")
+        return list(items) if isinstance(items, list) else []
 
 
 class Zone1SessionClient:
@@ -1176,6 +1451,30 @@ class Zone0WorldClient:
         }
         return await self._http.request_json("POST", "/v1/world/events", json_body=body)
 
+    async def recall_public_experiences(
+        self,
+        query: str = "",
+        *,
+        sources: Sequence[str] | None = None,
+        limit: int = 4,
+        query_vector: bytes | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        body: dict[str, Any] = {
+            "query": str(query or "")[:2000],
+            "limit": max(1, min(int(limit), 50)),
+        }
+        if sources is not None:
+            body["sources"] = [str(item) for item in sources]
+        qvec_b64 = _encode_vector_b64(query_vector)
+        if qvec_b64 is not None:
+            body["query_vector_b64"] = qvec_b64
+        if now is not None:
+            body["now"] = float(now)
+        resp = await self._http.request_json("POST", "/v1/world/experiences/recall", json_body=body)
+        items = resp.get("items")
+        return list(items) if isinstance(items, list) else []
+
 
 class MemoryServiceClient:
     """Connection-pooled root manager handing out physically isolated zone facades."""
@@ -1207,10 +1506,17 @@ class MemoryServiceClient:
         self._client: httpx.AsyncClient | None = None
 
         owner_tok = settings.memory_owner_token.get_secret_value().strip()
+        raw_self_tok = getattr(settings, "memory_self_token", None)
+        self_tok = (
+            raw_self_tok.get_secret_value().strip()
+            if hasattr(raw_self_tok, "get_secret_value")
+            else str(raw_self_tok or "").strip()
+        )
         session_tok = settings.memory_session_token.get_secret_value().strip()
         world_tok = settings.memory_world_token.get_secret_value().strip()
 
         self._owner_configured = bool(self.base_url and owner_tok)
+        self._self_configured = bool(self.base_url and self_tok)
         self._session_configured = bool(self.base_url and session_tok)
         self._world_configured = bool(self.base_url and world_tok)
 
@@ -1228,6 +1534,20 @@ class MemoryServiceClient:
                 clock=clock,
             )
             if self._owner_configured
+            else None
+        )
+        self._self_facade: ZoneSSelfClient | None = (
+            ZoneSSelfClient(
+                _ZoneHttpTransport(
+                    zone="self",
+                    token=self_tok,
+                    client_getter=self._ensure_client,
+                    breaker=self._breaker,
+                    timeout=self._timeout,
+                    compress_timeout=self._compress_timeout,
+                )
+            )
+            if self._self_configured
             else None
         )
         self._session_facade: Zone1SessionClient | None = (
@@ -1268,6 +1588,10 @@ class MemoryServiceClient:
         return self._owner_facade is not None
 
     @property
+    def self_enabled(self) -> bool:
+        return self._self_facade is not None
+
+    @property
     def session_enabled(self) -> bool:
         return self._session_facade is not None
 
@@ -1297,6 +1621,10 @@ class MemoryServiceClient:
                 kwargs["transport"] = self._transport
             self._client = httpx.AsyncClient(**kwargs)
         return self._client
+
+    def self_client(self) -> ZoneSSelfClient | None:
+        """Return the Zone S independent Self facade (holds ONLY ``self_token``)."""
+        return self._self_facade
 
     def session_client(self) -> Zone1SessionClient | None:
         """Return the Zone 1 session facade (holds ONLY ``session_token``)."""
@@ -1356,6 +1684,7 @@ class MemoryServiceClient:
             "consecutive_failures": self._breaker.consecutive_failures,
             "zones": {
                 "owner": {"configured": self._owner_configured},
+                "self": {"configured": self._self_configured},
                 "session": {"configured": self._session_configured},
                 "world": {"configured": self._world_configured},
             },
@@ -1374,5 +1703,6 @@ __all__ = [
     "Zone0WorldClient",
     "Zone1SessionClient",
     "Zone2OwnerClient",
+    "ZoneSSelfClient",
     "canonical_session_scope",
 ]

@@ -70,6 +70,28 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
     ) as (plugin, _pipe):
         owner_msg = owner_target(svc.s, "onebot", now_box[0], "mc-recap-check")
         assert owner_msg is not None
+        self_exp_calls: list[dict[str, Any]] = []
+        orig_record_self = getattr(svc.memory_hub, "record_self_experience", None)
+
+        async def _spy_record_self(
+            source: str,
+            topic: str,
+            text: str,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            self_exp_calls.append({"source": source, "topic": topic, "text": text, **kwargs})
+            if callable(orig_record_self):
+                return await orig_record_self(source, topic, text, **kwargs)
+            if kwargs.get("write_recap") and getattr(svc, "identity", None) is not None:
+                svc.identity.record_owner_recap(
+                    kwargs.get("recap_platform") or source,
+                    kwargs.get("raw_summary") or text,
+                    now=kwargs.get("now"),
+                    private_owner=True,
+                )
+            return {"event_id": f"spy-{len(self_exp_calls)}", "fact_id": "spy-fact"}
+
+        svc.memory_hub.record_self_experience = _spy_record_self  # type: ignore[method-assign]
 
         # Session 1: connect -> whitelisted chat + milestone + direct chat + blocked injection
         await plugin.dispatch_goal({"action_type": "connect", "intent": "去矿洞挖钻石"})
@@ -108,7 +130,7 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
                 },
             }
         )
-        await wait_until(lambda: "发现diamond_ore" in plugin.brain._session_milestones)
+        await wait_until(lambda: "发现钻石矿" in plugin.brain._session_milestones)
 
         await plugin.dispatch_goal({"action_type": "chat", "message": "我在矿洞口等你们"})
 
@@ -124,10 +146,11 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         assert not any(
             "Mallory" in h or "SECRET_PW" in h for h in plugin.brain._session_chat_highlights
         )
-        assert "发现diamond_ore" in plugin.brain._session_milestones
+        assert "发现钻石矿" in plugin.brain._session_milestones
 
         # Explicit mc.disconnect flushes mc_session_recap once across global_events, identity,
-        # DualMemory — and NEVER pollutes event_ledger with an unconsumable pending row.
+        # and Self memory (record_self_experience) — NEVER polluting Owner Zone 1 chronicles
+        # or event_ledger with an unconsumable pending row.
         await plugin.dispatch_goal({"action_type": "disconnect"})
 
         async def _global_recap_rows() -> list[Any]:
@@ -143,7 +166,7 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
             if (
                 latest is not None
                 and len(svc.identity.owner_other_surface_recent("onebot")) >= 1
-                and len((await svc.sessions.dual.view(owner_msg))["entries"]) >= 1
+                and len(self_exp_calls) >= 1
             ):
                 break
             await asyncio.sleep(0.02)
@@ -155,7 +178,8 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         assert recap_ev.source_module == "minecraft"
         assert recap_ev.importance == "normal"
         assert "M1haiier" in recap_ev.payload["summary"]
-        assert "diamond_ore" in recap_ev.payload["summary"]
+        assert "钻石矿" in recap_ev.payload["summary"]
+        assert "diamond_ore" not in recap_ev.payload["summary"]
         assert "我在矿洞口等你们" in recap_ev.payload["summary"]
         assert "Mallory" not in recap_ev.payload["summary"]
         assert "SECRET_PW" not in recap_ev.payload["summary"]
@@ -166,14 +190,30 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         assert id_recaps[0]["platform"] == "minecraft"
         assert "Mallory" not in id_recaps[0]["summary"]
 
-        view1 = await svc.sessions.dual.view(owner_msg)
-        assert len(view1["entries"]) == 1
-        chronicle1 = view1["entries"][0]
-        assert chronicle1["topic"].startswith("MC游玩:")
-        assert chronicle1["topic"].count(":") == 1
-        assert {"minecraft", "MC游玩", "M1haiier"} <= set(chronicle1["tags"])
-        assert "diamond_ore" in chronicle1["text"]
-        assert "Mallory" not in chronicle1["text"]
+        # Owner QQ Zone 1 DualMemory MUST NOT be polluted by autonomous MC recaps.
+        assert (await svc.sessions.dual.view(owner_msg))["entries"] == []
+
+        assert len(self_exp_calls) == 1
+        self1 = self_exp_calls[0]
+        assert self1["source"] == "minecraft"
+        assert self1["domain_scope"] == "minecraft:server:main"
+        assert "钻石矿" in self1["topic"]
+        assert not self1["topic"].startswith("MC游玩:")
+        assert str(self1["dedupe_key"]).startswith("mc-recap:")
+        assert {"minecraft", "MC游玩", "M1haiier"} <= set(self1["tags"])
+        assert "钻石矿" in self1["text"]
+        assert "diamond_ore" not in self1["text"]
+        assert "Mallory" not in self1["text"]
+        assert self1["participants"] == ["M1haiier"]
+        assert all(not c.startswith("我:") for c in self1["chat_highlights"])
+        assert self1["public_summary"]
+        assert "钻石矿" in self1["public_summary"]
+        assert "MC游玩小记" not in self1["public_summary"]
+        assert "M1haiier" not in self1["public_summary"]
+        assert "Mallory" not in self1["public_summary"]
+        assert "我在矿洞口等你们" not in self1["public_summary"]
+        assert self1["project_to_public"] is True
+        assert self1["tainted_by_owner"] is False
 
         # Double-disconnect and stale offline snapshot emit ZERO duplicate recaps
         assert await plugin.brain.flush_session_recap(reason="disconnect") is False
@@ -189,11 +229,12 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         assert len(await _global_recap_rows()) == 1
         assert await svc.event_ledger.read(include_owner_private=True) == []
         assert len(svc.identity.owner_other_surface_recent("onebot")) == 1
-        assert len((await svc.sessions.dual.view(owner_msg))["entries"]) == 1
+        assert len(self_exp_calls) == 1
+        assert (await svc.sessions.dual.view(owner_msg))["entries"] == []
 
         # Session 2 (same Shanghai calendar day): unexpected disconnect snapshot flushes once
-        # into global_events + identity ring, while rolling up in-place into the single daily
-        # DualMemory chronicle & Zone 2 OwnerMemory entry for that date.
+        # into global_events + identity ring, while rolling up in-place under the single daily
+        # Self dedupe_key for that date (still zero Owner Zone 1 chronicle writes).
         now_box[0] += 90.0
         await plugin.dispatch_goal({"action_type": "connect", "intent": "搭树屋"})
         await bus.relay_node_event(
@@ -227,11 +268,10 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
         )
         await wait_until(lambda: plugin.snapshot.connected is False)
         for _ in range(40):
-            view_now = (await svc.sessions.dual.view(owner_msg))["entries"]
             if (
                 len(await _global_recap_rows()) >= 2
                 and len(svc.identity.owner_other_surface_recent("onebot")) >= 2
-                and any("橡木树屋" in e.get("text", "") for e in view_now)
+                and len(self_exp_calls) >= 2
             ):
                 break
             await asyncio.sleep(0.02)
@@ -245,28 +285,27 @@ async def test_mc_session_recap_e2e_on_disconnect_and_unexpected_drop(
             for ev in recap_events2
         )
         assert len(svc.identity.owner_other_surface_recent("onebot")) == 2
-        entries2 = (await svc.sessions.dual.view(owner_msg))["entries"]
-        assert len(entries2) == 1
-        assert entries2[0]["topic"] == chronicle1["topic"]
-        assert "2次共" in entries2[0]["text"]
-        assert "diamond_ore" in entries2[0]["text"]
-        assert "橡木树屋" in entries2[0]["text"]
-        assert {"minecraft", "MC游玩", "M1haiier", "Alice"} <= set(entries2[0]["tags"])
+        assert (await svc.sessions.dual.view(owner_msg))["entries"] == []
 
-        # Zone 2 OwnerMemory ALSO upserts in-place to 1 daily row with heat == 2.
-        om_snap = svc.owner_memory._load_snapshot_sync()
-        assert om_snap is not None
-        mc_om = [e for e in om_snap["entries"].values() if e["source"] == "minecraft"]
-        assert len(mc_om) == 1
-        assert mc_om[0]["topic"] == chronicle1["topic"]
-        assert mc_om[0]["heat"] == 2
-        assert "diamond_ore" in mc_om[0]["text"]
-        assert "橡木树屋" in mc_om[0]["text"]
+        assert len(self_exp_calls) == 2
+        self2 = self_exp_calls[1]
+        assert self2["topic"] == self1["topic"]
+        assert self2["dedupe_key"] == self1["dedupe_key"]
+        assert "2次共" in self2["text"]
+        assert "钻石矿" in self2["text"]
+        assert "diamond_ore" not in self2["text"]
+        assert "橡木树屋" in self2["text"]
+        assert {"minecraft", "MC游玩", "M1haiier", "Alice"} <= set(self2["tags"])
+        assert set(self2["participants"]) == {"M1haiier", "Alice"}
+        assert "M1haiier" not in self2["public_summary"]
+        assert "Alice" not in self2["public_summary"]
+        assert "橡木树屋" not in self2["public_summary"]
 
         # Follow-up mc.disconnect after unexpected drop emits NO duplicate recap
         await plugin.dispatch_goal({"action_type": "disconnect"})
         await asyncio.sleep(0.05)
         assert len(await _global_recap_rows()) == 2
+        assert len(self_exp_calls) == 2
         assert await svc.event_ledger.read(include_owner_private=True) == []
 
 
@@ -352,7 +391,9 @@ async def test_mc_session_recap_unit_filters_trivial_and_blocked_sessions(
         assert len(recaps) == 1
         _, payload, kwargs = recaps[0]
         assert kwargs["owner_recap"] is True
-        assert str(kwargs["chronicle_topic"]).startswith("MC游玩:")
+        assert "M1haiier" in str(kwargs["chronicle_topic"])
+        assert str(kwargs["chronicle_dedupe_key"]).startswith("mc-recap:")
+        assert kwargs["public_summary"] is None
         assert kwargs["chronicle_tags"] == ["minecraft", "MC游玩", "M1haiier"]
         assert "visibility" not in kwargs
         assert "ttl_seconds" not in kwargs

@@ -718,12 +718,13 @@ async def test_zone2_owner_hub_recall_writes_and_desktop_activity(settings, stor
         )
         owner_group = _msg(user_id="20000", kind="group", conv_id="40000", text="群里聊聊天")
 
-        # Group turn (even by BOISER!) MUST ONLY call Zone 1 session_token, NEVER Zone 2.
+        # Group turn (even by BOISER!) MUST ONLY call Zone 1/Zone 0, NEVER Zone 2 or Self.
         group_ctx = await hub.recall_context(owner_group, "开黑", mode="chat", recall=True)
         assert "dual_memory_data" in group_ctx
         assert "owner_core_memory" not in group_ctx
         assert "owner_memories" not in group_ctx
-        assert all(c["zone"] == "session" for c in server.calls)
+        assert all(c["zone"] in {"session", "world"} for c in server.calls)
+        assert not any(c["zone"] in {"owner", "self"} for c in server.calls)
         assert server.calls[0]["scope_header"] == canonical_session_scope(owner_group, s.namespace)
 
         # Private Owner turn writes full scrubbed event to Layer 0 /v1/events with owner_token.
@@ -745,8 +746,9 @@ async def test_zone2_owner_hub_recall_writes_and_desktop_activity(settings, stor
         assert server.owner_events[2]["dialogue"]["user"].strip() != ""
         assert "论文排版" in server.owner_events[2]["dialogue"]["assistant"]
 
-        # Private Owner recall hits /v1/session-context + /v1/recall via owner_token and
-        # filters duplicate same-platform turns out of recent_computer_chats.
+        # Private Owner chat recall hits /v1/session-context via owner_token (skipping the
+        # redundant /v1/recall RPC) and filters duplicate same-platform turns.
+        server.calls.clear()
         chat_ctx = await hub.recall_context(owner_dm, "Sefa", mode="chat", recall=True)
         assert "owner_core_memory" in chat_ctx
         assert "灵魂契约" in chat_ctx["owner_core_memory"]["pinned_vows_and_memos"]
@@ -754,7 +756,9 @@ async def test_zone2_owner_hub_recall_writes_and_desktop_activity(settings, stor
         assert len(cross_turns) == 1
         assert cross_turns[0]["badge"] == "[AGY]"
         assert chat_ctx["owner_resonance_hints"][0]["title"] == "挖到钻石"
-        assert chat_ctx["owner_memories"][0]["topic"] == "Sefa"
+        assert chat_ctx["owner_recalled_memories"][0]["title"] == "stronghold"
+        assert "owner_memories" not in chat_ctx
+        assert not any(c["path"] == "/v1/recall" for c in server.calls)
 
         # Desktop activity uses Zone 2 /v1/status instead of Antigravity_Memory filesystem.
         act = await _desktop_latest_activity(svc)

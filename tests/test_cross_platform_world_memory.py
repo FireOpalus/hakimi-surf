@@ -132,7 +132,7 @@ async def test_memory_hub_pure_social_owner_bindings_writes_and_planner_recall(s
             r["platform"] == "voice_companion" and "复盘新功能" in r["summary"] for r in recaps
         )
 
-        # 2. record_experience routes owner_private recap + chronicle to Telegram owner DualMemory
+        # 2. record_experience routes owner_private recap + Zone 2 without polluting TG Zone 1
         pub_res = await hub.record_experience(
             "demo_pub",
             "公开巡逻见闻",
@@ -159,14 +159,15 @@ async def test_memory_hub_pure_social_owner_bindings_writes_and_planner_recall(s
         )
         assert priv_res.ledger_event_id is not None
         assert priv_res.recap_written is True
-        assert priv_res.chronicle_written is True
+        assert priv_res.owner_memory_id is not None
+        assert priv_res.chronicle_written is False
 
         tg_owner = owner_target(svc.s, "telegram", now, "tg-check")
         assert tg_owner is not None
         dual_view = await svc.sessions.dual.view(tg_owner)
-        assert len(dual_view["entries"]) == 1
-        assert dual_view["entries"][0]["topic"] == "跨端游玩:星露谷"
-        assert "收了草莓" in dual_view["entries"][0]["text"]
+        assert dual_view["entries"] == []
+        om_hits = await hub.owner_memory.recall("星露谷 草莓", now=now)
+        assert any(h["topic"] == "跨端游玩:星露谷" and "收了草莓" in h["text"] for h in om_hits)
 
         # 3. recall_context(mode="planner") reads Telegram Owner recent chat session
         await _seed_chat_session(
@@ -352,14 +353,14 @@ async def test_domain_bridge_world_event_owner_recap_with_pure_social_owner_bind
         assert any(r["platform"] == "steam_watch" and "星露谷联机" in r["summary"] for r in recaps)
         assert not any("无绑定时不应写入" in r["summary"] for r in recaps)
 
-        # Restore binding to inspect Telegram owner's DualMemory view
+        # Restore binding and verify plugin world.event never pollutes TG private Zone 1
         svc.s.social_owner_bindings = {
             "telegram": OwnerBinding(bot_id=TG_BOT_ID, user_id=TG_OWNER_ID)
         }
         tg_owner = owner_target(svc.s, "telegram", now, "tg-bridge-check")
         assert tg_owner is not None
         entries = (await svc.sessions.dual.view(tg_owner))["entries"]
-        assert any(e["topic"] == "纯TG绑定的跨端回流" for e in entries)
+        assert entries == []
 
 
 async def test_world_state_recover_actions_preserves_social_and_qq_owner_digest_and_handles_null(

@@ -52,9 +52,44 @@ def strip_control_chars(text: str, *, form: Literal["NFC", "NFKC"] = "NFKC") -> 
     ).strip()
 
 
+def _unescape_html_bounded(text: str, *, max_rounds: int = 10) -> str:
+    """Decode repeated HTML entities in bounded passes so sanitization stays idempotent."""
+    cur = text
+    for _ in range(max_rounds):
+        if "&" not in cur:
+            break
+        nxt = html.unescape(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def clean_mc_text(text: str) -> str:
-    """Normalize NFKC text while stripping unsafe control characters."""
-    return strip_control_chars(text, form="NFKC")
+    """Normalize NFKC text, decode bounded HTML entities, and strip unsafe control characters."""
+    cleaned = strip_control_chars(str(text or ""), form="NFKC")
+    if "&" in cleaned:
+        cleaned = strip_control_chars(_unescape_html_bounded(cleaned), form="NFKC")
+    return cleaned
+
+
+_LEADING_MC_PREFIX_RE = re.compile(
+    r"^\s*在\s*(?:minecraft|我的世界|mc)(?:\s*(?:世界|服务器)?\s*(?:里|中|的))?\s*[，,：:]?\s*",
+    re.IGNORECASE,
+)
+
+
+def strip_leading_mc_prefix(text: str) -> str:
+    """Strip redundant leading '在Minecraft' / '在 MC' prefixes to prevent nested phrasing."""
+    cur = strip_control_chars(str(text or ""), form="NFC")
+    if "&" in cur:
+        cur = strip_control_chars(_unescape_html_bounded(cur), form="NFC")
+    while cur:
+        nxt = _LEADING_MC_PREFIX_RE.sub("", cur, count=1).strip()
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
 
 
 def estimate_tokens(text: str) -> int:
@@ -93,17 +128,16 @@ def scrub_mc_patterns(text: str) -> str:
     return cleaned
 
 
-def _unescape_html_bounded(text: str, *, max_rounds: int = 10) -> str:
-    """Decode repeated HTML entities in bounded passes so sanitization stays idempotent."""
-    cur = text
-    for _ in range(max_rounds):
-        if "&" not in cur:
-            break
-        nxt = html.unescape(cur)
-        if nxt == cur:
-            break
-        cur = nxt
-    return cur
+def clean_mc_chat_highlight(text: Any, *, max_tokens: int = 40) -> str:
+    """Clean MC chat highlight text for human-readable Self memories (unescaped & scrubbed)."""
+    if max_tokens <= 0:
+        return ""
+    cleaned = clean_mc_text(str(text or ""))
+    if not cleaned:
+        return ""
+    cleaned = scrub_mc_patterns(cleaned)
+    cleaned = _COLLAPSE_WS_RE.sub(" ", cleaned).strip()
+    return truncate_tokens(cleaned, max_tokens)
 
 
 def sanitize_mc_text(text: Any, *, max_tokens: int = 90) -> str:
@@ -113,10 +147,6 @@ def sanitize_mc_text(text: Any, *, max_tokens: int = 90) -> str:
     cleaned = clean_mc_text(str(text or ""))
     if not cleaned:
         return ""
-    if "&" in cleaned:
-        cleaned = clean_mc_text(_unescape_html_bounded(cleaned))
-        if not cleaned:
-            return ""
     cleaned = scrub_mc_patterns(cleaned)
     cleaned = html.escape(cleaned, quote=False)
     cleaned = _COLLAPSE_WS_RE.sub(" ", cleaned).strip()
@@ -523,6 +553,333 @@ RARE_BLOCK_LABELS: dict[str, str] = {
     "nether_quartz_ore": "下界石英矿",
     "end_portal_frame": "末地传送门框架",
 }
+MC_TERM_LABELS: dict[str, str] = {
+    **RARE_BLOCK_LABELS,
+    # Ores & minerals
+    "coal_ore": "煤矿",
+    "deepslate_coal_ore": "深层煤矿",
+    "copper_ore": "铜矿",
+    "deepslate_copper_ore": "深层铜矿",
+    "redstone_ore": "红石矿",
+    "deepslate_redstone_ore": "深层红石矿",
+    "lapis_ore": "青金石矿",
+    "deepslate_lapis_ore": "深层青金石矿",
+    "nether_gold_ore": "下界金矿",
+    "raw_iron": "粗铁",
+    "raw_gold": "粗金",
+    "raw_copper": "粗铜",
+    "iron_ingot": "铁锭",
+    "gold_ingot": "金锭",
+    "copper_ingot": "铜锭",
+    "netherite_ingot": "下界合金锭",
+    "netherite_scrap": "下界合金碎片",
+    "diamond": "钻石",
+    "emerald": "绿宝石",
+    "coal": "煤炭",
+    "charcoal": "木炭",
+    "redstone": "红石",
+    "lapis_lazuli": "青金石",
+    "quartz": "下界石英",
+    "flint": "燧石",
+    "glowstone_dust": "萤石粉",
+    "blaze_rod": "烈焰棒",
+    "blaze_powder": "烈焰粉",
+    "ender_pearl": "末影珍珠",
+    "ender_eye": "末影之眼",
+    "eye_of_ender": "末影之眼",
+    "ghast_tear": "恶魂之泪",
+    "nether_star": "下界之星",
+    "iron_nugget": "铁粒",
+    "gold_nugget": "金粒",
+    # Tools, weapons & gear
+    "wooden_pickaxe": "木镐",
+    "stone_pickaxe": "石镐",
+    "iron_pickaxe": "铁镐",
+    "golden_pickaxe": "金镐",
+    "diamond_pickaxe": "钻石镐",
+    "netherite_pickaxe": "下界合金镐",
+    "wooden_sword": "木剑",
+    "stone_sword": "石剑",
+    "iron_sword": "铁剑",
+    "golden_sword": "金剑",
+    "diamond_sword": "钻石剑",
+    "netherite_sword": "下界合金剑",
+    "wooden_axe": "木斧",
+    "stone_axe": "石斧",
+    "iron_axe": "铁斧",
+    "golden_axe": "金斧",
+    "diamond_axe": "钻石斧",
+    "netherite_axe": "下界合金斧",
+    "wooden_shovel": "木铲",
+    "stone_shovel": "石铲",
+    "iron_shovel": "铁铲",
+    "golden_shovel": "金铲",
+    "diamond_shovel": "钻石铲",
+    "netherite_shovel": "下界合金铲",
+    "wooden_hoe": "木锄",
+    "stone_hoe": "石锄",
+    "iron_hoe": "铁锄",
+    "golden_hoe": "金锄",
+    "diamond_hoe": "钻石锄",
+    "netherite_hoe": "下界合金锄",
+    "bow": "弓",
+    "crossbow": "弩",
+    "arrow": "箭",
+    "shield": "盾牌",
+    "shears": "剪刀",
+    "flint_and_steel": "打火石",
+    "fishing_rod": "钓鱼竿",
+    "bucket": "铁桶",
+    "water_bucket": "水桶",
+    "lava_bucket": "岩浆桶",
+    "milk_bucket": "牛奶桶",
+    "compass": "指南针",
+    "clock": "时钟",
+    "leather_helmet": "皮革头盔",
+    "leather_chestplate": "皮革胸甲",
+    "leather_leggings": "皮革护腿",
+    "leather_boots": "皮革靴子",
+    "iron_helmet": "铁头盔",
+    "iron_chestplate": "铁胸甲",
+    "iron_leggings": "铁护腿",
+    "iron_boots": "铁靴子",
+    "golden_helmet": "金头盔",
+    "golden_chestplate": "金胸甲",
+    "golden_leggings": "金护腿",
+    "golden_boots": "金靴子",
+    "diamond_helmet": "钻石头盔",
+    "diamond_chestplate": "钻石胸甲",
+    "diamond_leggings": "钻石护腿",
+    "diamond_boots": "钻石靴子",
+    "netherite_helmet": "下界合金头盔",
+    "netherite_chestplate": "下界合金胸甲",
+    "netherite_leggings": "下界合金护腿",
+    "netherite_boots": "下界合金靴子",
+    # Food & crops
+    "cooked_porkchop": "熟猪排",
+    "porkchop": "生猪排",
+    "cooked_beef": "熟牛肉",
+    "beef": "生牛肉",
+    "cooked_mutton": "熟羊肉",
+    "mutton": "生羊肉",
+    "cooked_chicken": "熟鸡肉",
+    "chicken": "鸡",
+    "cooked_rabbit": "熟兔肉",
+    "rabbit": "兔子",
+    "cooked_cod": "熟鳕鱼",
+    "cod": "鳕鱼",
+    "cooked_salmon": "熟鲑鱼",
+    "salmon": "鲑鱼",
+    "baked_potato": "烤马铃薯",
+    "potato": "马铃薯",
+    "bread": "面包",
+    "apple": "苹果",
+    "golden_apple": "金苹果",
+    "enchanted_golden_apple": "附魔金苹果",
+    "carrot": "胡萝卜",
+    "golden_carrot": "金胡萝卜",
+    "wheat": "小麦",
+    "wheat_seeds": "小麦种子",
+    "melon_slice": "西瓜片",
+    "sweet_berries": "甜浆果",
+    "glow_berries": "发光浆果",
+    "pumpkin_pie": "南瓜派",
+    "cookie": "曲奇",
+    "beetroot": "甜菜根",
+    "dried_kelp": "干海带",
+    "kelp": "海带",
+    "sugar_cane": "甘蔗",
+    "honey_bottle": "蜂蜜瓶",
+    "rotten_flesh": "腐肉",
+    # Wood, building blocks, beds & camp stations
+    "oak_log": "橡木原木",
+    "birch_log": "白桦木",
+    "spruce_log": "云杉原木",
+    "jungle_log": "丛林原木",
+    "acacia_log": "金合欢原木",
+    "dark_oak_log": "深色橡木原木",
+    "mangrove_log": "红树原木",
+    "cherry_log": "樱花原木",
+    "oak_planks": "橡木板",
+    "birch_planks": "白桦木板",
+    "spruce_planks": "云杉木板",
+    "jungle_planks": "丛林木板",
+    "acacia_planks": "金合欢木板",
+    "dark_oak_planks": "深色橡木板",
+    "cherry_planks": "樱花木板",
+    "bamboo_planks": "竹板",
+    "stick": "木棍",
+    "cobblestone": "圆石",
+    "cobblestone_stairs": "圆石楼梯",
+    "cobblestone_slab": "圆石台阶",
+    "cobbled_deepslate": "深板岩圆石",
+    "deepslate": "深板岩",
+    "granite": "花岗岩",
+    "diorite": "闪长岩",
+    "andesite": "安山岩",
+    "tuff": "凝灰岩",
+    "calcite": "方解石",
+    "stone_bricks": "石砖",
+    "smooth_stone": "平滑石头",
+    "stone": "石头",
+    "sandstone": "砂岩",
+    "red_sand": "红沙",
+    "sand": "沙子",
+    "gravel": "沙砾",
+    "grass_block": "草方块",
+    "dirt": "泥土",
+    "oak_fence": "橡木栅栏",
+    "oak_slab": "橡木台阶",
+    "oak_stairs": "橡木楼梯",
+    "oak_sapling": "橡树树苗",
+    "birch_sapling": "白桦树苗",
+    "spruce_sapling": "云杉树苗",
+    "glass_pane": "玻璃板",
+    "glass": "玻璃",
+    "blackstone": "黑石",
+    "basalt": "玄武岩",
+    "glowstone": "萤石",
+    "magma_block": "岩浆块",
+    "netherrack": "下界岩",
+    "soul_sand": "灵魂沙",
+    "end_stone": "末地石",
+    "white_wool": "白色羊毛",
+    "brown_wool": "棕色羊毛",
+    "black_wool": "黑色羊毛",
+    "gray_wool": "灰色羊毛",
+    "wool": "羊毛",
+    "white_bed": "白色小床",
+    "red_bed": "红色小床",
+    "brown_bed": "棕色小床",
+    "blue_bed": "蓝色小床",
+    "pink_bed": "粉色小床",
+    "purple_bed": "紫色小床",
+    "yellow_bed": "黄色小床",
+    "green_bed": "绿色小床",
+    "black_bed": "黑色小床",
+    "gray_bed": "灰色小床",
+    "light_gray_bed": "淡灰色小床",
+    "orange_bed": "橙色小床",
+    "cyan_bed": "青色小床",
+    "light_blue_bed": "淡蓝色小床",
+    "lime_bed": "黄绿色小床",
+    "magenta_bed": "品红色小床",
+    "bed": "小床",
+    "crafting_table": "工作台",
+    "blast_furnace": "高炉",
+    "furnace": "熔炉",
+    "smoker": "烟熏炉",
+    "trapped_chest": "陷阱箱",
+    "ender_chest": "末影箱",
+    "chest": "箱子",
+    "barrel": "木桶",
+    "soul_torch": "灵魂火把",
+    "redstone_torch": "红石火把",
+    "torch": "火把",
+    "lantern": "灯笼",
+    "campfire": "营火",
+    "ladder": "梯子",
+    "oak_door": "橡木门",
+    "birch_door": "白桦木门",
+    "spruce_door": "云杉木门",
+    "iron_door": "铁门",
+    "enchanting_table": "附魔台",
+    "anvil": "铁砧",
+    "grindstone": "砂轮",
+    "smithing_table": "锻造台",
+    "brewing_stand": "酿造台",
+    "bookshelf": "书架",
+    "book": "书",
+    "paper": "纸",
+    "leather": "皮革",
+    "string": "线",
+    "bone_meal": "骨粉",
+    "bone": "骨头",
+    "gunpowder": "火药",
+    "slime_ball": "粘液球",
+    "feather": "羽毛",
+    "egg": "鸡蛋",
+    "oak_boat": "橡木船",
+    "boat": "小船",
+    "rail": "铁轨",
+    "minecart": "矿车",
+    "sticky_piston": "粘性活塞",
+    "piston": "活塞",
+    "hopper": "漏斗",
+    "repeater": "红石中继器",
+    "comparator": "红石比较器",
+    "observer": "侦测器",
+    "lever": "拉杆",
+    # Mobs
+    "zombie_villager": "僵尸村民",
+    "zombified_piglin": "僵尸猪灵",
+    "zombie": "僵尸",
+    "drowned": "溺尸",
+    "husk": "尸壳",
+    "wither_skeleton": "凋灵骷髅",
+    "skeleton": "骷髅",
+    "stray": "流浪者",
+    "bogged": "沼骸",
+    "creeper": "苦力怕",
+    "cave_spider": "洞穴蜘蛛",
+    "spider": "蜘蛛",
+    "enderman": "末影人",
+    "witch": "女巫",
+    "pillager": "掠夺者",
+    "vindicator": "卫道士",
+    "evoker": "唤魔者",
+    "ravager": "劫掠兽",
+    "phantom": "幻翼",
+    "blaze": "烈焰人",
+    "ghast": "恶魂",
+    "hoglin": "疣猪兽",
+    "zoglin": "僵尸疣猪兽",
+    "piglin_brute": "猪灵蛮兵",
+    "piglin": "猪灵",
+    "magma_cube": "岩浆怪",
+    "slime": "史莱姆",
+    "warden": "监守者",
+    "breeze": "旋风人",
+    "silverfish": "蠹虫",
+    "endermite": "末影螨",
+    "shulker": "潜影贝",
+    "elder_guardian": "远古守卫者",
+    "guardian": "守卫者",
+    "ender_dragon": "末影龙",
+    "wither": "凋灵",
+    "vex": "恼鬼",
+    "sheep": "绵羊",
+    "cow": "牛",
+    "mooshroom": "哞菇",
+    "pig": "猪",
+    "wolf": "狼",
+    "horse": "马",
+    "villager": "村民",
+    "iron_golem": "铁傀儡",
+    "glow_squid": "发光鱿鱼",
+    "squid": "鱿鱼",
+    "bee": "蜜蜂",
+    "fox": "狐狸",
+    "panda": "熊猫",
+    "axolotl": "美西螈",
+}
+_MC_TERM_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:minecraft:)?("
+    + "|".join(re.escape(term) for term in sorted(MC_TERM_LABELS, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])"
+)
+
+
+def localize_mc_terms(text: str) -> str:
+    """Decode HTML entities and replace raw lowercase Minecraft IDs with natural Chinese labels."""
+    if not text:
+        return ""
+    raw = str(text)
+    if "&" in raw:
+        raw = _unescape_html_bounded(raw)
+    return _MC_TERM_RE.sub(lambda m: MC_TERM_LABELS[m.group(1)], raw)
+
+
 PROGRESSION_STAGE_ORDER: dict[str, int] = {
     "wood": 0,
     "stone": 1,
@@ -860,10 +1217,8 @@ def enrich_mc_milestone_payload(
             out.get("dimension") or default_dimension,
             text_sanitizer=text_sanitizer,
         )
-        dim_prefix = {"the_nether": "在Minecraft下界", "the_end": "在Minecraft末地"}.get(
-            dim, "在Minecraft"
-        )
-        blk_label = RARE_BLOCK_LABELS.get(blk, blk)
+        dim_prefix = {"the_nether": "在 MC 下界", "the_end": "在 MC 末地"}.get(dim, "在 MC ")
+        blk_label = RARE_BLOCK_LABELS.get(blk) or MC_TERM_LABELS.get(blk, blk)
         patrol_summary = (
             f"{dim_prefix}发现了稀有方块：{blk_label}"
             if blk_label
@@ -879,9 +1234,9 @@ def enrich_mc_milestone_payload(
         if raw_summary:
             patrol_summary = _apply_text_sanitizer(raw_summary, 40, text_sanitizer)[:120]
         elif stage_label:
-            patrol_summary = f"在Minecraft生存晋升至{stage_label}！"
+            patrol_summary = f"在 MC 生存中晋升至{stage_label}！"
         else:
-            patrol_summary = "在Minecraft达成新的生存里程碑！"
+            patrol_summary = "在 MC 达成新的生存里程碑！"
         out["patrol_summary"] = patrol_summary
         if not raw_summary:
             out["summary"] = patrol_summary
@@ -1737,6 +2092,7 @@ __all__ = [
     "MACRO_PLANNER_VERBS",
     "MC_ALLOWED_DISPATCH_FIELDS",
     "MC_TACTICAL_DOWNGRADE_EVENTS",
+    "MC_TERM_LABELS",
     "MC_THEME_RE",
     "MICRO_GAME_VERBS",
     "MINE_MODES",
@@ -1788,6 +2144,7 @@ __all__ = [
     "TextSanitizer",
     "TimeOfDay",
     "build_plan_dedupe_key",
+    "clean_mc_chat_highlight",
     "clean_mc_text",
     "downgrade_tactical_importance",
     "enrich_mc_milestone_payload",
@@ -1795,6 +2152,7 @@ __all__ = [
     "fmt_num",
     "is_mc_build_inspiration_text",
     "is_mc_theme_text",
+    "localize_mc_terms",
     "mc_args_json_schema",
     "normalize_dimension",
     "normalize_item_alias",
@@ -1813,5 +2171,6 @@ __all__ = [
     "scrub_mc_patterns",
     "serialize_pos",
     "strip_control_chars",
+    "strip_leading_mc_prefix",
     "truncate_tokens",
 ]

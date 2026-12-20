@@ -409,8 +409,13 @@ async def test_plugin_bus_world_event_owner_recap_bridge_and_scrubbing(settings)
             assert leaked not in id_recaps[0]["summary"]
 
         view = await svc.sessions.dual.view(owner_msg)
-        assert len(view["entries"]) == 1
-        entry = view["entries"][0]
+        assert view["entries"] == []
+
+        snap = svc.owner_memory._load_snapshot_sync()
+        assert snap is not None
+        om_entries = [e for e in snap["entries"].values() if e["source"] == "steam_watch"]
+        assert len(om_entries) == 1
+        entry = om_entries[0]
         assert entry["topic"].startswith("跨端游玩:星露谷")
         assert "[role=" not in entry["topic"]
         assert "[untrusted_role=" in entry["topic"]
@@ -422,8 +427,8 @@ async def test_plugin_bus_world_event_owner_recap_bridge_and_scrubbing(settings)
         for leaked in ("sk-fakeSecretToken12345", "authToken98765", "[role=", "[CQ:"):
             assert leaked not in entry["text"]
 
-        recalled = await svc.sessions.dual.prefetch(owner_msg, "草莓", recall=True)
-        assert any("草莓" in item for item in recalled["chronicle_recall"])
+        recalled = await svc.owner_memory.recall("草莓", limit=5)
+        assert any("草莓" in item["text"] for item in recalled)
 
         # 3. Explicit write_ledger=True persists to event_ledger with full scrubbing & TTL bounds.
         await sock.push(
@@ -478,7 +483,12 @@ async def test_plugin_bus_world_event_owner_recap_bridge_and_scrubbing(settings)
         assert secret_item.expires_at - secret_item.created_at == pytest.approx(300.0, abs=2.0)
 
         assert len(svc.identity.owner_other_surface_recent("onebot")) == 1
-        assert len((await svc.sessions.dual.view(owner_msg))["entries"]) == 1
+        assert (await svc.sessions.dual.view(owner_msg))["entries"] == []
+        snap_after = svc.owner_memory._load_snapshot_sync()
+        assert snap_after is not None
+        om_after = [e for e in snap_after["entries"].values() if e["source"] == "steam_watch"]
+        assert len(om_after) == 1
+        assert configured_secret not in om_after[0]["text"]
 
         await sock.close(1000)
         await asyncio.wait_for(runner, 2.0)

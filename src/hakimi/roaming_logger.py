@@ -6,6 +6,7 @@ import logging
 import re
 import time
 from datetime import datetime, timedelta
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from .bot_server import is_persona_owner
@@ -84,14 +85,39 @@ class PatrolDiary:
         store: Store,
         *,
         gateway: GeminiGateway | None = None,
+        service: Any = None,
     ):
         self.s, self.store = settings, store
         self.gateway = gateway
+        self.service = service
         self.zone = ZoneInfo(settings.roaming_timezone)
         self.summary_lock = asyncio.Lock()
         self._initialized = False
         self._ensured_days: set[str] = set()
         self._day_versions: dict[str, int] = {}
+
+    def _resolve_memory_hub(self) -> Any:
+        svc = getattr(self, "service", None)
+        hub = getattr(svc, "memory_hub", None) if svc is not None else None
+        if hub is not None:
+            return hub
+        direct = getattr(self, "memory_hub", None)
+        if direct is not None:
+            return direct
+        registry_ref = getattr(self.s, "_chat_registry", None)
+        registry = registry_ref() if callable(registry_ref) else registry_ref
+        systems = getattr(registry, "systems", None) if registry is not None else None
+        if isinstance(systems, dict):
+            hub_mod = systems.get("memory_hub")
+            if hub_mod is not None:
+                mod_svc = getattr(getattr(hub_mod, "resources", None), "service", None)
+                mod_svc_hub = getattr(mod_svc, "memory_hub", None) if mod_svc is not None else None
+                if mod_svc_hub is not None:
+                    return mod_svc_hub
+                mod_hub = getattr(hub_mod, "hub", None)
+                if mod_hub is not None:
+                    return mod_hub
+        return None
 
     def _mark_day_dirty(self, day: str) -> None:
         self._day_versions[day] = self._day_versions.get(day, 0) + 1
@@ -387,6 +413,28 @@ class PatrolDiary:
                     (self.store.vault.seal(key, summary), day),
                 )
             self._mark_day_dirty(day)
+            if summary:
+                try:
+                    memory_hub = self._resolve_memory_hub()
+                    if memory_hub is not None and hasattr(memory_hub, "record_self_experience"):
+                        await memory_hub.record_self_experience(
+                            source="patrol_diary",
+                            topic=f"漫游日记:{day}",
+                            text=summary,
+                            event_type="patrol_diary_summary",
+                            domain_scope="patrol_diary",
+                            visibility_tier="self_personal",
+                            category="experience",
+                            tags=("patrol_diary", "漫游日记"),
+                            public_summary=None,
+                            project_to_public=False,
+                            dedupe_key=f"patrol-diary:{day}",
+                            now=now,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logging.getLogger("hakimi").info("event=diary_self_memory_skipped day=%s", day)
 
     async def public_digest(self, day):
         await self.initialize()

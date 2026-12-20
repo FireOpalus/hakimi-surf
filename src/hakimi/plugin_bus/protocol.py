@@ -123,6 +123,14 @@ _NODE_BRIDGE_PLUGIN_ACTIONS: dict[str, frozenset[str]] = {
     ),
 }
 _NODE_BRIDGE_ALLOWED_ACTIONS = frozenset().union(*_NODE_BRIDGE_PLUGIN_ACTIONS.values())
+_SELF_RECALL_STATIC_DOMAINS: dict[str, str] = {
+    "bilibili_surf": "bilibili",
+    "song_studio": "song_studio",
+}
+_SELF_RECALL_ALLOWED_PLUGINS = frozenset({"minecraft", *_SELF_RECALL_STATIC_DOMAINS})
+_SELF_RECALL_MAX_QUERY_CHARS = 240
+_SELF_RECALL_MAX_LIMIT = 6
+_WORLD_EVENT_SELF_MAX_LIST_ITEMS = 16
 _CORE_ADMIN_PANELS = frozenset(
     {
         "login",

@@ -146,6 +146,9 @@ class McPlayBrain(
         self._player_last_chat_at: dict[str, float] = {}
         self._recent_says: deque[tuple[float, str]] = deque(maxlen=12)
         self._consecutive_cruise_skips: int = 0
+        self._self_memories: list[str] = []
+        self._self_memory_boot_loaded: bool = False
+        self._self_memory_queried_players: set[str] = set()
 
         self._last_mono: float = time.monotonic()
         self._last_clk: float = float(plugin.clock())
@@ -486,6 +489,9 @@ class McPlayBrain(
         self._player_spotted_at.clear()
         self._player_last_chat_at.clear()
         self._recent_says.clear()
+        self._self_memories.clear()
+        self._self_memory_boot_loaded = False
+        self._self_memory_queried_players.clear()
         self._consecutive_cruise_skips = 0
         self._first_cruise_pending = True
         self._last_turn_snapshot = None

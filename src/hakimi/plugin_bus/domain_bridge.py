@@ -22,7 +22,6 @@ from ..modules.actions import reject_reason
 from ..modules.base import sanitize_sensor_text
 from ..rich_message_parser import extract_bili_links
 from ..security import Rejected, clean_text, safe_output
-from ..social import owner_target
 from ..world_state import IntentTicketCreate
 from .protocol import (
     _ACTION_NAME_RE,
@@ -34,12 +33,18 @@ from .protocol import (
     _MAX_NODE_BRIDGE_INFLIGHT,
     _NODE_BRIDGE_PLUGIN_ACTIONS,
     _PLUGIN_MEDIA_TOKEN_RE,
+    _SELF_RECALL_ALLOWED_PLUGINS,
+    _SELF_RECALL_MAX_LIMIT,
+    _SELF_RECALL_MAX_QUERY_CHARS,
+    _SELF_RECALL_STATIC_DOMAINS,
     _STATE_KEY_RE,
     _VALID_INBOUND_ATTENTION_REASONS,
     _VAULT_KV_PREFIX,
+    _WORLD_EVENT_SELF_MAX_LIST_ITEMS,
     PLUGIN_MEDIA_PREFIX,
     RESERVED_CHAT_PLATFORMS,
     _sanitize_payload,
+    _scrub_json_secrets,
     _scrub_text_secrets,
     _secret_candidates,
 )
@@ -76,6 +81,7 @@ _CORE_FRAME_TYPES = frozenset(
         "state.set",
         "state.delete",
         "ledger.consume",
+        "self.recall",
         "world.event",
         "chat.inbound",
         "owner.notify",
@@ -475,17 +481,61 @@ class PluginBusDomainBridgeMixin:
                 exc,
             )
 
+    def _resolve_self_domain_scope(
+        self,
+        plugin_id: str,
+        *,
+        strict_recall: bool = False,
+    ) -> str | None:
+        """Derive host-pinned Self memory domain_scope exclusively from `session.plugin_id`."""
+        pid = str(plugin_id or "").strip()
+        if pid == "minecraft":
+            raw_scope = getattr(self.s, "mc_memory_domain_scope", "minecraft:server:main")
+            return str(raw_scope or "minecraft:server:main").strip() or "minecraft:server:main"
+        if pid in _SELF_RECALL_STATIC_DOMAINS:
+            return _SELF_RECALL_STATIC_DOMAINS[pid]
+        if strict_recall:
+            return None
+        return pid or None
+
+    def _sanitize_world_event_string_list(
+        self,
+        sources: tuple[Any, ...],
+        *,
+        max_items: int,
+        max_tokens: int,
+        max_chars: int,
+    ) -> list[str]:
+        candidates = _secret_candidates(self._all_secrets())
+        out: list[str] = []
+        for raw_seq in sources:
+            if not isinstance(raw_seq, list | tuple):
+                continue
+            for item in raw_seq:
+                if not isinstance(item, str):
+                    continue
+                scrubbed = _scrub_text_secrets(clean_text(item), candidates)
+                cleaned = sanitize_sensor_text(scrubbed, self.s, max_tokens=max_tokens)[
+                    :max_chars
+                ].strip()
+                if cleaned and cleaned not in out:
+                    out.append(cleaned)
+                    if len(out) >= max_items:
+                        return out
+        return out
+
     async def _record_world_event_owner_recap(
         self,
         session: _PluginSession,
         *,
         frame: dict[str, Any],
+        raw_payload: dict[str, Any] | None = None,
         clean_type: str,
         clean_key: str | None,
         raw_summary: str,
     ) -> None:
-        if not (self.s.owner_qq_id or getattr(self.s, "social_owner_bindings", None)):
-            return
+        has_owner = bool(self.s.owner_qq_id or getattr(self.s, "social_owner_bindings", None))
+        payload_dict = raw_payload if isinstance(raw_payload, dict) else {}
         now = self.clock()
         raw_topic = frame.get("chronicle_topic")
         topic_arg = raw_topic if isinstance(raw_topic, str) and raw_topic.strip() else None
@@ -514,8 +564,114 @@ class PluginBusDomainBridgeMixin:
         if session.plugin_id not in clean_tags:
             clean_tags = clean_tags[:5] + [session.plugin_id]
 
+        tainted_by_owner = bool(
+            frame.get("tainted_by_owner") is True or payload_dict.get("tainted_by_owner") is True
+        )
+        raw_lineage = frame.get("lineage_id")
+        if not (isinstance(raw_lineage, str) and raw_lineage.strip()):
+            raw_lineage = payload_dict.get("lineage_id")
+        clean_lineage_id = (
+            sanitize_sensor_text(clean_text(raw_lineage), self.s, max_tokens=24)[:96].strip()
+            if isinstance(raw_lineage, str) and raw_lineage.strip()
+            else None
+        )
+        raw_category = frame.get("self_category")
+        if not (isinstance(raw_category, str) and raw_category.strip()):
+            raw_category = payload_dict.get("self_category")
+        clean_self_category = (
+            sanitize_sensor_text(clean_text(raw_category), self.s, max_tokens=12)[:32].strip()
+            if isinstance(raw_category, str) and raw_category.strip()
+            else "experience"
+        ) or "experience"
+
+        clean_participants = self._sanitize_world_event_string_list(
+            (
+                frame.get("participants"),
+                payload_dict.get("participants"),
+                payload_dict.get("players"),
+            ),
+            max_items=_WORLD_EVENT_SELF_MAX_LIST_ITEMS,
+            max_tokens=12,
+            max_chars=32,
+        )
+        clean_chats = self._sanitize_world_event_string_list(
+            (
+                frame.get("chat_highlights"),
+                payload_dict.get("chat_highlights"),
+            ),
+            max_items=_WORLD_EVENT_SELF_MAX_LIST_ITEMS,
+            max_tokens=48,
+            max_chars=140,
+        )
+        raw_pub = frame.get("public_summary")
+        if not (isinstance(raw_pub, str) and raw_pub.strip()):
+            raw_pub = payload_dict.get("public_summary")
+        if not (isinstance(raw_pub, str) and raw_pub.strip()):
+            raw_pub = payload_dict.get("patrol_summary")
+        clean_public_summary: str | None = None
+        if isinstance(raw_pub, str) and raw_pub.strip():
+            try:
+                scrubbed_pub = safe_output(clean_text(raw_pub), self._all_secrets(), limit=360)
+            except Rejected:
+                scrubbed_pub = ""
+            if scrubbed_pub:
+                clean_public_summary = (
+                    sanitize_sensor_text(scrubbed_pub, self.s, max_tokens=140)[:360].strip() or None
+                )
+
+        domain_scope = (
+            self._resolve_self_domain_scope(session.plugin_id, strict_recall=False)
+            or session.plugin_id
+        )
         source_id_val = f"plugin:{session.plugin_id}:{effective_recap_key or clean_type}"
+        has_explicit_self_fields = any(
+            frame.get(k) is not None or payload_dict.get(k) is not None
+            for k in (
+                "self_category",
+                "public_summary",
+                "participants",
+                "chat_highlights",
+                "lineage_id",
+            )
+        )
+        is_self_domain = (
+            session.plugin_id in _SELF_RECALL_ALLOWED_PLUGINS
+        ) or has_explicit_self_fields
         memory_hub = getattr(self.service, "memory_hub", None)
+        if (
+            memory_hub is not None
+            and hasattr(memory_hub, "record_self_experience")
+            and not tainted_by_owner
+            and is_self_domain
+        ):
+            visibility_tier = (
+                "self_social" if (clean_participants or clean_chats) else "self_personal"
+            )
+            await memory_hub.record_self_experience(
+                session.plugin_id,
+                topic_arg or clean_type,
+                chronicle_text_arg or raw_summary,
+                event_type=clean_type,
+                domain_scope=domain_scope,
+                visibility_tier=visibility_tier,
+                raw_summary=raw_summary,
+                category=clean_self_category,
+                tags=clean_tags,
+                participants=clean_participants,
+                chat_highlights=clean_chats,
+                public_summary=clean_public_summary,
+                project_to_public=bool(clean_public_summary),
+                tainted_by_owner=False,
+                lineage_id=clean_lineage_id,
+                dedupe_key=effective_recap_key,
+                write_recap=has_owner,
+                recap_platform=session.plugin_id,
+                now=now,
+            )
+            return
+
+        if not has_owner:
+            return
         if memory_hub is not None and hasattr(memory_hub, "record_experience"):
             await memory_hub.record_experience(
                 session.plugin_id,
@@ -549,52 +705,110 @@ class PluginBusDomainBridgeMixin:
                 now=now,
                 private_owner=True,
             )
-        if topic_arg is None:
-            return
-        clean_topic = sanitize_sensor_text(clean_text(topic_arg), self.s, max_tokens=24)[
-            :80
-        ].strip()
-        if chronicle_text_arg is not None:
-            try:
-                scrubbed_ct = safe_output(
-                    clean_text(chronicle_text_arg), self._all_secrets(), limit=480
-                )
-            except Rejected:
-                scrubbed_ct = ""
-            clean_chronicle_text = (
-                sanitize_sensor_text(scrubbed_ct, self.s, max_tokens=420)[:500].strip()
-                if scrubbed_ct
-                else ""
+
+    async def _handle_self_recall(self, session: _PluginSession, frame: dict[str, Any]) -> None:
+        req_id = frame.get("id")
+        if not isinstance(req_id, str) or not req_id.strip() or len(req_id) > 128:
+            raise Rejected("plugin_invalid_schema")
+        if "sensors" not in session.scopes:
+            await self._send_frame(
+                session,
+                {
+                    "type": "kernel.result",
+                    "id": req_id,
+                    "ok": False,
+                    "error": "plugin_scope_rejected",
+                },
             )
+            raise Rejected("plugin_scope_rejected")
+        # HARD SECURITY RULE: derive domain_scope exclusively on the host from session.plugin_id.
+        # NEVER trust any domain_scope / caller_domain / include_all_domains sent by the plugin.
+        verified_domain = self._resolve_self_domain_scope(session.plugin_id, strict_recall=True)
+        if verified_domain is None:
+            log.warning(
+                "event=plugin_self_recall_rejected plugin=%s reason=unauthorized_plugin",
+                session.plugin_id,
+            )
+            await self._send_frame(
+                session,
+                {
+                    "type": "kernel.result",
+                    "id": req_id,
+                    "ok": False,
+                    "error": "plugin_scope_rejected",
+                },
+            )
+            raise Rejected("plugin_scope_rejected")
+
+        raw_query = frame.get("query", "")
+        if raw_query is not None and not isinstance(raw_query, str):
+            await self._send_frame(
+                session,
+                {
+                    "type": "kernel.result",
+                    "id": req_id,
+                    "ok": False,
+                    "error": "invalid_self_recall_query",
+                },
+            )
+            return
+        clean_query = sanitize_sensor_text(clean_text(raw_query or ""), self.s, max_tokens=80)[
+            :_SELF_RECALL_MAX_QUERY_CHARS
+        ].strip()
+
+        raw_limit = frame.get("limit", 4)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+            limit = 4
         else:
-            clean_chronicle_text = clean_recap
-        owner_msg = owner_target(
-            self.s,
-            getattr(self.s, "owner_delivery_platform", "onebot"),
-            now,
-            f"plugin-recap:{session.plugin_id}",
-        )
-        sessions = getattr(self.service, "sessions", None)
-        dual_mem = getattr(sessions, "dual", None) if sessions is not None else None
-        if (
-            owner_msg is not None
-            and dual_mem is not None
-            and hasattr(dual_mem, "record_chronicle")
-            and clean_topic
-            and clean_chronicle_text
-        ):
+            limit = max(1, min(_SELF_RECALL_MAX_LIMIT, raw_limit))
+
+        memory_hub = getattr(self.service, "memory_hub", None)
+        raw_items: list[Any] = []
+        if memory_hub is not None and hasattr(memory_hub, "recall_self_memories"):
             try:
-                await dual_mem.record_chronicle(
-                    owner_msg,
-                    topic=clean_topic,
-                    text=clean_chronicle_text,
-                    category="event",
-                    tags=clean_tags,
-                    source_id=f"plugin:{session.plugin_id}:{effective_recap_key or clean_type}",
-                    created_at=now,
+                recalled = await memory_hub.recall_self_memories(
+                    domain_scope=verified_domain,
+                    query=clean_query,
+                    limit=limit,
+                    now=self.clock(),
                 )
-            except Exception:
-                pass
+                if isinstance(recalled, list):
+                    raw_items = recalled
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning(
+                    "event=plugin_self_recall_failed plugin=%s err=%s",
+                    session.plugin_id,
+                    type(exc).__name__,
+                )
+                await self._send_frame(
+                    session,
+                    {
+                        "type": "kernel.result",
+                        "id": req_id,
+                        "ok": False,
+                        "error": "self_recall_failed",
+                    },
+                )
+                return
+
+        scrubbed = _scrub_json_secrets(raw_items[:limit], self._all_secrets())
+        items = (
+            [item for item in scrubbed if isinstance(item, dict)]
+            if isinstance(scrubbed, list)
+            else []
+        )
+        await self._send_frame(
+            session,
+            {
+                "type": "kernel.result",
+                "id": req_id,
+                "ok": True,
+                "result": {"items": items},
+                "items": items,
+            },
+        )
 
     async def _handle_world_event(self, session: _PluginSession, frame: dict[str, Any]) -> None:
         if "sensors" not in session.scopes:
@@ -619,6 +833,30 @@ class PluginBusDomainBridgeMixin:
             raise Rejected("plugin_invalid_schema")
         raw_chronicle_dedupe_key = frame.get("chronicle_dedupe_key")
         if raw_chronicle_dedupe_key is not None and not isinstance(raw_chronicle_dedupe_key, str):
+            raise Rejected("plugin_invalid_schema")
+        raw_participants = frame.get("participants")
+        if raw_participants is not None and (
+            not isinstance(raw_participants, list)
+            or len(raw_participants) > _WORLD_EVENT_SELF_MAX_LIST_ITEMS
+        ):
+            raise Rejected("plugin_invalid_schema")
+        raw_chat_highlights = frame.get("chat_highlights")
+        if raw_chat_highlights is not None and (
+            not isinstance(raw_chat_highlights, list)
+            or len(raw_chat_highlights) > _WORLD_EVENT_SELF_MAX_LIST_ITEMS
+        ):
+            raise Rejected("plugin_invalid_schema")
+        raw_public_summary = frame.get("public_summary")
+        if raw_public_summary is not None and not isinstance(raw_public_summary, str):
+            raise Rejected("plugin_invalid_schema")
+        raw_tainted = frame.get("tainted_by_owner")
+        if raw_tainted is not None and not isinstance(raw_tainted, bool):
+            raise Rejected("plugin_invalid_schema")
+        raw_lineage_id = frame.get("lineage_id")
+        if raw_lineage_id is not None and not isinstance(raw_lineage_id, str):
+            raise Rejected("plugin_invalid_schema")
+        raw_self_category = frame.get("self_category")
+        if raw_self_category is not None and not isinstance(raw_self_category, str):
             raise Rejected("plugin_invalid_schema")
 
         want_write_ledger, clean_key = self._parse_world_event_controls(frame, raw_payload)
@@ -670,6 +908,7 @@ class PluginBusDomainBridgeMixin:
                 await self._record_world_event_owner_recap(
                     session,
                     frame=frame,
+                    raw_payload=raw_payload,
                     clean_type=clean_type,
                     clean_key=clean_key,
                     raw_summary=raw_summary,

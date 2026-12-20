@@ -17,6 +17,7 @@ from .play_brain_models import (
     _DEATH_DESPAWN_SECONDS,
     _HANDLED_MILESTONE_EVENTS,
     _PLAYER_NAME_RE,
+    _PROGRESSION_STAGE_LABELS,
     MC_PLAY_RESPONSE_SCHEMA,
     MC_PLAY_TASK_INSTRUCTION,
     McBrainDecision,
@@ -300,6 +301,88 @@ class _PlayBrainLoopMixin:
             finally:
                 self._cycle_busy = False
 
+    async def _refresh_self_memories(self, *, query: str, limit: int = 4) -> None:
+        """Best-effort recall domain-pinned Self memories without blocking the MC survival loop."""
+        client = getattr(self.plugin, "client", None)
+        recall_fn = getattr(client, "recall_self_memory", None)
+        if not callable(recall_fn):
+            return
+        clean_query = _sanitize_text(str(query or ""), max_tokens=60)[:240].strip()
+        try:
+            items = await recall_fn(query=clean_query, limit=limit, timeout=2.5)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return
+        if not isinstance(items, list):
+            return
+        merged = list(self._self_memories)
+        for raw in items:
+            if isinstance(raw, str):
+                candidate = raw
+            elif isinstance(raw, dict):
+                topic = str(raw.get("topic") or raw.get("title") or "").strip()
+                body = str(
+                    raw.get("text") or raw.get("summary") or raw.get("excerpt") or ""
+                ).strip()
+                if topic and body and topic not in body:
+                    candidate = f"{topic}: {body}"
+                else:
+                    candidate = body or topic
+            else:
+                continue
+            clean_item = _sanitize_text(candidate, max_tokens=60)[:140].strip()
+            if not clean_item:
+                continue
+            if clean_item in merged:
+                merged.remove(clean_item)
+            merged.append(clean_item)
+        if len(merged) > 5:
+            merged = merged[-5:]
+        self._self_memories = merged
+
+    async def _maybe_recall_boot_self_memories(self, snap: Any) -> None:
+        """Load domain-pinned Self memories once on the first cruise after connect."""
+        if self._self_memory_boot_loaded:
+            return
+        self._self_memory_boot_loaded = True
+        stage = self.current_progression_stage(snap)
+        stage_label = _PROGRESSION_STAGE_LABELS.get(stage, stage)
+        parts: list[str] = []
+        intent = _sanitize_text(self.plugin.session_intent, max_tokens=40)
+        if intent:
+            parts.append(intent)
+        if stage_label:
+            parts.append(stage_label)
+        nearby_players = [
+            str(p).strip() for p in (getattr(snap, "nearby_players", ()) or ()) if str(p).strip()
+        ][:4]
+        if nearby_players:
+            parts.append(" ".join(nearby_players))
+        query = " ".join(parts) or "Minecraft"
+        await self._refresh_self_memories(query=query, limit=4)
+
+    async def _maybe_recall_player_self_memories(
+        self,
+        *,
+        speaking_player: str,
+        chat_batch: list[tuple[str, str]],
+    ) -> None:
+        """Incrementally recall Self memories once per newly speaking player in this session."""
+        speaker_clean = str(speaking_player or "").strip()
+        speaker_key = speaker_clean.lower()
+        if not speaker_key or speaker_key in self._self_memory_queried_players:
+            return
+        self._self_memory_queried_players.add(speaker_key)
+        latest_msg = next(
+            (str(m or "").strip() for p, m in reversed(chat_batch) if p == speaker_clean and m),
+            "",
+        )
+        if not latest_msg and chat_batch:
+            latest_msg = str(chat_batch[-1][1] or "").strip()
+        query = f"{speaker_clean} {latest_msg[:60]}".strip()
+        await self._refresh_self_memories(query=query, limit=3)
+
     async def _execute_cycle_body(
         self,
         *,
@@ -351,6 +434,7 @@ class _PlayBrainLoopMixin:
         threat_mob = self._last_threat_mob
 
         if trigger == "cruise":
+            await self._maybe_recall_boot_self_memories(snap)
             if await self._try_survival_task(snap=snap, now=now):
                 return
             if await self._try_sheltered_night_hold(snap=snap, threat_recheck=threat_recheck):
@@ -440,6 +524,10 @@ class _PlayBrainLoopMixin:
             )
             if chat_outcome == "handled":
                 return
+            await self._maybe_recall_player_self_memories(
+                speaking_player=speaking_player,
+                chat_batch=chat_batch,
+            )
 
         gen_payload = self._build_generate_payload(
             trigger=trigger,

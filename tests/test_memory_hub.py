@@ -573,6 +573,7 @@ async def test_memory_hub_end_to_end_delegation_across_all_callers(settings, tmp
         recorded: list[tuple[str, tuple, dict]] = []
         orig_recall = hub.recall_context
         orig_rec_exp = hub.record_experience
+        orig_rec_self = hub.record_self_experience
         orig_quick = hub.record_quick_recap
         orig_turn = hub.record_turn_recap
 
@@ -584,6 +585,10 @@ async def test_memory_hub_end_to_end_delegation_across_all_callers(settings, tmp
             recorded.append(("record_experience", args, kwargs))
             return await orig_rec_exp(*args, **kwargs)
 
+        async def spy_rec_self(*args, **kwargs):
+            recorded.append(("record_self_experience", args, kwargs))
+            return await orig_rec_self(*args, **kwargs)
+
         def spy_quick(*args, **kwargs):
             recorded.append(("record_quick_recap", args, kwargs))
             return orig_quick(*args, **kwargs)
@@ -594,6 +599,7 @@ async def test_memory_hub_end_to_end_delegation_across_all_callers(settings, tmp
 
         monkeypatch.setattr(hub, "recall_context", spy_recall)
         monkeypatch.setattr(hub, "record_experience", spy_rec_exp)
+        monkeypatch.setattr(hub, "record_self_experience", spy_rec_self)
         monkeypatch.setattr(hub, "record_quick_recap", spy_quick)
         monkeypatch.setattr(hub, "record_turn_recap", spy_turn)
 
@@ -706,7 +712,8 @@ async def test_memory_hub_end_to_end_delegation_across_all_callers(settings, tmp
             for t in plan_payload["owner_recent_context"]["recent_turns"]
         )
 
-        # 4. plugin_bus: world.event with owner_recap=True delegates record_experience
+        # 4. plugin_bus: generic companion world.event delegates record_experience,
+        #    while explicit Self-field world.event delegates record_self_experience.
         recorded.clear()
         await svc.plugin_bus.create_plugin("steam_watch", "游戏观测", ["sensors"])
         pb_sock = _PluginSocket()
@@ -740,10 +747,29 @@ async def test_memory_hub_end_to_end_delegation_across_all_callers(settings, tmp
                 "summary": "插件总线回流测试摘要",
             }
         )
-        ack = (await pb_sock.recv_until(lambda m: m.get("type") == "world.event.ack"))[-1]
+        ack = (await pb_sock.recv_until(lambda m: m.get("id") == "we-del-1"))[-1]
         assert ack["accepted"] is True
         assert any(
             name == "record_experience" and args[0] == "steam_watch" for name, args, _ in recorded
+        )
+        await pb_sock.push(
+            {
+                "type": "world.event",
+                "id": "we-del-self",
+                "event_type": "session_recap",
+                "business_key": "del-recap-self",
+                "owner_recap": True,
+                "self_category": "experience",
+                "public_summary": "自驱体验摘要",
+                "chronicle_topic": "跨端自驱测试",
+                "summary": "插件总线自驱体验测试摘要",
+            }
+        )
+        ack_self = (await pb_sock.recv_until(lambda m: m.get("id") == "we-del-self"))[-1]
+        assert ack_self["accepted"] is True
+        assert any(
+            name == "record_self_experience" and args[0] == "steam_watch"
+            for name, args, _ in recorded
         )
         await pb_sock.close(1000)
         await asyncio.wait_for(pb_task, 2.0)

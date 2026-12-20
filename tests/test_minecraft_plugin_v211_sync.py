@@ -80,7 +80,7 @@ async def test_peaceful_solo_recap_progression_milestones_and_patrol_summary_e2e
 
         # Meaningful gather succeeds -> recorded in _session_milestones; routine observe ignored.
         await plugin.brain.step_once("cruise")
-        assert "采集oak_log" in plugin.brain._session_milestones
+        assert "采集橡木原木" in plugin.brain._session_milestones
         before_observe = list(plugin.brain._session_milestones)
         await plugin.brain.step_once("cruise")
         assert plugin.brain._session_milestones == before_observe
@@ -180,11 +180,11 @@ async def test_peaceful_solo_recap_progression_milestones_and_patrol_summary_e2e
         assert len(recaps) == 1
         recap_payload = recaps[0].payload
         assert recap_payload["progression_stage"] == "nether"
-        assert "采集oak_log" in recap_payload["summary"]
+        assert "采集橡木原木" in recap_payload["summary"]
         assert "晋升铁器阶段" in recap_payload["summary"]
         assert "首次踏入下界" in recap_payload["summary"]
-        assert "下界探索" in recap_payload["patrol_summary"]
-        assert "采集oak_log" in recap_payload["patrol_summary"]
+        assert "首次踏入下界" in recap_payload["patrol_summary"]
+        assert "晋升铁器阶段" in recap_payload["patrol_summary"]
         # Completed recaps & milestones NEVER create pending event_ledger rows.
         assert await svc.event_ledger.read(include_owner_private=True) == []
 
@@ -217,8 +217,9 @@ async def test_peaceful_solo_recap_progression_milestones_and_patrol_summary_e2e
             await asyncio.sleep(0.02)
         coop_recap = (await _events_of("mc_session_recap"))[-1].payload
         assert "SECRET_CHAT_99" in coop_recap["summary"]
-        assert "SECRET_CHAT_99" not in coop_recap["patrol_summary"]
-        assert "挖矿iron_ore" in coop_recap["patrol_summary"]
+        assert "挖矿铁矿" in coop_recap["summary"]
+        assert "SECRET_CHAT_99" not in coop_recap.get("patrol_summary", "")
+        assert "M1haiier" not in coop_recap.get("patrol_summary", "")
         assert "SECRET_CHAT_99" not in plugin.format_sensor_summary()
         assert "SECRET_CHAT_99" not in json.dumps(plugin.build_context_data(), ensure_ascii=False)
         # Re-connecting with iron gear (<= highest_stage 'nether') does NOT re-emit milestone.
@@ -401,7 +402,7 @@ async def test_offline_progression_kv_rich_sensors_context_read_and_fingerprint_
         assert raw_ctx["connected"] is False
         assert raw_ctx["progression_stage"] == "iron"
         assert "iron_pickaxe" in raw_ctx["gear_summary"]
-        assert "获取iron_pickaxe" in raw_ctx["last_session_summary"]
+        assert "获取铁镐" in raw_ctx["last_session_summary"]
         assert raw_ctx["pending_build_ideas"] == ["樱花树屋"]
         assert raw_ctx["camp_waypoints"] == {"home": [10, 64, -20], "chest": [12, 64, -18]}
         assert raw_ctx["nearby_players"] == []

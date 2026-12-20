@@ -5,9 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from typing import Any
 
-from hakimi_plugin_sdk.mc_common import build_plan_dedupe_key
+from hakimi_plugin_sdk.mc_common import (
+    build_plan_dedupe_key,
+    localize_mc_terms,
+    strip_leading_mc_prefix,
+)
 
 from .play_brain_models import (
     _COLLAPSE_WS_RE,
@@ -57,6 +62,97 @@ _GEAR_SUMMARY_PRIORITY: tuple[str, ...] = (
     "blaze_rod",
     "obsidian",
 )
+
+
+_STAGE_PUBLIC_FLAVORS: dict[str, str] = {
+    "stone": "在 MC 里终于解锁石器阶段啦，告别木头工具咯~",
+    "iron": "在 MC 里终于解锁铁器阶段啦，挖矿干活顺手多了~",
+    "shelter_camp": "在 MC 里搭好自己的小营地啦，晚上终于能安心落脚~",
+    "diamond": "在 MC 里终于解锁钻石阶段啦，闪闪发光超有成就感~",
+    "nether_prep": "在 MC 里已经做好下界筹备啦，准备去新维度探险~",
+    "nether": "在 MC 里踏进下界探索啦，岩浆和奇景都超震撼~",
+    "end_prep": "在 MC 里进入末地筹备阶段啦，离终极冒险又近一步~",
+    "end_boss": "在 MC 里迎来末地决战阶段啦，深呼吸准备迎战~",
+}
+
+
+_STAGE_LABEL_TO_KEY: dict[str, str] = {v: k for k, v in _PROGRESSION_STAGE_LABELS.items()}
+_PROG_STAGE_PROMO_RE = re.compile(
+    r"(晋升至?(?:木器开荒|石器阶段|铁器阶段|营地建设|钻石阶段|下界筹备|下界探索|末地筹备|末地决战|"
+    r"[\u4e00-\u9fffA-Za-z0-9]{2,10}))"
+)
+_NESTED_MC_PREFIX_RE = re.compile(
+    r"(在\s*(?:MC|Minecraft|我的世界)[^，。！？；;]{0,20}?)"
+    r"(?:在\s*(?:MC|Minecraft|我的世界)(?:\s*(?:世界|服务器)?\s*(?:里|中|的))?)",
+    re.IGNORECASE,
+)
+
+
+def _collapse_nested_mc_prefix(text: str) -> str:
+    cur = text
+    for _ in range(4):
+        nxt = _NESTED_MC_PREFIX_RE.sub(r"\1", cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _normalize_progression_public_summary(text: str, *, stage: str = "") -> str:
+    """Normalize progression public_summary for '晋升至...' and '在Minecraft' prefix cleanup."""
+    cleaned = _COLLAPSE_WS_RE.sub(
+        " ", _scrub_patterns(_clean_text(localize_mc_terms(text)))
+    ).strip()
+    if not cleaned:
+        return ""
+    has_legacy_mc = bool(re.search(r"在\s*minecraft", cleaned, re.IGNORECASE))
+    collapsed = _collapse_nested_mc_prefix(cleaned)
+    had_nested_mc = collapsed != cleaned
+    cleaned = collapsed
+    stripped = strip_leading_mc_prefix(cleaned).strip(" ！!。.")
+    promo_m = _PROG_STAGE_PROMO_RE.search(stripped)
+    if promo_m and (has_legacy_mc or had_nested_mc or stripped.startswith(("晋升", "生存晋升"))):
+        promo = promo_m.group(1).rstrip("啦咯了呀呢哦啊！!。.~～")
+        target_label = re.sub(r"^晋升至?", "", promo).strip()
+        stage_key = _STAGE_LABEL_TO_KEY.get(target_label) or str(stage or "").strip().lower()
+        if stage_key in _STAGE_PUBLIC_FLAVORS:
+            return _STAGE_PUBLIC_FLAVORS[stage_key][:140]
+        return f"在 MC 生存冒险中顺利{promo}啦~"[:140]
+    if (has_legacy_mc or had_nested_mc) and stripped:
+        return f"在 MC {stripped}"[:140]
+    return cleaned[:140]
+
+
+def _normalize_progression_chronicle_text(text: str, *, stage: str = "") -> str:
+    """Normalize progression chronicle/summary text without duplicated MC prefixes."""
+    del stage
+    cleaned = _COLLAPSE_WS_RE.sub(
+        " ", _scrub_patterns(_clean_text(localize_mc_terms(text)))
+    ).strip()
+    if not cleaned:
+        return ""
+    has_legacy_mc = bool(re.search(r"在\s*minecraft", cleaned, re.IGNORECASE))
+    collapsed = _collapse_nested_mc_prefix(cleaned)
+    had_nested_mc = collapsed != cleaned
+    cleaned = collapsed
+    stripped = strip_leading_mc_prefix(cleaned).strip(" ！!。.")
+    promo_m = _PROG_STAGE_PROMO_RE.search(stripped)
+    if promo_m and (has_legacy_mc or had_nested_mc or stripped.startswith(("晋升", "生存晋升"))):
+        promo = promo_m.group(1).rstrip("啦咯了呀呢哦啊！!。.~～")
+        return f"我在 MC 生存冒险中顺利{promo}啦！"[:240]
+    if (has_legacy_mc or had_nested_mc) and stripped:
+        return f"我在 MC {stripped}"[:240]
+    return cleaned[:240]
+
+
+def _localize_gear_list(gear_summary: str) -> str:
+    items = [
+        localize_mc_terms(part.strip())
+        for part in str(gear_summary or "").split(",")
+        if part.strip()
+    ]
+    deduped = list(dict.fromkeys(items))
+    return "、".join(deduped)
 
 
 def _stage_rank(stage: str) -> int:
@@ -474,33 +570,55 @@ class _PlayBrainProgressionMixin:
 
         if stage_upgraded or first_dim:
             stage_label = _PROGRESSION_STAGE_LABELS.get(cur_stage, cur_stage)
+            gear_zh = _localize_gear_list(cur_gear)
             if first_dim:
                 dim_zh = "下界" if cur_dim == "the_nether" else "末地"
                 title = f"MC首次踏入{dim_zh}"
-                patrol_raw = (
-                    f"在Minecraft首次踏入{dim_zh}，进入{stage_label}！"
+                topic = f"MC首次踏入{dim_zh}"[:80]
+                public_raw = (
+                    f"在 MC 里首次踏入{dim_zh}啦，顺势迈入{stage_label}，新维度探险开启~"
                     if stage_upgraded
-                    else f"在Minecraft首次踏入{dim_zh}！"
+                    else f"在 MC 里首次踏入{dim_zh}啦，新维度探险开启~"
+                )
+                chronicle_base = (
+                    f"我第一次踏进了 MC 的{dim_zh}，顺势迈入{stage_label}！"
+                    if stage_upgraded
+                    else f"我第一次踏进了 MC 的{dim_zh}！"
                 )
                 bkey = f"mc-stage:{cur_stage}" if stage_upgraded else f"mc-dim:{cur_dim}"
             else:
                 title = f"MC生存晋升：{stage_label}"
-                patrol_raw = f"在Minecraft生存晋升至{stage_label}！"
+                topic = f"MC解锁{stage_label}"[:80]
+                public_raw = _STAGE_PUBLIC_FLAVORS.get(
+                    cur_stage, f"在 MC 里终于解锁{stage_label}啦，冒险越来越顺手~"
+                )
+                chronicle_base = f"我在 MC 生存冒险中终于解锁{stage_label}啦！"
                 bkey = f"mc-stage:{cur_stage}"
-            patrol_summary = _COLLAPSE_WS_RE.sub(
-                " ", _scrub_patterns(_clean_text(patrol_raw))
-            ).strip()[:120]
-            summary_raw = f"{patrol_summary}（装备:{cur_gear}）" if cur_gear else patrol_summary
-            summary_text = _COLLAPSE_WS_RE.sub(
-                " ", _scrub_patterns(_clean_text(summary_raw))
+            public_summary = _COLLAPSE_WS_RE.sub(
+                " ", _scrub_patterns(_clean_text(localize_mc_terms(public_raw)))
             ).strip()[:140]
+            chronicle_raw = (
+                f"{chronicle_base}当时手里备齐了{gear_zh}，挖矿探险更有底气了~"
+                if gear_zh
+                else f"{chronicle_base}挖矿探险更有底气了~"
+            )
+            chronicle_text = _COLLAPSE_WS_RE.sub(
+                " ", _scrub_patterns(_clean_text(localize_mc_terms(chronicle_raw)))
+            ).strip()[:240]
+            summary_raw = f"{public_summary}（装备：{gear_zh}）" if gear_zh else public_summary
+            summary_text = _COLLAPSE_WS_RE.sub(
+                " ", _scrub_patterns(_clean_text(localize_mc_terms(summary_raw)))
+            ).strip()[:160]
             existing_keys = {item["business_key"] for item in self._pending_progression_milestones}
             if bkey not in existing_keys:
                 self._pending_progression_milestones.append(
                     {
                         "business_key": bkey,
                         "summary": summary_text,
-                        "topic": f"MC里程碑:{stage_label}"[:80],
+                        "chronicle_text": chronicle_text,
+                        "public_summary": public_summary,
+                        "self_category": "milestone",
+                        "topic": topic,
                         "tags": ["minecraft", "MC里程碑", cur_stage],
                         "payload": {
                             "stage": cur_stage,
@@ -510,7 +628,7 @@ class _PlayBrainProgressionMixin:
                             "first_dimension_entry": bool(first_dim),
                             "title": title,
                             "summary": summary_text,
-                            "patrol_summary": patrol_summary,
+                            "patrol_summary": public_summary,
                         },
                     }
                 )
@@ -533,15 +651,42 @@ class _PlayBrainProgressionMixin:
                 failed.append(item)
                 continue
             try:
+                payload = dict(item["payload"])
+                stage_hint = str(payload.get("stage") or "").strip().lower()
+                raw_pub = item.get("public_summary") or payload.get("patrol_summary")
+                public_summary = (
+                    _normalize_progression_public_summary(str(raw_pub), stage=stage_hint) or None
+                    if isinstance(raw_pub, str) and raw_pub.strip()
+                    else None
+                )
+                if public_summary:
+                    payload["patrol_summary"] = public_summary
+                else:
+                    payload.pop("patrol_summary", None)
+                raw_summary = item.get("summary")
+                summary_text = (
+                    _normalize_progression_chronicle_text(str(raw_summary), stage=stage_hint)[:160]
+                    if isinstance(raw_summary, str) and raw_summary.strip()
+                    else ""
+                )
+                raw_chron = item.get("chronicle_text") or summary_text
+                chronicle_text = (
+                    _normalize_progression_chronicle_text(str(raw_chron), stage=stage_hint)
+                    if isinstance(raw_chron, str) and raw_chron.strip()
+                    else None
+                )
                 await self.plugin._emit_world_event_safe(
                     "mc_progression_milestone",
-                    item["payload"],
+                    payload,
                     importance="high",
                     business_key=item["business_key"],
-                    summary=item["summary"],
+                    summary=summary_text,
                     owner_recap=True,
                     chronicle_topic=item["topic"],
+                    chronicle_text=chronicle_text,
                     chronicle_tags=item["tags"],
+                    public_summary=public_summary,
+                    self_category=item.get("self_category") or "milestone",
                 )
                 emitted += 1
             except Exception as exc:
@@ -773,4 +918,10 @@ class _PlayBrainProgressionMixin:
         return None
 
 
-__all__ = ["_GEAR_SUMMARY_PRIORITY", "_PlayBrainProgressionMixin", "_stage_rank"]
+__all__ = [
+    "_GEAR_SUMMARY_PRIORITY",
+    "_PlayBrainProgressionMixin",
+    "_normalize_progression_chronicle_text",
+    "_normalize_progression_public_summary",
+    "_stage_rank",
+]

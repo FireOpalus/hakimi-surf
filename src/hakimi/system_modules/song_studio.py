@@ -704,6 +704,76 @@ class Module(SystemModule):
             }
         }
 
+    async def _record_cover_self_memory(
+        self,
+        entry: dict[str, Any],
+        *,
+        fallback_title: str = "",
+    ) -> None:
+        """Best-effort record a completed cover song into Self memory without disrupting flow."""
+        try:
+            svc = getattr(self.resources, "service", None)
+            memory_hub = getattr(svc, "memory_hub", None) if svc is not None else None
+            if memory_hub is None or not hasattr(memory_hub, "record_self_experience"):
+                return
+            song_title = str(entry.get("title") or fallback_title or "").strip()
+            if not song_title:
+                return
+            song_id_or_title = str(entry.get("id") or song_title).strip() or song_title
+            artist = str(entry.get("artist") or "").strip()
+            style_tags = str(entry.get("tags") or "").strip()
+            raw_engine = str(entry.get("active_engine") or "").strip()
+            eng_label = _ENGINE_DISPLAY_LABELS.get(raw_engine, raw_engine)
+            aud_status = str(entry.get("audition_status") or "none")
+            review_note = str(entry.get("review_note") or "").strip()
+
+            artist_part = f"（原唱：{artist}）" if artist else ""
+            style_part = f"风格偏向{style_tags}，" if style_tags else ""
+            if aud_status == "picked" and review_note:
+                engine_part = (
+                    f"盲测试听后挑中了 {eng_label} 版当默认版"
+                    if eng_label
+                    else "盲测试听挑中了最顺耳的版本"
+                )
+                text = (
+                    f"我学会翻唱《{song_title}》{artist_part}啦！{style_part}"
+                    f"{engine_part}，听感上觉得：{review_note}"
+                )
+            elif eng_label:
+                text = (
+                    f"我学会翻唱《{song_title}》{artist_part}啦！{style_part}"
+                    f"选用了 {eng_label} 版归档进歌单，随时都能唱出来~"
+                )
+            else:
+                text = (
+                    f"我学会翻唱《{song_title}》{artist_part}啦！{style_part}"
+                    "已经归档收进歌单里，随时都能唱出来~"
+                )
+
+            mem_tags = ["song_studio", "翻唱"]
+            if eng_label:
+                mem_tags.append(eng_label)
+            await memory_hub.record_self_experience(
+                source="song_studio",
+                topic=f"学会翻唱《{song_title}》",
+                text=text,
+                event_type="song_learned",
+                domain_scope="song_studio",
+                visibility_tier="self_personal",
+                category="creative",
+                tags=tuple(mem_tags),
+                public_summary=f"刚学会翻唱《{song_title}》啦，自己试听挑了最顺耳的版本~",
+                project_to_public=True,
+                dedupe_key=f"song-cover:{song_id_or_title}",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning(
+                "event=song_cover_self_memory_skipped reason=%s",
+                _safe_audition_reason(exc),
+            )
+
     async def _notify_owner(self, code: str, text: str) -> None:
         svc = getattr(self.resources, "service", None)
         proactive = getattr(svc, "proactive", None) if svc is not None else None
@@ -1206,6 +1276,7 @@ class Module(SystemModule):
                     f"BOISER，新歌《{entry['title']}》{artist_note}我学会啦！现在随时可以点唱喵~"
                 )
 
+            await self._record_cover_self_memory(entry, fallback_title=raw_title or title_hint)
             await self._notify_owner(
                 f"song_cover_done:{job_id or entry['id']}",
                 done_msg,

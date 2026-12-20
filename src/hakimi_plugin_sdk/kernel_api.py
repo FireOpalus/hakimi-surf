@@ -68,6 +68,38 @@ class _KernelApiMixin:
             return bool(res.get("consumed", False))
         return bool(res)
 
+    async def recall_self_memory(
+        self,
+        query: str = "",
+        *,
+        limit: int = 4,
+        timeout: float | None = 5.0,  # noqa: ASYNC109
+    ) -> list[dict[str, Any]]:
+        """Recall domain-pinned Self memories for this plugin (``sensors`` scope)."""
+        clean_query = str(query or "").strip()[:240]
+        if isinstance(limit, bool):
+            bounded_limit = 4
+        else:
+            try:
+                bounded_limit = max(1, min(6, int(limit)))
+            except (TypeError, ValueError):
+                bounded_limit = 4
+        res = await self._kernel_request(
+            {
+                "type": "self.recall",
+                "query": clean_query,
+                "limit": bounded_limit,
+            },
+            timeout=timeout,
+        )
+        if isinstance(res, dict):
+            items = res.get("items", [])
+            if isinstance(items, list):
+                return [dict(item) for item in items if isinstance(item, dict)]
+        elif isinstance(res, list):
+            return [dict(item) for item in res if isinstance(item, dict)]
+        return []
+
     async def node_call(
         self,
         action: str,
@@ -275,6 +307,12 @@ class _KernelApiMixin:
         chronicle_dedupe_key: str | None = None,
         chronicle_tags: Sequence[str] | None = None,
         write_ledger: bool = False,
+        participants: Sequence[str] | None = None,
+        chat_highlights: Sequence[str] | None = None,
+        public_summary: str | None = None,
+        tainted_by_owner: bool = False,
+        lineage_id: str | None = None,
+        self_category: str | None = None,
     ) -> None:
         """Emit a one-way ``world.event`` frame (``sensors`` scope)."""
         frame: dict[str, Any] = {
@@ -307,6 +345,18 @@ class _KernelApiMixin:
             frame["chronicle_tags"] = list(chronicle_tags)
         if write_ledger:
             frame["write_ledger"] = True
+        if participants is not None:
+            frame["participants"] = list(participants)
+        if chat_highlights is not None:
+            frame["chat_highlights"] = list(chat_highlights)
+        if public_summary is not None:
+            frame["public_summary"] = public_summary
+        if tainted_by_owner:
+            frame["tainted_by_owner"] = True
+        if lineage_id is not None:
+            frame["lineage_id"] = lineage_id
+        if self_category is not None:
+            frame["self_category"] = self_category
         await self._send_live_frame(frame)
 
     async def report_activity(

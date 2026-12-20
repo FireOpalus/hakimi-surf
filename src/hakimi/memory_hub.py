@@ -9,7 +9,9 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .bot_server import is_persona_owner, untrusted_input
 from .config import Settings
@@ -18,20 +20,175 @@ from .models import Message
 from .modules.base import sanitize_sensor_text
 from .owner_memory import OwnerMemoryStore
 from .reply_style import trim_complete_text
-from .security import Rejected, clean_text, configured_secrets, safe_output
+from .security import Rejected, clean_text, configured_secrets, redact_secrets, safe_output
 from .social import owner_target
 from .vector_codec import supports_kwarg
 
 log = logging.getLogger("hakimi")
 
 _PLATFORM_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
-_DUAL_CATEGORIES = frozenset({"event", "slang", "consensus", "open_question"})
+_DUAL_CATEGORIES = frozenset({"event", "milestone", "slang", "habit", "consensus", "open_question"})
 _CHAT_CLOUD_KEYS = ("owner_core_memory", "owner_recalled_memories")
 _PLANNER_HISTORY_MAX_AGE_SECONDS = 129600.0
 _CAPABILITY_SEAL = object()
 _MAX_BG_WRITES = 64
 
 _supports_kwarg = supports_kwarg
+
+
+def _normalize_recall_text(text: Any) -> str:
+    raw = clean_text(str(text or "")).lower()
+    return re.sub(r"[\s\W_]+", "", raw)
+
+
+def _char_bigrams(norm: str) -> set[str]:
+    if len(norm) < 2:
+        return set()
+    return {norm[i : i + 2] for i in range(len(norm) - 1)}
+
+
+def _is_text_duplicate(text_a: Any, text_b: Any) -> bool:
+    norm_a = _normalize_recall_text(text_a)
+    norm_b = _normalize_recall_text(text_b)
+    if not norm_a or not norm_b:
+        return False
+    if norm_a == norm_b:
+        return True
+    shorter = min(len(norm_a), len(norm_b))
+    if shorter >= 10 and (norm_a in norm_b or norm_b in norm_a):
+        return True
+    if shorter >= 12:
+        bg_a = _char_bigrams(norm_a)
+        bg_b = _char_bigrams(norm_b)
+        union = len(bg_a | bg_b)
+        if union > 0 and (len(bg_a & bg_b) / union) >= 0.80:
+            return True
+    return False
+
+
+def _extract_lineage_id(item: dict[str, Any]) -> str:
+    direct = item.get("lineage_id")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    meta = item.get("metadata")
+    if isinstance(meta, dict):
+        nested = meta.get("lineage_id")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    tags = item.get("tags")
+    if isinstance(tags, Sequence) and not isinstance(tags, str | bytes):
+        for tag in tags:
+            if not isinstance(tag, str):
+                continue
+            cleaned = tag.strip()
+            if cleaned.startswith("lineage:") and len(cleaned) > 8:
+                return cleaned[8:].strip()
+            if cleaned.startswith("lin:") and len(cleaned) > 4:
+                return cleaned[4:].strip()
+    return ""
+
+
+def _recall_entry_text(item: dict[str, Any]) -> str:
+    val = item.get("excerpt") if item.get("excerpt") is not None else item.get("text")
+    return str(val or "").strip()
+
+
+def _dedupe_recall_entries(
+    entries: Sequence[dict[str, Any]],
+    *,
+    max_items: int = 6,
+) -> list[dict[str, Any]]:
+    """Deduplicate recalled memories by shared ``lineage_id`` (merging) and text overlap."""
+    merged: list[dict[str, Any]] = []
+    lineage_to_idx: dict[str, int] = {}
+
+    for raw in entries:
+        if not isinstance(raw, dict):
+            continue
+        text = _recall_entry_text(raw)
+        if not text:
+            continue
+        item = dict(raw)
+        lineage = _extract_lineage_id(item)
+        if lineage:
+            item["lineage_id"] = lineage
+
+        if lineage and lineage in lineage_to_idx:
+            target = merged[lineage_to_idx[lineage]]
+            text_key = "excerpt" if "excerpt" in target else "text"
+            cur_text = _recall_entry_text(target)
+            if _is_text_duplicate(cur_text, text):
+                if len(text) > len(cur_text):
+                    target[text_key] = trim_complete_text(text, 480)
+            else:
+                target[text_key] = trim_complete_text(f"{cur_text} | {text}", 480)
+            if not target.get("title") and item.get("title"):
+                target["title"] = item["title"]
+            if not target.get("topic") and item.get("topic"):
+                target["topic"] = item["topic"]
+            if not target.get("date") and item.get("date"):
+                target["date"] = item["date"]
+            target["lineage_id"] = lineage
+            continue
+
+        dup_found = False
+        for idx, existing in enumerate(merged):
+            cur_text = _recall_entry_text(existing)
+            if _is_text_duplicate(cur_text, text):
+                text_key = "excerpt" if "excerpt" in existing else "text"
+                if len(text) > len(cur_text):
+                    existing[text_key] = trim_complete_text(text, 480)
+                if lineage and not _extract_lineage_id(existing):
+                    existing["lineage_id"] = lineage
+                    lineage_to_idx[lineage] = idx
+                dup_found = True
+                break
+        if dup_found:
+            continue
+
+        if len(merged) >= max_items:
+            continue
+        merged.append(item)
+        if lineage:
+            lineage_to_idx[lineage] = len(merged) - 1
+    return merged
+
+
+def _prune_duplicate_dual_chronicles(
+    dual_data: Any,
+    recalled_memories: Sequence[dict[str, Any]],
+) -> Any:
+    """Strip Zone 1 ``chronicle_recall`` items already covered by ``owner_recalled_memories``."""
+    if not isinstance(dual_data, dict) or not recalled_memories:
+        return dual_data
+    chronicles = dual_data.get("chronicle_recall")
+    if not isinstance(chronicles, list) or not chronicles:
+        return dual_data
+    ref_texts: list[str] = []
+    for item in recalled_memories:
+        if not isinstance(item, dict):
+            continue
+        txt = _recall_entry_text(item)
+        title = str(item.get("title") or item.get("topic") or "").strip()
+        if txt:
+            ref_texts.append(txt)
+        if title and txt:
+            ref_texts.append(f"{title} {txt}")
+    if not ref_texts:
+        return dual_data
+    kept: list[Any] = []
+    for entry in chronicles:
+        c_text = (
+            entry
+            if isinstance(entry, str)
+            else str(entry.get("text") or "")
+            if isinstance(entry, dict)
+            else ""
+        )
+        if c_text and any(_is_text_duplicate(c_text, ref) for ref in ref_texts):
+            continue
+        kept.append(entry)
+    return {**dual_data, "chronicle_recall": kept}
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,6 +587,15 @@ class MemoryHub:
         for raw in configured_secrets(self.s):
             if raw:
                 seen[raw] = None
+        raw_self = getattr(self.s, "memory_self_token", None)
+        if raw_self is not None:
+            self_val = (
+                raw_self.get_secret_value()
+                if hasattr(raw_self, "get_secret_value")
+                else str(raw_self)
+            )
+            if self_val:
+                seen[self_val] = None
         return list(seen)
 
     def _has_configured_owner(self) -> bool:
@@ -698,7 +864,14 @@ class MemoryHub:
         chronicle_tags: Sequence[str] = (),
         chronicle_source_id: str | None = None,
         chronicle_category: Literal[
-            "event", "fact", "preference", "slang", "consensus", "open_question"
+            "event",
+            "milestone",
+            "fact",
+            "preference",
+            "slang",
+            "habit",
+            "consensus",
+            "open_question",
         ] = "event",
         owner_message: Message | None = None,
         entities: Sequence[str] = (),
@@ -787,6 +960,10 @@ class MemoryHub:
                 )
                 recap_written = True
 
+            owner_mem = self._owner_memory()
+            owner_mem_active = bool(
+                write_owner_memory and owner_mem is not None and hasattr(owner_mem, "record")
+            )
             clean_topic = ""
             clean_chronicle_text = ""
             clean_tags = self._clean_tags(
@@ -829,8 +1006,11 @@ class MemoryHub:
                     and dual_mem is not None
                     and hasattr(dual_mem, "record_chronicle")
                 ):
+                    # Only target an explicit verified Owner chat session when Zone 2 owner_mem
+                    # is active, preventing background/plugin experiences from polluting TG/QQ
+                    # private Zone 1 chronicles.
                     target_msg = owner_message
-                    if target_msg is None:
+                    if target_msg is None and not owner_mem_active:
                         for plat in self._configured_owner_platforms():
                             candidate = owner_target(self.s, plat, ts, f"hub:{clean_source}")
                             if candidate is not None:
@@ -868,8 +1048,7 @@ class MemoryHub:
                             )
                             chronicle_written = False
 
-            owner_mem = self._owner_memory()
-            if write_owner_memory and owner_mem is not None and hasattr(owner_mem, "record"):
+            if owner_mem_active and owner_mem is not None:
                 om_topic = clean_topic or (event_type or clean_source)
                 om_text = clean_chronicle_text or clean_summary
                 om_dedupe = f"{clean_source}:{dedupe_key}" if dedupe_key else None
@@ -909,6 +1088,410 @@ class MemoryHub:
             chronicle_written=chronicle_written,
             owner_memory_id=owner_memory_id,
         )
+
+    def _clean_short_list(
+        self,
+        raw_items: Sequence[str] | Any,
+        *,
+        secrets: list[str],
+        max_items: int,
+        max_chars: int,
+        max_tokens: int,
+    ) -> list[str]:
+        if isinstance(raw_items, str | bytes) or not isinstance(raw_items, Sequence):
+            return []
+        cleaned: list[str] = []
+        for raw in raw_items:
+            if not isinstance(raw, str):
+                continue
+            normalized = clean_text(raw)
+            if not normalized:
+                continue
+            try:
+                scrubbed = safe_output(normalized, secrets, limit=max_chars)
+            except Rejected:
+                continue
+            val = sanitize_sensor_text(scrubbed, self.s, max_tokens=max_tokens)[:max_chars].strip()
+            if val and val not in cleaned:
+                cleaned.append(val)
+                if len(cleaned) >= max_items:
+                    break
+        return cleaned
+
+    async def record_self_experience(
+        self,
+        source: str,
+        topic: str,
+        text: str,
+        *,
+        event_type: str = "experience",
+        domain_scope: str = "",
+        visibility_tier: Literal["self_personal", "self_social"] = "self_personal",
+        raw_summary: str = "",
+        category: str = "experience",
+        tags: Sequence[str] = (),
+        entities: Sequence[str] = (),
+        participants: Sequence[str] = (),
+        chat_highlights: Sequence[str] = (),
+        public_summary: str | None = None,
+        project_to_public: bool = True,
+        tainted_by_owner: bool = False,
+        lineage_id: str | None = None,
+        dedupe_key: str | None = None,
+        write_recap: bool = False,
+        recap_platform: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Write an independent Self experience without polluting TG/QQ Zone 1 chronicles."""
+        ts = float(self.clock() if now is None else now)
+        secrets = self._all_secrets()
+        clean_source = sanitize_sensor_text(clean_text(str(source or "")), self.s, max_tokens=24)[
+            :64
+        ].strip()
+        if not clean_source:
+            return {"recorded": False, "reason": "invalid_source", "chronicle_written": False}
+
+        try:
+            scrubbed_topic = safe_output(clean_text(str(topic or "")), secrets, limit=120)
+            scrubbed_text = safe_output(clean_text(str(text or "")), secrets, limit=1800)
+        except Rejected:
+            return {"recorded": False, "reason": "rejected_content", "chronicle_written": False}
+
+        clean_topic = sanitize_sensor_text(scrubbed_topic, self.s, max_tokens=36)[:120].strip()
+        clean_text_val = sanitize_sensor_text(scrubbed_text, self.s, max_tokens=600)[:2000].strip()
+        if not clean_topic or not clean_text_val:
+            return {"recorded": False, "reason": "empty_content", "chronicle_written": False}
+
+        clean_raw_summary = ""
+        raw_sum_norm = clean_text(str(raw_summary or ""))
+        if raw_sum_norm:
+            try:
+                scrubbed_raw = safe_output(raw_sum_norm, secrets, limit=900)
+            except Rejected:
+                return {
+                    "recorded": False,
+                    "reason": "rejected_content",
+                    "chronicle_written": False,
+                }
+            clean_raw_summary = sanitize_sensor_text(scrubbed_raw, self.s, max_tokens=240)[
+                :1000
+            ].strip()
+
+        clean_event_type = (
+            sanitize_sensor_text(
+                clean_text(str(event_type or "experience")), self.s, max_tokens=16
+            )[:64].strip()
+            or "experience"
+        )
+        clean_category = (
+            sanitize_sensor_text(clean_text(str(category or "experience")), self.s, max_tokens=12)[
+                :32
+            ].strip()
+            or "experience"
+        )
+        clean_domain = clean_text(str(domain_scope or ""))[:128].strip()
+        clean_tier: Literal["self_personal", "self_social"] = (
+            "self_social" if visibility_tier == "self_social" else "self_personal"
+        )
+        clean_tags = self._clean_tags(tags, fallback_source=clean_source, secrets=secrets)
+        clean_entities = self._clean_short_list(
+            entities, secrets=secrets, max_items=24, max_chars=48, max_tokens=16
+        )
+        clean_participants = self._clean_short_list(
+            participants, secrets=secrets, max_items=32, max_chars=48, max_tokens=16
+        )
+        clean_chats = self._clean_short_list(
+            chat_highlights, secrets=secrets, max_items=32, max_chars=240, max_tokens=80
+        )
+
+        effective_tainted = bool(tainted_by_owner)
+        effective_project_to_public = bool(project_to_public) and not effective_tainted
+        clean_public_summary: str | None = None
+        if effective_project_to_public and public_summary is not None:
+            pub_norm = clean_text(str(public_summary))
+            if pub_norm:
+                try:
+                    scrubbed_pub = safe_output(pub_norm, secrets, limit=360)
+                    cand_pub = sanitize_sensor_text(scrubbed_pub, self.s, max_tokens=120)[
+                        :360
+                    ].strip()
+                    if cand_pub:
+                        clean_public_summary = cand_pub
+                    else:
+                        effective_project_to_public = False
+                except Rejected:
+                    clean_public_summary = None
+                    effective_project_to_public = False
+            else:
+                effective_project_to_public = False
+        else:
+            effective_project_to_public = False
+
+        clean_dedupe = clean_text(str(dedupe_key))[:256].strip() if dedupe_key else None
+        effective_lineage_id = clean_text(str(lineage_id))[:128].strip() if lineage_id else None
+        if effective_tainted and not effective_lineage_id:
+            mat = f"{clean_source}|{clean_dedupe or clean_topic}|{int(ts)}|{clean_text_val[:120]}"
+            effective_lineage_id = "lin_" + hashlib.sha256(mat.encode("utf-8")).hexdigest()[:20]
+
+        recap_written = False
+        if write_recap and self._has_configured_owner():
+            recap_target = (recap_platform or clean_source or "").strip()
+            identity = self._identity()
+            if (
+                identity is not None
+                and hasattr(identity, "record_owner_recap")
+                and _PLATFORM_ID_RE.fullmatch(recap_target)
+            ):
+                recap_text = sanitize_sensor_text(
+                    clean_raw_summary or clean_text_val, self.s, max_tokens=90
+                )
+                if recap_text:
+                    identity.record_owner_recap(
+                        recap_target,
+                        recap_text,
+                        now=ts,
+                        private_owner=True,
+                    )
+                    recap_written = True
+
+        self_resp: dict[str, Any] = {}
+        mc = self._memory_client()
+        self_client: Any = None
+        owner_client: Any = None
+        if mc is not None:
+            self_client = mc.self_client() if mc.self_enabled else None
+            owner_client = (
+                mc.owner_client(system_trusted=True)
+                if self_client is None and mc.owner_enabled
+                else None
+            )
+            call_kwargs: dict[str, Any] = {
+                "source": clean_source,
+                "topic": clean_topic,
+                "text": clean_text_val,
+                "event_type": clean_event_type,
+                "domain_scope": clean_domain,
+                "visibility_tier": clean_tier,
+                "raw_summary": clean_raw_summary,
+                "category": clean_category,
+                "tags": clean_tags,
+                "entities": clean_entities,
+                "participants": clean_participants,
+                "chat_highlights": clean_chats,
+                "public_summary": clean_public_summary,
+                "project_to_public": effective_project_to_public,
+                "tainted_by_owner": effective_tainted,
+                "lineage_id": effective_lineage_id,
+                "dedupe_key": clean_dedupe,
+                "now": ts,
+            }
+            try:
+                if self_client is not None:
+                    self_resp = await self_client.record_experience(**call_kwargs)
+                elif owner_client is not None and hasattr(owner_client, "record_self_experience"):
+                    self_resp = await owner_client.record_self_experience(**call_kwargs)
+            except Exception as exc:
+                log.warning(
+                    "event=memory_hub_self_experience_write_failed source=%s exc=%s",
+                    clean_source,
+                    type(exc).__name__,
+                )
+                self_resp = {}
+
+        resp_lineage = self_resp.get("lineage_id")
+        if isinstance(resp_lineage, str) and resp_lineage.strip():
+            effective_lineage_id = resp_lineage.strip()
+
+        owner_memory_id: str | None = None
+        if effective_tainted and self._has_configured_owner():
+            owner_mem = self._owner_memory()
+            if owner_mem is not None and hasattr(owner_mem, "record"):
+                om_tags = list(clean_tags[:7])
+                if effective_lineage_id:
+                    lin_tag = f"lineage:{effective_lineage_id}"
+                    if len(lin_tag) > 32:
+                        lin_tag = f"lin:{effective_lineage_id}"[:32]
+                    if lin_tag not in om_tags:
+                        om_tags.append(lin_tag)
+                om_dedupe = (
+                    f"{clean_source}:{clean_dedupe}"[:128]
+                    if clean_dedupe
+                    else (f"lineage:{effective_lineage_id}"[:128] if effective_lineage_id else None)
+                )
+                om_kwargs: dict[str, Any] = {
+                    "category": clean_category,
+                    "tags": om_tags,
+                    "entities": clean_entities[:16],
+                    "dedupe_key": om_dedupe,
+                    "now": ts,
+                }
+                if effective_lineage_id and supports_kwarg(owner_mem.record, "lineage_id"):
+                    om_kwargs["lineage_id"] = effective_lineage_id
+                try:
+                    owner_memory_id = await owner_mem.record(
+                        clean_source,
+                        clean_topic[:80],
+                        (clean_raw_summary or clean_text_val)[:600],
+                        **om_kwargs,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "event=memory_hub_tainted_owner_write_failed source=%s exc=%s",
+                        clean_source,
+                        type(exc).__name__,
+                    )
+                    owner_memory_id = None
+        elif (
+            self_client is None
+            and owner_client is None
+            and not effective_tainted
+            and self._has_configured_owner()
+        ):
+            # Local standalone SQLite mode only (remote hakimi-memory completely unconfigured):
+            # persist into local OwnerMemoryStore while NEVER touching Zone 1 DualMemory.
+            owner_mem = self._owner_memory()
+            if (
+                owner_mem is not None
+                and hasattr(owner_mem, "record")
+                and getattr(owner_mem, "_remote_client", None) is None
+            ):
+                om_dedupe = f"{clean_source}:{clean_dedupe}"[:128] if clean_dedupe else None
+                try:
+                    owner_memory_id = await owner_mem.record(
+                        clean_source,
+                        clean_topic[:80],
+                        (clean_text_val or clean_raw_summary)[:600],
+                        category=clean_category,
+                        tags=clean_tags[:8],
+                        entities=clean_entities[:16],
+                        dedupe_key=om_dedupe,
+                        now=ts,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "event=memory_hub_standalone_self_fallback_failed source=%s exc=%s",
+                        clean_source,
+                        type(exc).__name__,
+                    )
+                    owner_memory_id = None
+
+        recorded = bool(
+            self_resp.get("fact_id")
+            or self_resp.get("event_id")
+            or owner_memory_id is not None
+            or recap_written
+        )
+        if recorded:
+            self._writes += 1
+
+        return {
+            "recorded": recorded,
+            "event_id": self_resp.get("event_id"),
+            "fact_id": self_resp.get("fact_id"),
+            "lineage_id": effective_lineage_id,
+            "effective_tier": self_resp.get("effective_tier") or clean_tier,
+            "domain_scope": self_resp.get("domain_scope") or clean_domain,
+            "public_projected": bool(self_resp.get("public_projected", False)),
+            "public_experience_id": self_resp.get("public_experience_id"),
+            "public_reject_reason": self_resp.get("public_reject_reason"),
+            "owner_memory_id": owner_memory_id,
+            "recap_written": recap_written,
+            "chronicle_written": False,
+        }
+
+    async def recall_self_memories(
+        self,
+        *,
+        domain_scope: str,
+        query: str = "",
+        limit: int = 4,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Domain-scoped Self recall for autonomous plugins (enforces include_all_domains=False)."""
+        mc = self._memory_client()
+        if mc is None:
+            return []
+        self_client = mc.self_client() if mc.self_enabled else None
+        owner_client = (
+            mc.owner_client(system_trusted=True)
+            if self_client is None and mc.owner_enabled
+            else None
+        )
+        if self_client is None and owner_client is None:
+            return []
+
+        ts = float(self.clock() if now is None else now)
+        clean_domain = clean_text(str(domain_scope or ""))[:128].strip()
+        clean_query = sanitize_sensor_text(clean_text(str(query or "")), self.s, max_tokens=100)[
+            :500
+        ]
+        bounded_limit = max(1, min(int(limit), 10))
+        try:
+            if self_client is not None:
+                raw_items = await self_client.recall(
+                    clean_query,
+                    caller_domain=clean_domain,
+                    include_all_domains=False,
+                    limit=bounded_limit,
+                    now=ts,
+                )
+            else:
+                assert owner_client is not None
+                raw_items = await owner_client.recall_self(
+                    clean_query,
+                    caller_domain=clean_domain,
+                    include_all_domains=False,
+                    limit=bounded_limit,
+                    now=ts,
+                )
+        except Exception as exc:
+            log.debug(
+                "event=memory_hub_self_recall_failed domain=%s exc=%s",
+                clean_domain,
+                type(exc).__name__,
+            )
+            return []
+
+        secrets = self._all_secrets()
+        cleaned_items: list[dict[str, Any]] = []
+        for raw in raw_items or ():
+            if not isinstance(raw, dict):
+                continue
+            raw_text = str(raw.get("text") or raw.get("summary") or "").strip()
+            if not raw_text:
+                continue
+            redacted = redact_secrets(clean_text(raw_text), self.s, neutralize_role_tags=True)
+            try:
+                scrubbed = safe_output(redacted, secrets, limit=400)
+            except Rejected:
+                continue
+            item: dict[str, Any] = {
+                "id": str(raw.get("id") or ""),
+                "source": str(raw.get("source") or ""),
+                "topic": redact_secrets(
+                    clean_text(str(raw.get("topic") or raw.get("title") or "")),
+                    self.s,
+                    neutralize_role_tags=True,
+                )[:120],
+                "text": scrubbed,
+                "category": str(raw.get("category") or "experience"),
+                "visibility_tier": str(raw.get("visibility_tier") or "self_personal"),
+                "domain_scope": str(raw.get("domain_scope") or ""),
+                "score": float(raw.get("score") or 0.0),
+            }
+            if lid := _extract_lineage_id(raw):
+                item["lineage_id"] = lid
+            if isinstance(raw.get("participants"), list):
+                item["participants"] = [
+                    redact_secrets(clean_text(str(p)), self.s, neutralize_role_tags=True)[:48]
+                    for p in raw["participants"][:16]
+                    if str(p).strip()
+                ]
+            cleaned_items.append(item)
+            if len(cleaned_items) >= bounded_limit:
+                break
+        self._recalls += 1
+        return cleaned_items
 
     async def _read_owner_recent_session(
         self,
@@ -1141,17 +1724,185 @@ class MemoryHub:
 
         recalled_facts = ctx.get("recalled_facts")
         if recall and isinstance(recalled_facts, list) and recalled_facts:
-            out["owner_recalled_memories"] = [
-                {
+            formatted_facts: list[dict[str, Any]] = []
+            for item in recalled_facts[:4]:
+                if not isinstance(item, dict) or not item.get("text"):
+                    continue
+                entry: dict[str, Any] = {
                     "source": str(item.get("source") or item.get("layer") or "hakimi-memory"),
                     "date": str(item.get("date") or ""),
                     "title": str(item.get("topic") or item.get("title") or ""),
                     "excerpt": trim_complete_text(str(item.get("text") or ""), 400),
                 }
-                for item in recalled_facts[:4]
-                if isinstance(item, dict) and item.get("text")
-            ]
+                if lid := _extract_lineage_id(item):
+                    entry["lineage_id"] = lid
+                formatted_facts.append(entry)
+            if formatted_facts:
+                out["owner_recalled_memories"] = formatted_facts
         return out
+
+    _dedupe_recall_entries = staticmethod(_dedupe_recall_entries)
+    _prune_duplicate_dual_chronicles = staticmethod(_prune_duplicate_dual_chronicles)
+
+    def _format_recall_date(self, item: dict[str, Any]) -> str:
+        raw_date = item.get("date")
+        if isinstance(raw_date, str) and raw_date.strip():
+            return raw_date.strip()[:32]
+        raw_ts = item.get("created_at") or item.get("updated_at")
+        if isinstance(raw_ts, int | float) and not isinstance(raw_ts, bool) and raw_ts > 0:
+            try:
+                zone = ZoneInfo(str(getattr(self.s, "bot_timezone", "Asia/Shanghai")))
+            except ZoneInfoNotFoundError:
+                zone = UTC
+            return datetime.fromtimestamp(float(raw_ts), tz=zone).date().isoformat()
+        return ""
+
+    async def _recall_owner_self_memories(
+        self,
+        cap: MemoryCapability | None,
+        query: str,
+        *,
+        mode: str,
+        query_vector: bytes | None,
+        limit: int,
+        ts: float,
+        system_trusted: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Recall all-domain Self memories for verified Owner private contexts only."""
+        if cap is not None:
+            if not cap.can_read_owner_private:
+                return []
+        elif not system_trusted:
+            return []
+        mc = self._memory_client()
+        if mc is None:
+            return []
+
+        raw_items: list[dict[str, Any]] = []
+        try:
+            owner_client = (
+                mc.owner_client(cap, system_trusted=system_trusted) if mc.owner_enabled else None
+            )
+            if owner_client is not None and hasattr(owner_client, "recall_self"):
+                raw_items = await owner_client.recall_self(
+                    query,
+                    include_all_domains=True,
+                    limit=limit,
+                    query_vector=query_vector,
+                    now=ts,
+                )
+            elif mc.self_enabled and (self_client := mc.self_client()) is not None:
+                raw_items = await self_client.recall(
+                    query,
+                    include_all_domains=True,
+                    limit=limit,
+                    query_vector=query_vector,
+                    now=ts,
+                )
+        except Exception as exc:
+            log.debug(
+                "event=memory_hub_owner_self_recall_failed mode=%s exc=%s",
+                mode,
+                type(exc).__name__,
+            )
+            return []
+
+        secrets = self._all_secrets()
+        cleaned: list[dict[str, Any]] = []
+        for raw in raw_items or ():
+            if not isinstance(raw, dict):
+                continue
+            raw_text = str(raw.get("text") or raw.get("excerpt") or "").strip()
+            if not raw_text:
+                continue
+            redacted = redact_secrets(clean_text(raw_text), self.s, neutralize_role_tags=True)
+            try:
+                scrubbed = safe_output(redacted, secrets, limit=400)
+            except Rejected:
+                continue
+            title = redact_secrets(
+                clean_text(str(raw.get("topic") or raw.get("title") or raw.get("source") or "")),
+                self.s,
+                neutralize_role_tags=True,
+            )[:80]
+            lid = _extract_lineage_id(raw)
+            if mode == "chat":
+                entry: dict[str, Any] = {
+                    "source": "self",
+                    "date": self._format_recall_date(raw),
+                    "title": title,
+                    "excerpt": trim_complete_text(scrubbed, 400),
+                }
+            else:
+                entry = {
+                    "id": str(raw.get("id") or ""),
+                    "source": "self",
+                    "origin_source": str(raw.get("source") or ""),
+                    "category": str(raw.get("category") or "experience"),
+                    "topic": title,
+                    "text": trim_complete_text(scrubbed, 400),
+                    "score": float(raw.get("score") or 0.0),
+                }
+            if lid:
+                entry["lineage_id"] = lid
+            cleaned.append(entry)
+            if len(cleaned) >= limit:
+                break
+        return cleaned
+
+    async def _recall_public_self_experiences(
+        self,
+        query: str,
+        *,
+        query_vector: bytes | None,
+        limit: int,
+        ts: float,
+    ) -> list[str]:
+        """Recall sanitized Zone 0 public Self experiences for Group/Friend chat only."""
+        if not str(query or "").strip():
+            return []
+        mc = self._memory_client()
+        world_client = mc.world_client() if (mc is not None and mc.world_enabled) else None
+        if world_client is None or not hasattr(world_client, "recall_public_experiences"):
+            return []
+        try:
+            raw_items = await world_client.recall_public_experiences(
+                query,
+                query_vector=query_vector,
+                limit=limit,
+                now=ts,
+            )
+        except Exception as exc:
+            log.debug(
+                "event=memory_hub_public_self_recall_failed exc=%s",
+                type(exc).__name__,
+            )
+            return []
+
+        secrets = self._all_secrets()
+        summaries: list[str] = []
+        for raw in raw_items or ():
+            if isinstance(raw, dict):
+                raw_text = str(raw.get("summary") or raw.get("text") or "").strip()
+            elif isinstance(raw, str):
+                raw_text = raw.strip()
+            else:
+                continue
+            if not raw_text:
+                continue
+            try:
+                scrubbed = safe_output(clean_text(raw_text), secrets, limit=320)
+            except Rejected:
+                continue
+            cleaned = sanitize_sensor_text(scrubbed, self.s, max_tokens=110)[:320].strip()
+            if not cleaned:
+                continue
+            if any(_is_text_duplicate(cleaned, existing) for existing in summaries):
+                continue
+            summaries.append(cleaned)
+            if len(summaries) >= limit:
+                break
+        return summaries
 
     async def _recall_ledger_events(
         self,
@@ -1297,6 +2048,8 @@ class MemoryHub:
                 "recall": recall,
                 "related_user_ids": related_user_ids,
             }
+            if supports_kwarg(dual_mem.prefetch, "allow_dual_profile"):
+                prefetch_kwargs["allow_dual_profile"] = allow_dual_profile
             if query_vector is not None and supports_kwarg(dual_mem.prefetch, "query_vector"):
                 prefetch_kwargs["query_vector"] = query_vector
             dual_data = await dual_mem.prefetch(audience, query, **prefetch_kwargs)
@@ -1304,11 +2057,26 @@ class MemoryHub:
                 dual_data = {
                     k: v
                     for k, v in dual_data.items()
-                    if k not in {"speaker_profile", "member_profiles"}
+                    if k not in {"speaker_profile", "member_profiles", "mentioned_profiles"}
                 }
             out["dual_memory_data"] = dual_data
 
         if not cap.can_read_owner_private:
+            if recall and str(query or "").strip():
+                pub_self = await self._recall_public_self_experiences(
+                    query,
+                    query_vector=query_vector,
+                    limit=3,
+                    ts=ts,
+                )
+                if pub_self:
+                    dual_box = (
+                        dict(out["dual_memory_data"])
+                        if isinstance(out.get("dual_memory_data"), dict)
+                        else {}
+                    )
+                    dual_box["public_self_recall"] = pub_self
+                    out["dual_memory_data"] = dual_box
             return out
 
         mc = self._memory_client()
@@ -1355,6 +2123,30 @@ class MemoryHub:
                 )
             )
 
+        if recall:
+            self_chat_hits = await self._recall_owner_self_memories(
+                cap,
+                query,
+                mode="chat",
+                query_vector=query_vector,
+                limit=4,
+                ts=ts,
+            )
+            existing_recalled = out.get("owner_recalled_memories")
+            combined_recalled = [
+                *(existing_recalled if isinstance(existing_recalled, list) else []),
+                *self_chat_hits,
+            ]
+            if combined_recalled:
+                out["owner_recalled_memories"] = _dedupe_recall_entries(
+                    combined_recalled, max_items=6
+                )
+
+        if isinstance(out.get("dual_memory_data"), dict) and out.get("owner_recalled_memories"):
+            out["dual_memory_data"] = _prune_duplicate_dual_chronicles(
+                out["dual_memory_data"], out["owner_recalled_memories"]
+            )
+
         identity = self._identity()
         if identity is not None and hasattr(identity, "owner_other_surface_recent"):
             other_recent = identity.owner_other_surface_recent(
@@ -1365,16 +2157,17 @@ class MemoryHub:
             if other_recent:
                 out["owner_other_surface_recent"] = other_recent
 
-        if om_hits := await self._recall_owner_memories(
-            query,
-            mode="chat",
-            query_vector=query_vector,
-            limit=4,
-            ts=ts,
-            require_query_or_recall=True,
-            recall=recall,
-        ):
-            out["owner_memories"] = om_hits
+        if not unified_owner:
+            if om_hits := await self._recall_owner_memories(
+                query,
+                mode="chat",
+                query_vector=query_vector,
+                limit=4,
+                ts=ts,
+                require_query_or_recall=True,
+                recall=recall,
+            ):
+                out["owner_memories"] = om_hits
         return out
 
     async def _recall_voice_context(
@@ -1458,14 +2251,28 @@ class MemoryHub:
         if ledger_items := await self._recall_ledger_events(mode="voice", limit=6, ts=ts):
             out["pending_ledger_events"] = ledger_items
 
-        if om_hits := await self._recall_owner_memories(
+        om_hits = await self._recall_owner_memories(
             query or "语音伴随",
             mode="voice",
             query_vector=query_vector,
             limit=3,
             ts=ts,
-        ):
-            out["owner_memories"] = om_hits
+        )
+        self_hits = await self._recall_owner_self_memories(
+            cap,
+            query or "语音伴随",
+            mode="voice",
+            query_vector=query_vector,
+            limit=3,
+            ts=ts,
+        )
+        merged_voice = _dedupe_recall_entries([*om_hits, *self_hits], max_items=5)
+        if merged_voice:
+            out["owner_memories"] = merged_voice
+            if isinstance(out.get("owner_dual_memory"), dict):
+                out["owner_dual_memory"] = _prune_duplicate_dual_chronicles(
+                    out["owner_dual_memory"], merged_voice
+                )
         return out
 
     async def _recall_screen_context(
@@ -1500,14 +2307,24 @@ class MemoryHub:
             out["owner_notebook_snapshot"] = snap
         if ledger_items := await self._recall_ledger_events(mode="screen", limit=4, ts=ts):
             out["pending_ledger_events"] = ledger_items
-        if om_hits := await self._recall_owner_memories(
+        om_hits = await self._recall_owner_memories(
             query,
             mode="screen",
             query_vector=query_vector,
             limit=2,
             ts=ts,
-        ):
-            out["owner_memories"] = om_hits
+        )
+        self_hits = await self._recall_owner_self_memories(
+            cap,
+            query,
+            mode="screen",
+            query_vector=query_vector,
+            limit=2,
+            ts=ts,
+        )
+        merged_screen = _dedupe_recall_entries([*om_hits, *self_hits], max_items=4)
+        if merged_screen:
+            out["owner_memories"] = merged_screen
         return out
 
     async def _recall_planner_context(
@@ -1544,14 +2361,25 @@ class MemoryHub:
                 self.s,
                 max_tokens=120 if len(summaries) > 1 else 80,
             )
-        if om_hits := await self._recall_owner_memories(
+        om_hits = await self._recall_owner_memories(
             query,
             mode="planner",
             query_vector=query_vector,
             limit=3,
             ts=ts,
-        ):
-            out["owner_memories"] = om_hits
+        )
+        self_hits = await self._recall_owner_self_memories(
+            cap if audience is not None else None,
+            query,
+            mode="planner",
+            query_vector=query_vector,
+            limit=3,
+            ts=ts,
+            system_trusted=(audience is None),
+        )
+        merged_planner = _dedupe_recall_entries([*om_hits, *self_hits], max_items=5)
+        if merged_planner:
+            out["owner_memories"] = merged_planner
         return out
 
     async def recall_context(

@@ -586,10 +586,14 @@ async def test_voice_companion_dual_memory_roundtrip_and_cloud_memory_readonly(s
         )
         assert ev2[-1]["status"] == "spoken"
         gen_payload = gw.calls[-1][0]
-        assert "owner_dual_memory" in gen_payload
-        assert any(
-            "莱万汀" in item for item in gen_payload["owner_dual_memory"]["chronicle_recall"]
+        assert "owner_memories" in gen_payload
+        owner_mems = gen_payload["owner_memories"]
+        assert any("莱万汀" in str(item) for item in owner_mems)
+        dual_chronicles = gen_payload.get("owner_dual_memory", {}).get("chronicle_recall", [])
+        total_mentions = sum(1 for item in owner_mems if "莱万汀" in str(item)) + sum(
+            1 for item in dual_chronicles if "莱万汀" in str(item)
         )
+        assert total_mentions == 1
 
         await sock2.push({"type": "session.stop"})
         await sock2.recv_until(lambda m: m.get("type") == "session.ended")

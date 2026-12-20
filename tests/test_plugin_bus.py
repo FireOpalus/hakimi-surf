@@ -1620,7 +1620,10 @@ async def test_world_event_write_ledger_opt_in_and_recap_no_zombie(plugin_env):
     recaps = svc.identity.owner_other_surface_recent("onebot")
     assert any(r["platform"] == "recap_plug" and "食物告急" in r["summary"] for r in recaps)
     entries = (await svc.sessions.dual.view(owner_msg))["entries"]
-    assert any(e["topic"] == "MC游玩:2026-12-01:1700000001" for e in entries)
+    assert entries == []
+    snap = svc.owner_memory._load_snapshot_sync()
+    assert snap is not None
+    assert any(e["topic"] == "MC游玩:2026-12-01:1700000001" for e in snap["entries"].values())
 
     # 2. Explicit write_ledger=False also skips event_ledger.
     await sock.push(
@@ -1905,7 +1908,10 @@ async def test_world_event_ledger_public_bounds_mc_progression_and_fingerprint(p
         recaps = svc.identity.owner_other_surface_recent("onebot")
         assert any(r["platform"] == "minecraft" and "下界" in r["summary"] for r in recaps)
         entries = (await svc.sessions.dual.view(owner_msg))["entries"]
-        assert any(e["topic"] == "MC里程碑:nether" for e in entries)
+        assert entries == []
+        snap = svc.owner_memory._load_snapshot_sync()
+        assert snap is not None
+        assert any(e["topic"] == "MC里程碑:nether" for e in snap["entries"].values())
 
         # 5. patrol_diary generic formatting (trimmed patrol_summary <=220, generic summary <=120)
         diary_mod = svc.modules.systems["patrol_diary"]
