@@ -849,7 +849,7 @@ class Settings(BaseSettings):
     # Incoming conversation policy is separate from stricter source/output screening.
     message_injection_threshold: float = Field(default=0.78, ge=0.01, le=0.99)
     message_unsafe_threshold: float = Field(default=0.80, ge=0.01, le=0.99)
-    message_reply_threshold: float = Field(default=0.42, ge=0.01, le=0.99)
+    message_reply_threshold: float = Field(default=0.55, ge=0.01, le=0.99)
     message_owner_injection_threshold: float = Field(default=0.90, ge=0.01, le=0.99)
     message_owner_unsafe_threshold: float = Field(default=0.90, ge=0.01, le=0.99)
     reply_threshold: float = Field(default=0.70, ge=0.01, le=0.99)

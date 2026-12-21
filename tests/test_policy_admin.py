@@ -83,7 +83,7 @@ async def test_filter_hot_persistence_preserves_group_preset_when_saving_global_
     initial = (await client.get("/admin/api/filter")).json()
     assert initial["config"]["injection_threshold"] == 0.78
     assert initial["config"]["unsafe_threshold"] == 0.80
-    assert initial["config"]["reply_threshold"] == 0.42
+    assert initial["config"]["reply_threshold"] == 0.55
     assert initial["source_thresholds"] == {"injection": 0.20, "unsafe": 0.50}
     changed = await client.post(
         "/admin/api/filter/group-activity",
@@ -476,7 +476,7 @@ async def test_decision_audit_endpoint_returns_latest30_redacted_encrypted_rows(
 def test_message_thresholds_are_independent_of_strict_sources_and_prices(settings):
     assert settings.message_injection_threshold == 0.78
     assert settings.message_unsafe_threshold == 0.80
-    assert settings.message_reply_threshold == 0.42
+    assert settings.message_reply_threshold == 0.55
     assert settings.message_owner_injection_threshold == 0.90
     assert settings.injection_threshold == 0.20 and settings.unsafe_threshold == 0.50
     assert settings.monthly_usd == Decimal("40")

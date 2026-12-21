@@ -718,7 +718,7 @@ async def test_wave4_telegram_gateway_affection_and_identity_alignment(settings,
     filters = FilterManager(store)
     await filters.initialize()
     await filters.set_group_activity("telegram", "-1001234567890", "active")
-    assert filters.thresholds(_tg_message(conversation_id="-1001234567890"))["reply"] == 0.28
+    assert filters.thresholds(_tg_message(conversation_id="-1001234567890"))["reply"] == 0.38
     with pytest.raises(Rejected, match="group_not_allowlisted"):
         await filters.set_group_activity("telegram", "-1009999999999", "active")
 

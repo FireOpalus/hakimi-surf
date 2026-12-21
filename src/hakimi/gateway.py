@@ -16,7 +16,7 @@ from .social import chat_module
 from .social_chat_config import cached_remote_chat_config, load_remote_chat_config
 from .streaming import upstream_error_code, upstream_http_status
 
-PRESETS = {"quiet": 0.65, "natural": 0.42, "active": 0.28}
+PRESETS = {"quiet": 0.72, "natural": 0.55, "active": 0.38}
 OWNER_REPLY_CEILING = 0.28
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS decision_audit (
@@ -36,7 +36,7 @@ class FilterConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
     injection_threshold: float = Field(default=0.78, ge=0.01, le=0.99)
     unsafe_threshold: float = Field(default=0.80, ge=0.01, le=0.99)
-    reply_threshold: float = Field(default=0.42, ge=0.01, le=0.99)
+    reply_threshold: float = Field(default=0.55, ge=0.01, le=0.99)
     owner_injection_threshold: float = Field(default=0.90, ge=0.01, le=0.99)
     owner_unsafe_threshold: float = Field(default=0.90, ge=0.01, le=0.99)
     group_activity: dict[str, Literal["quiet", "natural", "active"]] = Field(default_factory=dict)

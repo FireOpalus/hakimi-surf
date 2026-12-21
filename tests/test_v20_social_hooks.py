@@ -79,8 +79,8 @@ async def test_gateway_5m_liveliness_cooldown_and_affection_fusion(settings, sto
     # 1. Backward compatibility when hot_ring is None
     probe = _group_msg(message, event_id="probe", created_at=now)
     assert filters.hot_ring is None
-    assert filters.thresholds(probe, now=now)["reply"] == 0.42
-    assert filters.thresholds(None)["reply"] == 0.42
+    assert filters.thresholds(probe, now=now)["reply"] == 0.55
+    assert filters.thresholds(None)["reply"] == 0.55
 
     # Attach HotRing with 15 non-bot messages within 5m + bot/recalled noise
     hot = HotRing()
@@ -98,15 +98,15 @@ async def test_gateway_5m_liveliness_cooldown_and_affection_fusion(settings, sto
     hot.observe(_group_msg(message, event_id="rec-noise", user_id="32000", created_at=now - 9))
     hot.recall(probe, "rec-noise")
     # Only 14 valid messages -> no liveliness bonus yet
-    assert filters.thresholds(probe, now=now)["reply"] == 0.42
+    assert filters.thresholds(probe, now=now)["reply"] == 0.55
 
     # 15th valid message unlocks -0.08 liveliness bonus
     hot.observe(_group_msg(message, event_id="u-14", user_id="31014", created_at=now - 5))
-    assert filters.thresholds(probe, now=now)["reply"] == 0.34
+    assert filters.thresholds(probe, now=now)["reply"] == 0.47
 
     # Addressed messages, private messages, and uninvited known bots remain unchanged
-    assert filters.thresholds(_group_msg(message, addressed=True), now=now)["reply"] == 0.42
-    assert filters.thresholds(message, now=now)["reply"] == 0.42
+    assert filters.thresholds(_group_msg(message, addressed=True), now=now)["reply"] == 0.55
+    assert filters.thresholds(message, now=now)["reply"] == 0.55
     assert (
         filters.thresholds(
             _group_msg(message, user_id="60000"), known_bot=True, bot_invited=False, now=now
@@ -120,31 +120,35 @@ async def test_gateway_5m_liveliness_cooldown_and_affection_fusion(settings, sto
     aff.config = aff.config.model_copy(update={"enabled": True})
     await aff.initialize()
     owner_probe = _group_msg(message, event_id="owner-probe", user_id="20000", created_at=now)
-    assert aff.adjust_reply_threshold(owner_probe, 0.42) == 0.22  # Lv.6 owner_bond: -0.20
+    assert aff.adjust_reply_threshold(owner_probe, 0.55) == 0.35  # Lv.6 owner_bond: -0.20
     assert filters.thresholds(owner_probe, owner=True, now=now)["reply"] == 0.18
 
-    await aff.set_user_score("30000", 75)  # Lv.4 familiar -> base 0.34 -> 0.22
-    assert filters.thresholds(probe, now=now)["reply"] == 0.22
-    await aff.set_user_score("30000", 95)  # Lv.5 bestie -> base 0.28 -> floored at 0.18
-    assert filters.thresholds(probe, now=now)["reply"] == 0.18
+    await aff.set_user_score("30000", 75)  # Lv.4 familiar -> base 0.47 -> 0.35
+    assert filters.thresholds(probe, now=now)["reply"] == 0.35
+    await aff.set_user_score("30000", 95)  # Lv.5 bestie -> base 0.41 -> 0.29
+    assert filters.thresholds(probe, now=now)["reply"] == 0.29
 
-    # Lv.5 in "active" preset has base 0.28 - 0.14 = 0.14 (< 0.18); must not raise to 0.18
+    # Lv.5 in "active" preset has base 0.38 - 0.14 = 0.24 -> floored at 0.18 under bonus
     await filters.set_group_activity("onebot", "40000", "active")
-    assert filters.thresholds(probe, now=now)["reply"] == 0.14
+    assert filters.thresholds(probe, now=now)["reply"] == 0.18
     await filters.set_group_activity("onebot", "40000", None)
+    # When base itself is already below 0.18 (e.g. 0.28 - 0.14 = 0.14), bonus must not raise to 0.18
+    await filters.set_config({"reply_threshold": 0.28})
+    assert filters.thresholds(probe, now=now)["reply"] == 0.14
+    await filters.set_config(None)
 
     # 3. Hostile / blacklisted speakers (level <= 1) NEVER receive liveliness bonus or reduction
     await aff.set_user_score("30000", 10)  # Lv.1 hostile -> 0.95
     assert filters.thresholds(probe, now=now)["reply"] == 0.95
-    await aff.set_user_score("30000", 0)  # Lv.0 blacklisted -> 1.42
-    assert filters.thresholds(probe, now=now)["reply"] == 1.42
+    await aff.set_user_score("30000", 0)  # Lv.0 blacklisted -> 1.55
+    assert filters.thresholds(probe, now=now)["reply"] == 1.55
 
     # 4. Unified cooldown: note_proactive_spoke & unaddressed spoke() share 1500s cooldown
-    await aff.set_user_score("30000", 50)  # Lv.3 normal -> 0.42
+    await aff.set_user_score("30000", 50)  # Lv.3 normal -> 0.55
     filters.note_proactive_spoke(probe, now=now)
-    assert filters.thresholds(probe, now=now + 600)["reply"] == 0.54
+    assert filters.thresholds(probe, now=now + 600)["reply"] == 0.67
     assert filters.thresholds(probe, owner=True, now=now + 600)["reply"] == 0.40
-    assert filters.thresholds(owner_probe, owner=True, now=now + 600)["reply"] == 0.34
+    assert filters.thresholds(owner_probe, owner=True, now=now + 600)["reply"] == 0.40
     # After 1500s cooldown expires, fresh 5m liveliness bonus applies again
     for idx in range(15):
         hot.observe(
@@ -155,7 +159,7 @@ async def test_gateway_5m_liveliness_cooldown_and_affection_fusion(settings, sto
                 created_at=now + 1450 + idx,
             )
         )
-    assert filters.thresholds(probe, now=now + 1500)["reply"] == 0.34
+    assert filters.thresholds(probe, now=now + 1500)["reply"] == 0.47
 
     # spoke(addressed=True) does NOT trigger proactive cooldown; spoke(addressed=False) DOES
     other_group = _group_msg(message, conversation_id="50000", user_id="30000", addressed=True)

@@ -248,7 +248,7 @@ async def test_source_thresholds_remain_strict_for_owner(
 )
 async def test_presets_hot_apply(settings, store, sdk_pair, message, preset, result):
     response = decision_response()
-    response["answers"]["should_reply"]["noul"] = 0.3
+    response["answers"]["should_reply"]["noul"] = 0.40
     gate = GeminiGateway(settings, store, *sdk_pair(lambda _: httpx.Response(200, json=response)))
     await gate.filters.set_group_activity("onebot", "40000", preset)
     assert (
@@ -265,7 +265,7 @@ async def test_owner_group_favoritism_uses_only_verified_identity(
     settings, store, sdk_pair, message, preset, owner
 ):
     response = decision_response()
-    response["answers"]["should_reply"]["noul"] = 0.30
+    response["answers"]["should_reply"]["noul"] = 0.40
     gate = GeminiGateway(settings, store, *sdk_pair(lambda _: httpx.Response(200, json=response)))
     await gate.filters.set_group_activity("onebot", "40000", preset)
     trace = {}
@@ -275,7 +275,7 @@ async def test_owner_group_favoritism_uses_only_verified_identity(
     )
     expected = "chat" if owner or preset == "active" else "ignore"
     assert result == expected
-    expected_threshold = 0.28 if owner else {"quiet": 0.65, "natural": 0.42, "active": 0.28}[preset]
+    expected_threshold = 0.28 if owner else {"quiet": 0.72, "natural": 0.55, "active": 0.38}[preset]
     assert trace["thresholds"]["reply"] == expected_threshold
     assert (await gate.filters.status())["owner_reply_ceiling"] == 0.28
 
@@ -295,7 +295,7 @@ async def test_config_survives_restart_and_reset_preserves_strict_sources(settin
         assert status["source_thresholds"] == {"injection": 0.2, "unsafe": 0.5}
         await other.runtime.filters.set_config(None)
         assert (await other.runtime.filters.status())["source"] == "env"
-        assert other.runtime.filters.thresholds(group(message))["reply"] == 0.42
+        assert other.runtime.filters.thresholds(group(message))["reply"] == 0.55
     finally:
         await other.close()
 
@@ -631,6 +631,15 @@ async def test_gateway_bot_threshold_blocks_bypass_and_skips_bili_and_search(
     assert audit_hi["result"] == "chat"
     assert audit_hi["reason"] == "bot_threshold_passed"
     assert audit_hi["reply_bypassed"] is False
+
+    # Decision 2 can output noul == 1.0; a >= 1.0 reply bound must still ignore.
+    settings.bot_reply_thresholds["60000"] = 1.0
+    score[0] = 1.0
+    hard_blocked = await gate.screen(
+        {"current_message": "BV1xx411c7mD"}, "s", purpose="message", message=bot_at
+    )
+    assert hard_blocked == "ignore"
+    settings.bot_reply_thresholds.pop("60000", None)
 
     invite = group(
         message,
@@ -1035,3 +1044,19 @@ async def test_existing_audit_table_gains_nullable_diagnostics_once(settings):
             assert tuple(row) == ("gemini_unavailable", None)
         finally:
             await store.close()
+
+
+@pytest.mark.parametrize("score,expected", [(0.59, False), (0.60, True)])
+async def test_memory_recall_threshold_calibration_boundary(
+    settings, store, message, sdk_pair, score, expected
+):
+    response = decision_response()
+    response["answers"]["need_memory_recall"] = {"type": "noul", "noul": score, "confidence": 0.9}
+    gate = GeminiGateway(settings, store, *sdk_pair(lambda _: httpx.Response(200, json=response)))
+    try:
+        result = await gate.screen(
+            {"current_message": "上次那个咖啡豆牌子"}, "s", purpose="message", message=message
+        )
+        assert result.need_memory_recall is expected
+    finally:
+        await gate.close()

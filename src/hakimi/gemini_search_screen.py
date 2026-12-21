@@ -61,6 +61,7 @@ log = logging.getLogger("hakimi")
 _SAFE_PLATFORM_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 _SAFE_MIME_RE = re.compile(r"^[a-z0-9.+-]{1,32}/[a-z0-9.+-]{1,64}$")
 _SAFE_SURFACES = frozenset({"private", "group", "public_task"})
+MEMORY_RECALL_THRESHOLD = 0.60
 
 
 def _safe_decision_bad_request_mimes(
@@ -1090,7 +1091,7 @@ class _GeminiSearchScreenMixin:
             tier = select_tier(
                 probabilities,
                 has_images=bool(images),
-                recall=recall >= 0.5,
+                recall=recall >= MEMORY_RECALL_THRESHOLD,
                 text_length=len(str(data_payload["current_message"])),
             )
             if tier_answer.choice not in probabilities:
@@ -1122,7 +1123,9 @@ class _GeminiSearchScreenMixin:
                 else "chat"
             )
             report.update(tier=tier, sandbox_mode=sandbox)
-            if (bot_gated or (not direct and is_group)) and reply < bounds["reply"]:
+            if (bot_gated or (not direct and is_group)) and (
+                bounds["reply"] >= 1.0 or reply < bounds["reply"]
+            ):
                 chosen = "ignore"
                 report.update(
                     result=chosen,
@@ -1151,7 +1154,7 @@ class _GeminiSearchScreenMixin:
                 tier=tier,
                 sandbox_mode=sandbox,
                 module_query=selected_query if chosen == "chat" else None,
-                need_memory_recall=recall >= 0.5,
+                need_memory_recall=recall >= MEMORY_RECALL_THRESHOLD,
                 need_external_lookup=not is_bot
                 and lookup >= lookup_threshold
                 and (not is_group or bool(message and message.addressed)),
