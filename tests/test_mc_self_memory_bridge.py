@@ -34,10 +34,12 @@ from plugins.minecraft.play_brain_progression import (
     _normalize_progression_public_summary,
 )
 from plugins.minecraft.play_brain_recap import (
+    _external_players,
     _format_daily_recap_summary,
     _format_daily_recap_topic,
     _format_public_daily_summary,
     _is_high_signal_daily_recap,
+    _resolve_daily_chats,
     _split_chat_highlights,
 )
 from tests.fakes import FakeGateway
@@ -965,14 +967,14 @@ async def test_self_monologue_stays_self_personal_and_coop_hides_minor_public_su
     _app, svc, bus, _gw = self_bus_env
     object.__setattr__(svc.s, "mc_memory_domain_scope", "minecraft:server:main")
 
-    # Unit checks for self-monologue prefix filtering & localization
+    # Unit checks for explicit self_monologues localization & legacy untagged fail-closed safety
     solo_daily = DailyRecapState(
         date="2026-12-19",
         session_count=1,
         total_minutes=15,
         highest_stage="iron",
-        players=["我"],
-        chat_highlights=["我:发现diamond_ore啦", "哈基米:深层矿洞好刺激"],
+        players=[],
+        self_monologues=["发现diamond_ore啦", "深层矿洞好刺激"],
         milestones=[],
     )
     assert _is_high_signal_daily_recap(solo_daily) is True
@@ -985,6 +987,20 @@ async def test_self_monologue_stays_self_personal_and_coop_hides_minor_public_su
     assert solo_pub is not None
     assert "钻石矿" in solo_pub
     assert "MC游玩小记" not in solo_pub
+
+    # Untagged legacy chat_highlights or player named "我" is conservatively treated as multiplayer.
+    spoof_daily = DailyRecapState(
+        date="2026-12-19",
+        session_count=1,
+        total_minutes=15,
+        highest_stage="iron",
+        players=["我"],
+        chat_highlights=["我:发现diamond_ore啦"],
+        milestones=[],
+    )
+    assert _external_players(spoof_daily.players) == ["我"]
+    assert _resolve_daily_chats(spoof_daily) == (["我:发现diamond_ore啦"], [])
+    assert _format_public_daily_summary(spoof_daily) is None
 
     self_calls: list[dict[str, Any]] = []
 
@@ -1020,9 +1036,8 @@ async def test_self_monologue_stays_self_personal_and_coop_hides_minor_public_su
     try:
         assert await plugin.client.wait_connected(timeout=2.0)
 
-        # Case 1: Solo session with "我:发现钻石矿" self-monologue -> self_personal + lively public!
+        # Case 1: Genuine solo session with outbound self-monologue -> self_personal + lively public
         await plugin.update_snapshot(connected_snapshot(nearby_players=[]))
-        plugin.brain.note_players(["我", "哈基米", "吉米奈"])
         plugin.brain.record_direct_chat("发现diamond_ore")
         now_box[0] += 120.0
         assert await plugin.brain.flush_session_recap(reason="disconnect") is True
@@ -1333,11 +1348,16 @@ def test_mc_term_labels_expanded_and_html_unescape_on_chat_highlights() -> None:
     peers, monos = _split_chat_highlights(
         [
             "M1haiier:挖iron_ore -&gt; 收到 &amp; 出发",
+            "Bot:秘密暗号 &amp; 坐标 -&gt; 别外传",
             "我:发现diamond_ore &amp; 准备挖 -&gt; 超开心",
         ]
     )
-    assert peers == ["M1haiier:挖iron_ore -> 收到 & 出发"]
-    assert monos == ["发现diamond_ore & 准备挖 -> 超开心"]
+    assert peers == [
+        "M1haiier:挖iron_ore -> 收到 & 出发",
+        "Bot:秘密暗号 & 坐标 -> 别外传",
+        "我:发现diamond_ore & 准备挖 -> 超开心",
+    ]
+    assert monos == []
 
     # Daily recap summary & public_summary also stay free of escaped HTML entities.
     daily_escaped = DailyRecapState(
@@ -1346,7 +1366,7 @@ def test_mc_term_labels_expanded_and_html_unescape_on_chat_highlights() -> None:
         total_minutes=15,
         highest_stage="iron",
         players=[],
-        chat_highlights=["我:在Minecraft里看到夕阳 &amp; 瀑布 -&gt; 超美呀"],
+        self_monologues=["在Minecraft里看到夕阳 &amp; 瀑布 -&gt; 超美呀"],
         milestones=["挖矿granite"],
     )
     summary_escaped = _format_daily_recap_summary(daily_escaped)
@@ -1459,7 +1479,7 @@ async def test_routine_camp_chores_suppress_public_summary_and_omit_patrol_summa
         session_count=1,
         total_minutes=15,
         highest_stage="stone",
-        chat_highlights=["我:今晚月光洒在麦田上超好看呀"],
+        self_monologues=["今晚月光洒在麦田上超好看呀"],
         milestones=["耕作农田", "击败zombie"],
     )
     pub_mono = _format_public_daily_summary(chore_with_mono)
@@ -1609,3 +1629,158 @@ async def test_stage_promotion_jin_sheng_zhi_and_mc_prefix_dedup() -> None:
         assert "在Minecraft" not in payload["patrol_summary"]
     finally:
         await plugin.close()
+
+
+@pytest.mark.asyncio
+async def test_mc_nickname_spoofing_matrix_identical_privacy_through_domain_bridge(
+    self_bus_env: Any,
+) -> None:
+    """Players named Alice/Bot/Hakimi/哈基米/我/吉米奈/助手 get identical self_social isolation."""
+    from types import SimpleNamespace
+
+    _app, svc, bus, _gw = self_bus_env
+    object.__setattr__(svc.s, "mc_memory_domain_scope", "minecraft:server:main")
+
+    self_calls: list[dict[str, Any]] = []
+
+    class _SpyMemoryHub:
+        async def record_self_experience(
+            self, source: str, topic: str, text: str, **kwargs: Any
+        ) -> dict[str, Any]:
+            self_calls.append({"source": source, "topic": topic, "text": text, **kwargs})
+            return {"event_id": f"se-{len(self_calls)}", "fact_id": f"sf-{len(self_calls)}"}
+
+    svc.memory_hub = _SpyMemoryHub()
+    await bus.create_plugin("minecraft", "Minecraft", ["sensors"])
+    mc_tok, _ = await bus.rotate_token("minecraft")
+    pipe = _BiPipe(bus, "minecraft")
+    now_box = [NOW]
+
+    plugin = make_unit_mc_plugin(
+        clock=lambda: now_box[0],
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+        mark_client_connected=False,
+    )
+    plugin.client = HakimiPluginClient(
+        PluginRuntimeConfig(
+            ws_url="ws://127.0.0.1:12141/ws/plugin",
+            plugin_id="minecraft",
+            token=mc_tok,
+            display_name="Minecraft",
+            scopes=("sensors",),
+        ),
+        connect_factory=pipe.connect_factory,
+    )
+    await plugin.client.start()
+    try:
+        assert await plugin.client.wait_connected(timeout=2.0)
+
+        matrix = ("Alice", "Bot", "Hakimi", "哈基米", "我", "吉米奈", "助手")
+        for idx, nick in enumerate(matrix):
+            # Test both nearby-player and distant/chat-only (nearby_players=[]) sessions
+            for chat_only in (False, True):
+                plugin.brain.on_disconnect()
+                now_box[0] += 86400.0
+                expected_count = len(self_calls) + 1
+                nearby = [] if chat_only else [nick]
+                await plugin.update_snapshot(
+                    connected_snapshot(nearby_players=nearby, updated_at=now_box[0])
+                )
+                secret_msg = f"私密暗号_{idx}_{int(chat_only)}_别外传_发现diamond_ore"
+                plugin.brain._record_turn_recap(
+                    chat_batch=[(nick, secret_msg)],
+                    clean_say="好哒记住啦~",
+                    action="chest",
+                    action_ok=True,
+                    outcome_note="chest:deposited",
+                    last_res={"ok": True, "mode": "deposit"},
+                )
+                now_box[0] += 180.0
+                assert await plugin.brain.flush_session_recap(reason="disconnect") is True
+                for _ in range(40):
+                    if len(self_calls) >= expected_count:
+                        break
+                    await asyncio.sleep(0.02)
+                assert len(self_calls) == expected_count
+                call = self_calls[-1]
+                assert call["participants"] == [nick], (nick, chat_only, call)
+                assert len(call["chat_highlights"]) == 1, (nick, chat_only, call)
+                assert call["chat_highlights"][0].startswith(f"{nick}:"), (nick, chat_only, call)
+                assert f"私密暗号_{idx}_{int(chat_only)}" in call["chat_highlights"][0]
+                assert call["public_summary"] is None, (nick, chat_only, call)
+                assert call["visibility_tier"] == "self_social", (nick, chat_only, call)
+                assert call["project_to_public"] is False, (nick, chat_only, call)
+
+        # Genuine solo session via solo say_safe (no peers, no chat_batch) stays self_personal.
+        plugin.brain.on_disconnect()
+        now_box[0] += 86400.0
+        expected_solo = len(self_calls) + 1
+        await plugin.update_snapshot(connected_snapshot(nearby_players=[], updated_at=now_box[0]))
+        plugin.brain._record_turn_recap(clean_say="今晚夕阳照在麦田上超好看呀")
+        now_box[0] += 180.0
+        assert await plugin.brain.flush_session_recap(reason="disconnect") is True
+        for _ in range(40):
+            if len(self_calls) >= expected_solo:
+                break
+            await asyncio.sleep(0.02)
+        assert len(self_calls) == expected_solo
+        solo_call = self_calls[-1]
+        assert solo_call["participants"] == []
+        assert solo_call["chat_highlights"] == []
+        assert solo_call["visibility_tier"] == "self_personal"
+        assert solo_call["project_to_public"] is True
+        assert solo_call["public_summary"] is not None
+        assert "麦田" in solo_call["public_summary"]
+
+        # Explicit runtime bot_username excludes ONLY exact match with that runtime username.
+        plugin.brain.on_disconnect()
+        now_box[0] += 86400.0
+        plugin.snapshot = SimpleNamespace(
+            connected=True,
+            bot_username="HakimiBot",
+            nearby_players=("HakimiBot", "Bot", "Hakimi", "我"),
+            equipment={},
+            inventory_summary=[],
+            dimension="overworld",
+            pos=(0.0, 64.0, 0.0),
+            food=20.0,
+        )
+        plugin.brain.note_session_connected(now_box[0])
+        plugin.brain.note_players(["HakimiBot", "Bot", "Hakimi", "我"])
+        assert plugin.brain._session_players == ["Bot", "Hakimi", "我"]
+
+        # When only runtime bot_username appears, genuine solo monologue stays self_personal.
+        plugin.brain.on_disconnect()
+        now_box[0] += 86400.0
+        expected_runtime_solo = len(self_calls) + 1
+        plugin.snapshot = SimpleNamespace(
+            connected=True,
+            bot_username="HakimiBot",
+            nearby_players=("HakimiBot",),
+            equipment={},
+            inventory_summary=[],
+            dimension="overworld",
+            pos=(0.0, 64.0, 0.0),
+            food=20.0,
+        )
+        plugin.brain.note_session_connected(now_box[0])
+        plugin.brain.note_players(["HakimiBot"])
+        plugin.brain.record_direct_chat("独自探险看到彩虹超开心")
+        now_box[0] += 180.0
+        assert await plugin.brain.flush_session_recap(reason="disconnect") is True
+        for _ in range(40):
+            if len(self_calls) >= expected_runtime_solo:
+                break
+            await asyncio.sleep(0.02)
+        assert len(self_calls) == expected_runtime_solo
+        rt_call = self_calls[-1]
+        assert rt_call["participants"] == []
+        assert rt_call["chat_highlights"] == []
+        assert rt_call["visibility_tier"] == "self_personal"
+        assert rt_call["project_to_public"] is True
+        assert rt_call["public_summary"] is not None
+        assert "彩虹" in rt_call["public_summary"]
+    finally:
+        await plugin.client.stop()
+        await plugin.close()
+        await pipe.shutdown()

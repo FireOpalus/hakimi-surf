@@ -47,7 +47,6 @@ _INTERACT_MILESTONE_LABELS: dict[str, str] = {
     "reclaim_bed": "收回床铺",
     "reclaim_station": "收回工作站",
 }
-_SELF_SPEAKER_NAMES: frozenset[str] = frozenset({"我", "哈基米", "吉米奈", "hakimi", "bot", "助手"})
 _ROUTINE_EXTRA_MILESTONES: frozenset[str] = frozenset(
     {
         "合成火把",
@@ -143,42 +142,54 @@ _PUBLIC_UNSAFE_RE = re.compile(
 )
 
 
-def _is_self_speaker_name(name: str) -> bool:
-    return str(name or "").strip().lower() in _SELF_SPEAKER_NAMES
+def _clean_chat_entry(raw: Any) -> str:
+    return _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(str(raw or "")))).strip()
 
 
-def _external_players(players: Sequence[str]) -> list[str]:
-    """Return deduplicated external player names, strictly excluding Hakimi self-names."""
+def _external_players(players: Sequence[str], *, bot_username: str = "") -> list[str]:
+    """Return deduplicated player names, excluding only an explicit runtime bot username."""
+    bot_clean = str(bot_username or "").strip()
     out: list[str] = []
     for raw in players:
         clean = str(raw or "").strip()
-        if clean and not _is_self_speaker_name(clean) and clean not in out:
+        if not clean:
+            continue
+        if bot_clean and clean == bot_clean:
+            continue
+        if clean not in out:
             out.append(clean)
     return out
 
 
 def _split_chat_highlights(entries: Sequence[str]) -> tuple[list[str], list[str]]:
-    """Split recap chat lines into ``(peer_chats, self_monologues)``."""
+    """Conservatively classify untagged legacy chat lines as external ``peer_chats``.
+
+    Speaker nicknames are never used to infer bot identity; outbound bot monologues
+    must flow through explicit ``self_monologues`` fields instead.
+    """
     peer_chats: list[str] = []
-    self_monologues: list[str] = []
     for raw in entries:
-        clean = _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(str(raw or "")))).strip()
-        if not clean:
-            continue
-        sep_idx = -1
-        for sep in (":", "："):
-            pos = clean.find(sep)
-            if pos != -1 and (sep_idx == -1 or pos < sep_idx):
-                sep_idx = pos
-        if sep_idx > 0:
-            speaker = clean[:sep_idx].strip()
-            body = clean[sep_idx + 1 :].strip()
-            if _is_self_speaker_name(speaker):
-                if body and body not in self_monologues:
-                    self_monologues.append(body)
-            elif clean not in peer_chats:
-                peer_chats.append(clean)
-        elif clean not in self_monologues:
+        clean = _clean_chat_entry(raw)
+        if clean and clean not in peer_chats:
+            peer_chats.append(clean)
+    return peer_chats, []
+
+
+def _resolve_daily_chats(daily: DailyRecapState) -> tuple[list[str], list[str]]:
+    """Return normalized ``(peer_chats, self_monologues)`` from explicit daily recap fields.
+
+    Any legacy untagged ``daily.chat_highlights`` entries are conservatively merged into
+    ``peer_chats`` so nickname-spoofed peer messages can never become self monologues.
+    """
+    peer_chats: list[str] = []
+    for raw in (*daily.peer_chats, *daily.chat_highlights):
+        clean = _clean_chat_entry(raw)
+        if clean and clean not in peer_chats:
+            peer_chats.append(clean)
+    self_monologues: list[str] = []
+    for raw in daily.self_monologues:
+        clean = _clean_chat_entry(raw)
+        if clean and clean not in self_monologues:
             self_monologues.append(clean)
     return peer_chats, self_monologues
 
@@ -276,7 +287,7 @@ def _is_high_signal_daily_recap(daily: DailyRecapState) -> bool:
     """Return False when a daily recap contains only routine survival telemetry noise."""
     if _external_players(daily.players):
         return True
-    peer_chats, self_monologues = _split_chat_highlights(daily.chat_highlights)
+    peer_chats, self_monologues = _resolve_daily_chats(daily)
     if peer_chats:
         return True
     if any(_is_notable_monologue(m) for m in self_monologues):
@@ -290,7 +301,7 @@ def _format_daily_recap_topic(daily: DailyRecapState) -> str:
         daily.highest_stage, daily.highest_stage or "木器开荒"
     )
     participants = _external_players(daily.players)
-    _peer_chats, self_monologues = _split_chat_highlights(daily.chat_highlights)
+    peer_chats, self_monologues = _resolve_daily_chats(daily)
     loc_ms = _localized_unique_milestones(daily.milestones)
     high_ms = [m for m in loc_ms if not _is_routine_milestone(m)]
 
@@ -338,6 +349,8 @@ def _format_daily_recap_topic(daily: DailyRecapState) -> str:
                         if high_ms
                         else f"和{peer_label}在MC联机冒险"
                     )
+                elif peer_chats:
+                    raw = f"MC联机：{high_ms[0]}" if high_ms else f"MC联机冒险（{stage_label}）"
                 else:
                     notable_monos = [
                         localize_mc_terms(m) for m in self_monologues if _is_notable_monologue(m)
@@ -417,12 +430,16 @@ def _merge_daily_recap_state(
     duration_minutes: int,
     stage: str,
     players: Sequence[str],
-    chat_highlights: Sequence[str],
-    milestones: Sequence[str],
-    business_key: str,
+    chat_highlights: Sequence[str] = (),
+    peer_chats: Sequence[str] | None = None,
+    self_monologues: Sequence[str] | None = None,
+    milestones: Sequence[str] = (),
+    business_key: str = "",
 ) -> DailyRecapState:
     """Compute a new merged DailyRecapState for `local_date` without mutating `current`."""
     mins = max(1, int(duration_minutes))
+    inc_peer_chats: Sequence[str] = chat_highlights if peer_chats is None else peer_chats
+    inc_self_monologues: Sequence[str] = () if self_monologues is None else self_monologues
     if current.date == local_date:
         same_session = bool(business_key and current.last_business_key == business_key)
         sess_count = (
@@ -435,6 +452,19 @@ def _merge_daily_recap_state(
             if same_session
             else min(1440, max(0, int(current.total_minutes)) + mins)
         )
+        cur_peer_chats, cur_self_monologues = _resolve_daily_chats(current)
+        merged_peer_chats = _merge_unique_bounded(
+            cur_peer_chats,
+            inc_peer_chats,
+            limit=_MAX_DAILY_RECAP_CHATS,
+            keep_tail=True,
+        )
+        merged_self_monologues = _merge_unique_bounded(
+            cur_self_monologues,
+            inc_self_monologues,
+            limit=_MAX_DAILY_RECAP_CHATS,
+            keep_tail=True,
+        )
         return DailyRecapState(
             date=local_date,
             session_count=sess_count,
@@ -443,26 +473,29 @@ def _merge_daily_recap_state(
             players=_merge_unique_bounded(
                 current.players, players, limit=_MAX_DAILY_RECAP_PLAYERS, keep_tail=False
             ),
-            chat_highlights=_merge_unique_bounded(
-                current.chat_highlights,
-                chat_highlights,
-                limit=_MAX_DAILY_RECAP_CHATS,
-                keep_tail=True,
-            ),
+            chat_highlights=list(merged_peer_chats),
+            peer_chats=merged_peer_chats,
+            self_monologues=merged_self_monologues,
             milestones=_merge_daily_milestones(
                 current.milestones, milestones, limit=_MAX_DAILY_RECAP_MILESTONES
             ),
             last_business_key=business_key or current.last_business_key,
         )
+    new_peer_chats = _merge_unique_bounded(
+        (), inc_peer_chats, limit=_MAX_DAILY_RECAP_CHATS, keep_tail=True
+    )
+    new_self_monologues = _merge_unique_bounded(
+        (), inc_self_monologues, limit=_MAX_DAILY_RECAP_CHATS, keep_tail=True
+    )
     return DailyRecapState(
         date=local_date,
         session_count=1,
         total_minutes=min(1440, mins),
         highest_stage=str(stage or "").strip(),
         players=_merge_unique_bounded((), players, limit=_MAX_DAILY_RECAP_PLAYERS, keep_tail=False),
-        chat_highlights=_merge_unique_bounded(
-            (), chat_highlights, limit=_MAX_DAILY_RECAP_CHATS, keep_tail=True
-        ),
+        chat_highlights=list(new_peer_chats),
+        peer_chats=new_peer_chats,
+        self_monologues=new_self_monologues,
         milestones=_merge_daily_milestones((), milestones, limit=_MAX_DAILY_RECAP_MILESTONES),
         last_business_key=business_key,
     )
@@ -512,7 +545,7 @@ def _format_public_daily_summary(
         raw = f"在 MC 冒险时成功{notable_combat_ms[0]}啦，感觉自己变厉害了~"
     else:
         # Only allow solo self-monologue highlights when strictly solo (zero peers & peer chats).
-        peer_chats, self_monologues = _split_chat_highlights(daily.chat_highlights)
+        peer_chats, self_monologues = _resolve_daily_chats(daily)
         is_solo = (
             multiplayer is not True and not _external_players(daily.players) and not peer_chats
         )
@@ -557,7 +590,7 @@ def _format_daily_recap_summary(daily: DailyRecapState) -> str:
     total_mins = max(1, int(daily.total_minutes))
     dur_part = f"{sess_cnt}次共{total_mins}分钟" if sess_cnt > 1 else f"{total_mins}分钟"
     participants = _external_players(daily.players)
-    peer_chats, self_monologues = _split_chat_highlights(daily.chat_highlights)
+    peer_chats, self_monologues = _resolve_daily_chats(daily)
     loc_peer_chats = [localize_mc_terms(c) for c in peer_chats]
     loc_monos = [localize_mc_terms(m) for m in self_monologues if _is_notable_monologue(m)]
     loc_ms = _localized_unique_milestones(daily.milestones)
@@ -572,6 +605,8 @@ def _format_daily_recap_summary(daily: DailyRecapState) -> str:
     ) -> str:
         if players:
             lead = f"{daily.date} 我在 MC 和{'、'.join(players)}联机玩了{dur_part}（{stage_label}）"
+        elif chats:
+            lead = f"{daily.date} 我在 MC 联机玩了{dur_part}（{stage_label}）"
         else:
             lead = f"{daily.date} 我在 MC 独自玩了{dur_part}（{stage_label}）"
         body_parts: list[str] = []
@@ -613,10 +648,22 @@ class _PlayBrainRecapMixin:
             self._first_cruise_pending = True
         self._session_recap_flushed = False
 
+    def _runtime_bot_username(self) -> str:
+        """Return the actual logged-in bot username if exposed on the plugin snapshot."""
+        snap = getattr(self.plugin, "snapshot", None)
+        for attr in ("bot_username", "username"):
+            raw = getattr(snap, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                clean = _clean_text(raw)
+                if clean:
+                    return clean
+        return ""
+
     def note_players(self, players: Sequence[str]) -> None:
         """Record sanitized, deduplicated player names seen during this session."""
         if not players:
             return
+        bot_username = self._runtime_bot_username()
         for raw in players:
             if len(self._session_players) >= 8:
                 break
@@ -628,16 +675,38 @@ class _PlayBrainRecapMixin:
                 clean = scrubbed
             else:
                 clean = _sanitize_text(scrubbed, max_tokens=8)[:16].strip()
-            if clean and not _is_self_speaker_name(clean) and clean not in self._session_players:
+            if not clean:
+                continue
+            if bot_username and clean == bot_username:
+                continue
+            if clean not in self._session_players:
                 self._session_players.append(clean)
 
     def _append_chat_highlight(self, entry: str) -> None:
-        clean = _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(str(entry or "")))).strip()
+        clean = _clean_chat_entry(entry)
         if not clean:
             return
         self._session_chat_highlights.append(clean)
         if len(self._session_chat_highlights) > 8:
             self._session_chat_highlights = self._session_chat_highlights[-8:]
+
+    def _append_peer_chat(self, entry: str) -> None:
+        clean = _clean_chat_entry(entry)
+        if not clean:
+            return
+        self._recap.session_peer_chats.append(clean)
+        if len(self._recap.session_peer_chats) > 8:
+            self._recap.session_peer_chats = self._recap.session_peer_chats[-8:]
+        self._append_chat_highlight(clean)
+
+    def _append_self_monologue(self, text: str) -> None:
+        clean = _clean_chat_entry(text)
+        if not clean:
+            return
+        self._recap.session_self_monologues.append(clean)
+        if len(self._recap.session_self_monologues) > 8:
+            self._recap.session_self_monologues = self._recap.session_self_monologues[-8:]
+        self._append_chat_highlight(f"我:{clean}")
 
     def _append_milestone(self, text: str) -> None:
         clean = _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(str(text or "")))).strip()[:40]
@@ -745,7 +814,7 @@ class _PlayBrainRecapMixin:
         if not clean:
             return
         self._record_outbound_say(clean, self._now())
-        self._append_chat_highlight(f"我:{clean[:44]}")
+        self._append_self_monologue(clean[:44])
 
     def _is_player_spotted_suppressed(self, player: str, now: float) -> bool:
         key = str(player or "").strip().lower()
@@ -815,18 +884,21 @@ class _PlayBrainRecapMixin:
         say_safe = clean_mc_chat_highlight(clean_say, max_tokens=40) if clean_say else ""
         chats = list(chat_batch or ())
         if chats:
-            last_idx = len(chats) - 1
-            for idx, (player, msg) in enumerate(chats):
-                speaker = _scrub_patterns(_clean_text(player))[:16] or "玩家"
+            self.note_players([player for player, _ in chats])
+            cleaned_chats: list[tuple[str, str]] = []
+            for player, msg in chats:
+                speaker = _scrub_patterns(_clean_text(player))[:16].strip() or "玩家"
                 msg_clean = _scrub_patterns(_clean_text(msg))
-                if not msg_clean:
-                    continue
+                if msg_clean:
+                    cleaned_chats.append((speaker, msg_clean))
+            last_idx = len(cleaned_chats) - 1
+            for idx, (speaker, msg_clean) in enumerate(cleaned_chats):
                 if idx == last_idx and say_safe:
-                    self._append_chat_highlight(f"{speaker}:{msg_clean[:34]}->{say_safe[:40]}")
+                    self._append_peer_chat(f"{speaker}:{msg_clean[:34]}->{say_safe[:40]}")
                 else:
-                    self._append_chat_highlight(f"{speaker}:{msg_clean[:40]}")
+                    self._append_peer_chat(f"{speaker}:{msg_clean[:40]}")
         elif say_safe:
-            self._append_chat_highlight(f"我:{say_safe[:44]}")
+            self._append_self_monologue(say_safe[:44])
 
         if action_ok and action:
             goal_note = self._format_completed_action_milestone(action, outcome_note, last_res)
@@ -875,6 +947,8 @@ class _PlayBrainRecapMixin:
         elapsed = max(0.0, now_ts - started_at)
         if (
             not self._session_chat_highlights
+            and not self._recap.session_peer_chats
+            and not self._recap.session_self_monologues
             and not self._session_milestones
             and (not self._session_players or elapsed < 60.0)
         ):
@@ -884,9 +958,24 @@ class _PlayBrainRecapMixin:
         stage = self.current_progression_stage(self.plugin.snapshot)
         stage_label = _PROGRESSION_STAGE_LABELS.get(stage, stage)
 
-        session_players = _external_players(self._session_players)
+        bot_username = self._runtime_bot_username()
+        session_players = _external_players(self._session_players, bot_username=bot_username)
         session_milestones = _localized_unique_milestones(self._session_milestones)
+        session_peer_chats = list(self._recap.session_peer_chats)
+        session_self_monologues = list(self._recap.session_self_monologues)
+        if not session_peer_chats and not session_self_monologues and self._session_chat_highlights:
+            session_peer_chats = [
+                c for c in (_clean_chat_entry(x) for x in self._session_chat_highlights) if c
+            ]
         session_chats = [localize_mc_terms(c) for c in self._session_chat_highlights]
+        if not session_chats and (session_peer_chats or session_self_monologues):
+            session_chats = [
+                localize_mc_terms(c)
+                for c in (
+                    *session_peer_chats,
+                    *(f"我:{m}" for m in session_self_monologues),
+                )
+            ]
 
         def _format_summary(players: Sequence[str], chats: Sequence[str]) -> str:
             if players:
@@ -950,13 +1039,16 @@ class _PlayBrainRecapMixin:
             duration_minutes=mins,
             stage=stage,
             players=session_players,
-            chat_highlights=self._session_chat_highlights,
+            peer_chats=session_peer_chats,
+            self_monologues=session_self_monologues,
             milestones=session_milestones,
             business_key=business_key,
         )
+        if bot_username:
+            daily_state.players = _external_players(daily_state.players, bot_username=bot_username)
         is_high_signal = _is_high_signal_daily_recap(daily_state)
-        participants = _external_players(daily_state.players)
-        raw_peer_chats, _self_monologues = _split_chat_highlights(daily_state.chat_highlights)
+        participants = _external_players(daily_state.players, bot_username=bot_username)
+        raw_peer_chats, _self_monologues = _resolve_daily_chats(daily_state)
         peer_chat_highlights = [localize_mc_terms(c) for c in raw_peer_chats]
         if is_high_signal:
             topic: str | None = _format_daily_recap_topic(daily_state)
@@ -978,7 +1070,8 @@ class _PlayBrainRecapMixin:
             "progression_stage": stage,
             "stage_label": stage_label,
             "players": list(session_players),
-            "chat_count": len(self._session_chat_highlights),
+            "chat_count": len(self._session_chat_highlights)
+            or (len(session_peer_chats) + len(session_self_monologues)),
             "milestone_count": len(session_milestones),
             "milestones": list(session_milestones),
             "reason": clean_reason,
@@ -1022,6 +1115,8 @@ class _PlayBrainRecapMixin:
         self._recap.session_started_wall_ts = None
         self._session_players.clear()
         self._session_chat_highlights.clear()
+        self._recap.session_peer_chats.clear()
+        self._recap.session_self_monologues.clear()
         self._session_milestones.clear()
         self._recap.session_stage = ""
         if built is None:
@@ -1086,7 +1181,6 @@ class _PlayBrainRecapMixin:
 
 __all__ = [
     "_INTERACT_MILESTONE_LABELS",
-    "_SELF_SPEAKER_NAMES",
     "_SHANGHAI_TZ",
     "_PlayBrainRecapMixin",
     "_external_players",
@@ -1098,5 +1192,6 @@ __all__ = [
     "_is_notable_combat_milestone",
     "_merge_daily_milestones",
     "_merge_daily_recap_state",
+    "_resolve_daily_chats",
     "_split_chat_highlights",
 ]

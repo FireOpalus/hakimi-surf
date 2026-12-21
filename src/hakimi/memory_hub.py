@@ -1963,6 +1963,57 @@ class MemoryHub:
             return []
         return list(hits) if hits else []
 
+    def _format_owner_memory_chat_entries(
+        self,
+        raw_items: Sequence[Any],
+    ) -> list[dict[str, Any]]:
+        """Sanitize and format local OwnerMemoryStore hits for ``owner_recalled_memories``."""
+        secrets = self._all_secrets()
+        cleaned: list[dict[str, Any]] = []
+        for raw in raw_items or ():
+            if not isinstance(raw, dict):
+                continue
+            raw_text = str(raw.get("text") or raw.get("excerpt") or "").strip()
+            if not raw_text:
+                continue
+            redacted_text = redact_secrets(clean_text(raw_text), self.s, neutralize_role_tags=True)
+            try:
+                scrubbed_text = safe_output(redacted_text, secrets, limit=400)
+            except Rejected:
+                continue
+
+            raw_source = str(raw.get("source") or "owner_memory").strip() or "owner_memory"
+            redacted_source = redact_secrets(
+                clean_text(raw_source), self.s, neutralize_role_tags=True
+            )
+            try:
+                scrubbed_source = (
+                    safe_output(redacted_source, secrets, limit=64) if redacted_source else ""
+                )
+            except Rejected:
+                scrubbed_source = "owner_memory"
+            source = scrubbed_source or "owner_memory"
+
+            raw_title = str(raw.get("topic") or raw.get("title") or source).strip()
+            redacted_title = redact_secrets(
+                clean_text(raw_title), self.s, neutralize_role_tags=True
+            )
+            try:
+                title = safe_output(redacted_title, secrets, limit=80) if redacted_title else ""
+            except Rejected:
+                continue
+
+            entry: dict[str, Any] = {
+                "source": source,
+                "date": self._format_recall_date(raw),
+                "title": title,
+                "excerpt": trim_complete_text(scrubbed_text, 400),
+            }
+            if lid := _extract_lineage_id(raw):
+                entry["lineage_id"] = clean_text(lid)[:128]
+            cleaned.append(entry)
+        return cleaned
+
     @staticmethod
     def _format_voice_turns(recent_messages: Sequence[Any], *, limit: int = 6) -> list[str]:
         turns: list[str] = []
@@ -2123,6 +2174,21 @@ class MemoryHub:
                 )
             )
 
+        om_chat_hits: list[dict[str, Any]] = []
+        if not unified_owner:
+            if om_hits := await self._recall_owner_memories(
+                query,
+                mode="chat",
+                query_vector=query_vector,
+                limit=4,
+                ts=ts,
+                require_query_or_recall=True,
+                recall=recall,
+            ):
+                out["owner_memories"] = om_hits
+                om_chat_hits = self._format_owner_memory_chat_entries(om_hits)
+
+        self_chat_hits: list[dict[str, Any]] = []
         if recall:
             self_chat_hits = await self._recall_owner_self_memories(
                 cap,
@@ -2132,15 +2198,17 @@ class MemoryHub:
                 limit=4,
                 ts=ts,
             )
-            existing_recalled = out.get("owner_recalled_memories")
+
+        existing_recalled = out.get("owner_recalled_memories")
+        if om_chat_hits or self_chat_hits or (recall and existing_recalled):
             combined_recalled = [
                 *(existing_recalled if isinstance(existing_recalled, list) else []),
+                *om_chat_hits,
                 *self_chat_hits,
             ]
-            if combined_recalled:
-                out["owner_recalled_memories"] = _dedupe_recall_entries(
-                    combined_recalled, max_items=6
-                )
+            deduped_recalled = _dedupe_recall_entries(combined_recalled, max_items=6)
+            if deduped_recalled:
+                out["owner_recalled_memories"] = deduped_recalled
 
         if isinstance(out.get("dual_memory_data"), dict) and out.get("owner_recalled_memories"):
             out["dual_memory_data"] = _prune_duplicate_dual_chronicles(
@@ -2156,18 +2224,6 @@ class MemoryHub:
             )
             if other_recent:
                 out["owner_other_surface_recent"] = other_recent
-
-        if not unified_owner:
-            if om_hits := await self._recall_owner_memories(
-                query,
-                mode="chat",
-                query_vector=query_vector,
-                limit=4,
-                ts=ts,
-                require_query_or_recall=True,
-                recall=recall,
-            ):
-                out["owner_memories"] = om_hits
         return out
 
     async def _recall_voice_context(

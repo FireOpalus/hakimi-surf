@@ -15,8 +15,10 @@ from hakimi.social import owner_target
 from plugins.minecraft.play_brain import DailyRecapState, McBrainConfig
 from plugins.minecraft.play_brain_recap import (
     _format_daily_recap_summary,
+    _format_public_daily_summary,
     _merge_daily_milestones,
     _merge_daily_recap_state,
+    _resolve_daily_chats,
 )
 from tests.helpers.mc_play_brain import (
     allow_budget,
@@ -563,3 +565,207 @@ async def test_plugin_bus_generic_chronicle_text_and_dedupe_key(plugin_env: Any)
     finally:
         await sock.close(1000)
         await asyncio.wait_for(runner, 2.0)
+
+
+@pytest.mark.asyncio
+async def test_progression_daily_recap_roundtrip_and_legacy_json_migration() -> None:
+    """Explicit peer_chats/self_monologues round-trip cleanly; legacy JSON fails closed."""
+    now_box = [_ts_shanghai(2026, 12, 20, 10, 0)]
+
+    async def _pass_screen(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        return {"passed": True}
+
+    # 1. Solo monologue round-trip via KV persists explicit self_monologues and stays solo.
+    solo_kv: dict[str, Any] = {}
+    solo_emitted: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    async def _solo_emit(
+        event_type: str, payload: dict[str, Any] | None = None, **kwargs: Any
+    ) -> None:
+        solo_emitted.append((event_type, dict(payload or {}), dict(kwargs)))
+
+    p_solo1 = make_unit_mc_plugin(
+        clock=lambda: now_box[0],
+        kv_store=solo_kv,
+        emit_world_event=_solo_emit,
+        budget=allow_budget,
+        screen=_pass_screen,
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+        mark_client_connected=True,
+    )
+    try:
+        await p_solo1.update_snapshot(connected_snapshot(nearby_players=[], updated_at=now_box[0]))
+        p_solo1.brain.record_direct_chat("今晚月光洒在麦田上超好看")
+        now_box[0] += 180.0
+        assert await p_solo1.brain.flush_session_recap(reason="disconnect") is True
+        await p_solo1.brain.save_progression_state()
+    finally:
+        await p_solo1.close()
+
+    saved_solo = solo_kv["mc_progression_state"]["daily_recap"]
+    assert saved_solo["players"] == []
+    assert saved_solo["peer_chats"] == []
+    assert saved_solo["chat_highlights"] == []
+    assert saved_solo["self_monologues"] == ["今晚月光洒在麦田上超好看"]
+
+    p_solo2 = make_unit_mc_plugin(
+        clock=lambda: now_box[0],
+        kv_store=solo_kv,
+        emit_world_event=_solo_emit,
+        budget=allow_budget,
+        screen=_pass_screen,
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+        mark_client_connected=True,
+    )
+    try:
+        await p_solo2.brain.load_waypoints()
+        reloaded_solo = p_solo2.brain._progression.daily_recap
+        assert reloaded_solo.peer_chats == []
+        assert reloaded_solo.self_monologues == ["今晚月光洒在麦田上超好看"]
+        pub_solo = _format_public_daily_summary(reloaded_solo)
+        assert pub_solo is not None and "麦田" in pub_solo
+    finally:
+        await p_solo2.close()
+
+    # 2. Co-op session with spoofed nickname "Bot" round-trips and blocks later solo public leak.
+    coop_kv: dict[str, Any] = {}
+    coop_emitted: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    async def _coop_emit(
+        event_type: str, payload: dict[str, Any] | None = None, **kwargs: Any
+    ) -> None:
+        coop_emitted.append((event_type, dict(payload or {}), dict(kwargs)))
+
+    now_box[0] = _ts_shanghai(2026, 12, 20, 11, 0)
+    p_coop1 = make_unit_mc_plugin(
+        clock=lambda: now_box[0],
+        kv_store=coop_kv,
+        emit_world_event=_coop_emit,
+        budget=allow_budget,
+        screen=_pass_screen,
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+        mark_client_connected=True,
+    )
+    try:
+        await p_coop1.update_snapshot(connected_snapshot(nearby_players=[], updated_at=now_box[0]))
+        p_coop1.brain._record_turn_recap(
+            chat_batch=[("Bot", "私密暗号SECRET_BOT_1")],
+            clean_say="好哒",
+        )
+        now_box[0] += 180.0
+        assert await p_coop1.brain.flush_session_recap(reason="disconnect") is True
+        await p_coop1.brain.save_progression_state()
+    finally:
+        await p_coop1.close()
+
+    saved_coop = coop_kv["mc_progression_state"]["daily_recap"]
+    assert saved_coop["players"] == ["Bot"]
+    assert saved_coop["peer_chats"] == ["Bot:私密暗号SECRET_BOT_1->好哒"]
+    assert saved_coop["self_monologues"] == []
+
+    now_box[0] = _ts_shanghai(2026, 12, 20, 14, 0)
+    p_coop2 = make_unit_mc_plugin(
+        clock=lambda: now_box[0],
+        kv_store=coop_kv,
+        emit_world_event=_coop_emit,
+        budget=allow_budget,
+        screen=_pass_screen,
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+        mark_client_connected=True,
+    )
+    try:
+        await p_coop2.brain.load_waypoints()
+        await p_coop2.update_snapshot(connected_snapshot(nearby_players=[], updated_at=now_box[0]))
+        p_coop2.brain.record_direct_chat("下午独自看夕阳真美")
+        now_box[0] += 180.0
+        assert await p_coop2.brain.flush_session_recap(reason="disconnect") is True
+    finally:
+        await p_coop2.close()
+
+    recap2_pl, recap2_kw = [(pl, kw) for et, pl, kw in coop_emitted if et == "mc_session_recap"][-1]
+    assert recap2_kw["participants"] == ["Bot"]
+    assert recap2_kw["chat_highlights"] == ["Bot:私密暗号SECRET_BOT_1->好哒"]
+    assert recap2_kw["public_summary"] is None
+    assert "patrol_summary" not in recap2_pl
+
+    # 3. Legacy persisted JSON with only untagged `chat_highlights` NEVER infers self monologues.
+    legacy_kv: dict[str, Any] = {
+        "mc_progression_state": {
+            "progression_stage": "iron",
+            "highest_stage": "iron",
+            "daily_recap": {
+                "date": "2026-12-20",
+                "session_count": 1,
+                "total_minutes": 25,
+                "highest_stage": "iron",
+                "players": [],
+                "chat_highlights": [
+                    "Bot:私密暗号ALPHA",
+                    "Hakimi:私密暗号BETA",
+                    "我:发现diamond_ore暗号",
+                    "哈基米:私密暗号GAMMA",
+                ],
+                "milestones": [],
+                "last_business_key": "mc-recap:1797724800",
+            },
+        }
+    }
+    legacy_emitted: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    async def _legacy_emit(
+        event_type: str, payload: dict[str, Any] | None = None, **kwargs: Any
+    ) -> None:
+        legacy_emitted.append((event_type, dict(payload or {}), dict(kwargs)))
+
+    now_box[0] = _ts_shanghai(2026, 12, 20, 16, 0)
+    p_legacy = make_unit_mc_plugin(
+        clock=lambda: now_box[0],
+        kv_store=legacy_kv,
+        emit_world_event=_legacy_emit,
+        budget=allow_budget,
+        screen=_pass_screen,
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+        mark_client_connected=True,
+    )
+    try:
+        await p_legacy.brain.load_waypoints()
+        loaded = p_legacy.brain._progression.daily_recap
+        peers, monos = _resolve_daily_chats(loaded)
+        assert peers == [
+            "Bot:私密暗号ALPHA",
+            "Hakimi:私密暗号BETA",
+            "我:发现diamond_ore暗号",
+            "哈基米:私密暗号GAMMA",
+        ]
+        assert monos == []
+        assert _format_public_daily_summary(loaded) is None
+
+        # Follow-up same-day solo monologue still cannot leak or publish while legacy peers exist.
+        await p_legacy.update_snapshot(connected_snapshot(nearby_players=[], updated_at=now_box[0]))
+        p_legacy.brain.record_direct_chat("晚上继续整理营地")
+        now_box[0] += 180.0
+        assert await p_legacy.brain.flush_session_recap(reason="disconnect") is True
+    finally:
+        await p_legacy.close()
+
+    leg_pl, leg_kw = [(pl, kw) for et, pl, kw in legacy_emitted if et == "mc_session_recap"][-1]
+    assert leg_kw["public_summary"] is None
+    assert "patrol_summary" not in leg_pl
+    assert any("Bot:私密暗号ALPHA" in c for c in leg_kw["chat_highlights"])
+    assert any("Hakimi:私密暗号BETA" in c for c in leg_kw["chat_highlights"])
+    assert any("我:发现钻石矿暗号" in c for c in leg_kw["chat_highlights"])
+    assert any("哈基米:私密暗号GAMMA" in c for c in leg_kw["chat_highlights"])
+    assert all("晚上继续整理营地" not in c for c in leg_kw["chat_highlights"])
+
+    # Direct DailyRecapState with legacy untagged chat_highlights also fails closed.
+    direct_legacy = DailyRecapState(
+        date="2026-12-20",
+        session_count=1,
+        total_minutes=10,
+        highest_stage="stone",
+        players=[],
+        chat_highlights=["Bot:机密消息", "我:发现diamond_ore"],
+        milestones=[],
+    )
+    assert _resolve_daily_chats(direct_legacy) == (["Bot:机密消息", "我:发现diamond_ore"], [])
+    assert _format_public_daily_summary(direct_legacy) is None

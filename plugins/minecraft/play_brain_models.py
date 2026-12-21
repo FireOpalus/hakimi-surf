@@ -547,6 +547,8 @@ class DailyRecapState:
     highest_stage: str = ""
     players: list[str] = field(default_factory=list)
     chat_highlights: list[str] = field(default_factory=list)
+    peer_chats: list[str] = field(default_factory=list)
+    self_monologues: list[str] = field(default_factory=list)
     milestones: list[str] = field(default_factory=list)
     last_business_key: str = ""
 
@@ -573,6 +575,8 @@ class RecapBuffer:
     session_started_wall_ts: float | None = None
     session_players: list[str] = field(default_factory=list)
     session_chat_highlights: list[str] = field(default_factory=list)
+    session_peer_chats: list[str] = field(default_factory=list)
+    session_self_monologues: list[str] = field(default_factory=list)
     session_milestones: list[str] = field(default_factory=list)
     session_stage: str = ""
     session_recap_flushed: bool = False
@@ -582,6 +586,8 @@ class RecapBuffer:
         self.session_started_wall_ts = None
         self.session_players.clear()
         self.session_chat_highlights.clear()
+        self.session_peer_chats.clear()
+        self.session_self_monologues.clear()
         self.session_milestones.clear()
         self.session_stage = ""
         self.session_recap_flushed = False

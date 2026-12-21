@@ -899,14 +899,26 @@ class DualMemory:
                     f"ALTER TABLE {table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0"
                 )
 
-    async def _demote_profile_capacity_tx(self, db, member_id: str, slot: str) -> None:
-        """Auto-archive oldest unlocked active profile(s) when active count reaches MAX_ENTRIES."""
+    async def _demote_profile_capacity_tx(self, db, member_id: str, slot: str) -> bool:
+        """Ensure an active slot (< MAX_ENTRIES) is available for ``(member_id, slot)``.
+
+        Returns ``True`` if the profile is already active or an active slot was freed by
+        auto-archiving oldest unlocked active profile(s). Returns ``False`` when all
+        remaining active slots are locked so no space can be freed below ``MAX_ENTRIES``.
+        """
+        async with db.execute(
+            "SELECT 1 FROM member_profiles "
+            "WHERE member_id=? AND slot=? AND deleted=0 AND archived=0",
+            (member_id, slot),
+        ) as cur:
+            if await cur.fetchone():
+                return True
         async with db.execute(
             "SELECT COUNT(*) FROM member_profiles WHERE deleted=0 AND archived=0"
         ) as cur:
             active_count = int((await cur.fetchone())[0])
         if active_count < MAX_ENTRIES:
-            return
+            return True
         excess = active_count - MAX_ENTRIES + 1
         async with db.execute(
             "SELECT member_id, slot FROM member_profiles "
@@ -916,17 +928,40 @@ class DualMemory:
             (member_id, slot, excess),
         ) as cur:
             victims = await cur.fetchall()
-        if victims:
-            await db.executemany(
-                "UPDATE member_profiles SET archived=1 WHERE member_id=? AND slot=?",
-                [(uid, s) for uid, s in victims],
-            )
+        if len(victims) < excess:
+            return False
+        await db.executemany(
+            "UPDATE member_profiles SET archived=1 WHERE member_id=? AND slot=?",
+            [(uid, s) for uid, s in victims],
+        )
+        return True
 
-    async def _demote_chronicle_capacity_tx(self, db, ident: str, active_ids: set[str]) -> None:
-        """Auto-archive lowest-heat unlocked active chronicle(s) instead of dropping new ones."""
-        if ident in active_ids or len(active_ids) < MAX_ENTRIES:
-            return
-        excess = len(active_ids) - MAX_ENTRIES + 1
+    async def _demote_chronicle_capacity_tx(
+        self, db, ident: str, active_ids: set[str] | None = None
+    ) -> bool:
+        """Ensure an active slot (< MAX_ENTRIES) is available for ``ident`` in chronicle_events.
+
+        Returns ``True`` if ``ident`` is already active or an active slot was freed by
+        auto-archiving lowest-heat unlocked active chronicle(s). Returns ``False`` when
+        all remaining active slots are locked so no space can be freed below ``MAX_ENTRIES``.
+        """
+        if active_ids is not None and ident in active_ids:
+            return True
+        async with db.execute(
+            "SELECT 1 FROM chronicle_events WHERE id=? AND deleted=0 AND archived=0",
+            (ident,),
+        ) as cur:
+            if await cur.fetchone():
+                if active_ids is not None:
+                    active_ids.add(ident)
+                return True
+        async with db.execute(
+            "SELECT COUNT(*) FROM chronicle_events WHERE deleted=0 AND archived=0"
+        ) as cur:
+            active_count = int((await cur.fetchone())[0])
+        if active_count < MAX_ENTRIES:
+            return True
+        excess = active_count - MAX_ENTRIES + 1
         async with db.execute(
             "SELECT id FROM chronicle_events "
             "WHERE deleted=0 AND archived=0 AND locked=0 AND id!=? "
@@ -934,13 +969,16 @@ class DualMemory:
             (ident, excess),
         ) as cur:
             victims = [row[0] for row in await cur.fetchall()]
-        if victims:
-            await db.executemany(
-                "UPDATE chronicle_events SET archived=1 WHERE id=?",
-                [(vid,) for vid in victims],
-            )
+        if len(victims) < excess:
+            return False
+        await db.executemany(
+            "UPDATE chronicle_events SET archived=1 WHERE id=?",
+            [(vid,) for vid in victims],
+        )
+        if active_ids is not None:
             for vid in victims:
                 active_ids.discard(vid)
+        return True
 
     async def has_prunable_in_db(
         self,
@@ -1131,15 +1169,13 @@ class DualMemory:
         prof_arch_filter = " AND archived=0" if prof_has_arch else ""
         chron_arch_filter = " AND archived=0" if chron_has_arch else ""
         async with db.execute(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM member_profiles "
-            f"WHERE deleted=0{prof_arch_filter} AND (expires=0 OR expires>?) LIMIT ?)",
-            (now, MAX_ENTRIES),
+            "SELECT COUNT(*) FROM member_profiles "
+            f"WHERE deleted=0{prof_arch_filter} AND (expires=0 OR expires>?)",
+            (now,),
         ) as cur:
             prof_count = (await cur.fetchone())[0]
         async with db.execute(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM chronicle_events "
-            f"WHERE deleted=0{chron_arch_filter} LIMIT ?)",
-            (MAX_ENTRIES,),
+            f"SELECT COUNT(*) FROM chronicle_events WHERE deleted=0{chron_arch_filter}"
         ) as cur:
             chron_count = (await cur.fetchone())[0]
         archived_count = 0
@@ -1166,8 +1202,8 @@ class DualMemory:
                 if prof_count:
                     async with db.execute(
                         "SELECT member_id,slot,payload FROM member_profiles "
-                        f"WHERE deleted=0{prof_arch_filter} AND (expires=0 OR expires>?) LIMIT ?",
-                        (now, MAX_ENTRIES),
+                        f"WHERE deleted=0{prof_arch_filter} AND (expires=0 OR expires>?)",
+                        (now,),
                     ) as cur:
                         for uid, slot, blob in await cur.fetchall():
                             data = self.vault.open(key + f":p:{uid}:{slot}", blob)
@@ -1175,8 +1211,7 @@ class DualMemory:
                 if chron_count:
                     async with db.execute(
                         "SELECT id,payload FROM chronicle_events "
-                        f"WHERE deleted=0{chron_arch_filter} LIMIT ?",
-                        (MAX_ENTRIES,),
+                        f"WHERE deleted=0{chron_arch_filter}"
                     ) as cur:
                         for ident, blob in await cur.fetchall():
                             data = self.vault.open(key + ":e:" + ident, blob)
@@ -1380,6 +1415,14 @@ class DualMemory:
         return result
 
     async def commit(self, message, snapshot, extraction, *, embeddings=None):
+        """Commit extracted profiles and chronicles within one session transaction.
+
+        Strictly preserves the ``MAX_ENTRIES`` active capacity cap for both
+        ``member_profiles`` and ``chronicle_events``. If a new active slot is needed
+        and all ``MAX_ENTRIES`` active entries are locked, the extracted fact is stored
+        with ``archived=1`` so LLM extraction work is preserved in cold archive without
+        breaching the active cap.
+        """
         sem_embeddings: list[bytes | None] = []
         if extraction.chronicles:
             if embeddings is not None:
@@ -1464,15 +1507,19 @@ class DualMemory:
                 ):
                     continue
                 needs_new_slot = old is None or bool(old[3]) or bool(old[4])
+                target_archived = 0
                 if needs_new_slot:
-                    await self._demote_profile_capacity_tx(db, uid, fact.slot)
+                    has_slot = await self._demote_profile_capacity_tx(db, uid, fact.slot)
+                    if not has_slot:
+                        target_archived = 1
                 await db.execute(
                     "INSERT INTO member_profiles("
                     "member_id,slot,payload,expires,locked,deleted,updated,source_id,archived"
-                    ") VALUES (?,?,?,?,0,0,?,?,0) ON "
+                    ") VALUES (?,?,?,?,0,0,?,?,?) ON "
                     "CONFLICT(member_id,slot) "
                     "DO UPDATE SET payload=excluded.payload,expires=excluded.expires,deleted=0,"
-                    "archived=0,updated=excluded.updated,source_id=excluded.source_id "
+                    "archived=excluded.archived,updated=excluded.updated,"
+                    "source_id=excluded.source_id "
                     "WHERE locked=0 AND updated<=excluded.updated",
                     (
                         uid,
@@ -1483,18 +1530,23 @@ class DualMemory:
                         fact_time + fact.valid_days * 86400 if fact.valid_days else 0,
                         fact_time,
                         snapshot["id"],
+                        target_archived,
                     ),
                 )
             is_owner_dm = message.kind == "private" and bound_owner(message, self.s)
             owner_commitments: list[tuple[str, str, float]] = []
             async with db.execute(
-                "SELECT id,payload,locked,deleted,archived,vector FROM chronicle_events"
+                "SELECT id,payload,locked,deleted,archived,vector,updated FROM chronicle_events"
             ) as cur:
                 existing = await cur.fetchall()
             active_ids = {r[0] for r in existing if not r[3] and not r[4]}
+            existing_meta: dict[str, tuple[int, float]] = {
+                r[0]: (int(r[2]), float(r[6])) for r in existing
+            }
             locked_rows = [r for r in existing if r[2]]
             tombstone_cache: dict[str, tuple[set[int], bytes]] = {}
             sem_tombstone_gate = doc_doc_cos_threshold(0.78, self._embedding_model())
+            snap_ts = float(snapshot["created"])
             for fact_idx, fact in enumerate(extraction.chronicles):
                 if any(seq not in rows for seq in fact.evidence_seqs) or any(
                     len(t) > 40 for t in fact.tags
@@ -1503,11 +1555,22 @@ class DualMemory:
                 ident = self.vault.digest(
                     "chronicle-topic", key, fact.category, fact.topic.strip().lower()
                 )[:24]
+                old_meta = existing_meta.get(ident)
+                if old_meta is not None and (old_meta[0] or old_meta[1] > snap_ts):
+                    continue
                 fact_vec: bytes | None = None
                 fact_sem_vec = sem_embeddings[fact_idx] if fact_idx < len(sem_embeddings) else None
                 fact_seqs = set(fact.evidence_seqs)
                 blocked = False
-                for old_id, blob, locked, deleted, _archived, old_vector in locked_rows:
+                for (
+                    old_id,
+                    blob,
+                    locked,
+                    deleted,
+                    _archived,
+                    old_vector,
+                    _old_updated,
+                ) in locked_rows:
                     if not locked:
                         continue
                     if old_id == ident:
@@ -1542,35 +1605,38 @@ class DualMemory:
                             break
                 if blocked:
                     continue
-                await self._demote_chronicle_capacity_tx(db, ident, active_ids)
+                has_slot = await self._demote_chronicle_capacity_tx(db, ident, active_ids)
+                target_archived = 0 if has_slot else 1
                 data = fact.model_dump()
                 packed = (
                     fact_sem_vec
                     if fact_sem_vec is not None
                     else vector(fact.text + " " + " ".join(fact.tags))
                 )
-                await db.execute(
+                cur = await db.execute(
                     "INSERT INTO chronicle_events("
                     "id,payload,vector,heat,created,updated,locked,deleted,source_id,archived"
-                    ") VALUES (?,?,?,1,?,?,0,0,?,0) ON "
+                    ") VALUES (?,?,?,1,?,?,0,0,?,?) ON "
                     "CONFLICT(id) DO UPDATE SET "
                     "payload=excluded.payload,vector=excluded.vector,heat=MIN(heat+1,100),"
-                    "updated=excluded.updated,deleted=0,archived=0,"
+                    "updated=excluded.updated,deleted=0,archived=excluded.archived,"
                     "source_id=excluded.source_id WHERE locked=0 AND updated<=excluded.updated",
                     (
                         ident,
                         self.vault.seal(key + ":e:" + ident, data),
                         seal_vector_blob(self.vault, key + ":v:" + ident, packed),
-                        snapshot["created"],
-                        snapshot["created"],
+                        snap_ts,
+                        snap_ts,
                         snapshot["id"],
+                        target_archived,
                     ),
                 )
-                active_ids.add(ident)
-                if is_owner_dm and fact.category in {"open_question", "consensus"}:
-                    owner_commitments.append(
-                        (ident, f"{fact.topic}: {fact.text}", float(snapshot["created"]))
-                    )
+                if (cur.rowcount or 0) > 0:
+                    existing_meta[ident] = (0, snap_ts)
+                    if target_archived == 0:
+                        active_ids.add(ident)
+                    if is_owner_dm and fact.category in {"open_question", "consensus"}:
+                        owner_commitments.append((ident, f"{fact.topic}: {fact.text}", snap_ts))
             await db.execute("UPDATE memory_control SET ready=1")
             await db.execute("UPDATE rolling_state SET version=version+1")
             await db.executemany(
@@ -1611,7 +1677,14 @@ class DualMemory:
         created_at: float | None = None,
         embedding: bytes | None = None,
     ) -> bool:
-        """Record or update an encrypted chronicle entry directly without LLM extraction."""
+        """Record or update an encrypted chronicle entry directly without LLM extraction.
+
+        Strictly enforces the ``MAX_ENTRIES`` active capacity cap: if a new active slot is
+        required and all ``MAX_ENTRIES`` active entries are locked, returns ``False`` without
+        modifying the database or bumping ``rolling_state.version``. Stale replays
+        (``created_at < updated``) and locked entries likewise return ``False`` before any
+        capacity eviction.
+        """
         if not isinstance(topic, str) or not isinstance(text, str):
             return False
         clean_topic = topic.strip()
@@ -1693,13 +1766,17 @@ class DualMemory:
             await self._purge_reclaimable_entries_tx(db, ts)
             ident = self.vault.digest("chronicle-topic", key, category, clean_topic.lower())[:24]
             async with db.execute(
-                "SELECT id,payload,locked,deleted,archived,vector FROM chronicle_events"
+                "SELECT id,payload,locked,deleted,archived,vector,updated FROM chronicle_events"
             ) as cur:
                 existing = await cur.fetchall()
             active_ids = {r[0] for r in existing if not r[3] and not r[4]}
+            existing_by_id = {r[0]: r for r in existing}
+            old_row = existing_by_id.get(ident)
+            if old_row is not None and (old_row[2] or float(old_row[6]) > ts):
+                return False
             text_vec = vector(clean_text)
             sem_tombstone_gate = doc_doc_cos_threshold(0.78, self._embedding_model())
-            for old_id, _blob, locked, deleted, _archived, old_vector in existing:
+            for old_id, _blob, locked, deleted, _archived, old_vector, _old_updated in existing:
                 if not locked:
                     continue
                 if old_id == ident:
@@ -1714,7 +1791,8 @@ class DualMemory:
                             return False
                     elif similarity(old_raw, text_vec) >= 0.78:
                         return False
-            await self._demote_chronicle_capacity_tx(db, ident, active_ids)
+            if not await self._demote_chronicle_capacity_tx(db, ident, active_ids):
+                return False
             data = {
                 "topic": clean_topic,
                 "category": category,
@@ -1725,7 +1803,7 @@ class DualMemory:
             packed = (
                 sem_vec if sem_vec is not None else vector(clean_text + " " + " ".join(clean_tags))
             )
-            await db.execute(
+            cur = await db.execute(
                 "INSERT INTO chronicle_events("
                 "id,payload,vector,heat,created,updated,locked,deleted,source_id,archived"
                 ") VALUES (?,?,?,1,?,?,0,0,?,0) ON "
@@ -1742,6 +1820,8 @@ class DualMemory:
                     clean_source,
                 ),
             )
+            if (cur.rowcount or 0) <= 0:
+                return False
             await db.execute("UPDATE memory_control SET ready=1")
             await db.execute("UPDATE rolling_state SET version=version+1")
         self.index.discard(key)
@@ -1801,6 +1881,39 @@ class DualMemory:
                 }:
                     raise Rejected("memory_entry_invalid")
                 entry = entries[ident]
+                # Read live row flags from DB so multi-edit batches (including prior
+                # auto-archives in the same transaction) compute exact state transitions.
+                if ident.startswith("p:"):
+                    _, uid, slot = ident.split(":", 2)
+                    async with db.execute(
+                        "SELECT locked,deleted,archived,expires FROM member_profiles "
+                        "WHERE member_id=? AND slot=?",
+                        (uid, slot),
+                    ) as cur:
+                        live_row = await cur.fetchone()
+                    if live_row is None:
+                        raise Rejected("memory_entry_invalid")
+                    cur_locked, cur_deleted, cur_archived, cur_expires = (
+                        bool(live_row[0]),
+                        bool(live_row[1]),
+                        bool(live_row[2]),
+                        live_row[3],
+                    )
+                else:
+                    eid = ident[2:]
+                    async with db.execute(
+                        "SELECT locked,deleted,archived FROM chronicle_events WHERE id=?",
+                        (eid,),
+                    ) as cur:
+                        live_row = await cur.fetchone()
+                    if live_row is None:
+                        raise Rejected("memory_entry_invalid")
+                    cur_locked, cur_deleted, cur_archived = (
+                        bool(live_row[0]),
+                        bool(live_row[1]),
+                        bool(live_row[2]),
+                    )
+                    cur_expires = 0
                 data = {
                     k: v
                     for k, v in entry.items()
@@ -1824,31 +1937,35 @@ class DualMemory:
                 if action == "delete":
                     data["text"] = ""
                 if action in {"archive", "unarchive"}:
-                    locked = int(bool(entry["locked"]))
-                    deleted = int(bool(entry["deleted"]))
+                    locked = int(cur_locked)
+                    deleted = int(cur_deleted)
                     archived = int(action == "archive")
                 else:
                     locked = int(action != "unlock")
-                    deleted = int(action == "delete" or (action == "unlock" and entry["deleted"]))
-                    archived = 0 if action == "edit" else int(bool(entry.get("archived", False)))
+                    deleted = int(action == "delete" or (action == "unlock" and cur_deleted))
+                    archived = 0 if action in {"edit", "delete"} else int(cur_archived)
+                was_active = (not cur_deleted) and (not cur_archived)
+                will_be_active = (not deleted) and (not archived)
                 payload = self.vault.seal(key + ":" + ident, data)
                 if ident.startswith("p:"):
-                    _, uid, slot = ident.split(":")
-                    expiry = edit.get("expires", 0) if action == "edit" else entry["expires"]
+                    expiry = edit.get("expires", 0) if action == "edit" else cur_expires
                     if (
                         slot == "state"
                         and action == "edit"
                         and not time.time() < expiry <= time.time() + 14 * 86400
                     ):
                         raise Rejected("memory_state_expiry_required")
+                    if will_be_active and not was_active:
+                        if not await self._demote_profile_capacity_tx(db, uid, slot):
+                            raise Rejected("memory_capacity_full")
                     await db.execute(
                         "UPDATE member_profiles SET "
                         "payload=?,expires=?,locked=?,deleted=?,archived=?,updated=? "
                         "WHERE member_id=? AND slot=?",
                         (payload, expiry, locked, deleted, archived, time.time(), uid, slot),
                     )
+                    entry["expires"] = expiry
                 else:
-                    eid = ident[2:]
                     if action == "edit":
                         packed = sem_edit_vecs.get(ident) or vector(data["text"])
                         vec = seal_vector_blob(self.vault, key + ":v:" + eid, packed)
@@ -1857,11 +1974,19 @@ class DualMemory:
                             "SELECT vector FROM chronicle_events WHERE id=?", (eid,)
                         ) as cur:
                             vec = (await cur.fetchone())[0]
+                    if will_be_active and not was_active:
+                        if not await self._demote_chronicle_capacity_tx(db, eid):
+                            raise Rejected("memory_capacity_full")
                     await db.execute(
                         "UPDATE chronicle_events SET "
                         "payload=?,vector=?,locked=?,deleted=?,archived=?,updated=? WHERE id=?",
                         (payload, vec, locked, deleted, archived, time.time(), eid),
                     )
+                entry["locked"] = bool(locked)
+                entry["deleted"] = bool(deleted)
+                entry["archived"] = bool(archived)
+                if action in {"edit", "delete"}:
+                    entry["text"] = data["text"]
             await db.execute("UPDATE rolling_state SET version=version+1")
         self.index.discard(key)
         self._stats_cache.pop(key, None)

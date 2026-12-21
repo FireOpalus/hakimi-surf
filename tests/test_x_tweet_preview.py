@@ -7,8 +7,10 @@ import json
 from types import SimpleNamespace
 from typing import Any
 
+import aiohttp
 import httpx
 import pytest
+from aiohttp.base_protocol import BaseProtocol
 
 from hakimi.bot_server import assemble_chat_input
 from hakimi.debounce_policy import DebounceConfig
@@ -418,25 +420,49 @@ async def test_remote_plugin_bus_preview_links_preserves_x_fields_and_sanitizes_
         ]
 
 
+def _chunked_stream_reader(chunks: list[bytes]) -> aiohttp.StreamReader:
+    """Build a real aiohttp.StreamReader delivering one chunk per event-loop tick."""
+    loop = asyncio.get_running_loop()
+    protocol = BaseProtocol(loop=loop)
+    protocol.connection_made(
+        SimpleNamespace(
+            pause_reading=lambda: None,
+            resume_reading=lambda: None,
+            is_closing=lambda: False,
+            get_extra_info=lambda *_a, **_kw: None,
+        )
+    )
+    reader = aiohttp.StreamReader(protocol, limit=2**16, loop=loop)
+
+    async def _feed() -> None:
+        for chunk in chunks:
+            reader.feed_data(chunk)
+            await asyncio.sleep(0)
+        reader.feed_eof()
+
+    asyncio.create_task(_feed())
+    return reader
+
+
+def _split_bytes(data: bytes, chunk_size: int) -> list[bytes]:
+    return [data[i : i + chunk_size] for i in range(0, len(data), chunk_size)]
+
+
 @pytest.mark.asyncio
 async def test_local_fallback_preview_links_resolves_x_via_fx_then_vx(monkeypatch):
     seen_urls: list[str] = []
 
     class _FakeResp:
-        def __init__(self, status: int, body: bytes, ctype: str = "application/json"):
+        def __init__(self, status: int, chunks: list[bytes], ctype: str = "application/json"):
             self.status = status
             self.headers = {"Content-Type": ctype, "Content-Encoding": "identity"}
-            self._body = body
-            self.content = self
+            self.content = _chunked_stream_reader(chunks)
 
         async def __aenter__(self):
             return self
 
         async def __aexit__(self, *_a):
             return None
-
-        async def read(self, _n: int):
-            return self._body
 
     class _FakeSession:
         def __init__(self, **kwargs):
@@ -451,9 +477,10 @@ async def test_local_fallback_preview_links_resolves_x_via_fx_then_vx(monkeypatc
         def get(self, url: str, **_kw):
             seen_urls.append(url)
             if "api.fxtwitter.com" in url:
-                return _FakeResp(503, b"unavailable", "text/plain")
+                return _FakeResp(503, [b"unavailable"], "text/plain")
             if "api.vxtwitter.com" in url:
-                return _FakeResp(200, json.dumps(_sample_vx_payload()).encode("utf-8"))
+                payload_bytes = json.dumps(_sample_vx_payload()).encode("utf-8")
+                return _FakeResp(200, _split_bytes(payload_bytes, 37))
             raise AssertionError(f"unexpected local fetch: {url}")
 
     monkeypatch.setattr("hakimi.link_preview.aiohttp.ClientSession", _FakeSession)
@@ -466,6 +493,118 @@ async def test_local_fallback_preview_links_resolves_x_via_fx_then_vx(monkeypatc
     assert previews[0]["x_tweet_id"] == "2134396218159878492"
     assert any("api.fxtwitter.com" in u for u in seen_urls)
     assert any("api.vxtwitter.com" in u for u in seen_urls)
+
+
+@pytest.mark.asyncio
+async def test_local_link_preview_real_aiohttp_stream_reader_chunked_and_bounds(monkeypatch):
+    """Verify real multi-chunk aiohttp.StreamReader reads to EOF with strict/non-strict caps."""
+    fx_bytes = json.dumps(_sample_fx_payload()).encode("utf-8")
+    vx_bytes = json.dumps(_sample_vx_payload()).encode("utf-8")
+    # Pad valid JSON to exact 131_072 byte boundary and 131_073 byte overflow.
+    exact_fx_bytes = fx_bytes + b" " * (131_072 - len(fx_bytes))
+    assert len(exact_fx_bytes) == 131_072
+    oversized_fx_bytes = exact_fx_bytes + b" "
+    assert len(oversized_fx_bytes) == 131_073
+
+    mode = {"fx": "chunked_ok"}
+
+    class _StreamResp:
+        def __init__(self, status: int, chunks: list[bytes], ctype: str):
+            self.status = status
+            self.headers = {"Content-Type": ctype, "Content-Encoding": "identity"}
+            self.content = _chunked_stream_reader(chunks)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return None
+
+    class _StreamSession:
+        def __init__(self, **kwargs):
+            self.connector = kwargs["connector"]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            await self.connector.close()
+
+        def get(self, url: str, **_kw):
+            if "api.fxtwitter.com" in url:
+                if mode["fx"] == "chunked_ok":
+                    return _StreamResp(200, _split_bytes(fx_bytes, 29), "application/json")
+                if mode["fx"] == "exact_limit":
+                    return _StreamResp(200, _split_bytes(exact_fx_bytes, 4096), "application/json")
+                if mode["fx"] == "oversized":
+                    return _StreamResp(
+                        200, _split_bytes(oversized_fx_bytes, 4096), "application/json"
+                    )
+            if "api.vxtwitter.com" in url:
+                return _StreamResp(200, _split_bytes(vx_bytes, 31), "application/json")
+            if "chunked.example/small" in url:
+                html_chunks = [
+                    b"<!doctype html><html>",
+                    b"<head><meta charset='utf-8'>",
+                    b"<title>Chunked ",
+                    b"HTML Title</title>",
+                    b'<meta name="description" content="Split across chunks">',
+                    b"</head><body>ok</body></html>",
+                ]
+                return _StreamResp(200, html_chunks, "text/html; charset=utf-8")
+            if "chunked.example/large" in url:
+                head = (
+                    b"<html><head><title>Large Page Title</title>"
+                    b'<meta name="description" content="Head fits in 32 KiB"></head><body>'
+                )
+                return _StreamResp(
+                    200,
+                    [head[:25], head[25:], b"A" * 20_000, b"B" * 30_000, b"</body></html>"],
+                    "text/html; charset=utf-8",
+                )
+            raise AssertionError(f"unexpected URL: {url}")
+
+    monkeypatch.setattr("hakimi.link_preview.aiohttp.ClientSession", _StreamSession)
+
+    # 0. Sanity-check that single aiohttp.StreamReader.read(131_072) only returns chunk 1,
+    #    confirming the test truly exercises multi-chunk looping rather than single-shot reads.
+    probe_chunks = _split_bytes(fx_bytes, 29)
+    assert len(probe_chunks) > 5
+    first_chunk_only = await _chunked_stream_reader(probe_chunks).read(131_072)
+    assert first_chunk_only == probe_chunks[0]
+
+    # 1. Multi-chunk FixTweet JSON reads all chunks to EOF cleanly.
+    p_fx = await preview_links(
+        "https://x.com/SicongJiang25/status/2134396218159878492", budget_seconds=2.0
+    )
+    assert len(p_fx) == 1
+    assert p_fx[0]["provider"] == "fxtwitter"
+    assert "哈基米 theme" in p_fx[0]["x_summary"]
+
+    # 2. Exact 131_072 byte FixTweet JSON succeeds.
+    mode["fx"] = "exact_limit"
+    p_exact = await preview_links(
+        "https://x.com/SicongJiang25/status/2134396218159878492", budget_seconds=2.0
+    )
+    assert len(p_exact) == 1
+    assert p_exact[0]["provider"] == "fxtwitter"
+
+    # 3. 131_073 byte (1 byte over cap) FixTweet JSON aborts strictly and falls back to VxTwitter!
+    mode["fx"] = "oversized"
+    p_over = await preview_links(
+        "https://x.com/SicongJiang25/status/2134396218159878492", budget_seconds=2.0
+    )
+    assert len(p_over) == 1
+    assert p_over[0]["provider"] == "vxtwitter"
+
+    # 4. Chunked HTML reads past chunk 1 until EOF, and oversized HTML parses first 32 KiB cleanly.
+    p_html = await preview_links(
+        "https://chunked.example/small 和 https://chunked.example/large", budget_seconds=2.0
+    )
+    assert p_html == [
+        {"title": "Chunked HTML Title", "description": "Split across chunks"},
+        {"title": "Large Page Title", "description": "Head fits in 32 KiB"},
+    ]
 
 
 # ---------------------------------------------------------------------------

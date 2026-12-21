@@ -39,6 +39,7 @@ from .play_brain_recap import (
     _merge_daily_milestones,
     _merge_unique_bounded,
     _pick_higher_stage,
+    _resolve_daily_chats,
 )
 
 log = logging.getLogger("hakimi_plugin_minecraft")
@@ -402,15 +403,27 @@ class _PlayBrainProgressionMixin:
                 if clean_p and clean_p not in loaded_players:
                     loaded_players.append(clean_p)
 
-        loaded_chats: list[str] = []
-        raw_chats = raw_daily.get("chat_highlights")
-        if isinstance(raw_chats, list):
-            for rc in raw_chats[-_MAX_DAILY_RECAP_CHATS:]:
-                if not isinstance(rc, str):
-                    continue
-                clean_c = _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(rc))).strip()[:100]
-                if clean_c and clean_c not in loaded_chats:
-                    loaded_chats.append(clean_c)
+        def _load_chat_list(raw_val: Any) -> list[str]:
+            out: list[str] = []
+            if isinstance(raw_val, list):
+                for rc in raw_val[-_MAX_DAILY_RECAP_CHATS:]:
+                    if not isinstance(rc, str):
+                        continue
+                    clean_c = _COLLAPSE_WS_RE.sub(" ", _scrub_patterns(_clean_text(rc))).strip()[
+                        :100
+                    ]
+                    if clean_c and clean_c not in out:
+                        out.append(clean_c)
+            return out
+
+        loaded_legacy_chats = _load_chat_list(raw_daily.get("chat_highlights"))
+        loaded_peer_chats = _merge_unique_bounded(
+            _load_chat_list(raw_daily.get("peer_chats")),
+            loaded_legacy_chats,
+            limit=_MAX_DAILY_RECAP_CHATS,
+            keep_tail=True,
+        )
+        loaded_self_monologues = _load_chat_list(raw_daily.get("self_monologues"))
 
         loaded_milestones: list[str] = []
         raw_ms = raw_daily.get("milestones")
@@ -436,7 +449,9 @@ class _PlayBrainProgressionMixin:
                 total_minutes=total_mins,
                 highest_stage=highest_stage,
                 players=loaded_players,
-                chat_highlights=loaded_chats,
+                chat_highlights=list(loaded_peer_chats),
+                peer_chats=loaded_peer_chats,
+                self_monologues=loaded_self_monologues,
                 milestones=_merge_daily_milestones(
                     (), loaded_milestones, limit=_MAX_DAILY_RECAP_MILESTONES
                 ),
@@ -445,6 +460,19 @@ class _PlayBrainProgressionMixin:
             return
 
         # Same date: merge persisted KV with live in-memory state without losing either side.
+        cur_peer_chats, cur_self_monologues = _resolve_daily_chats(cur)
+        merged_peer_chats = _merge_unique_bounded(
+            loaded_peer_chats,
+            cur_peer_chats,
+            limit=_MAX_DAILY_RECAP_CHATS,
+            keep_tail=True,
+        )
+        merged_self_monologues = _merge_unique_bounded(
+            loaded_self_monologues,
+            cur_self_monologues,
+            limit=_MAX_DAILY_RECAP_CHATS,
+            keep_tail=True,
+        )
         self._progression.daily_recap = DailyRecapState(
             date=raw_date,
             session_count=max(cur.session_count, sess_cnt),
@@ -453,9 +481,9 @@ class _PlayBrainProgressionMixin:
             players=_merge_unique_bounded(
                 loaded_players, cur.players, limit=_MAX_DAILY_RECAP_PLAYERS, keep_tail=False
             ),
-            chat_highlights=_merge_unique_bounded(
-                loaded_chats, cur.chat_highlights, limit=_MAX_DAILY_RECAP_CHATS, keep_tail=True
-            ),
+            chat_highlights=list(merged_peer_chats),
+            peer_chats=merged_peer_chats,
+            self_monologues=merged_self_monologues,
             milestones=_merge_daily_milestones(
                 loaded_milestones, cur.milestones, limit=_MAX_DAILY_RECAP_MILESTONES
             ),
@@ -503,13 +531,16 @@ class _PlayBrainProgressionMixin:
         }
         dr = p.daily_recap
         if dr.date and _DAILY_RECAP_DATE_RE.fullmatch(dr.date):
+            peer_chats, self_monologues = _resolve_daily_chats(dr)
             payload["daily_recap"] = {
                 "date": dr.date,
                 "session_count": max(0, min(99, int(dr.session_count))),
                 "total_minutes": max(0, min(1440, int(dr.total_minutes))),
                 "highest_stage": dr.highest_stage,
                 "players": list(dr.players[:_MAX_DAILY_RECAP_PLAYERS]),
-                "chat_highlights": list(dr.chat_highlights[-_MAX_DAILY_RECAP_CHATS:]),
+                "chat_highlights": list(peer_chats[-_MAX_DAILY_RECAP_CHATS:]),
+                "peer_chats": list(peer_chats[-_MAX_DAILY_RECAP_CHATS:]),
+                "self_monologues": list(self_monologues[-_MAX_DAILY_RECAP_CHATS:]),
                 "milestones": list(dr.milestones[:_MAX_DAILY_RECAP_MILESTONES]),
                 "last_business_key": dr.last_business_key[:80],
             }

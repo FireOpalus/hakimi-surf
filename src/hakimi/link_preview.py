@@ -192,6 +192,57 @@ def public_url(url):
     )
 
 
+async def _read_bounded_content(
+    content: Any,
+    max_bytes: int,
+    *,
+    strict: bool,
+    chunk_size: int = 8192,
+) -> bytes | None:
+    """Read an aiohttp response stream in bounded chunks until EOF (or max_bytes).
+
+    - When ``strict=True``: reads until EOF and returns ``None`` if total raw bytes
+      exceed ``max_bytes``.
+    - When ``strict=False``: accumulates chunks until EOF or ``max_bytes`` bytes,
+      returning the bounded prefix without failing on oversized bodies.
+    """
+    if max_bytes <= 0:
+        return b""
+    # Real aiohttp StreamReader / EmptyStreamReader (and streaming test doubles)
+    # expose iter_chunked/at_eof and return b"" at EOF across repeated read(n) calls.
+    if callable(getattr(content, "iter_chunked", None)) or callable(
+        getattr(content, "at_eof", None)
+    ):
+        buf = bytearray()
+        while True:
+            remaining = max_bytes - len(buf)
+            if remaining <= 0:
+                if not strict:
+                    break
+                extra = await content.read(1)
+                if extra:
+                    return None
+                break
+            to_read = min(chunk_size, remaining + (1 if strict else 0))
+            chunk = await content.read(to_read)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                if strict:
+                    return None
+                del buf[max_bytes:]
+                break
+        return bytes(buf)
+    # Single-shot fallback for minimal unit-test stubs that only implement stateless read(n).
+    chunk = await content.read(max_bytes + 1 if strict else max_bytes)
+    if not chunk:
+        return b""
+    if len(chunk) > max_bytes:
+        return None if strict else bytes(chunk[:max_bytes])
+    return bytes(chunk)
+
+
 def _decode_bytes(raw: bytes, encoding: str, *, max_length: int = 65536) -> bytes:
     enc = encoding.strip().lower()
     if enc == "gzip":
@@ -326,7 +377,11 @@ async def preview_links(
                                 tok in ctype for tok in ("application/json", "text/json", "+json")
                             ):
                                 break
-                            raw = await response.content.read(131_072)
+                            raw = await _read_bounded_content(
+                                response.content, 131_072, strict=True
+                            )
+                            if not raw:
+                                break
                             decoded = _decode_bytes(
                                 raw,
                                 response.headers.get("Content-Encoding", "identity"),
@@ -367,7 +422,9 @@ async def preview_links(
                         token in ctype for token in ("text/html", "application/xhtml+xml")
                     ):
                         return None
-                    raw = await response.content.read(32768)
+                    raw = await _read_bounded_content(response.content, 32768, strict=False)
+                    if not raw:
+                        return None
                     text_body = _decode_html(
                         raw, response.headers.get("Content-Encoding", "identity"), ctype
                     )

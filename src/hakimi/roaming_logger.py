@@ -379,9 +379,10 @@ class PatrolDiary:
                 "INSERT INTO roaming_summaries VALUES (?,?,NULL,'attempted',?)",
                 (day, self.store.vault.digest("diary-input", payload), now),
             )
-            if not payload["chat_excerpts"] and not (
+            is_public_summary = not payload["chat_excerpts"] and not (
                 self.s.roaming_enabled and counts.get("private_chat")
-            ):
+            )
+            if is_public_summary:
                 await self.store.db.execute(
                     "INSERT OR IGNORE INTO roaming_public_summaries(day) VALUES (?)", (day,)
                 )
@@ -413,7 +414,7 @@ class PatrolDiary:
                     (self.store.vault.seal(key, summary), day),
                 )
             self._mark_day_dirty(day)
-            if summary:
+            if summary and is_public_summary:
                 try:
                     memory_hub = self._resolve_memory_hub()
                     if memory_hub is not None and hasattr(memory_hub, "record_self_experience"):
