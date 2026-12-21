@@ -183,7 +183,7 @@ for path in ("admission", "moderation", "longnick", "bili-account", "bili-accoun
             assert data["attempts_today"] == 0 and data["remote_cleanup_pending"] == 0
         elif path == "filter":
             assert data["config"]["injection_threshold"] == 0.78
-            assert data["config"]["reply_threshold"] == 0.42
+            assert data["config"]["reply_threshold"] == 0.55
         elif path == "decision-audit":
             assert data == []
         elif path == "budget":
