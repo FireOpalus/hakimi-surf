@@ -686,6 +686,36 @@ class Settings(BaseSettings):
     roaming_group_ids: set[str] = Field(default_factory=set)
     roaming_max_events_per_day: int = Field(default=2000, ge=10, le=10000)
     roaming_max_bytes: int = Field(default=2_097_152, ge=32_768, le=4_194_304)
+    automation_bridge_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "AUTOMATION_BRIDGE_ENABLED", "HAKIMI_AUTOMATION_BRIDGE_ENABLED"
+        ),
+    )
+    automation_diary_skip_paid_llm: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "AUTOMATION_DIARY_SKIP_PAID_LLM", "HAKIMI_AUTOMATION_DIARY_SKIP_PAID_LLM"
+        ),
+    )
+    automation_bridge_export_interval_seconds: int = Field(
+        default=1800,
+        ge=300,
+        le=86400,
+        validation_alias=AliasChoices(
+            "AUTOMATION_BRIDGE_EXPORT_INTERVAL_SECONDS",
+            "HAKIMI_AUTOMATION_BRIDGE_EXPORT_INTERVAL_SECONDS",
+        ),
+    )
+    automation_bridge_inbox_interval_seconds: int = Field(
+        default=600,
+        ge=60,
+        le=86400,
+        validation_alias=AliasChoices(
+            "AUTOMATION_BRIDGE_INBOX_INTERVAL_SECONDS",
+            "HAKIMI_AUTOMATION_BRIDGE_INBOX_INTERVAL_SECONDS",
+        ),
+    )
     qq_enabled: bool = False
     qq_app_id: str = Field(default="", pattern=r"^[0-9]{0,32}$")
     qq_app_secret: SecretStr = SecretStr("")

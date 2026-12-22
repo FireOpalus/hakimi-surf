@@ -134,6 +134,19 @@ from .admin_session_routes import (
     sessions,
 )
 from .admin_session_routes import router as session_router
+from .automation_admin import (
+    AutomationConfigBody,
+    AutomationReceiptsQueryBody,
+    AutomationSyncBody,
+    automation_bridge_config,
+    automation_bridge_export,
+    automation_bridge_ingest,
+    automation_bridge_receipts,
+    automation_bridge_receipts_query,
+    automation_bridge_status,
+    automation_bridge_sync,
+)
+from .automation_admin import router as automation_router
 
 ADMIN_PAGE_URL = "http://hakimi-admin:8080/admin"
 
@@ -141,11 +154,15 @@ router = APIRouter()
 router.include_router(dashboard_router)
 router.include_router(policy_router)
 router.include_router(session_router)
+router.include_router(automation_router)
 
 __all__ = [
     "ADMIN_PAGE_URL",
     "AccountBalanceBody",
     "AdmissionChange",
+    "AutomationConfigBody",
+    "AutomationReceiptsQueryBody",
+    "AutomationSyncBody",
     "BotChange",
     "BotThresholdConfig",
     "DeepSeekCredentialsBody",
@@ -170,6 +187,13 @@ __all__ = [
     "add_subscription",
     "admission",
     "allowed_activity_group",
+    "automation_bridge_config",
+    "automation_bridge_export",
+    "automation_bridge_ingest",
+    "automation_bridge_receipts",
+    "automation_bridge_receipts_query",
+    "automation_bridge_status",
+    "automation_bridge_sync",
     "body",
     "bot_change",
     "bot_thresholds",

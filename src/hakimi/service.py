@@ -316,6 +316,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         self.db_backup = self.modules.systems["database_backup"].backup
         self.surf_mirror = self.modules.systems["surf_mirror"].mirror
         self.memory_mirror = self.modules.systems["group_memory_mirror"].mirror
+        self.automation_bridge = self.modules.systems["automation_bridge"].bridge
         self.notebook = self.modules.systems["owner_notebook"].snapshot
         self.cloud_memory = self.modules.systems["owner_notebook"].cloud_memory
         self.drive = self.drive_sync.drive

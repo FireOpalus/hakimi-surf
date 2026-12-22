@@ -22,6 +22,9 @@ UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
 FILE_FIELDS = "id,name,parents,mimeType,trashed,appProperties"
 VERSIONED_FILE_FIELDS = FILE_FIELDS + ",md5Checksum,version,headRevisionId"
 MAX_DIARY_UPLOAD_BYTES = 4_500_000
+MAX_AUTOMATION_JSON_BYTES = 262144
+_AUTOMATION_FILENAME_RE = re.compile(r"^automation-[a-z0-9-]{1,40}\.json\Z")
+_AUTOMATION_SLOT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 
 
 def _normalize_v3_meta(meta: dict[str, Any]) -> tuple[str, str, str]:
@@ -416,6 +419,202 @@ class FolderDrive(DriveAuth):
                 content=data,
             )
         return self._validate_memory_file(result, scope)
+
+    def _validate_automation_identity(self, slot: str, filename: str) -> tuple[str, str]:
+        if (
+            not isinstance(slot, str)
+            or not _AUTOMATION_SLOT_RE.fullmatch(slot)
+            or not isinstance(filename, str)
+            or not _AUTOMATION_FILENAME_RE.fullmatch(filename)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", self.marker)
+        ):
+            raise Rejected("drive_invalid_identity")
+        return slot, filename
+
+    def _validate_automation_file(self, item: Any, slot: str, filename: str) -> str:
+        if not isinstance(item, dict):
+            raise Rejected("drive_file_outside_scope")
+        file_id = item.get("id", "")
+        props = item.get("appProperties")
+        if (
+            not isinstance(file_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", file_id)
+            or item.get("parents") != [self.folder]
+            or item.get("trashed", False)
+            or item.get("name") != filename
+            or item.get("mimeType") != "application/json"
+            or not isinstance(props, dict)
+            or props.get("hakimi_automation_bridge") != self.marker
+            or props.get("hakimi_automation_slot") != slot
+        ):
+            raise Rejected("drive_file_outside_scope")
+        return file_id
+
+    async def automation_head(self, slot: str, filename: str) -> dict[str, Any] | None:
+        self._validate_automation_identity(slot, filename)
+        await self.validate_folder()
+        listing, _ = await self._json(
+            "GET",
+            API,
+            params={
+                "q": (
+                    f"'{self.folder}' in parents and trashed = false and name = '{filename}' "
+                    f"and appProperties has {{ key='hakimi_automation_bridge' "
+                    f"and value='{self.marker}' }} "
+                    f"and appProperties has {{ key='hakimi_automation_slot' and value='{slot}' }}"
+                ),
+                "fields": f"nextPageToken,incompleteSearch,files({FILE_FIELDS})",
+                "pageSize": "2",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+                "corpora": "user",
+            },
+        )
+        files = listing.get("files")
+        if (
+            not isinstance(files, list)
+            or len(files) > 1
+            or listing.get("nextPageToken")
+            or listing.get("incompleteSearch")
+        ):
+            raise Rejected("drive_ambiguous_file")
+        if not files:
+            return None
+        ident = self._validate_automation_file(files[0], slot, filename)
+        meta, etag = await self._json(
+            "GET",
+            API + "/" + ident,
+            params={
+                "fields": FILE_FIELDS + ",md5Checksum,size,version,headRevisionId",
+                "supportsAllDrives": "true",
+            },
+        )
+        if self._validate_automation_file(meta, slot, filename) != ident:
+            raise Rejected("drive_file_outside_scope")
+        etag = etag.strip() if isinstance(etag, str) else ""
+        if not etag:
+            etag = _synthesize_v3_etag(meta)
+        return {
+            "id": ident,
+            "etag": etag,
+            "md5": meta.get("md5Checksum"),
+            "size": meta.get("size"),
+        }
+
+    async def read_automation_json(self, slot: str, filename: str, head: dict[str, Any]) -> bytes:
+        self._validate_automation_identity(slot, filename)
+        if (
+            not isinstance(head, dict)
+            or not isinstance(head.get("id"), str)
+            or not isinstance(head.get("etag"), str)
+            or not head["etag"].strip()
+        ):
+            raise Rejected("drive_etag_conflict")
+        # Always revalidate against a fresh constrained listing; never fetch arbitrary file IDs.
+        fresh = await self.automation_head(slot, filename)
+        if not fresh or fresh["id"] != head["id"] or fresh["etag"] != head["etag"]:
+            raise Rejected("drive_etag_conflict")
+        try:
+            if int(fresh.get("size") or 0) > MAX_AUTOMATION_JSON_BYTES:
+                raise Rejected("drive_response_too_large")
+        except (TypeError, ValueError):
+            raise Rejected("drive_invalid_response") from None
+        is_v3_etag = str(head["etag"]).startswith("v3:")
+        headers = {"Authorization": "Bearer " + await self._access_token()}
+        if not is_v3_etag:
+            headers["If-Match"] = head["etag"]
+        async with self.http.stream(
+            "GET",
+            API + "/" + head["id"],
+            headers=headers,
+            params={"alt": "media", "supportsAllDrives": "true"},
+            follow_redirects=False,
+        ) as response:
+            if response.status_code == 412:
+                raise Rejected("drive_etag_conflict")
+            if response.status_code != 200:
+                raise Rejected("drive_request_failed")
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                data.extend(chunk)
+                if len(data) > MAX_AUTOMATION_JSON_BYTES:
+                    raise Rejected("drive_response_too_large")
+            expected_md5 = str(fresh.get("md5") or "").strip().lower()
+            if is_v3_etag or re.fullmatch(r"[a-f0-9]{32}", expected_md5):
+                actual_md5 = hashlib.md5(data, usedforsecurity=False).hexdigest().lower()
+                if not expected_md5 or actual_md5 != expected_md5:
+                    raise Rejected("drive_etag_conflict")
+            raw_bytes = bytes(data)
+            try:
+                raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                raise Rejected("drive_invalid_response") from None
+            return raw_bytes
+
+    async def write_automation_json(
+        self, slot: str, filename: str, data: bytes, head: dict[str, Any] | None
+    ) -> str:
+        self._validate_automation_identity(slot, filename)
+        if not isinstance(data, (bytes, bytearray)):
+            raise Rejected("drive_invalid_response")
+        payload_bytes = bytes(data)
+        if len(payload_bytes) > MAX_AUTOMATION_JSON_BYTES:
+            raise Rejected("drive_response_too_large")
+        fresh = await self.automation_head(slot, filename)
+        if (fresh is None) != (head is None) or (
+            fresh is not None
+            and (
+                not isinstance(head, dict)
+                or (fresh["id"], fresh["etag"]) != (head.get("id"), head.get("etag"))
+            )
+        ):
+            raise Rejected("drive_etag_conflict")
+        if head is not None:
+            headers = {"Content-Type": "application/json; charset=UTF-8"}
+            if not str(head["etag"]).startswith("v3:"):
+                headers["If-Match"] = head["etag"]
+            result, _ = await self._json(
+                "PATCH",
+                UPLOAD + "/" + head["id"],
+                params={"uploadType": "media", "supportsAllDrives": "true", "fields": FILE_FIELDS},
+                headers=headers,
+                content=payload_bytes,
+            )
+            result_id = self._validate_automation_file(result, slot, filename)
+            if result_id != head["id"]:
+                raise Rejected("drive_file_outside_scope")
+            return result_id
+        meta = {
+            "name": filename,
+            "parents": [self.folder],
+            "mimeType": "application/json",
+            "appProperties": {
+                "hakimi_automation_bridge": self.marker,
+                "hakimi_automation_slot": slot,
+            },
+        }
+        boundary = "hakimi_" + uuid.uuid4().hex
+        body = (
+            (
+                f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+                + json.dumps(meta)
+                + f"\r\n--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+            ).encode()
+            + payload_bytes
+            + f"\r\n--{boundary}--\r\n".encode()
+        )
+        result, _ = await self._json(
+            "POST",
+            UPLOAD,
+            params={
+                "uploadType": "multipart",
+                "supportsAllDrives": "true",
+                "fields": FILE_FIELDS,
+            },
+            headers={"Content-Type": "multipart/related; boundary=" + boundary},
+            content=body,
+        )
+        return self._validate_automation_file(result, slot, filename)
 
     async def delete_owned_file(
         self,
