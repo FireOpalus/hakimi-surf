@@ -399,6 +399,9 @@ class _PlayBrainCampMixin:
             raw_prog = None
         if isinstance(raw_prog, dict):
             self._apply_loaded_progression(raw_prog)
+        load_strategy = getattr(self, "load_macro_strategy", None)
+        if callable(load_strategy):
+            await load_strategy(force=True)
 
     async def _save_waypoints_safe(self) -> None:
         state_set = getattr(self.plugin.client, "state_set", None)

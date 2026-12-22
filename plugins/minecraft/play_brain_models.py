@@ -38,6 +38,9 @@ from .play_brain_prompts import (
     _LOCAL_GREETING_KEYWORDS,
     _LOCAL_GUARD_KEYWORDS,
     _LOCAL_STOP_KEYWORDS,
+    _MACRO_STRATEGY_MAX_CHARS,
+    _MACRO_STRATEGY_MAX_MATERIALS,
+    _MACRO_STRATEGY_MAX_STEPS,
     _SAY_DEDUPE_STRIP_RE,
     _TARGET_Y_UNSET,
     MC_PLAY_ALLOWED_ACTIONS,
@@ -47,6 +50,7 @@ from .play_brain_prompts import (
     _normalize_say_for_dedupe,
     _sanitize_chat_say,
     _strip_json_fences,
+    sanitize_macro_strategy,
 )
 
 _BLOCK_TYPE_RE = BLOCK_TYPE_RE
@@ -199,6 +203,7 @@ _CHAINABLE_ACTIONS = frozenset(
 _WAYPOINTS_STATE_KEY = "mc_waypoints"
 _CAMP_MEMORY_STATE_KEY = "mc_camp_memory"
 _PROGRESSION_STATE_KEY = "mc_progression_state"
+_AUTOMATION_STRATEGY_STATE_KEY = "automation_strategy_v1"
 _MAX_WAYPOINTS = 24
 _MAX_CHEST_RECORDS = 8
 _MAX_PENDING_BUILD_IDEAS = 5
@@ -636,6 +641,7 @@ class McBrainConfig:
     failure_window_seconds: float = 600.0
     max_failure_backoff_seconds: float = 420.0
     node_disconnect_grace_seconds: float = 15.0
+    macro_strategy_refresh_seconds: float = 300.0
     pure_virtual_clock: bool = False
 
 
@@ -725,6 +731,7 @@ class McBrainDecision(BaseModel):
 
 __all__ = [
     "_ALL_DECISION_MODES",
+    "_AUTOMATION_STRATEGY_STATE_KEY",
     "_CHAT_DETAIL_HINTS",
     "_COLLAPSE_WS_RE",
     "_LOCAL_EVADE_KEYWORDS",
@@ -732,6 +739,9 @@ __all__ = [
     "_LOCAL_GREETING_KEYWORDS",
     "_LOCAL_GUARD_KEYWORDS",
     "_LOCAL_STOP_KEYWORDS",
+    "_MACRO_STRATEGY_MAX_CHARS",
+    "_MACRO_STRATEGY_MAX_MATERIALS",
+    "_MACRO_STRATEGY_MAX_STEPS",
     "_SAY_DEDUPE_STRIP_RE",
     "_TARGET_Y_UNSET",
     "MC_PLAY_ALLOWED_ACTIONS",
@@ -754,4 +764,5 @@ __all__ = [
     "_parse_nearby_entity",
     "_sanitize_chat_say",
     "_strip_json_fences",
+    "sanitize_macro_strategy",
 ]

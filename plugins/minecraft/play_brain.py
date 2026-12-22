@@ -15,6 +15,7 @@ from .play_brain_cruise import _PlayBrainCruiseMixin
 from .play_brain_loop import _PlayBrainLoopMixin
 from .play_brain_models import (
     _ACTION_LOG_LIMIT,
+    _AUTOMATION_STRATEGY_STATE_KEY,
     _MAX_PENDING_BUILD_IDEAS,
     MC_PLAY_ALLOWED_ACTIONS,
     MC_PLAY_RESPONSE_SCHEMA,
@@ -32,6 +33,7 @@ from .play_brain_models import (
     _parse_nearby_entity,
     _sanitize_text,
     normalize_dimension,
+    sanitize_macro_strategy,
 )
 from .play_brain_objectives import SurvivalObjective
 from .play_brain_progression import _PlayBrainProgressionMixin, _stage_rank
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
     from .plugin_main import MinecraftPlugin
 
 __all__ = [
+    "_AUTOMATION_STRATEGY_STATE_KEY",
     "MC_PLAY_ALLOWED_ACTIONS",
     "MC_PLAY_RESPONSE_SCHEMA",
     "MC_PLAY_TASK_INSTRUCTION",
@@ -60,6 +63,7 @@ __all__ = [
     "_sanitize_text",
     "_stage_rank",
     "normalize_dimension",
+    "sanitize_macro_strategy",
 ]
 
 log = logging.getLogger("hakimi_plugin_minecraft")
@@ -149,6 +153,9 @@ class McPlayBrain(
         self._self_memories: list[str] = []
         self._self_memory_boot_loaded: bool = False
         self._self_memory_queried_players: set[str] = set()
+        self._macro_strategy_raw: dict[str, Any] | str | None = None
+        self._macro_strategy_fetched: bool = False
+        self._macro_strategy_fetched_at: float = -1e9
 
         self._last_mono: float = time.monotonic()
         self._last_clk: float = float(plugin.clock())
@@ -492,6 +499,8 @@ class McPlayBrain(
         self._self_memories.clear()
         self._self_memory_boot_loaded = False
         self._self_memory_queried_players.clear()
+        self._macro_strategy_fetched = False
+        self._macro_strategy_fetched_at = -1e9
         self._consecutive_cruise_skips = 0
         self._first_cruise_pending = True
         self._last_turn_snapshot = None

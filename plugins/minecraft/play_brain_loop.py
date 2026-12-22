@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from hakimi_plugin_sdk import PluginRpcError
 
 from .play_brain_models import (
+    _AUTOMATION_STRATEGY_STATE_KEY,
     _DEATH_DESPAWN_SECONDS,
     _HANDLED_MILESTONE_EVENTS,
     _PLAYER_NAME_RE,
@@ -301,6 +302,68 @@ class _PlayBrainLoopMixin:
             finally:
                 self._cycle_busy = False
 
+    async def load_macro_strategy(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Best-effort load active `mc_strategy_plan` from plugin KV (or ledger fallback)."""
+        now_clk = float(self.plugin.clock())
+        refresh_sec = max(1.0, float(getattr(self.config, "macro_strategy_refresh_seconds", 300.0)))
+        if (
+            not force
+            and self._macro_strategy_fetched
+            and 0.0 <= (now_clk - self._macro_strategy_fetched_at) < refresh_sec
+        ):
+            return self.active_macro_strategy(now=now_clk)
+
+        client = getattr(self.plugin, "client", None)
+        if client is None or not getattr(client, "connected", False):
+            return self.active_macro_strategy(now=now_clk)
+
+        raw: Any = None
+        fetched_ok = False
+        state_get = getattr(client, "state_get", None)
+        if callable(state_get):
+            try:
+                async with asyncio.timeout(2.5):
+                    raw = await state_get(_AUTOMATION_STRATEGY_STATE_KEY)
+                fetched_ok = True
+            except asyncio.CancelledError:
+                raise
+            except PluginRpcError as exc:
+                log.warning("event=mc_strategy_kv_read_failed code=%s", exc.code)
+            except Exception:
+                log.debug("event=mc_strategy_kv_read_unavailable", exc_info=True)
+
+        if raw is None:
+            read_ledger = getattr(client, "read_ledger_events", None)
+            if callable(read_ledger):
+                try:
+                    async with asyncio.timeout(2.5):
+                        rows = await read_ledger(
+                            target_module="minecraft",
+                            event_type="mc_strategy_plan",
+                            limit=1,
+                        )
+                    fetched_ok = True
+                    if isinstance(rows, list) and rows:
+                        raw = rows[0]
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.debug("event=mc_strategy_ledger_read_unavailable", exc_info=True)
+
+        if fetched_ok:
+            self._macro_strategy_fetched = True
+            self._macro_strategy_fetched_at = now_clk
+            self._macro_strategy_raw = raw if isinstance(raw, (dict, str)) else None
+        else:
+            # Back off briefly on transient errors without wiping an existing cached strategy.
+            self._macro_strategy_fetched = True
+            self._macro_strategy_fetched_at = now_clk - refresh_sec + min(30.0, refresh_sec)
+        return self.active_macro_strategy(now=now_clk)
+
+    async def _maybe_refresh_macro_strategy(self) -> None:
+        """Refresh the cached overnight strategy plan when its refresh interval elapses."""
+        await self.load_macro_strategy(force=False)
+
     async def _refresh_self_memories(self, *, query: str, limit: int = 4) -> None:
         """Best-effort recall domain-pinned Self memories without blocking the MC survival loop."""
         client = getattr(self.plugin, "client", None)
@@ -435,6 +498,7 @@ class _PlayBrainLoopMixin:
 
         if trigger == "cruise":
             await self._maybe_recall_boot_self_memories(snap)
+            await self._maybe_refresh_macro_strategy()
             if await self._try_survival_task(snap=snap, now=now):
                 return
             if await self._try_sheltered_night_hold(snap=snap, threat_recheck=threat_recheck):
@@ -529,6 +593,7 @@ class _PlayBrainLoopMixin:
                 chat_batch=chat_batch,
             )
 
+        await self._maybe_refresh_macro_strategy()
         gen_payload = self._build_generate_payload(
             trigger=trigger,
             snap=snap,

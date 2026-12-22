@@ -3,9 +3,10 @@
 import asyncio
 import json
 import logging
+import math
 import re
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -13,8 +14,9 @@ from .bot_server import is_persona_owner
 from .config import Settings
 from .gemini import GeminiGateway
 from .generation_policy import Scenario
+from .memory_compressor import check_memory_text
 from .models import Message
-from .security import Rejected, clean_text, configured_secrets, safe_output
+from .security import CREDENTIAL_RE, Rejected, clean_text, configured_secrets, safe_output
 from .social import permits_chat_export
 from .store import Store
 from .work_usage import model_work
@@ -49,6 +51,8 @@ GROUP_TEXT = {
     "private_chat": "私聊日常交流",
 }
 _MARKDOWN_SAFE = str.maketrans({"<": "＜", ">": "＞", "[": "［", "]": "］", "`": "｀", "!": "！"})
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SOURCE_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_.:-]+")
 
 
 def redact_public_summary(text: str) -> str:
@@ -95,6 +99,7 @@ class PatrolDiary:
         self._initialized = False
         self._ensured_days: set[str] = set()
         self._day_versions: dict[str, int] = {}
+        self._delegated_logged_days: set[str] = set()
 
     def _resolve_memory_hub(self) -> Any:
         svc = getattr(self, "service", None)
@@ -362,7 +367,151 @@ class PatrolDiary:
         payload["chat_excerpts"].reverse()
         return payload
 
+    async def _record_summary_self_experience(self, day: str, summary: str, *, now: float) -> None:
+        if not summary:
+            return
+        try:
+            memory_hub = self._resolve_memory_hub()
+            if memory_hub is not None and hasattr(memory_hub, "record_self_experience"):
+                await memory_hub.record_self_experience(
+                    source="patrol_diary",
+                    topic=f"漫游日记:{day}",
+                    text=summary,
+                    event_type="patrol_diary_summary",
+                    domain_scope="patrol_diary",
+                    visibility_tier="self_personal",
+                    category="experience",
+                    tags=("patrol_diary", "漫游日记"),
+                    public_summary=None,
+                    project_to_public=False,
+                    dedupe_key=f"patrol-diary:{day}",
+                    now=now,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.getLogger("hakimi").info("event=diary_self_memory_skipped day=%s", day)
+
+    async def apply_external_summary(
+        self,
+        day: str,
+        summary: str,
+        *,
+        now: float | None = None,
+        source: str = "automation_bridge",
+        overwrite_failed: bool = True,
+    ) -> dict[str, Any]:
+        """Persist a validated, strictly public external daily summary with zero paid LLM calls."""
+        if not isinstance(day, str):
+            raise Rejected("invalid_day")
+        day_str = day.strip()
+        if not _DAY_RE.fullmatch(day_str):
+            raise Rejected("invalid_day")
+        try:
+            date.fromisoformat(day_str)
+        except ValueError as exc:
+            raise Rejected("invalid_day") from exc
+
+        if not isinstance(summary, str):
+            raise Rejected("invalid_output")
+        raw_clean = clean_text(summary)
+        if not raw_clean:
+            raise Rejected("invalid_output")
+        check_memory_text(raw_clean, self.s)
+        if CREDENTIAL_RE.search(raw_clean):
+            raise Rejected("credential_in_memory")
+
+        cleaned = format_chat_entry(raw_clean, configured_secrets(self.s), limit=3000)
+        if not cleaned:
+            raise Rejected("invalid_output")
+        check_memory_text(cleaned, self.s)
+        if CREDENTIAL_RE.search(cleaned):
+            raise Rejected("credential_in_memory")
+
+        clean_source = _SOURCE_SANITIZE_RE.sub("_", str(source or "automation_bridge").strip())
+        clean_source = clean_source.strip("_")[:64] or "automation_bridge"
+
+        if now is None:
+            ts = time.time()
+        else:
+            ts = float(now)
+            if not math.isfinite(ts):
+                ts = time.time()
+
+        await self.initialize()
+        key = self.store.vault.digest("daily-summary", self.s.namespace, day_str)
+        source_digest = self.store.vault.digest(
+            "diary-external-summary", clean_source, day_str, cleaned
+        )
+        sealed = self.store.vault.seal(key, cleaned)
+
+        async with self.summary_lock:
+            async with self.store.transaction():
+                existing = await self.store.one(
+                    "SELECT status FROM roaming_summaries WHERE day=?", (day_str,)
+                )
+                replaced = False
+                if existing is not None:
+                    existing_status = str(existing["status"] or "")
+                    if existing_status == "done":
+                        return {"status": "already_done", "day": day_str}
+                    if not overwrite_failed:
+                        return {
+                            "status": "skipped",
+                            "day": day_str,
+                            "existing_status": existing_status,
+                        }
+                    replaced = True
+                await self.store.db.execute(
+                    "INSERT INTO roaming_summaries(day, source_digest, payload, status, created) "
+                    "VALUES (?,?,?,'done',?) "
+                    "ON CONFLICT(day) DO UPDATE SET "
+                    "source_digest=excluded.source_digest, "
+                    "payload=excluded.payload, "
+                    "status='done', "
+                    "created=excluded.created",
+                    (day_str, source_digest, sealed, ts),
+                )
+                await self.store.db.execute(
+                    "INSERT OR IGNORE INTO roaming_public_summaries(day) VALUES (?)",
+                    (day_str,),
+                )
+                await self.store.db.execute(
+                    "INSERT OR IGNORE INTO roaming_days(day) VALUES (?)",
+                    (day_str,),
+                )
+            self._ensured_days.add(day_str)
+            self._delegated_logged_days.discard(day_str)
+            self._mark_day_dirty(day_str)
+            await self._record_summary_self_experience(day_str, cleaned, now=ts)
+
+        logging.getLogger("hakimi").info(
+            "event=diary_external_summary_applied day=%s source=%s replaced=%s",
+            day_str,
+            clean_source,
+            replaced,
+        )
+        return {
+            "status": "applied",
+            "day": day_str,
+            "source": clean_source,
+            "replaced": replaced,
+            "chars": len(cleaned),
+        }
+
     async def _daily_summary(self, day: str, now: float):
+        if bool(getattr(self.s, "automation_diary_skip_paid_llm", False)):
+            if day not in self._delegated_logged_days:
+                async with self.store.lock:
+                    existing = await self.store.one(
+                        "SELECT status FROM roaming_summaries WHERE day=?", (day,)
+                    )
+                if existing is None:
+                    self._delegated_logged_days.add(day)
+                    logging.getLogger("hakimi").info(
+                        "event=diary_summary_delegated_to_automation day=%s", day
+                    )
+            return
         if self.gateway is None:
             return
         key = self.store.vault.digest("daily-summary", self.s.namespace, day)
@@ -415,27 +564,7 @@ class PatrolDiary:
                 )
             self._mark_day_dirty(day)
             if summary and is_public_summary:
-                try:
-                    memory_hub = self._resolve_memory_hub()
-                    if memory_hub is not None and hasattr(memory_hub, "record_self_experience"):
-                        await memory_hub.record_self_experience(
-                            source="patrol_diary",
-                            topic=f"漫游日记:{day}",
-                            text=summary,
-                            event_type="patrol_diary_summary",
-                            domain_scope="patrol_diary",
-                            visibility_tier="self_personal",
-                            category="experience",
-                            tags=("patrol_diary", "漫游日记"),
-                            public_summary=None,
-                            project_to_public=False,
-                            dedupe_key=f"patrol-diary:{day}",
-                            now=now,
-                        )
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logging.getLogger("hakimi").info("event=diary_self_memory_skipped day=%s", day)
+                await self._record_summary_self_experience(day, summary, now=now)
 
     async def public_digest(self, day):
         await self.initialize()
@@ -576,7 +705,11 @@ class PatrolDiary:
                 await self._daily_summary(day, now)
 
     async def markdown_for_sync(self, day, *, final):
-        if not final or self.gateway is None:
+        if (
+            not final
+            or self.gateway is None
+            or bool(getattr(self.s, "automation_diary_skip_paid_llm", False))
+        ):
             return await self.render(day)
         # Let the local producer commit its final attempt before the uploader seals this slot.
         async with self.summary_lock:
@@ -614,5 +747,6 @@ class PatrolDiary:
             ):
                 await self.store.db.execute(f"DELETE FROM {table} WHERE day<?", (cutoff,))
         self._ensured_days = {d for d in self._ensured_days if d >= cutoff}
+        self._delegated_logged_days = {d for d in self._delegated_logged_days if d >= cutoff}
         for stale in [d for d in self._day_versions if d < cutoff]:
             self._day_versions.pop(stale, None)

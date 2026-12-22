@@ -16,6 +16,7 @@ from .play_brain_models import (
     _sanitize_text,
     normalize_dimension,
     normalize_item_alias,
+    sanitize_macro_strategy,
 )
 
 _UNDERGROUND_NAV_FAIL_TOKENS = (
@@ -36,6 +37,21 @@ _UNDERGROUND_NAV_FAIL_TOKENS = (
 
 class _PlayBrainStateMixin:
     """Mixin providing state serialization, survival predicates, and failure/stall trackers."""
+
+    def set_macro_strategy(self, raw: Any, *, now: float | None = None) -> dict[str, Any] | None:
+        """Store a raw strategy payload locally and return its sanitized active view (or None)."""
+        self._macro_strategy_raw = raw if isinstance(raw, (dict, str)) else None
+        cur_now = float(self.plugin.clock()) if now is None else float(now)
+        self._macro_strategy_fetched = True
+        self._macro_strategy_fetched_at = cur_now
+        return self.active_macro_strategy(now=cur_now)
+
+    def active_macro_strategy(self, *, now: float | None = None) -> dict[str, Any] | None:
+        """Return the compact, sanitized, non-expired `macro_strategy` block or None."""
+        if self._macro_strategy_raw is None:
+            return None
+        cur_now = float(self.plugin.clock()) if now is None else float(now)
+        return sanitize_macro_strategy(self._macro_strategy_raw, now=cur_now)
 
     @staticmethod
     def _is_sheltered(snap: Any) -> bool:

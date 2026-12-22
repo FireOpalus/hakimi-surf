@@ -165,6 +165,7 @@ class _PlayBrainCruiseMixin(_PlayBrainStateMixin, _PlayBrainFastPathsMixin):
                 and (
                     not self._has_basic_tool(snap)
                     or bool(self._active_plan)
+                    or bool(self.active_macro_strategy())
                     or bool(self.plugin.session_intent)
                     or self._compute_progression_stage(snap) != "end_boss"
                 )
@@ -614,6 +615,9 @@ class _PlayBrainCruiseMixin(_PlayBrainStateMixin, _PlayBrainFastPathsMixin):
             payload["recent_chats"] = list(self._session_chat_highlights[-max_chats:])
         if self._self_memories:
             payload["self_memories"] = list(self._self_memories[:5])
+        macro_strategy = self.active_macro_strategy()
+        if macro_strategy:
+            payload["macro_strategy"] = macro_strategy
         if self._active_plan:
             payload["active_plan"] = self._active_plan
         recent_failures = self._recent_failures_summary()
