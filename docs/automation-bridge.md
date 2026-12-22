@@ -116,7 +116,7 @@ Returned identically by `GET /admin/api/automation-bridge/export` (Local Mode) a
     ],
     "drafts_quota": {
       "pending": 0,
-      "max_pending": 5,
+      "max_pending": 20,
       "created_today": 0,
       "created_today_automation": 0
     }
