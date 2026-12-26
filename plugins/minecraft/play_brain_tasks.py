@@ -139,6 +139,11 @@ class _PlayBrainTasksMixin:
     def _needs_early_retreat(self, snap: Any) -> bool:
         if self._has_immediate_hostile(snap):
             return True
+        if snap.in_water and any(
+            ent.name == "drowned" and not ent.blocked and (ent.dist_m is None or ent.dist_m <= 20)
+            for ent in map(_parse_nearby_entity, snap.nearby_entities)
+        ):
+            return True
         if snap.health > 10 and not self._is_night_time(snap):
             return False
         # Stay strictly inside the agent's 14.0m float retreat margin because
@@ -343,20 +348,24 @@ class _PlayBrainTasksMixin:
 
     def _prepare_mining(self, snap: Any, decision: McBrainDecision) -> McBrainDecision:
         """Before an autonomous descent, budget the next cut AND an upward staircase."""
-        if decision.mode not in ("branch", "staircase") or snap.pickaxe_uses is None:
-            return decision
         y = math.floor(snap.pos[1])
-        if decision.mode == "staircase" and decision.target_y > y:
+        stairs = decision.action == "mine" and decision.mode == "staircase"
+        if stairs and decision.target_y > y:
             return decision
+        # An omitted or unrelated mode falls back to vein in the dispatcher.
+        # The walk to the ore and collection of its drops can both lose height.
+        vein = not stairs and (decision.action != "mine" or decision.mode != "branch")
         inv = snap.inventory_counts
-        steps = min(decision.count or 6, 16)
+        steps = min(decision.count or 1, 8) if vein else min(decision.count or 6, 16)
         depth = max(0, (snap.cave_entry_pos[1] if snap.cave_entry_pos else 63) - y)
-        if decision.mode == "staircase":
+        if stairs or vein:
             depth += steps
         picks = sum(n for i, n in inv.items() if i.endswith("_pickaxe"))
+        if picks and snap.pickaxe_uses is None:
+            return _step("recover", "stay", "无法确认返程镐耐久，暂停下矿").decision
         if (
             not picks
-            or snap.pickaxe_uses <= 3 * steps + max(24, 3 * depth + 6)
+            or (snap.pickaxe_uses or 0) <= 3 * steps + max(24, 3 * depth + 6)
             or (picks < 2 and not _has_pick_materials(inv))
         ):
             if self._is_underground_overworld(snap) and not _has_pick_materials(
@@ -435,6 +444,8 @@ class _PlayBrainTasksMixin:
             cave.pos, cave.terrain = pos, snap.exit_terrain
             cave.tools, cave.can_craft = tools or 0, can_craft
             cave.blocked_steps = 0
+            cave.recheck_at = 0
+            cave.backoff = 0
             self._schedule_progression_save()
 
     def _cave_exit_steps(self, snap: Any, cave: CaveExit) -> Iterator[Step]:
@@ -444,11 +455,12 @@ class _PlayBrainTasksMixin:
             yield _go("recover", cave.entry, "先沿已有通道步行返回洞口")
         if not cave.tried_craft and cave.can_craft and not cave.tools:
             yield _get("recover", "stone_pickaxe", "用现有材料补一把返程石镐")
-        if cave.blocked_steps < 2 and snap.health > 10 and snap.food > 8:
+        recheck = cave.blocked_steps >= 2 and cave.recheck_due(self.plugin.clock())
+        if (cave.blocked_steps < 2 or recheck) and snap.health > 10 and snap.food > 8:
             yield _step(
                 "recover",
                 "mine",
-                "确认安全落脚点后向上走一层",
+                "重新勘察安全上行路线" if recheck else "确认安全落脚点后向上走一层",
                 mode="staircase",
                 target_y=min(320, math.floor(snap.pos[1]) + 12),
                 count=1,
@@ -762,6 +774,8 @@ class _PlayBrainTasksMixin:
                 elif decision.action == "explore":
                     cave.tried_move = True
                 self._update_cave_exit(current)
+                if task.cave is cave and cave.blocked_steps >= 2 and cave.tried_move:
+                    cave.defer_survey(self.plugin.clock())
             else:
                 task.record(key, snap, self.plugin.clock(), outcome)
             self._schedule_progression_save()
@@ -789,10 +803,15 @@ class _PlayBrainTasksMixin:
         if not self._local_survival_enabled(snap):
             return False
         urgent = self._survival_urgent(snap)
-        if event_batch and (
-            not urgent
-            or any(
-                ev.get("event_type") not in ("mc_low_food", "mc_health_alert") for ev in event_batch
+        if (
+            event_batch
+            and not snap.in_water
+            and (
+                not urgent
+                or any(
+                    ev.get("event_type") not in ("mc_low_food", "mc_health_alert")
+                    for ev in event_batch
+                )
             )
         ):
             return False
@@ -875,6 +894,10 @@ class _PlayBrainTasksMixin:
             decision = candidate.decision
             key = goal_key(decision, snap)
             if not candidate.cave_exit and task.blocked(key, snap, self.plugin.clock()):
+                if snap.in_water:
+                    self._last_reason = "等待下一次短距离上岸尝试"
+                    self._last_decision_at = now
+                    return True
                 continue
             if candidate.phase in ("recover", "safe") or urgent:
                 if (
@@ -903,7 +926,12 @@ class _PlayBrainTasksMixin:
             self._last_decision_at = self._now()
             return True
         if task.cave and not urgent and not snap.in_water and self._is_underground_overworld(snap):
-            self._last_reason = "安全出口受阻，等待位置、地形或补给改变"
+            remaining = max(0, task.cave.recheck_at - self.plugin.clock())
+            self._last_reason = (
+                f"安全出口受阻，{math.ceil(remaining / 60)} 分钟后重新勘察"
+                if remaining
+                else "安全出口受阻，等待安全勘察条件"
+            )
             self._last_decision_at = now
             return True
         if task.food_walks >= 2 and (snap.safe_food_count or 0) < _FOOD_RESERVE:

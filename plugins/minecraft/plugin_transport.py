@@ -266,6 +266,7 @@ class _MinecraftPluginTransportMixin:
         )
         await self.brain.flush_session_recap(reason=reason)
         self.brain.on_disconnect()
+        await self.brain.flush_stall_alert()
         if self.client.connected:
             await self._push_client_status()
 

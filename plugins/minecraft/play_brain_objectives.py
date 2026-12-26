@@ -21,6 +21,7 @@ Outcome = Literal["", "completed", "progressed", "blocked", "interrupted"]
 _LIMIT = 16
 _RETRY_SECONDS = 300.0
 _RETRY_RADIUS = 8.0
+_EXIT_RECHECK_SECONDS = (30 * 60, 2 * 3600, 6 * 3600)
 
 
 class Blockage(BaseModel):
@@ -57,6 +58,16 @@ class CaveExit(BaseModel):
     tried_craft: bool = False
     blocked_steps: int = Field(default=0, ge=0, le=2)
     tried_move: bool = False
+    recheck_at: float = Field(default=0, ge=0, allow_inf_nan=False)
+    backoff: int = Field(default=0, ge=0, le=len(_EXIT_RECHECK_SECONDS), strict=True)
+
+    def recheck_due(self, now: float) -> bool:
+        # Old blocked saves have no deadline. Give them one fresh survey.
+        return self.tried_move and not 0 < self.recheck_at - now <= _EXIT_RECHECK_SECONDS[-1]
+
+    def defer_survey(self, now: float) -> None:
+        self.backoff = min(len(_EXIT_RECHECK_SECONDS), self.backoff + 1)
+        self.recheck_at = now + _EXIT_RECHECK_SECONDS[self.backoff - 1]
 
 
 class SurvivalObjective(BaseModel):
@@ -109,6 +120,10 @@ class SurvivalObjective(BaseModel):
         ]
 
     def blocked(self, key: str, snap: Any, now: float) -> bool:
+        # The client rotates away from a failed bank. Give it one short
+        # cooldown, never the five-minute ordinary exploration blackout.
+        if key == "explore:shore":
+            return any(s.key == key and now - s.updated < 6 for s in self.local(snap, now))
         return bool(key) and any(
             s.key == key and s.should_wait(snap) for s in self.local(snap, now)
         )
@@ -187,6 +202,8 @@ def goal_key(decision: McBrainDecision, snap: Any) -> str:
         "attack",
     ):
         return ""
+    if action == "explore" and getattr(snap, "in_water", False):
+        return "explore:shore"
     if action == "mine" and decision.mode == "staircase":
         up = isinstance(snap.pos, tuple) and decision.target_y > math.floor(snap.pos[1])
         return "mine:staircase:up" if up else "mine:staircase:down"

@@ -39,6 +39,7 @@ from .play_brain_objectives import SurvivalObjective
 from .play_brain_progression import _PlayBrainProgressionMixin, _stage_rank
 from .play_brain_recap import _PlayBrainRecapMixin
 from .play_brain_tasks import _PlayBrainTasksMixin
+from .play_brain_watch import ProgressWatch
 
 if TYPE_CHECKING:
     from .plugin_main import MinecraftPlugin
@@ -98,6 +99,7 @@ class McPlayBrain(
         self.action_log: deque[dict[str, Any]] = deque(maxlen=_ACTION_LOG_LIMIT)
 
         self._objective = SurvivalObjective()
+        self.watch = ProgressWatch()
         self._death_epoch = 0
         self._vital_wait: tuple[tuple[float, float, int | None], float] | None = None
         self._progression_lock = asyncio.Lock()
@@ -359,6 +361,7 @@ class McPlayBrain(
         self._death_epoch += 1
         self._vital_wait = None
         self._objective.interrupt(death=True)
+        self.watch = ProgressWatch(excluded=True)
         self._schedule_progression_save()
         self._nav.reset_on_death()
         self._failures.reset_on_death()
@@ -476,6 +479,10 @@ class McPlayBrain(
 
     def on_disconnect(self) -> None:
         """Clear session-scoped turns and pending triggers on disconnect."""
+        if self.watch.finish(self.plugin.clock()):
+            self._schedule_progression_save()
+            if self.watch.history and self.watch.history.count >= 2:
+                self._last_reason = f"连续 {self.watch.history.count} 次单人上线位置和物品未变化"
         self._death_epoch += 1  # also invalidate pending replies from a disconnected session
         self._vital_wait = None
         self.recent_turns.clear()

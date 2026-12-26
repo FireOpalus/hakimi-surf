@@ -286,6 +286,7 @@ class _PlayBrainProgressionMixin:
         return len(ideas)
 
     def _apply_loaded_progression(self, raw_prog: dict[str, Any]) -> None:
+        self.watch.restore(raw_prog.get("stationary_session"), self.plugin.clock())
         if (
             self._objective.phase == "idle"
             and not self._objective.anchor
@@ -506,6 +507,7 @@ class _PlayBrainProgressionMixin:
             or self._objective.suspended
             or self._objective.recovering
             or self._objective.stalled
+            or self.watch.history
             or p.daily_recap.date
         )
 
@@ -529,6 +531,8 @@ class _PlayBrainProgressionMixin:
             "visited_dimensions": list(p.visited_dimensions[:4]),
             "survival_task": self._objective.model_dump(mode="json"),
         }
+        if self.watch.history:
+            payload["stationary_session"] = self.watch.history.model_dump(mode="json")
         dr = p.daily_recap
         if dr.date and _DAILY_RECAP_DATE_RE.fullmatch(dr.date):
             peer_chats, self_monologues = _resolve_daily_chats(dr)
@@ -669,8 +673,37 @@ class _PlayBrainProgressionMixin:
         if prog_dirty:
             self._schedule_progression_save()
 
+    async def flush_stall_alert(self) -> None:
+        watch = self.watch
+        record = watch.history
+        if not record or not record.pending or watch.emitting or not self.plugin.client.connected:
+            return
+        watch.emitting = True
+        try:
+            await self.plugin._emit_world_event_safe(
+                "mc_survival_stalled",
+                {
+                    "sessions": record.count,
+                    "pos": list(record.pos),
+                    "leaving_cave": bool(self._objective.cave),
+                    "retry_after_seconds": self.watch.delay(self.plugin.clock()),
+                    "summary": f"连续 {record.count} 次单人上线，位置和背包未变，已放缓自动上线",
+                },
+                importance="normal",
+                business_key=f"mc-stalled-{int(record.ended)}",
+            )
+        except Exception:
+            log.warning("event=mc_stall_alert_deferred")
+            return
+        finally:
+            watch.emitting = False
+        record.pending = False
+        record.last_alert = self.plugin.clock()
+        self._schedule_progression_save()
+
     async def flush_progression_milestones(self) -> int:
         """Emit queued `mc_progression_milestone` high-importance world events."""
+        await self.flush_stall_alert()
         if not self._pending_progression_milestones or not self.plugin.client.connected:
             return 0
         pending = list(self._pending_progression_milestones)

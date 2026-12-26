@@ -117,6 +117,9 @@ class _MinecraftPluginStatusMixin:
             last_brief = self.brain._progression.last_session_summary
             pending_ideas = self.brain._progression.pending_build_ideas
             extra: list[str] = []
+            delay = self.brain.watch.delay(self.clock())
+            if delay:
+                extra.append(f"连续无进展，{(delay + 59) // 60} 分钟后再自动上线")
             if cached_stage:
                 extra.append(f"阶段:{cached_stage}")
             if camp_keys:
@@ -208,6 +211,8 @@ class _MinecraftPluginStatusMixin:
         }
         if self.brain._progression.highest_stage:
             ctx["highest_stage"] = self.brain._progression.highest_stage
+        if not snap.connected and (delay := self.brain.watch.delay(self.clock())):
+            ctx["auto_connect_retry_seconds"] = delay
         if snap.connected:
             if snap.dimension:
                 ctx["dimension"] = _sanitize_text(snap.dimension, max_tokens=12)

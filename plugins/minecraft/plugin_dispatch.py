@@ -378,6 +378,16 @@ class _MinecraftPluginDispatchMixin:
         verb = str(ticket.get("action_type") or "").strip()
         if verb not in _ACTION_SPECS:
             return self._goal_result(ok=False, reason="unknown_action")
+        # Only the trusted envelope identifies the planner. A player or admin
+        # can still connect to help, even during a stalled-session cooldown.
+        if verb == "connect" and planner_session and not self.snapshot.connected:
+            delay = self.brain.watch.delay(self.clock())
+            if delay:
+                return self._goal_result(
+                    ok=False,
+                    reason="mc_stalled_backoff",
+                    artifacts={"not_dispatched": True, "retry_after_seconds": delay},
+                )
 
         _, _, args_cls = _ACTION_SPECS[verb]
         raw_args = {
@@ -447,6 +457,7 @@ class _MinecraftPluginDispatchMixin:
             self.session_intent = ""
             self.planner_session = False
             self.brain.on_disconnect()
+            await self.brain.flush_stall_alert()
 
         if any(k in data for k in _STATUS_SYNC_KEYS):
             await self._apply_status_data(data, clear_connect_intent=(verb != "connect"))

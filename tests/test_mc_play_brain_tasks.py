@@ -197,7 +197,7 @@ async def test_explicit_blaze_hunt_can_reacquire_once_after_a_safe_retreat() -> 
         await p.close()
 
 
-async def test_cave_exit_outlives_night_and_restart_and_waits_for_real_change() -> None:
+async def test_cave_exit_outlives_night_and_restart_and_wakes_early_on_real_change() -> None:
     now = [1000.0]
     kv: dict[str, Any] = {}
     calls = []
@@ -224,7 +224,7 @@ async def test_cave_exit_outlives_night_and_restart_and_waits_for_real_change() 
         location.update(cave_entry_pos=None, time_of_day="day")
         q.apply_snapshot(location)
         for _ in range(6):
-            now[0] += 1200
+            now[0] += 300
             await q.brain.step_once("cruise")
         assert [c["action_type"] for c in calls] == ["goto", "mine", "mine", "explore"]
         assert calls[1] == {
@@ -968,7 +968,8 @@ async def test_partial_reserve_walks_stop_across_cells_and_new_food_still_wins()
         assert SurvivalObjective.restore(br._objective.model_dump(), now[0] + 91).food_walks == 0
         p.ingest_rpc_snapshot({"snapshot": {"in_water": True}})
         assert await br._try_survival_task(snap=p.snapshot, now=now[0])
-        assert calls[-1] == {"action_type": "explore"} and br._objective.phase == "safe"
+        assert calls[-1] == {"action_type": "explore", "walk_only": True, "timeout_ms": 12000}
+        assert br._objective.phase == "safe" and br._objective.outcome == "blocked"
         p.ingest_rpc_snapshot({"snapshot": {"in_water": False, "nearby_resources": ["carrots"]}})
         assert await br._try_survival_task(snap=p.snapshot, now=now[0])
         assert calls[-1]["action_type"] == "farm" and calls[-1]["crop"] == "carrots"

@@ -262,6 +262,7 @@ class MinecraftPlugin(
         observe_brain: bool = True,
         partial: bool = False,
         observed_pos: bool = True,
+        observed_inventory: bool = True,
     ) -> MinecraftSnapshot:
         self._observe_shelter_exit(sanitized, observed_pos=observed_pos)
         self.snapshot = sanitized
@@ -283,6 +284,24 @@ class MinecraftPlugin(
             self._has_snapshot = True
         self._snapshot_seq += 1
         if observe_brain:
+            if sanitized.connected and self.enable_brain:
+                solo = self.brain._local_survival_enabled(sanitized)
+                if self.brain.watch.observe(
+                    sanitized,
+                    self.clock(),
+                    excluded=(
+                        not self.enabled
+                        or self.paused
+                        or self.brain._has_manual_objective()
+                        or self.brain._is_sheltered(sanitized)
+                        or sanitized.is_sleeping
+                        or bool(sanitized.nearby_players)
+                        or "manual_hold" in sanitized.reflex_modes
+                        or sanitized.combat_mode == "guard"
+                    ),
+                    complete=solo and observed_pos and observed_inventory and not partial,
+                ):
+                    self.brain._schedule_progression_save()
             self.brain.observe_snapshot(sanitized)
         return sanitized
 
@@ -315,7 +334,9 @@ class MinecraftPlugin(
                 if flag in data and flag not in merged_snap:
                     merged_snap[flag] = data[flag]
             curr = self._store_snapshot(
-                self._sanitize_snapshot(merged_snap), observed_pos="pos" in raw_snap
+                self._sanitize_snapshot(merged_snap),
+                observed_pos="pos" in raw_snap,
+                observed_inventory="inventory_counts" in raw_snap,
             )
         else:
             stripped = {k: v for k, v in data.items() if k not in _NON_SNAPSHOT_KEYS}
@@ -323,7 +344,9 @@ class MinecraftPlugin(
             if snapshot_fields:
                 merged = {**self.snapshot.model_dump(), **snapshot_fields}
                 curr = self._store_snapshot(
-                    self._sanitize_snapshot(merged), observed_pos="pos" in snapshot_fields
+                    self._sanitize_snapshot(merged),
+                    observed_pos="pos" in snapshot_fields,
+                    observed_inventory="inventory_counts" in snapshot_fields,
                 )
         if curr is None:
             return self.snapshot

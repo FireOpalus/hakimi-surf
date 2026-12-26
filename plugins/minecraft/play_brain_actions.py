@@ -710,7 +710,9 @@ class _PlayBrainActionsMixin(
         action = ctx.decision.action
         params: dict[str, Any] = {"action_type": action}
         if action == "explore" and (
-            ctx.cave_exit or (ctx.survival_step and self._objective.phase == "food")
+            ctx.cave_exit
+            or ctx.snap.in_water
+            or (ctx.survival_step and self._objective.phase == "food")
         ):
             params.update(walk_only=True, timeout_ms=12000)
         res = await self._dispatch_goal_result(params)
@@ -720,7 +722,12 @@ class _PlayBrainActionsMixin(
         if action == "explore" and isinstance(res, dict):
             raw_moved = res.get("moved_blocks")
             has_moved = isinstance(raw_moved, int) and not isinstance(raw_moved, bool)
-            if action_ok and has_moved:
+            if ctx.snap.in_water and (
+                self.plugin.snapshot.in_water or res.get("reason") == "still_in_water"
+            ):
+                action_ok = False
+                outcome_note = f"explore:{str(res.get('reason') or 'still_in_water')[:32]}"
+            elif action_ok and has_moved:
                 outcome_note = f"explored:{raw_moved}m"
             elif (
                 (not action_ok)

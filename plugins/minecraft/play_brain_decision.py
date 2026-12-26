@@ -257,7 +257,13 @@ class _PlayBrainDecisionMixin:
         epoch = self._death_epoch
         now = self._now()
         if (
-            decision.action == "mine"
+            (
+                decision.action == "mine"
+                or (
+                    decision.action == "gather"
+                    and normalize_item_alias(decision.block_type).endswith("_ore")
+                )
+            )
             and trigger != "player_chat"
             and not survival_step
             and self._local_survival_enabled(snap)
