@@ -1,6 +1,6 @@
 # 哈基米跨平台冲浪助手（Hakimi Surf）
 
-**当前版本：v3.0.0** · 基于 Python 3.12+ 与 FastAPI 的跨平台 AI 伴随与自主冲浪后端，采用「最小内核 + 万物皆模块」架构：支持 **QQ（OneBot v11 / 官方 QQ Bot）**、**Telegram（独立远程插件）**、**B 站冲浪巡逻与看片**、**Minecraft 三层游玩大脑**、**实时天气观测**、**实时语音伴随（Voice Gateway）**、**桌面屏幕伴看（Screen Watch）**、**歌单工坊（双引擎 SVC/RVC 翻唱 + Drive 主存）**与 **Colab 通用 GPU 算力调度**，并通过 7 个只读进程外远程插件容器（`plugin_bus`）收紧重依赖与出网边界。后端默认对接 Gemini `Interactions` 与 `Decisions`（支持 Vertex 优先与 Developer API 回退）。
+**当前版本：v3.0.0** · 基于 Python 3.12+ 与 FastAPI 的跨平台 AI 伴随与自主冲浪后端，采用「最小内核 + 万物皆模块」架构：支持 **QQ（OneBot v11 / 官方 QQ Bot）**、**Telegram（独立远程插件）**、**B 站冲浪巡逻与看片**、**Minecraft 三层游玩大脑**、**实时天气观测**、**实时语音伴随（Voice Gateway）**、**桌面屏幕伴看（Screen Watch）**、**歌单工坊（双引擎 SVC/RVC 翻唱 + Drive 主存）**与 **Colab 通用 GPU 算力调度**，并通过 8 个只读进程外远程插件容器（`plugin_bus`）收紧重依赖与出网边界。后端默认对接 Gemini `Interactions` 与 `Decisions`（支持 Vertex 优先与 Developer API 回退）。
 
 设计目标很直接：**在群里像个懂分寸的活人损友，在私聊只偏心真正的主人；跨平台记性好、能听语音、会贴表情回戳、能打 MC / 逛 B 站 / 翻唱点歌，同时把注入和越权操作关在服务端确定性裁决边界内。**
 
@@ -48,9 +48,9 @@ curl --noproxy '*' --fail http://127.0.0.1:12141/healthz
 curl --noproxy '*' --fail http://127.0.0.1:12143/healthz
 ```
 
-按需部署 7 个进程外远程插件容器（先在 `/admin`「插件总线」签发 Token 并写入 `secrets/plugins.env`）：
+按需部署 8 个进程外远程插件容器（先在 `/admin`「插件总线」签发 Token 并写入 `secrets/plugins.env`）：
 ```bash
-# 默认构建并启动全部 7 个插件（weather / minecraft / bilibili / web_tools / doc_render / song_finder / telegram）
+# 默认构建并启动全部 8 个插件（weather / minecraft / bilibili / web_tools / doc_render / song_finder / telegram / hands）
 bash scripts/deploy_plugins.sh up
 # 或仅更新指定插件（替换前自动为旧镜像打 :rollback 标签并校验容器健康运行）
 bash scripts/deploy_plugins.sh up telegram minecraft
@@ -62,6 +62,11 @@ bash scripts/deploy_prod.sh          # 自动按改动发布
 bash scripts/deploy_prod.sh engine   # 仅发布引擎 hakimi-bot
 bash scripts/deploy_prod.sh admin    # 仅发布管理台 hakimi-admin（引擎不断线）
 ```
+
+**升级前请保留同一时点的主库、会话库和配套版本，并验证备份可恢复。**
+新版消息增加了引用来源、转发和私聊授权等字段。旧版内核读取新版待处理消息时可能无法启动，
+即使队列已排空，回执或上下文缓存仍可能不兼容。如需回退，先保留当前数据副本，
+在隔离环境中用升级前的完整备份和配套版本验证恢复。恢复旧备份会丢失备份之后的变更。
 
 <details>
 <summary>本机开发启动 &amp; 跨境（境内节点 + 境外主脑）推荐拓扑说明</summary>
@@ -131,13 +136,28 @@ ssh -N -L 127.0.0.1:12141:127.0.0.1:12143 你的用户名@服务器IP
 - **世界引擎与社交排程**：管理夜间休眠、白天小憩、共享 `SocialScheduleOptions`（`social_presence`）、跨平台 Owner 投递、MC 三层大脑控制与 30 步动作流水、跨日待办账本（`event_ledger`）；
 - **模型、思考档位与联网**：全局切换 Hydrogen / Helium / Neon / Carbon 主模型与各插件声明的思考场景；查看 Google Search 月用量与 DeepSeek 加密备用配置；
 - **跨平台准入、身份与社区治理**：支持 QQ 与 Telegram 群策略标签及 Telegram 实时热配置（群白名单、主动冒泡、私聊白名单、群记忆镜像）；管理统一身份档案、7 阶好感度、跨平台「讨厌鬼小黑屋」与待审批告状；
-- **歌单工坊、表情库与伴随服务**：异步非阻塞加载 Drive 歌单收件箱/参考干声/多版本候选试听与切播；批量拖拽上传表情包；热切换 Voice Gateway STT/TTS 并在线试听；管理 7 个远程插件凭据与一次性 Token。
+- **歌单工坊、表情库与伴随服务**：异步非阻塞加载 Drive 歌单收件箱/参考干声/多版本候选试听与切播；批量拖拽上传表情包；热切换 Voice Gateway STT/TTS 并在线试听；管理远程插件凭据与一次性 Token。
 
 **群聊称呼分两档。** 在已放行的群里，正文中的「吉米奈喵、吉米奈、杰米奈喵、杰米奈、哈基米、大小姐」属于明确点名，跳过插话分数。「小小姐、猫猫、猫猫小姐、Gemini」属于可能称呼，英文大小写均可。门控结合最近群聊区分「猫猫，你在吗？」这样的呼唤和「我家猫猫睡着了」这样的闲聊。仅点名模式也会评估可能称呼，静默群保持静默。两档均须通过安全审核，只识别群友自己输入的正文。
 
 ---
 
 ## 进阶配置与日常维护
+
+### Colab 任务与紧急停止
+
+提交回执丢失时，内核会按任务 ID 向 Worker 查询状态，再决定是否重试。紧急停止会暂停派发，
+保留尚未派发的排队任务。新版 Worker 会返回实际取消的 ID，内核据此核销正在等待重试的任务。
+旧版 Worker 只返回数量，内核无法据此判断具体取消了哪条排队任务。Worker 仅对仍保存在
+内存中的 ID 去重，重启或记录淘汰后无法保证跨进程去重。
+
+如果 Worker 已返回成功或失败、仍在核算 CU，内核会把确认过的结果加密暂存在
+`colab_jobs.pending_outcome`。核算从首次确认起最多等待 60 秒，最晚在原超时时刻后
+60 秒的首轮轮询结束。期间重启或短暂断连不会把成功任务改判为超时。拿不到最终用量时，
+按已报告的 CU 结算，可能低于实际消耗。已确认完成并暂存结果的任务不会被手动取消或紧急停止清掉，仍会在核算结束后交付成果。
+新版 Worker 的状态接口会附上内存历史中已结算的任务 ID 和 CU。内核在调度轮询时
+为缺失用量的已结束任务补记一次，包括手动取消的任务，不恢复结果或重发完成通知。
+旧版 Worker、记录已被淘汰或未完成采样就重启时，可能无法补记。
 
 ### 巡逻日记与模块文件同步
 
@@ -185,7 +205,7 @@ bash scripts/test_fast.sh -q
 | :--- | :--- | :--- |
 | **4 个平台子模块 + 内置 `social_presence`** | `qq`、`bilibili`、`minecraft`、`weather`（独立子模块仓）+ `social_presence`（内核内置 `BaseModule`） | 声明 `actions()`、`schedules()`、`event_rules()`、`thinking_scenes` 与 `ScheduleOptions`，后台自动生成配置与调度 UI |
 | **21 个常驻系统模块** | `drive_sync`、`patrol_diary`、`database_backup`、`group_memory_mirror`、`surf_mirror`、`owner_notebook`、`event_ledger`、`identity`、`affection`、`memory_hub`、`memory_compressor`、`plugin_bus`、`proactive_delivery`、`screen_watch`、`voice_gateway`、`voice_companion`、`colab_compute`、`song_studio`、`gcp_billing`、`video_watch`、`meme_library` | 启动时按 `requires` 拓扑加载，提供记忆、身份、好感、事件账本、云算力、曲库、伴看、语音、账单与插件总线底座 |
-| **7 个只读远程插件容器** | `weather`、`minecraft`、`bilibili_surf`、`web_tools`、`doc_render`、`song_finder`、`telegram`（`compose.plugins.yaml`） | 独立容器零宿主机卷、非 root、`cpus` 限额、`/proc` 健康检查；通过 `plugin_bus` 控制面 + 双向分块 Blob 总线与主引擎协作 |
+| **8 个只读远程插件容器** | `weather`、`minecraft`、`bilibili_surf`、`web_tools`、`doc_render`、`song_finder`、`telegram`、`hands`（`compose.plugins.yaml`） | 默认不挂载宿主机卷，Hands 可单独配置文件交换目录。非 root、`cpus` 限额、`/proc` 健康检查；通过 `plugin_bus` 控制面 + 双向分块 Blob 总线与主引擎协作 |
 
 ### 模块仓库与检出
 各平台模块各有自己的 Git 仓库。主仓固定目录仓库（`FireOpalus/hakimi-modules`）提交，目录的 `.gitmodules` 列出已安装模块。
@@ -205,6 +225,56 @@ git submodule update --init --recursive
 
 ### 跨平台社交接入与 Owner 绑定
 社交插件在 `chat_platforms` 声明协议名，通过 `service.accept_from(module, message)`（或远程 `plugin_bus` `chat.inbound`）提交消息。会话键包含部署命名空间、平台、机器人账号、会话类型和会话 ID。`HAKIMI_SOCIAL_OWNER_BINDINGS` 按协议配置已验证的 `bot_id`、`user_id` 及可选 `notebook`/`mirror` 授权（默认关闭）；`HAKIMI_OWNER_DELIVERY_PLATFORM` 选择 Owner 日报与主动提醒投递平台。[社交插件契约](src/hakimi/modules/README.md) · [离线验证](tests/test_social_plugins.py)
+
+Telegram 插件与内核协商 `chat_config_sync` 后，先同步名单和开关，再通过带 ID 的
+`plugin.status` 确认本次连接已就绪。轮询只确认已处理的连续更新。队列已满或回执丢失时，
+插件保留偏移量并重试，内核按消息 ID 去重。旧 SDK 仍可连接，完整的重试保护需要更新插件。
+轮询进度按机器人 ID 恢复。升级时会忽略旧版未绑定账号的整数偏移量，尚未确认的更新可能重读。
+Telegram 转发内容可供讨论，其中的命令、提及和附件不代表转发者本人的指令或上传。
+需要执行命令时请另发一条消息。需要交给 Hands 的文件或图片请直接上传。
+插件每次重连都会调用 `getMe` 核对机器人身份。已入队、尚未执行或发送的消息与 Owner
+主动私信会在原有效期内等候重连，恢复后重新检查权限。已送达的私信只补记忆，发送结果
+不确定时不自动重发。多条回复中已有一条送达后，断线也不会重发整批。
+停用插件、移除聊天权限或删除凭据会取消相应待处理消息。
+为让队列中的媒体在插件重启后仍可读取，加密状态保存最近 192 条媒体授权，最长有效
+15 分钟。授权以机器人 ID、媒体类型及文件 ID 的摘要匹配，不缓存文件内容。
+同一进程中，当前机器人接收过的图片可在 30 分钟内供后续追问使用，受近期图片数量上限限制。
+进程重启后仅按持久化授权恢复，音频和文件的时限不变。
+
+仅设置插件的 `TG_OWNER_USER_ID` 时，本地联系人在环境变量模式下只能使用普通会话。
+内核未绑定 Owner 或绑定了其他机器人时，在控制台保存「仅 Owner 私聊」会关闭当前机器人的
+全部私聊。要保留普通联系人，请选择「Owner + 白名单用户」并将其 ID 加入白名单。
+「内核 Owner 已绑定」表示内核有 Owner 绑定且当前 Bot ID 与绑定一致。插件不公开本地
+联系人的用户 ID，使用「仅 Owner 私聊」时还需确保两端配置的 Owner 用户 ID 相同。
+
+OneBot 会话首次以可写方式打开时，在 `recent_messages.quote_sources` 中加密记录引用来源。
+对存量会话，仅在旧收信记录仍能核实来源、且消息未撤回时保留展开的引用。其他旧引用
+移除展开段，保留发送者自己的话。此步骤不重写已归档的冷记忆。
+引用或转发缺失、截断时，不自动选用历史文件替代。转发节点中的作者由发送者声明，
+即使显示为 Owner，也不能凭此把节点里的附件交给 Hands。引用附件同样要核对原上传人，
+只有当前平台绑定的 Owner 本人上传的文件和图片才能交给 Hands。
+
+Hands 工单的追问、分叉和关闭限原会话。旧版群工单缺少原始会话记录时，请新建工单，
+管理员仍可归档旧工单。升级后，旧群雷达保留目标、订阅与排程，重新生成标题和简报。
+私聊任务正文仅供已验证的 Owner 私聊使用，规划器通过传感器查看工作量。
+规划器自行发起的调研和雷达结果会写入私有待办，供后续规划核销。远端账本缺少私有写入权限时，
+这些结果不会转发到公开事件流。
+请先升级内核再升级 Hands 插件。旧内核的单条状态上限为 16 KiB，可能无法保存较多工单和订阅。
+新版管理台与 Hands 插件会在修改、运行或删除专题前核对配置版本。遇到其他页面的修改时，
+请先核对最新的目标、推送对象和调度状态，再决定是否覆盖。日常运行次数和摘要更新不影响编辑。
+首次连接时需成功读取工单与雷达两份状态，读取失败时暂时拒绝操作，下次请求或轮询会重试。
+恢复旧记录时，检测到凭证的专题会暂停，标题、目标和历史中的敏感字段会被隐去。请用去掉凭证的
+内容重新创建专题。旧专题没有指定推送目标时，管理台会在改用默认收件人前要求确认。
+新工单在内核确认保存后才会启动。收到明确的未启动提示后可重试。若只看到连接超时，
+请先在管理台核对执行记录，避免重复派单。
+关闭双手模块后，仍可编辑和保存专题。尚未发给 Hermes 的手动请求会停止，重新开启后需手动重试。
+已发送的请求可能继续运行并产生用量，结果保留在历史中，重新开启模块也不会主动推送该轮结果。
+关闭原群的主动推送后，Owner 仍能在原群暂停或删除订阅、关闭工单。重新启动任务前请先恢复推送。
+暂停、删除或迁移订阅会阻止仍在生成的报告发往原群。已经交给聊天平台的消息无法通过此操作撤回。
+管理台预览规划器专题不会改变原排程。编辑并确认保存后，后续报告改用表单中的目标，
+不再写入规划器私有待办。只需暂停或恢复时，直接使用专题列表里的对应按钮。
+断线期间完成的任务由同一插件进程在重连时核对并同步状态。聊天结果保留在历史里，
+不会自动补发。仅明确未发送的规划器待办会在重连后补交，进程在此之前退出可能丢失未同步内容。
 
 ### 消息处理全链路
 ```mermaid
@@ -240,7 +310,7 @@ flowchart LR
 | `src/hakimi/songs.py` / `song_drive.py` / `colab_compute.py` / `scripts/colab_*` | 歌单工坊（双引擎 SVC/RVC 多版本切播、猫猫原声亲听）、独立 Drive 主存与宿主机 Colab GPU Worker |
 | `src/hakimi/voice_companion.py` / `screen_watch.py` / `voice_gateway/` / `voice_client/` | 实时语音伴随会话、可热切多厂商 STT/TTS 网关与桌面看屏/语音伴随端 |
 | `src/hakimi/life_engine.py` / `world_state.py` / `event_ledger.py` / `life_rules.py` | 世界时钟/精力节律、`LifeBlockPlanner`、跨日待办账本与跨模块事件规则分发 |
-| `src/hakimi/plugin_bus/` / `src/hakimi_plugin_sdk/` / `plugins/` | 无环分层远程插件 WS + 双向分块 Blob 总线、插件 SDK 与 7 个只读进程外插件容器 |
+| `src/hakimi/plugin_bus/` / `src/hakimi_plugin_sdk/` / `plugins/` | 无环分层远程插件 WS + 双向分块 Blob 总线、插件 SDK 与 8 个只读进程外插件容器 |
 | `src/hakimi/system_modules/` / `src/hakimi/modules/` | 21 个常驻系统模块与可插拔平台模块注册表（4 个独立子模块仓） |
 | `src/hakimi/store.py` / `db_backup.py` / `gcp_billing.py` / `*_admin.py` / `admin/` | Fernet 加密持久化、主库与 `sessions/` 压缩备份、GCP 账单对账、管理 API 与零依赖编译前端（`admin/src/` + `admin/build.py`） |
 
