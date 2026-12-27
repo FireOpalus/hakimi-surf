@@ -1,10 +1,21 @@
 """Compose an offline plan from suggestions made by registered modules."""
 
+from typing import get_args
+
+from .dreams.types import Mood
 from .gemini import WireLifePlan
 
 
 async def fallback_plan(engine, context, local_dt, now, available, planner_funded):
     focus_module, focus, mood = "idle", "LOW", "calm"
+    # Activity selection must see exactly the ordinary world context.
+    state = context.get("current_world_state", {})
+    dream = state.get("dream_hint")
+    if dream:
+        context = {
+            **context,
+            "current_world_state": {k: v for k, v in state.items() if k != "dream_hint"},
+        }
     choices = []
     for module in engine.service.modules.active():
         if hint := module.local_focus(context, local_dt.hour):
@@ -42,6 +53,15 @@ async def fallback_plan(engine, context, local_dt, now, available, planner_funde
         if choice.focus:
             focus_module, (focus, mood) = module.module_id, choice.focus
         break
+    if (
+        not intent
+        and focus_module == "idle"
+        and mood == "calm"
+        and isinstance(dream, dict)
+        and dream.get("reality") == "fiction"
+        and dream.get("mood") in get_args(Mood)
+    ):
+        mood = dream["mood"]
     return WireLifePlan.model_validate(
         {
             "current_module": focus_module,

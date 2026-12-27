@@ -205,6 +205,10 @@ class _PlannerContextMixin:
         }
         if active_session is not None:
             current_world_state["active_session_exit_action"] = active_session[1].name
+        elif not preflight.checkpoint and not near_horizon["has_pending"]:
+            dreams = getattr(self.service, "dreams", None)
+            if dreams is not None and (hint := await dreams.inspiration(ts)):
+                current_world_state["dream_hint"] = hint
         public_events = [ev for ev in events if not ev.payload.get("private_first")]
         handled_event_ids: set[str] = set()
         if public_events:
@@ -248,7 +252,6 @@ class _PlannerContextMixin:
             "weekday": ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[
                 preflight.local_dt.weekday()
             ],
-            "current_world_state": current_world_state,
             "module_sensors": sensors,
             "unconsumed_events": [
                 {
@@ -264,6 +267,7 @@ class _PlannerContextMixin:
             **module_data,
             "available_actions": available_actions,
             **planning_context,
+            "current_world_state": current_world_state,
             "available_modules": sorted(known_modules),
         }
         if ledger_items:

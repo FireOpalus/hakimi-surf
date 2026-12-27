@@ -1,0 +1,200 @@
+"""Wake settlement and both existing planner consumers, without forcing a replan."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from hakimi.config import Settings
+from hakimi.dreams.composer import compose
+from hakimi.dreams.engine import DreamEngine
+from hakimi.dreams.types import DreamSettings
+from hakimi.gemini_wire import LIFE_PLAN_INSTRUCTION
+from hakimi.life_defaults import fallback_plan
+from hakimi.service import Service
+from tests.test_dreams import NIGHT, WAKE, dream_app, seed
+
+
+async def _wake_state(svc: Service) -> list[Any]:
+    return [
+        tuple(await svc.store.one(f"SELECT * FROM {name}"))
+        for name in ("world_state", "world_rhythm", "world_day_rest", "world_social_battery")
+    ]
+
+
+async def test_once_only_repeated_wake_reads_ttl_and_delete(settings: Settings) -> None:
+    async with dream_app(settings) as app:
+        svc = app.state.service
+        engine = svc.dreams
+        assert not await engine.tick(NIGHT)
+        entry = await engine.tick(NIGHT + 1200)
+        assert entry
+        draft = await engine.journal.detail(entry, WAKE)
+        before = await _wake_state(svc)
+        assert not await engine.inspiration(WAKE - 1)
+        await asyncio.gather(engine.tick(WAKE), engine.tick(WAKE), engine.inspiration(WAKE))
+        after = await svc.store.one("SELECT settled_at,afterglow_until FROM dream_entries")
+        assert tuple(after) == pytest.approx((WAKE, WAKE + 900), abs=0.01)
+        assert await DreamEngine(svc).inspiration(WAKE + 8) == {
+            "reality": "fiction",
+            "mood": draft["mood"],
+        }
+        assert not await engine.inspiration(WAKE + 901)
+        await engine.tick(WAKE + 1200)
+        assert after == await svc.store.one("SELECT settled_at,afterglow_until FROM dream_entries")
+        assert before == await _wake_state(svc)
+        for table in (
+            "scheduled_intents",
+            "global_events",
+            "roaming_events",
+            "event_ledger",
+            "memory",
+            "jobs",
+            "outbox",
+        ):
+            assert not await svc.store.one(f"SELECT 1 FROM {table}")
+        assert not svc.ai.calls
+        await engine.journal.delete(entry)
+        assert not await engine.inspiration(WAKE + 10)
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "UPDATE world_state SET mood='excited'",
+        "UPDATE world_state SET current_module='minecraft'",
+        "UPDATE world_social_battery SET active_turns=1",
+        f"UPDATE world_rhythm SET mood_until={WAKE + 50}",
+        f"UPDATE world_rhythm SET bili_until={WAKE + 50}",
+        "DELETE FROM world_rhythm",
+        "disabled",
+        "late",
+    ],
+)
+async def test_busy_strong_mood_or_missed_wake_never_replayed(
+    settings: Settings, block: str
+) -> None:
+    async with dream_app(settings) as app:
+        svc = app.state.service
+        engine = svc.dreams
+        await seed(engine.journal, WAKE - 3600)
+        ts = WAKE
+        if block == "disabled":
+            await engine.journal.save(DreamSettings(afterglow=False), 0, WAKE - 10)
+        elif block == "late":
+            ts += 1201
+        else:
+            await svc.store.db.execute(block)
+        assert not await engine.inspiration(ts)
+        row = await svc.store.one("SELECT settled_at,afterglow_until FROM dream_entries")
+        assert row[0] is not None and row[1] is None
+        await svc.store.db.execute("UPDATE world_state SET mood='calm',current_module='idle'")
+        await svc.store.db.execute("UPDATE world_social_battery SET active_turns=0")
+        if block == "disabled":
+            await engine.journal.save(DreamSettings(), 1, WAKE + 1)
+        assert not await engine.inspiration(WAKE + 60)
+
+
+async def test_planning_snapshot_to_real_ai_input_and_local_fallback(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with dream_app(settings) as app:
+        svc = app.state.service
+        planner = svc.life_engine.planner
+        await svc.store.db.execute("UPDATE world_rhythm SET settled=?", (WAKE - 1,))
+        draft = compose(991)
+        entry = await seed(svc.dreams.journal, WAKE - 3600, draft=draft)
+        preflight, stop = await planner._preflight_plan_gate(WAKE, automatic=False)
+        assert preflight and not stop
+        snapshot = await planner._collect_planning_snapshot(WAKE, preflight)
+        hint = {"reality": "fiction", "mood": draft.mood}
+        assert snapshot.planner_payload["current_world_state"]["dream_hint"] == hint
+        assert "dream_hint" in LIFE_PLAN_INSTRUCTION and "fiction" in LIFE_PLAN_INSTRUCTION
+        # Use the ordinary planner, through the exact payload passed to Service.ai.
+        await planner._generate_llm_or_fallback_plan(
+            WAKE,
+            run_id="plan-test",
+            morning=True,
+            thinking_level="medium",
+            planner_funded=True,
+            snapshot=snapshot,
+        )
+        call = next(c for c in svc.ai.calls if c[0] == "generate")
+        assert call[1]["current_world_state"]["dream_hint"] == hint
+        assert call[3]["life_plan"] is True
+        assert (
+            draft.body not in str(call) and draft.title not in str(call) and entry not in str(call)
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(svc.modules, "active", Mock(return_value=[]))
+            plan, source, _ = await planner._generate_llm_or_fallback_plan(
+                WAKE,
+                run_id="plan-test",
+                morning=True,
+                thinking_level="medium",
+                planner_funded=False,
+                snapshot=snapshot,
+            )
+            assert source == "local_fallback"
+            assert plan.mood == draft.mood and plan.current_module == "idle"
+            assert not (
+                plan.intents or plan.ledger_posts or plan.agenda_changes or plan.mood_longnick
+            )
+        # A checkpoint, pending agenda or active session wins, with no extra scheduling signal.
+        preflight.checkpoint = {"prepared": True}
+        second = await planner._collect_planning_snapshot(WAKE, preflight)
+        assert "dream_hint" not in second.planner_payload["current_world_state"]
+        assert second.signature == snapshot.signature
+        preflight.checkpoint = None
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                planner, "_near_horizon_summary", AsyncMock(return_value={"has_pending": True})
+            )
+            pending = await planner._collect_planning_snapshot(WAKE, preflight)
+            assert "dream_hint" not in pending.planner_payload["current_world_state"]
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                svc.life_engine,
+                "active_session_exit",
+                Mock(
+                    return_value=(
+                        "bilibili_surf",
+                        SimpleNamespace(name="leave"),
+                    )
+                ),
+            )
+            active = await planner._collect_planning_snapshot(WAKE, preflight)
+            assert "dream_hint" not in active.planner_payload["current_world_state"]
+
+
+async def test_fallback_does_not_disclose_hint_to_modules_or_skip_limits() -> None:
+    hint = {"reality": "fiction", "mood": "cozy"}
+    context = {"current_world_state": {"dream_hint": hint}}
+    module = SimpleNamespace(
+        module_id="test",
+        local_focus=Mock(return_value=("LOW", "focused")),
+        local_activity=Mock(
+            return_value=SimpleNamespace(
+                priority=1,
+                intent={"action_name": "limited"},
+                one_outstanding=False,
+            )
+        ),
+    )
+    check = AsyncMock(return_value=False)
+    engine = SimpleNamespace(
+        config=object(),
+        gatekeeper=SimpleNamespace(daily_limit_allows=check),
+        service=SimpleNamespace(modules=SimpleNamespace(active=Mock(return_value=[module]))),
+    )
+    when = SimpleNamespace(hour=8)
+    plan = await fallback_plan(engine, context, when, WAKE, {"limited"}, False)
+    assert plan.mood == "focused" and not plan.intents
+    check.assert_awaited_once()
+    for fn in (module.local_focus, module.local_activity):
+        assert "dream_hint" not in fn.call_args.args[0]["current_world_state"]
+    assert context["current_world_state"]["dream_hint"] == hint
