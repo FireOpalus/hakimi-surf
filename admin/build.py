@@ -29,6 +29,7 @@ VIEW_ORDER = (
     "memory.html",
     "community.html",
     "life.html",
+    "dreams.html",
     "media.html",
     "identity_plugins.html",
 )

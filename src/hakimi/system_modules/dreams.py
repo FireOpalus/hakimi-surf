@@ -19,6 +19,7 @@ class Module(SystemModule):
     display_name = "梦境日记"
     description = "睡眠时本地创作虚构短篇，醒后仅提供短时心情偏好。"
     requires = ("patrol_diary", "event_ledger", "memory_hub")
+    admin_panel = "dreams"
     thinking_scenes = (
         ThinkingScene(SCENE, "梦境润色", default="low", levels=("low",), output_tokens=640),
     )

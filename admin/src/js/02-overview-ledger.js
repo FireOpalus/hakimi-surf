@@ -884,7 +884,7 @@ function renderOverviewRoutingGcp(d,prov,gcp,colab){
 }
 
 const laneNames={chat:'主对话',patrol:'B 站巡逻',memory:'记忆',memory_flex:'记忆 Flex',embedding:'向量嵌入',admin:'管理测试',proactive:'世界引擎与主动生成',search:'联网检索'};
-const categoryNames={chat:'主对话',world_plan:'世界引擎规划',minecraft:'Minecraft 游玩',qq_proactive:'主动社交（群/私信）',owner_digest:'Owner 晚间日报',screen_watch:'屏幕伴看',voice_companion:'语音伴随',proactive_other:'其他主动生成',patrol:'B 站巡逻',patrol_diary:'巡逻日记',memory:'记忆提炼',memory_flex:'记忆 Flex',embedding:'向量嵌入',admin:'管理测试',search:'联网检索'};
+const categoryNames={chat:'主对话',world_plan:'世界引擎规划',dreams:'梦境润色',minecraft:'Minecraft 游玩',qq_proactive:'主动社交（群/私信）',owner_digest:'Owner 晚间日报',screen_watch:'屏幕伴看',voice_companion:'语音伴随',proactive_other:'其他主动生成',patrol:'B 站巡逻',patrol_diary:'巡逻日记',memory:'记忆提炼',memory_flex:'记忆 Flex',embedding:'向量嵌入',admin:'管理测试',search:'联网检索'};
 const percent=new Intl.NumberFormat('zh-CN',{style:'percent',maximumFractionDigits:1});
 function resolveBudgetStopReasons(d,budget,balance){
   const reasons=[];

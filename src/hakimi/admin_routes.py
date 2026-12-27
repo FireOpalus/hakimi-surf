@@ -147,6 +147,7 @@ from .automation_admin import (
     automation_bridge_sync,
 )
 from .automation_admin import router as automation_router
+from .dreams.admin import router as dreams_router
 
 ADMIN_PAGE_URL = "http://hakimi-admin:8080/admin"
 
@@ -155,6 +156,7 @@ router.include_router(dashboard_router)
 router.include_router(policy_router)
 router.include_router(session_router)
 router.include_router(automation_router)
+router.include_router(dreams_router)
 
 __all__ = [
     "ADMIN_PAGE_URL",

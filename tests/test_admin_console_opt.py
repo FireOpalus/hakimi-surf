@@ -2905,6 +2905,7 @@ def test_admin_app_namespace_and_split_modules():
         "08b-colab.js",
         "08c-shell.js",
         "08d-hands.js",
+        "08e-dreams.js",
         "09-ux.js",
     ]
     for split_name in (
@@ -2915,6 +2916,7 @@ def test_admin_app_namespace_and_split_modules():
         "08b-colab.js",
         "08c-shell.js",
         "08d-hands.js",
+        "08e-dreams.js",
     ):
         line_count = len((js_dir / split_name).read_text(encoding="utf-8").splitlines())
         assert line_count < 750, f"{split_name} should stay focused (<750L), got {line_count}L"
@@ -2964,7 +2966,7 @@ def test_admin_app_namespace_and_split_modules():
     )
     assert "PROD_BUNDLE_OK" in prod_proc.stdout
 
-    # 2. All 13 JS modules loaded in order populate App.core / App.views / App.actions cleanly.
+    # 2. All JS modules loaded in order populate App.core / App.views / App.actions cleanly.
     harness = f"""
     {load_admin_dom_harness(collector.ids)}
     {combined_modules_js}

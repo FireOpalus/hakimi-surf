@@ -731,6 +731,7 @@ async def test_wave2_system_modules_wiring_reserved_ids_and_admin_panels(setting
         "voice_gateway",
     }
     wave2_panels = {
+        "dreams": "dreams",
         "proactive_delivery": "proactive",
         "video_watch": "bili-account",
         "affection": "community",

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="description" content="Hakimi Surf v3.0.0 模块架构图。查看四个平台插件（及内核内置 social_presence）、二十一个常驻系统模块与八个进程外远程插件容器，以及动作、事件与跨日待办如何连接世界引擎。">
+  <meta name="description" content="Hakimi Surf v3.0.0 模块架构图。查看四个平台插件（及内核内置 social_presence）、二十三个常驻系统模块与八个进程外远程插件容器，以及动作、事件与跨日待办如何连接世界引擎。">
   <title>万物皆模块 · Hakimi Surf 项目架构图</title>
   <style>
     :root {
@@ -307,7 +307,7 @@
           <i class="pin" aria-hidden="true"></i>
         </section>
         <section class="bank resident" aria-labelledby="resident-title">
-          <header><h3 id="resident-title">常驻系统模块 × 21</h3><code>SystemModule</code></header>
+          <header><h3 id="resident-title">常驻系统模块 × 23</h3><code>SystemModule</code></header>
           <p>启动时按 <code>requires</code> 排列依赖顺序。箭头从前置服务指向使用它的模块，各功能的授权和连接条件分别生效。</p>
           <dl class="deps" aria-label="前置服务与依赖该服务的模块">
             <div>
@@ -333,6 +333,14 @@
             <div>
               <dt><span>待办账本 ＋ 统一身份 ＋ <a href="src/hakimi/system_modules/owner_notebook.py">Owner 只读记忆</a></span><span class="arrow" aria-hidden="true">→</span></dt>
               <dd><a href="src/hakimi/system_modules/memory_hub.py">统一记忆中枢</a></dd>
+            </div>
+            <div>
+              <dt><span>Drive 同步 ＋ 待办账本 ＋ 巡逻日记</span><span class="arrow" aria-hidden="true">→</span></dt>
+              <dd><a href="src/hakimi/system_modules/automation_bridge.py">自动化交换桥</a></dd>
+            </div>
+            <div>
+              <dt><span>巡逻日记 ＋ 待办账本 ＋ 统一记忆中枢</span><span class="arrow" aria-hidden="true">→</span></dt>
+              <dd><a href="src/hakimi/system_modules/dreams.py">梦境日记</a><span>只取公开意象，虚构短篇独立加密保存</span></dd>
             </div>
             <div>
               <dt><span>统一记忆中枢</span><span class="arrow" aria-hidden="true">→</span></dt>
@@ -505,6 +513,6 @@
       <div class="refs footrefs" id="sources"><a href="src/hakimi/service.py">消息编排</a><a href="src/hakimi/service_turn.py">轮次管线</a><a href="src/hakimi/life_engine.py">世界引擎</a><a href="src/hakimi/bili_bridge.py">B 站桥接</a><a href="src/hakimi/social.py">统一寻址</a><a href="src/hakimi/social_presence.py">社交主动</a><a href="src/hakimi/share_resonance.py">语义共鸣分享</a><a href="src/hakimi/doodle.py">随手涂鸦板</a><a href="src/hakimi/url_context.py">Gemini 网页精读</a><a href="src/hakimi/video_whisper.py">长片 Whisper 转写</a><a href="src/hakimi/embeddings.py">Vertex 语义向量</a><a href="src/hakimi/memory_client.py">统一记忆三域客户端</a><a href="src/hakimi/owner_memory.py">Zone 2 Owner 语义库</a><a href="src/hakimi/life_rules.py">规则与里程碑</a><a href="src/hakimi/commands.py">指令注册表</a><a href="src/hakimi/media_turn.py">轮次富媒体</a><a href="src/hakimi/rich_message_parser.py">分享卡片解析</a><a href="src/hakimi/audio_media.py">原生音频转码</a><a href="src/hakimi/decision_templates.py">Decisions 静态模板</a><a href="src/hakimi/platform_hooks.py">平台策略钩子</a><a href="src/hakimi/gemini.py">模型网关</a><a href="src/hakimi/outgoing.py">出站回执</a><a href="src/hakimi/store.py">账本与用量归类</a><a href="src/hakimi/dual_memory.py">双轨记忆</a><a href="src/hakimi/world_state.py">世界状态</a><a href="src/hakimi/plugin_bus/__init__.py">插件总线子包</a></div>
     </section>
   </main>
-  <footer><span>Hakimi Surf · v3.0.0 · 4 个平台插件（+ 内置 social_presence）+ 21 个常驻系统模块 + 8 个远程插件容器 · 2026-12-13</span><a href="#top">回到图首 ↑</a></footer>
+  <footer><span>Hakimi Surf · v3.0.0 · 4 个平台插件（+ 内置 social_presence）+ 23 个常驻系统模块 + 8 个远程插件容器 · 2026-12-28</span><a href="#top">回到图首 ↑</a></footer>
 </body>
 </html>

@@ -1,0 +1,91 @@
+<section id="dreams" class="tab" role="tabpanel" aria-labelledby="nav-dreams" hidden>
+  <div class="card" data-section-group="梦册">
+    <div class="row between">
+      <h2>睡梦短篇</h2>
+      <button id="dream-refresh" type="button" class="secondary">刷新梦册</button>
+    </div>
+    <div id="dream-stats" class="stats"></div>
+    <form id="dream-filters" class="dream-controls">
+      <label>作息<select id="dream-kind"><option value="">全部作息</option><option value="sleep">睡眠</option><option value="day_rest">小憩</option></select></label>
+      <label>收藏<select id="dream-pinned"><option value="">全部状态</option><option value="yes">已收藏</option><option value="no">未收藏</option></select></label>
+      <label>创作方式<select id="dream-polished"><option value="">全部短篇</option><option value="no">本地创作</option><option value="yes">模型润色</option></select></label>
+      <label>起始日<input type="date" id="dream-since"></label>
+      <label>截止日<input type="date" id="dream-until"></label>
+      <button id="dream-filter" class="secondary" type="submit">筛选</button>
+    </form>
+    <div class="dream-book">
+      <div class="dream-index">
+        <div id="dream-list" aria-label="梦境目录"></div>
+        <div class="row between">
+          <button id="dream-prev" type="button" class="secondary" disabled>上一页</button>
+          <span id="dream-page" aria-live="polite" class="muted"></span>
+          <button id="dream-next" type="button" class="secondary" disabled>下一页</button>
+        </div>
+      </div>
+      <article id="dream-detail" class="dream-paper" aria-live="polite" tabindex="-1"></article>
+    </div>
+  </div>
+
+  <div class="card" data-section-group="策略">
+    <div class="row between">
+      <h2>梦境策略</h2>
+      <button id="dream-reload" type="button" class="secondary">重新载入</button>
+    </div>
+    <form id="dream-policy">
+      <fieldset class="panel-group">
+        <legend>睡眠与遗忘</legend>
+        <div class="row">
+          <label><input id="dream-enabled" type="checkbox"> 启用梦境日记</label>
+          <label><input id="dream-naps" type="checkbox"> 小憩也可入梦</label>
+          <label><input id="dream-afterglow" type="checkbox"> 醒后保留短暂余韵</label>
+        </div>
+        <div class="dream-controls">
+          <label>睡眠安静时长（分钟）<input id="dream-quiet_minutes" type="number" min="5" max="120" required></label>
+          <label>小憩安静时长（分钟）<input id="dream-nap_quiet_minutes" type="number" min="2" max="60" required></label>
+          <label>未收藏保留天数<input id="dream-retention_days" type="number" min="1" max="365" required></label>
+        </div>
+        <p class="muted">跟随世界作息，每段睡眠至多一篇。醒后空闲时，虚构心情可供规划器参考，最长 15 分钟。保留天数对新梦和主动重温生效，收藏期间暂停衰减。</p>
+      </fieldset>
+      <fieldset class="panel-group">
+        <legend>意象来源</legend>
+        <div class="dream-controls">
+          <label><input id="dream-zone0" type="checkbox"> Zone 0 公开经历</label>
+          <label><input id="dream-patrol" type="checkbox"> 公开巡逻事件</label>
+          <label><input id="dream-summaries" type="checkbox"> 公开日摘要</label>
+          <label><input id="dream-wishes" type="checkbox"> 有效公开心愿与策略</label>
+          <label><input id="dream-group_activity" type="checkbox"> 群活跃计数</label>
+          <label><input id="dream-echoes" type="checkbox"> 八天前的旧梦意象</label>
+        </div>
+        <p class="muted">只保留匹配到的内置意象和来源类别，全部关闭时仅使用内置素材。梦境独立加密保存，不写入真实记忆。</p>
+      </fieldset>
+      <fieldset class="panel-group">
+        <legend>创作与费用</legend>
+        <div class="dream-controls">
+          <label>创作方式<select id="dream-mode"><option value="local">纯本地 · 零费用</option><option value="assisted">可选模型润色</option></select></label>
+          <label>每日润色次数<input id="dream-daily_calls" type="number" min="0" max="3" required></label>
+          <label>日预算（美元）<input id="dream-daily_usd" type="number" min="0" max="1" step="0.001" required></label>
+          <label>月预算（美元）<input id="dream-monthly_usd" type="number" min="0" max="10" step="0.001" required></label>
+        </div>
+        <p class="muted">启用润色后，仅把已保存的虚构正文交给模型。费用同时受主动生成预算约束。任一额度为 0、调用失败或审核未通过时保留本地稿。</p>
+      </fieldset>
+      <p id="dream-error" class="error" role="alert" hidden></p>
+      <div class="row">
+        <button id="dream-save" class="primary" type="submit" disabled>保存策略</button>
+        <button id="dream-reset" class="secondary" type="button" disabled>恢复默认</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="card" data-section-group="试梦">
+    <h2>本地试梦</h2>
+    <p class="muted">只用内置场景和意象。不会读取经历、写入梦册或调用模型。固定种子可以重现同一篇短梦。</p>
+    <form id="dream-sample" class="dream-controls">
+      <label>世界<select id="dream-world"><option value="">随机</option></select></label>
+      <label>情节<select id="dream-style"><option value="">随机</option></select></label>
+      <label>意象<select id="dream-motif"><option value="">随机</option></select></label>
+      <label>种子（可选）<input id="dream-seed" type="number" min="0" max="2147483647" placeholder="随机"></label>
+      <button id="dream-try" class="primary" type="submit">试梦</button>
+    </form>
+    <article id="dream-result" class="dream-paper" aria-live="polite" hidden></article>
+  </div>
+</section>

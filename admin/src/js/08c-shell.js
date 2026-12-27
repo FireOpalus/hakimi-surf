@@ -12,6 +12,7 @@ const tabLoaders={
   admission:()=>App.views.admission(),
   modules:()=>Promise.all([App.views.moduleDirectory(),App.views.systemDirectory()]),
   journal:()=>App.views.diaries(),
+  dreams:()=>App.views.dreams(),
   'drive-sync':()=>App.views.driveSync(),
   'event-ledger':()=>App.views.eventLedger(),
   'voice-companion':()=>App.views.voiceCompanion(),
