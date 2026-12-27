@@ -13,7 +13,8 @@ for arg in "$@"; do
     esac
 done
 
-extra_args=()
+# Bash 3.2 treats an empty array expansion as unbound under set -u.
+pytest_cmd=(.venv/bin/pytest)
 basetemp=""
 cleanup() {
     if [[ -n "$basetemp" ]]; then
@@ -25,11 +26,11 @@ trap cleanup EXIT
 if [[ $has_basetemp -eq 0 && -d /dev/shm && -w /dev/shm ]]; then
     basetemp="/dev/shm/hakimi-pytest-$$"
     mkdir -p "$basetemp"
-    extra_args+=("--basetemp=$basetemp")
+    pytest_cmd+=("--basetemp=$basetemp")
 fi
 
 if [[ $has_numprocs -eq 0 ]] && .venv/bin/python -c "import xdist" >/dev/null 2>&1; then
-    extra_args+=("-n" "auto" "--dist=worksteal")
+    pytest_cmd+=("-n" "auto" "--dist=worksteal")
 fi
 
-.venv/bin/pytest "${extra_args[@]}" "$@"
+"${pytest_cmd[@]}" "$@"

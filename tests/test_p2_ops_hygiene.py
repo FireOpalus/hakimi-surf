@@ -249,7 +249,14 @@ def test_compose_plugins_yaml_anchor_equivalence_and_security() -> None:
             "plugins.telegram.plugin_main",
             mem_limit="192m",
         ),
-        "hakimi-plugin-hands": _expected_service("plugins.hands.plugin_main"),
+        "hakimi-plugin-hands": _expected_service(
+            "plugins.hands.plugin_main",
+            mem_limit="256m",
+            extra_env={
+                "HANDS_INBOX_DIR": "${HANDS_INBOX_DIR:-}",
+                "HANDS_OUTBOX_DIR": "${HANDS_OUTBOX_DIR:-}",
+            },
+        ),
     }
 
     assert set(services) == set(expected)
