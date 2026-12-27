@@ -36,6 +36,7 @@ from .social import (
     owner_target,
     owner_target_scope,
 )
+from .vector_codec import supports_kwarg
 from .work_usage import model_work
 
 log = logging.getLogger("hakimi")
@@ -82,9 +83,13 @@ class OwnerProactive:
 
     @property
     def delivery_enabled(self):
-        module = chat_module(self.s, self.platform)
-        if module is None or not self.configured:
-            return False
+        return (
+            chat_module(self.s, self.platform) is not None
+            and self.configured
+            and self._policy_enabled()
+        )
+
+    def _policy_enabled(self):
         engine = getattr(self.service, "life_engine", None)
         if engine is None:
             return False
@@ -103,12 +108,31 @@ class OwnerProactive:
 
     @property
     def configured(self):
-        binding = owner_binding(self.s, self.platform)
+        return self._matches_binding(owner_binding(self.s, self.platform))
+
+    def _matches_binding(self, binding):
         return bool(
             self.s.owner_delivery_platform == self.platform
             and binding
             and binding.user_id == self.owner
             and binding.bot_id == self.bot
+        )
+
+    def _keep_pending(self):
+        if self.delivery_enabled:
+            if self.platform == "onebot" or not self.connected():
+                return True
+            return chat_module(self.s, self.platform).authorize_chat(self.target(), self.s)
+        # A disconnected proxy is unregistered. Only preserve existing work for
+        # a known, paused transport with the same binding and active policy.
+        bus = getattr(self.service, "plugin_bus", None)
+        return bool(
+            self.platform != "onebot"
+            and bus
+            and self.platform in bus.paused_chat_platforms()
+            and self.platform not in self.service.modules.chat_platforms
+            and self._matches_binding(self.s.social_owner_bindings.get(self.platform))
+            and self._policy_enabled()
         )
 
     def target(self):
@@ -294,7 +318,8 @@ class OwnerProactive:
                     ("migrated" if allowed else "cancelled", row["id"]),
                 )
             await self.digests.recover_links_tx(now)
-        # Complete confirmed deliveries before workers can read Owner memory.
+        # Remote chat providers can only re-register after startup. Their confirmed
+        # deliveries are repaired by the delivery worker once identity is verified.
         async with self._dialogue_lock():
             await self._repair_confirmed()
 
@@ -722,7 +747,7 @@ class OwnerProactive:
             )
         return row[0] if row else "not_queued"
 
-    async def expire_and_disable(self):
+    async def expire_and_disable(self, *, revoked=False):
         now = self.clock()
         async with self.store.lock:
             has_generated = await self.store.one(
@@ -733,7 +758,7 @@ class OwnerProactive:
                 (self.scope,),
             )
             if not has_generated:
-                if not self.configured or not self.delivery_enabled:
+                if revoked or not self._keep_pending():
                     has_work = await self.store.one(
                         "SELECT 1 FROM pending_owner_dms WHERE scope=? AND status='pending' "
                         "LIMIT 1",
@@ -754,7 +779,7 @@ class OwnerProactive:
                 "WHERE status='pending' AND scope=? AND expires_at<=? RETURNING id,kind",
                 (self.scope, now),
             )
-            if not self.configured or not self.delivery_enabled:
+            if revoked or not self._keep_pending():
                 changed += await self.store.all(
                     "UPDATE pending_owner_dms SET status='cancelled',payload=NULL, "
                     "reason='disabled' WHERE scope=? AND status='pending' RETURNING id,kind",
@@ -767,10 +792,21 @@ class OwnerProactive:
     async def _expire_and_disable(self):
         await self.expire_and_disable()
 
+    def _authorized_connection(self):
+        if not self.configured or not self.connected():
+            return False
+        return self.platform == "onebot" or chat_module(self.s, self.platform).authorize_chat(
+            self.target(), self.s
+        )
+
     async def _finish_memory(self, row):
         payload = self.store.vault.open(row["id"], row["payload"])
         if not self.matches_payload(payload):
             raise Rejected("owner_dm_target_forbidden")
+        # Keep the receipt in 'delivered' while a remote account is unavailable.
+        # Only 'pending' rows can be submitted, and their expiry still runs.
+        if self.platform != "onebot" and not self._authorized_connection():
+            return
         remembered = await self.service.sessions.remember_assistant(
             self.target(), payload["text"], row["id"], expected_epoch=row["session_epoch"]
         )
@@ -796,6 +832,15 @@ class OwnerProactive:
         for row in rows:
             await self._finish_memory(row)
 
+    async def repair_before_turn(self, message: Message):
+        """A returning remote owner may speak before the delivery worker's next tick.
+
+        The caller already holds the owner dialogue lock. Never acquire the
+        delivery lock here, since the delivery worker acquires them in reverse.
+        """
+        if self.platform != "onebot" and self.matches(message):
+            await self._repair_confirmed()
+
     async def deliver_once(self):
         async with self.delivery_lock:
             async with self.store.lock:
@@ -814,13 +859,17 @@ class OwnerProactive:
                 if not self.connected():
                     return False
                 async with self.store.lock:
+                    platform_epoch = self.store.queue.platform_epoch(self.platform)
                     row = await self.store.one(
                         "SELECT * FROM pending_owner_dms WHERE scope=? AND status='pending' "
                         "ORDER BY created,rowid LIMIT 1",
                         (self.scope,),
                     )
-            if not row:
-                return False
+                if not row or not self.configured:
+                    return False
+                # Keep the accepted destination for recording the receipt even
+                # if the socket goes away immediately after the ACK.
+                target = self.target()
             key = row["id"]
             payload = self.store.vault.open(key, row["payload"])
             if not self.matches_payload(payload):
@@ -834,19 +883,16 @@ class OwnerProactive:
                 async def before_send():
                     nonlocal submitted
                     async with self.policy_lock:
-                        if (
-                            not self.configured
-                            or not self.connected()
-                            or (
-                                self.platform != "onebot"
-                                and not chat_module(self.s, self.platform).authorize_chat(
-                                    self.target(), self.s
-                                )
-                            )
-                        ):
+                        if not self._authorized_connection():
                             return False
-                        epoch = await self.service.sessions.current_epoch(self.target())
+                        epoch = await self.service.sessions.current_epoch(target)
                         async with self.store.transaction():
+                            # The proxy may have disconnected while reading the epoch.
+                            if (
+                                not self.connected()
+                                or self.store.queue.platform_epoch(self.platform) != platform_epoch
+                            ):
+                                return False
                             now = self.clock()
                             reason = self._delivery_reason(
                                 row["kind"], now, automatic=payload.get("world_digest", False)
@@ -861,8 +907,6 @@ class OwnerProactive:
                                 )
                                 if row["kind"] == "digest":
                                     await self.digests.sync_intents_tx(key, now)
-                                return False
-                            if not self.connected():
                                 return False
                             cur = await self.store.db.execute(
                                 "UPDATE pending_owner_dms SET status='sending',session_epoch=? "
@@ -886,11 +930,21 @@ class OwnerProactive:
                         )
                     else:
                         module = chat_module(self.s, self.platform)
-                        if not module or not module.authorize_chat(self.target(), self.s):
+                        if not module or not module.authorize_chat(target, self.s):
                             return False
-                        native = await module.send_chat(
-                            self.target(), payload["text"], before_send=before_send
-                        )
+
+                        def still_allowed():
+                            return (
+                                self.store.queue.platform_epoch(self.platform) == platform_epoch
+                                and self.clock() < row["expires_at"]
+                                and self.delivery_enabled
+                                and self._authorized_connection()
+                            )
+
+                        gates = {"before_send": before_send}
+                        if supports_kwarg(module.send_chat, "still_allowed"):
+                            gates["still_allowed"] = still_allowed
+                        native = await module.send_chat(target, payload["text"], **gates)
                         if not submitted:
                             # The adapter returned after a possible send without using the gate.
                             # Keep the ambiguous result for review instead of retrying it.
@@ -905,19 +959,29 @@ class OwnerProactive:
                     if isinstance(exc, Rejected) and str(exc) in {
                         "onebot_not_dispatched",
                         "plugin_not_dispatched",
+                        "plugin_dispatch_revoked",
                     }:
                         # The transport proves nothing was submitted; retain the durable message.
                         async with self.store.transaction():
+                            revoked = (
+                                str(exc) == "plugin_dispatch_revoked"
+                                or self.store.queue.platform_epoch(self.platform) != platform_epoch
+                                or not self._keep_pending()
+                            )
                             await self.store.db.execute(
-                                "UPDATE pending_owner_dms SET status='pending',session_epoch=NULL "
+                                "UPDATE pending_owner_dms SET status=?,session_epoch=NULL, "
+                                "payload=CASE WHEN ? THEN NULL ELSE payload END, "
+                                "reason=CASE WHEN ? THEN 'disabled' ELSE reason END "
                                 "WHERE id=? AND status='sending' AND payload IS NOT NULL",
-                                (key,),
+                                ("cancelled" if revoked else "pending", revoked, revoked, key),
                             )
                             if row["kind"] == "digest":
                                 await self.store.db.execute(
                                     "UPDATE owner_digest_receipts SET submitted_at=NULL WHERE id=?",
                                     (key,),
                                 )
+                                if revoked:
+                                    await self.digests.sync_intents_tx(key, self.clock())
                         return False
                     if submitted:
                         async with self.store.transaction():
@@ -947,7 +1011,7 @@ class OwnerProactive:
                         await self.digests.sync_intents_tx(key, digest_confirmed_at)
                         if world and world.experience.ready:
                             shared = await world.experience.confirmed_tx(
-                                self.target(), key, digest_confirmed_at, [payload["text"]]
+                                target, key, digest_confirmed_at, [payload["text"]]
                             )
                             if isinstance(shared, list):
                                 shared_public_digest = shared

@@ -8,7 +8,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -140,6 +140,66 @@ class EventLedger:
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._due_listener: Callable[[float], Any] | None = None
+        self.public_event_filter: Callable[[str, str, dict[str, Any]], bool] | None = None
+        self.project_public_event: (
+            Callable[[str, str, str, dict[str, Any]], tuple[str, dict[str, Any]] | None] | None
+        ) = None
+
+    def _visible_items(
+        self, items: Iterable[LedgerEvent], *, include_owner_private: bool, limit: int
+    ) -> list[LedgerEvent]:
+        """Apply current visibility to legacy entries before counting the requested limit."""
+        public = self.public_event_filter
+        result = []
+        for item in items:
+            if item.visibility == "owner_private":
+                if not include_owner_private:
+                    continue
+            elif public and not public(item.source_module, item.event_type, item.payload):
+                continue
+            elif self.project_public_event is not None:
+                view = self.project_public_event(
+                    item.source_module, item.event_type, item.summary, item.payload
+                )
+                if view is None:
+                    continue
+                summary, payload = view
+                if payload is not item.payload or summary != item.summary:
+                    item = item.model_copy(update={"summary": summary, "payload": payload})
+            result.append(item)
+            if len(result) == limit:
+                break
+        return result
+
+    async def _read_remote_items(
+        self, reader, *, include_owner_private: bool, limit: int, now: float, **filters
+    ) -> tuple[list[LedgerEvent], dict[str, Any]]:
+        if include_owner_private:
+            filters["include_owner_private"] = True
+        # The remote API has no cursor. Widen only a page with filtered results,
+        # at most once and within its existing 50-item limit.
+        resp = await reader.read_ledger(limit=limit, now=now, **filters)
+        for page_size in (limit, 50):
+            raw = resp.get("items")
+            if not isinstance(raw, list):
+                return [], resp
+            items = self._visible_items(
+                (
+                    self._from_remote_dict(item, now=now)
+                    for item in raw[:page_size]
+                    if isinstance(item, dict)
+                ),
+                include_owner_private=include_owner_private,
+                limit=limit,
+            )
+            if len(items) == limit or len(raw) < page_size or page_size == 50:
+                return items, resp
+            try:
+                resp = await reader.read_ledger(limit=50, now=now, **filters)
+            except MemoryServiceError as exc:
+                if not exc.transient or exc.status_code in (401, 403):
+                    raise
+                return items, resp
 
     @property
     def is_remote(self) -> bool:
@@ -248,6 +308,13 @@ class EventLedger:
         clean_type = sanitize_sensor_text(event_type, self.s, max_tokens=24)[:64]
         if not clean_type:
             raise ValueError("invalid_event_type")
+        if visibility == "public" and self.project_public_event is not None:
+            if payload is not None and not isinstance(payload, dict):
+                raise ValueError("invalid_payload")
+            view = self.project_public_event(clean_source, clean_type, summary, payload or {})
+            if view is None:
+                raise ValueError("private_event")
+            summary, payload = view
         clean_summary = sanitize_sensor_text(summary, self.s, max_tokens=110)
         if not clean_summary:
             raise ValueError("empty_summary")
@@ -454,6 +521,7 @@ class EventLedger:
         include_owner_private: bool = False,
         only_due: bool = False,
         include_settled: bool = False,
+        newest_first: bool = False,
         limit: int = 20,
         now: float | None = None,
     ) -> list[LedgerEvent]:
@@ -481,33 +549,31 @@ class EventLedger:
                 else None
             )
             try:
-                if include_owner_private:
-                    owner_remote = mc.owner_client(system_trusted=True)
-                    if owner_remote is None:
-                        return []
-                    resp = await owner_remote.read_ledger(
-                        source_module=clean_src,
-                        target_module=clean_tgt,
-                        event_type=clean_evt,
-                        include_owner_private=True,
-                        only_due=only_due,
-                        include_settled=include_settled,
-                        limit=bounded_limit,
-                        now=ts,
-                    )
-                else:
-                    world_remote = mc.world_client()
-                    if world_remote is None:
-                        return []
-                    resp = await world_remote.read_ledger(
-                        source_module=clean_src,
-                        target_module=clean_tgt,
-                        event_type=clean_evt,
-                        only_due=only_due,
-                        include_settled=include_settled,
-                        limit=bounded_limit,
-                        now=ts,
-                    )
+                reader = (
+                    mc.owner_client(system_trusted=True)
+                    if include_owner_private
+                    else mc.world_client()
+                )
+                if reader is None:
+                    return []
+                items, _ = await self._read_remote_items(
+                    reader,
+                    source_module=clean_src,
+                    target_module=clean_tgt,
+                    event_type=clean_evt,
+                    include_owner_private=include_owner_private,
+                    only_due=only_due,
+                    include_settled=include_settled,
+                    limit=50 if newest_first else bounded_limit,
+                    now=ts,
+                )
+                if newest_first:
+                    # Remote history is limited to one page. Order that page
+                    # by creation time, independently of its reminder priority.
+                    return sorted(items, key=lambda item: item.created_at, reverse=True)[
+                        :bounded_limit
+                    ]
+                return items
             except MemoryServiceError as exc:
                 log.debug(
                     "event=event_ledger_remote_read_failed code=%s status=%s",
@@ -515,14 +581,6 @@ class EventLedger:
                     exc.status_code,
                 )
                 return []
-            raw_items = resp.get("items")
-            if not isinstance(raw_items, list):
-                return []
-            return [
-                self._from_remote_dict(item, now=ts)
-                for item in raw_items[:bounded_limit]
-                if isinstance(item, dict)
-            ]
 
         clauses: list[str] = []
         params: list[Any] = []
@@ -545,15 +603,38 @@ class EventLedger:
             params.append(sanitize_sensor_text(event_type, self.s, max_tokens=24)[:64])
 
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-        async with self.store.lock:
-            rows = await self.store.all(
-                f"SELECT * FROM event_ledger {where} "
-                "ORDER BY CASE WHEN status='pending' AND expires_at>? THEN 0 ELSE 1 END, "
-                "CASE WHEN due_at<=? THEN 0 ELSE 1 END, "
-                "due_at ASC, created_at ASC LIMIT ?",
-                (*params, ts, ts, bounded_limit),
+        if newest_first:
+            order = "created_at DESC, rowid DESC"
+        else:
+            order = (
+                "CASE WHEN status='pending' AND expires_at>? THEN 0 ELSE 1 END, "
+                "CASE WHEN due_at<=? THEN 0 ELSE 1 END, due_at ASC, created_at ASC, rowid ASC"
             )
-        return [self._decode_row(row, now=ts) for row in rows]
+            params.extend((ts, ts))
+        sql = f"SELECT * FROM event_ledger {where} ORDER BY {order}"
+
+        def visible(rows, limit):
+            return self._visible_items(
+                (self._decode_row(row, now=ts) for row in rows),
+                include_owner_private=include_owner_private,
+                limit=limit,
+            )
+
+        # A cursor's fetchmany() alone still sorts every historical body blob.
+        # Only continue past the bounded first page if a projection hid rows.
+        args = (*params, bounded_limit)
+        async with self.store.lock:
+            rows = await self.store.all(sql + " LIMIT ?", args)
+            result = visible(rows, bounded_limit)
+            if len(rows) < bounded_limit or len(result) == bounded_limit:
+                return result
+            async with self.store.db.execute(sql + " LIMIT -1 OFFSET ?", args) as cursor:
+                while len(result) < bounded_limit:
+                    rows = await cursor.fetchmany(bounded_limit)
+                    result.extend(visible(rows, bounded_limit - len(result)))
+                    if len(rows) < bounded_limit:
+                        break
+        return result
 
     async def consume(
         self,
@@ -562,6 +643,7 @@ class EventLedger:
         consumer: str = "",
         allow_owner_private: bool = False,
         allowed_sources: set[str] | frozenset[str] | None = None,
+        raise_transient_errors: bool = False,
         now: float | None = None,
     ) -> bool:
         """Explicitly mark a pending entry consumed once its work has actually completed."""
@@ -601,6 +683,8 @@ class EventLedger:
                     exc.code,
                     exc.status_code,
                 )
+                if exc.transient and raise_transient_errors:
+                    raise
                 return False
         candidate_keys = [target]
         if clean_consumer and not target.startswith(f"{clean_consumer}:"):
@@ -638,29 +722,33 @@ class EventLedger:
             assert mc is not None
             try:
                 owner_remote = mc.owner_client(system_trusted=True) if mc.owner_enabled else None
-                if owner_remote is not None:
-                    resp = await owner_remote.read_ledger(
-                        include_owner_private=True, limit=10, now=now
-                    )
-                elif (world_remote := mc.world_client()) is not None:
-                    resp = await world_remote.read_ledger(limit=10, now=now)
-                else:
+                reader = owner_remote if owner_remote is not None else mc.world_client()
+                if reader is None:
                     return [], "", None
+                items, resp = await self._read_remote_items(
+                    reader, include_owner_private=owner_remote is not None, limit=10, now=now
+                )
             except MemoryServiceError:
                 return [], "", None
-            raw_items = resp.get("items")
-            items = (
-                [
-                    self._from_remote_dict(item, now=now)
-                    for item in raw_items[:10]
-                    if isinstance(item, dict)
-                ]
-                if isinstance(raw_items, list)
-                else []
-            )
-            due_digest = str(resp.get("due_digest") or "")
-            raw_next = resp.get("next_upcoming")
-            next_upcoming = float(raw_next) if raw_next is not None else None
+            raw_items = resp.get("items") if isinstance(resp.get("items"), list) else []
+            if len(items) < len(raw_items):
+                due_pairs = sorted(
+                    (it.id, round(float(it.updated_at), 3))
+                    for it in items
+                    if float(it.due_at) <= now
+                )
+                due_digest = (
+                    self.store.vault.digest("ledger-due", json.dumps(due_pairs))
+                    if due_pairs
+                    else ""
+                )
+                next_upcoming = min(
+                    (float(it.due_at) for it in items if float(it.due_at) > now), default=None
+                )
+            else:
+                due_digest = str(resp.get("due_digest") or "")
+                raw_next = resp.get("next_upcoming")
+                next_upcoming = float(raw_next) if raw_next is not None else None
             return items, due_digest, next_upcoming
         async with self.store.lock:
             rows = await self.store.all(
@@ -668,17 +756,42 @@ class EventLedger:
                 "ORDER BY CASE WHEN due_at<=? THEN 0 ELSE 1 END, due_at ASC, created_at ASC",
                 (now, now),
             )
+        visible = self._visible_items(
+            (self._decode_row(row, now=now) for row in rows),
+            include_owner_private=True,
+            limit=max(len(rows), 1),
+        )
         due_pairs = sorted(
-            (r["id"], round(float(r["updated_at"]), 3)) for r in rows if float(r["due_at"]) <= now
+            (it.id, round(float(it.updated_at), 3)) for it in visible if float(it.due_at) <= now
         )
         due_digest = (
             self.store.vault.digest("ledger-due", json.dumps(due_pairs)) if due_pairs else ""
         )
         next_upcoming = min(
-            (float(r["due_at"]) for r in rows if float(r["due_at"]) > now), default=None
+            (float(it.due_at) for it in visible if float(it.due_at) > now), default=None
         )
-        items = [self._decode_row(row, now=now) for row in rows[:10]]
-        return items, due_digest, next_upcoming
+        return visible[:10], due_digest, next_upcoming
+
+    async def remote_public_pending(
+        self, *, now: float, limit: int
+    ) -> tuple[list[LedgerEvent], int | None]:
+        """Return one public page and its reported count without accessing owner data."""
+        mc = self._memory_client
+        reader = mc.world_client() if mc is not None else None
+        if reader is None:
+            return [], None
+        bounded = max(1, min(limit, 50))
+        items, response = await self._read_remote_items(
+            reader, include_owner_private=False, limit=bounded, now=now
+        )
+        raw_items = response.get("items") if isinstance(response.get("items"), list) else []
+        dropped = max(0, len(raw_items) - len(items))
+        count = response.get("pending_count")
+        if len(raw_items) < bounded:
+            return items, len(items)
+        if type(count) is int and count >= len(items):
+            return items, max(len(items), count - dropped)
+        return items, None
 
     async def status_counts(
         self, now: float | None = None, *, target_module: str | None = None

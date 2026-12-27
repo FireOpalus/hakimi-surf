@@ -19,6 +19,7 @@ URL = re.compile(r"https?://[^\s\"'<>\\，。！？）]+")
 CQ = re.compile(r"\[CQ:([a-z_]+)((?:,[^\]]*)?)\]")
 MAX_FORWARD_NODES = 40
 MAX_FORWARD_CHARS = 20000
+FORWARDED_MEDIA_ORIGIN = "转发记录（作者声明）"
 _CARD_PRIMARY_URL_KEYS = frozenset({"jumpurl", "qqdocurl", "docurl", "targeturl", "weburl"})
 _CARD_SECONDARY_URL_KEYS = frozenset({"link", "url"})
 _CARD_IMAGE_KEYS = frozenset(
@@ -153,6 +154,7 @@ class RichMessage:
     card_urls: list[str] = field(default_factory=list)
     forward_ids: list[str] = field(default_factory=list)
     truncated: bool = False
+    has_forward: bool = False
 
 
 def cq_segments(raw: str) -> list[dict]:
@@ -409,7 +411,9 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
                     )
                 )
                 ref = ImageRef(url=url, file=file, file_size=size, is_sticker=is_sticker)
-                if ref.identity and ref.identity not in [i.identity for i in result.images]:
+                if not ref.identity:
+                    result.truncated = True
+                elif ref.identity not in [i.identity for i in result.images]:
                     if len(result.images) < 2:
                         result.images.append(ref)
                     else:
@@ -509,22 +513,45 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
                             )
                         )
             elif kind == "forward":
+                result.has_forward = True
                 ref = str(data.get("id", ""))
                 if re.fullmatch(r"[A-Za-z0-9_.=+\-]{1,256}", ref) and len(result.forward_ids) < 4:
                     result.forward_ids.append(ref)
+                else:
+                    result.truncated = True
                 add("[合并转发]")
             elif kind == "node":
+                result.has_forward = True
                 add("[转发内容]")
+                start = len(pieces)
+                # An inline node carries the same unverified origin as a
+                # get_forward_msg result. Leave adjacent direct media alone.
+                media = (result.files, result.images, result.audios, card_preview_images)
+                offsets = [len(refs) for refs in media]
                 walk(data.get("content", []), depth + 1)
+                for refs, offset in zip(media, offsets, strict=True):
+                    for index in range(offset, len(refs)):
+                        refs[index] = refs[index].model_copy(
+                            update={"origin": FORWARDED_MEDIA_ORIGIN}
+                        )
+                if not any(part.strip() for part in pieces[start:]):
+                    result.truncated = True
             elif kind == "reply":
                 ref = str(data.get("id", ""))
                 if depth == 0 and re.fullmatch(r"-?[0-9]{1,30}", ref):
                     if ref not in result.reply_ids and len(result.reply_ids) < 2:
                         result.reply_ids.append(ref)
+                    elif ref not in result.reply_ids:
+                        result.truncated = True
+                else:
+                    result.truncated = True
                 add("[引用消息]")
             elif kind == "file":
                 ref = parse_file_ref(data)
-                if ref and ref.identity not in [f.identity for f in result.files]:
+                # A display name alone cannot be used to fetch an attachment.
+                if ref is None or not (ref.file_id or ref.url):
+                    result.truncated = True
+                elif ref.identity not in [f.identity for f in result.files]:
                     if len(result.files) < 2:
                         result.files.append(ref)
                     else:
@@ -533,7 +560,9 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
                 add(f"[文件：{label}]" if label else "[文件]")
             elif kind == "record":
                 ref = parse_audio_ref(data)
-                if ref and ref.identity not in [a.identity for a in result.audios]:
+                if not ref or not ref.identity:
+                    result.truncated = True
+                elif ref.identity not in [a.identity for a in result.audios]:
                     if len(result.audios) < 64:
                         result.audios.append(ref)
                     else:
@@ -541,6 +570,8 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
                 add("[语音]")
             else:
                 # Never execute unknown segments (music, video, xml, location, poke, etc.).
+                if kind in {"music", "video"}:
+                    result.truncated = True
                 add("[其他消息段]")
 
     walk(message)
@@ -557,6 +588,8 @@ def parse_message(message: list | str, bot_id: str, *, max_chars: int = 8000) ->
 
 
 def parse_forward(data: dict, bot_id: str, *, include_authors: bool = False) -> RichMessage:
+    if not isinstance(data, dict):
+        raise Rejected("invalid_forward")
     nodes = data.get("messages", data.get("message", []))
     if not isinstance(nodes, list):
         raise Rejected("forward_too_large")
@@ -577,6 +610,11 @@ def parse_forward(data: dict, bot_id: str, *, include_authors: bool = False) -> 
                 name = "吉米奈喵"
             author = "我自己(吉米奈喵)" if uid == bot_id else f"{name}(QQ:{uid})"
             rich = parse_message(node.get("content", node.get("message", [])), bot_id)
+            # Author labels are not message content. Nested references are
+            # deliberately not followed and may hide the requested attachment.
+            if not rich.text:
+                result.truncated = True
+                continue
             lines.append(f"[转发记录 - {author}]: {rich.text}")
             for ref in rich.images:
                 if ref.identity not in [i.identity for i in result.images]:
@@ -586,7 +624,7 @@ def parse_forward(data: dict, bot_id: str, *, include_authors: bool = False) -> 
                                 update={
                                     "sender_id": uid if uid != "未知" else "",
                                     "sender_nickname": name,
-                                    "origin": "转发记录（作者声明）",
+                                    "origin": FORWARDED_MEDIA_ORIGIN,
                                 }
                             )
                         )
@@ -600,7 +638,7 @@ def parse_forward(data: dict, bot_id: str, *, include_authors: bool = False) -> 
                                 update={
                                     "sender_id": uid if uid != "未知" else "",
                                     "sender_nickname": name,
-                                    "origin": "转发记录（作者声明）",
+                                    "origin": FORWARDED_MEDIA_ORIGIN,
                                 }
                             )
                         )
@@ -614,13 +652,13 @@ def parse_forward(data: dict, bot_id: str, *, include_authors: bool = False) -> 
                                 update={
                                     "sender_id": uid if uid != "未知" else "",
                                     "sender_nickname": name,
-                                    "origin": "转发记录（作者声明）",
+                                    "origin": FORWARDED_MEDIA_ORIGIN,
                                 }
                             )
                         )
                     else:
                         result.truncated = True
-            if rich.truncated:
+            if rich.truncated or rich.forward_ids or rich.reply_ids:
                 result.truncated = True
             for dest, values, cap in (
                 (result.video_ids, rich.video_ids, 5),
@@ -646,4 +684,7 @@ def parse_forward(data: dict, bot_id: str, *, include_authors: bool = False) -> 
             {"type": "node", "data": {"content": node.get("content", node.get("message", []))}}
         )
     # All content remains nested: no quoted @ or slash command becomes an instruction.
-    return parse_message(segments, bot_id, max_chars=24000)
+    result = parse_message(segments, bot_id, max_chars=24000)
+    if not result.text or len(nodes) > 15 or result.forward_ids:
+        result.truncated = True
+    return result

@@ -14,6 +14,7 @@ from .life_engine_config import (
     NEAR_HORIZON_SECONDS,
     _AcquiredPlan,
     _facade_attr,
+    _has_free_text_arguments,
     _parse_local_due,
     _PlanSnapshot,
 )
@@ -99,8 +100,13 @@ class _PlannerCommitMixin:
 
         owner_check = _facade_attr("is_verified_owner_scope", is_verified_owner_scope)
         is_owner_scope = bool(resolved_scope and owner_check(resolved_scope, self.s))
-        if spec.social and not is_owner_scope and snapshot.tainted_by_owner_memory:
-            bounded_note = _facade_attr("GROUP_SCRUBBED_INTENT_NOTE", GROUP_SCRUBBED_INTENT_NOTE)
+        if not is_owner_scope and snapshot.tainted_by_owner_memory:
+            if spec.social:
+                bounded_note = _facade_attr(
+                    "GROUP_SCRUBBED_INTENT_NOTE", GROUP_SCRUBBED_INTENT_NOTE
+                )
+            if acquired.plan_source == "llm" and _has_free_text_arguments(args):
+                return None, "private_action_arguments"
 
         ttl_sec = max(600.0, min(float(item.ttl_minutes) * 60.0, 6.0 * 3600.0))
         window = self.calendar(calendar.day, social=spec.social).window(
@@ -113,6 +119,10 @@ class _PlannerCommitMixin:
             return None, "window_expired"
         execute_after, expire_at = window
         gate_cond = {"allow_desktop_care": True} if item.allow_desktop_care else {}
+        # Both social and module tickets can be resumed after a restart.
+        gate_cond["private_note"] = (
+            snapshot.tainted_by_owner_memory and acquired.plan_source == "llm"
+        )
         if (
             acquired.plan_source == "local_fallback"
             and action_type == "group_chat_share"
@@ -296,7 +306,7 @@ class _PlannerCommitMixin:
         diary = getattr(self.service, "diary", None)
         if diary is not None and hasattr(diary, "world_event"):
             await diary.world_event(
-                f"life-block:{run_id}",
+                f"life-block:public:{run_id}",
                 resolved_module,
                 "life_block",
                 f"时段计划 {resolved_module}({resolved_focus}) · 预期心情 {resolved_mood}",

@@ -77,10 +77,11 @@ class _FakeBusClient:
         self.state[key] = value
         self.state_writes.append((key, value))
 
-    async def emit_chat_inbound(self, **kwargs: Any) -> None:
+    async def emit_chat_inbound(self, *, wait_for_ack: bool = False, **kwargs: Any) -> str | None:
         if str(kwargs.get("event_id") or "") in self.fail_emit_event_ids:
             raise RuntimeError("ws_send_failed")
         self.emitted.append(kwargs)
+        return "accepted" if wait_for_ack else None
 
     async def stop(self) -> None:
         self.connected = False
@@ -288,7 +289,7 @@ async def test_tg_poll_loop_stops_advancing_offset_on_delivery_failure_and_disco
         await asyncio.sleep(0.04)
         # Offset advanced past ignored update 10 -> 11, but NOT past failed/disconnected 11.
         assert plugin._offset == 11
-        assert fake_client.state.get("tg_update_offset") == 11
+        assert fake_client.state.get("tg_update_offset") == {"bot_id": BOT_ID, "offset": 11}
         assert fake_client.emitted == []
 
         # Reconnect WS and verify both 11 and 12 are delivered cleanly.
@@ -299,7 +300,7 @@ async def test_tg_poll_loop_stops_advancing_offset_on_delivery_failure_and_disco
         assert observed_offsets[:4] == [None, 11, 11, 13]
         assert [item["event_id"] for item in fake_client.emitted] == ["101", "102"]
         assert plugin._offset == 13
-        assert fake_client.state.get("tg_update_offset") == 13
+        assert fake_client.state.get("tg_update_offset") == {"bot_id": BOT_ID, "offset": 13}
     finally:
         plugin._stopped = True
         task.cancel()
@@ -365,7 +366,7 @@ async def test_tg_poll_loop_survives_malformed_update_parse_exception() -> None:
         assert not task.done()
         assert [item["event_id"] for item in fake_client.emitted] == ["201"]
         assert plugin._offset == 22
-        assert fake_client.state.get("tg_update_offset") == 22
+        assert fake_client.state.get("tg_update_offset") == {"bot_id": BOT_ID, "offset": 22}
     finally:
         plugin._stopped = True
         task.cancel()

@@ -21,8 +21,10 @@ class _ServiceTurnContextMixin:
     async def _phase_gather_context(self, ctx: TurnContext) -> None:
         message = ctx.message
         is_owner_fn = _resolve_facade("is_persona_owner", is_persona_owner)
-        ctx.verified_owner_turn = is_owner_fn(message, self.s) and all(
-            is_owner_fn(m, self.s) for m in ctx.members
+        ctx.verified_owner_turn = (
+            is_owner_fn(message, self.s)
+            and all(is_owner_fn(m, self.s) for m in ctx.members)
+            and any(not m.forwarded for m in ctx.members or [message])
         )
         ctx.public = not (message.kind == "private" and is_owner_fn(message, self.s))
         if not ctx.sandbox:
@@ -166,7 +168,13 @@ class _ServiceTurnContextMixin:
         voice_supported, _ = self.platform_voice_capability(message)
         voice_aff_ok = (not ctx.aff_active) or ctx.caps.allow_sticker
         explicit_voice_fn = _resolve_facade("explicit_voice_request", explicit_voice_request)
-        turn_texts = (*(m.text for m in ctx.members), message.text)
+        # A quoted request for speech or music cannot bypass the cooldown.
+        # Batch envelopes contain expanded quotes, so only consult members.
+        turn_texts = tuple(
+            m.command_text if m.command_text is not None else m.text
+            for m in ctx.members or [message]
+            if not m.forwarded
+        )
         ctx.explicit_voice = explicit_voice_fn(*turn_texts)
         explicit_song = self._is_explicit_song_request(*turn_texts)
         song_cue = explicit_song or self._is_natural_song_cue(*turn_texts)

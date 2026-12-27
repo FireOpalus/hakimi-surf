@@ -11,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 import httpx
@@ -28,6 +28,7 @@ from .net_safety import (
 )
 from .output_links import fact_text
 from .security import Rejected, clean_text, configured_secrets, safe_output
+from .social import chat_module
 from .streaming import cancellable
 from .vector_codec import supports_kwarg
 
@@ -104,6 +105,12 @@ _BACKREF_FILLER_RE = re.compile(
     r"google|web\s*search|[\s\W_]+)",
     re.I,
 )
+_PHOTO_BACKREF_RE = re.compile(
+    r"(?:请|能否?|可以|麻烦你?)?"
+    r"(?:(?:刚才|刚刚|刚|之前|前面|上面|上边|上条|上一条)(?:发来?|贴|传)?)?"
+    r"[这那上]?[一二两三]?[张幅个]?(?:截图|图片|照片|图像|图|画面|报错图)(?:上面?|里面?|中)?"
+    r"(?:内容|东西|信息|说法|新闻|真假|来源|出处|文字|这个|那个)?(?:是|是不是)?"
+)
 MAX_MODEL_SEARCH_QUERY_CHARS = 120
 
 
@@ -118,11 +125,92 @@ def natural_search_cue(text: str) -> bool:
     return bool(_NATURAL_SEARCH_CUE_RE.search(text))
 
 
-def has_concrete_search_subject(text: str) -> bool:
+def direct_search_text(message) -> str:
+    """Never treat expanded quotes or forwarded content as a search instruction."""
+    if message.forwarded:
+        return ""
+    if message.command_text is not None:
+        return message.command_text
+    return (
+        "" if message.reply_ids or message.forward_ids or message.contains_forward else message.text
+    )
+
+
+class SearchRequest(NamedTuple):
+    eligible: bool
+    natural: bool
+    allow_model: bool = True
+
+    @classmethod
+    def anchor_member(cls, members, *, settings=None):
+        """Return the member that owns the batch's direct search request, if any."""
+        last = members[-1]
+        direct = direct_search_text(last).strip()
+        if len(members) == 1 and explicit_search(direct):
+            return last
+        same = [m for m in members if m.user_id == last.user_id and not m.forwarded]
+        if not last.forwarded and (last.kind != "group" or any(m.addressed for m in same)):
+            if direct or (last.images or last.audios or last.files or last.video_ids):
+                return last
+        # When a bystander chimes in or the user appends a forward/bare quote,
+        # keep an earlier concrete direct question from an addressed sender
+        # without ever letting the trailing message inject a search subject.
+        for candidate in reversed(members[:-1]):
+            if candidate.forwarded:
+                continue
+            cand_same = [m for m in members if m.user_id == candidate.user_id and not m.forwarded]
+            if candidate.kind == "group" and not any(m.addressed for m in cand_same):
+                continue
+            cand_text = direct_search_text(candidate).strip()
+            if cand_text and (
+                explicit_search(cand_text)
+                or has_concrete_search_subject(
+                    cand_text,
+                    message=candidate,
+                    settings=settings,
+                    has_images=bool(candidate.images),
+                )
+            ):
+                return candidate
+        return None
+
+    @classmethod
+    def from_members(cls, members, *, settings=None):
+        # A merged message intentionally has no command text. Never stitch
+        # slash commands or let a different sender / forward supply a subject.
+        anchor = cls.anchor_member(members, settings=settings)
+        if anchor is None:
+            return cls(False, False, False)
+        direct = direct_search_text(anchor).strip()
+        if len(members) == 1 and explicit_search(direct):
+            return cls(True, False)
+        same = [m for m in members if m.user_id == anchor.user_id and not m.forwarded]
+        # A follow-up photo may be the subject of a preceding request. Leave
+        # query construction to the model instead of searching a media label.
+        return cls(bool(direct), any(natural_search_cue(direct_search_text(m)) for m in same[-3:]))
+
+
+def _strip_bot_mention(text: str, message, settings) -> str:
+    if "@" not in text or not settings:
+        return text
+    module = chat_module(settings, getattr(message, "platform", ""))
+    status = getattr(module, "status_dict", None)
+    username = status().get("bot_username") if status else None
+    if not isinstance(username, str) or not username:
+        return text
+    return re.sub(r"@" + re.escape(username) + r"(?![a-z0-9_])", " ", text, flags=re.I)
+
+
+def has_concrete_search_subject(
+    text: str, *, message=None, settings=None, has_images=False
+) -> bool:
     """Return False when a lookup message is only a bare back-reference without topic keywords."""
     if not isinstance(text, str) or not text.strip():
         return False
-    remainder = _BACKREF_FILLER_RE.sub("", text).strip()
+    remainder = _BACKREF_FILLER_RE.sub("", _strip_bot_mention(text, message, settings)).strip()
+    # Keep the single lookup available for a query grounded in the actual photo.
+    if has_images and _PHOTO_BACKREF_RE.fullmatch(remainder):
+        return False
     return len(remainder) >= 3
 
 
@@ -208,6 +296,7 @@ def _configured_account_ids(message, settings, *, batch_messages=None) -> set[st
 
 
 def _scrub_account_ids(text: str, message, settings, *, batch_messages=None) -> str:
+    text = _strip_bot_mention(text, message, settings)
     accounts = _configured_account_ids(message, settings, batch_messages=batch_messages)
     for account in sorted(accounts, key=lambda item: (-len(item), item)):
         pattern = (
@@ -248,7 +337,7 @@ def sanitize_model_search_query(
 def search_query(message, settings, *, batch_messages=None, link_titles=None):
     # Only explicit current-turn direct text (optionally same-sender current batch
     # and current-turn public link titles); never session memory, forwards or replies.
-    text = message.command_text if message.command_text is not None else message.text
+    text = direct_search_text(message)
     if len(text) > 4000:
         raise Rejected("search_query_length")
     is_explicit = explicit_search(text)
@@ -259,7 +348,7 @@ def search_query(message, settings, *, batch_messages=None, link_titles=None):
         for item in batch_messages:
             if item.user_id != message.user_id:
                 continue
-            direct = (item.command_text if item.command_text is not None else item.text).strip()
+            direct = direct_search_text(item).strip()
             if direct and (not parts or parts[-1] != direct):
                 parts.append(direct)
         if parts:

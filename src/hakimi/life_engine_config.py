@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .config import Settings
 from .gemini import WireLifePlan
+from .life_agenda import GROUP_SCRUBBED_INTENT_NOTE as GROUP_SCRUBBED_INTENT_NOTE
 from .life_config_compat import LegacyScheduleAccess, migrate_flat
 from .modules.actions import ActionCatalog, Mode
 from .proactive_policy import hours_bounds, within_hours
@@ -23,13 +24,50 @@ from .world_state import MilestoneEvent
 log = logging.getLogger("hakimi")
 
 DESKTOP_CONTEXT_HINT = "BOISER 近期刚在电脑端忙正事，默契关心一句注意休息喝水，绝不问怎么没回消息"
-GROUP_SCRUBBED_INTENT_NOTE = "去群里看看大家在聊什么，顺势自然接话或结合公开见闻互动"
 NEAR_HORIZON_SECONDS = 3 * 3600
 ACTIVE_SESSION_REVIEW_SECONDS = 90 * 60
 ACTIVE_SESSION_EVENT_COOLDOWN_SECONDS = 45 * 60
 SESSION_EXIT_COOLDOWN_SECONDS = 120.0
 
 _FACADE_MODULE = f"{__package__}.life_engine" if __package__ else "hakimi.life_engine"
+
+
+def _bounded_plan_argument(schema: dict[str, Any]) -> bool:
+    """Only catalog choices and scalar controls can leave a private planning turn."""
+    if (
+        "enum" in schema
+        or "const" in schema
+        or schema.get("type") in ("boolean", "integer", "number", "null")
+    ):
+        return True
+    for union_key in ("anyOf", "oneOf"):
+        variants = schema.get(union_key)
+        if isinstance(variants, list) and variants:
+            return all(isinstance(v, dict) and _bounded_plan_argument(v) for v in variants)
+    return False
+
+
+def _has_free_text_arguments(args: BaseModel) -> bool:
+    """Check validated values, including the defaults materialized in stored tickets."""
+    if not args.model_fields_set:
+        return False
+    model_fields = type(args).model_fields
+    properties = type(args).model_json_schema().get("properties", {})
+    for name, value in args.model_dump(mode="json", exclude_unset=True).items():
+        field = properties.get(name, {})
+        if _bounded_plan_argument(field):
+            continue
+        if "default" in field:
+            if value != field["default"]:
+                return True
+            continue
+        field_info = model_fields.get(name)
+        if field_info is not None and field_info.default_factory is not None:
+            if value != field_info.get_default(call_default_factory=True):
+                return True
+            continue
+        return True
+    return False
 
 
 def _facade_attr(name: str, default: Any) -> Any:

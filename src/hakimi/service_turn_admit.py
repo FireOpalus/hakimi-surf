@@ -51,6 +51,12 @@ class _ServiceTurnAdmitMixin:
                 await self.bot_guard.prepare(original)
         if await self.recalled(members):
             return None
+        # The conversation lock can outlast a connection. Only this early
+        # checkpoint is replayable, before commands, history or paid work.
+        paused = self.store.queue.paused_chat_platforms
+        if "_platform_epoch" in job and paused and message.platform in paused():
+            job["_defer_unstarted"] = True
+            return None
         watermark = self.hot.watermark(message)
         time_mod = _resolve_facade("time", time)
         if (
@@ -62,6 +68,8 @@ class _ServiceTurnAdmitMixin:
         # Recheck persisted permits before image downloads, forward RPCs, memory or paid calls.
         if not await self.bot_guard.may_process(message, job["id"]):
             return None
+        if message.kind == "private" and is_persona_owner(message, self.s):
+            await self.proactive.repair_before_turn(message)
         aff = self.store.runtime.affection
         caps, caps_msg = (
             await aff.capabilities_for_batch(message, members)
@@ -584,7 +592,7 @@ class _ServiceTurnAdmitMixin:
             or not authorize_fn(ctx.message, self.s)
             or time_mod.time() > ctx.job["expires"]
             or any(
-                self.hot.recalled(m) or any(self.hot.recalled(m, r) for r in m.reply_ids)
+                self.hot.recalled(m) or any(self.hot.recalled(m, r) for r in m.quoted_event_ids)
                 for m in ctx.members
             )
         ):

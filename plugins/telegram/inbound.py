@@ -27,6 +27,34 @@ log = logging.getLogger("hakimi_plugin_telegram")
 
 RememberMediaFn = Callable[[str, str, str], None]
 
+_MEDIA_FIELDS = {
+    "animation",
+    "audio",
+    "document",
+    "paid_media",
+    "photo",
+    "sticker",
+    "story",
+    "video",
+    "video_note",
+    "voice",
+}
+
+
+def _is_forwarded(msg: dict[str, Any]) -> bool:
+    # Keep the original author's identity out of the normalized event. Both
+    # modern and legacy updates identify forwards, including hidden authors.
+    return bool(msg.get("is_automatic_forward")) or any(
+        key in msg
+        for key in (
+            "forward_origin",
+            "forward_date",
+            "forward_from",
+            "forward_from_chat",
+            "forward_sender_name",
+        )
+    )
+
 
 def normalize_command_and_mention(
     raw_text: str,
@@ -359,8 +387,13 @@ def extract_media_from_message(
     seen_images = {str(item.get("file") or "") for item in images}
     seen_files = {str(item.get("file_id") or "") for item in files}
     seen_audios = {str(item.get("file") or "") for item in audios}
+    forwarded = _is_forwarded(msg)
+    if forwarded:
+        sender_id = sender_nickname = ""
 
     def _origin(direct_label: str) -> str:
+        if forwarded:
+            return "转发消息"
         return "引用消息" if is_reply else direct_label
 
     tags: list[str] = []
@@ -456,8 +489,9 @@ def _expand_reply_message(
     files: list[dict[str, Any]],
     audios: list[dict[str, Any]],
     remember_media: RememberMediaFn,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, bool]:
     reply_uid, reply_name = _resolve_reply_author(reply_msg)
+    before = len(images) + len(files) + len(audios)
     reply_tags = extract_media_from_message(
         reply_msg,
         sender_id=reply_uid,
@@ -485,12 +519,21 @@ def _expand_reply_message(
         q_extra = " ".join(q_hidden_urls)
         q_raw_text = f"{q_raw_text} {q_extra}".strip() if q_raw_text else q_extra
 
+    # Preserve the sender's own text even if the quoted item cannot be
+    # expanded (for example a captionless video). Never promote quote text.
+    if command_text is None:
+        command_text = "" if direct_text_before_extra.startswith("/") else direct_text_before_extra
     q_parts = [part for part in (q_raw_text, " ".join(reply_tags)) if part]
     if not q_parts:
-        return text, command_text
+        return text, command_text, True
+    missing_media = not _MEDIA_FIELDS.isdisjoint(reply_msg) and before == len(images) + len(
+        files
+    ) + len(audios)
 
     q_body = " ".join(q_parts)[:_MAX_QUOTED_TEXT_CHARS]
-    if bot_id and reply_uid == bot_id:
+    if _is_forwarded(reply_msg):
+        author = "转发消息（作者未核实）"
+    elif bot_id and reply_uid == bot_id:
         author = "我自己(吉米奈喵)"
     elif reply_uid:
         author = f"{reply_name}(telegram:{reply_uid})"
@@ -503,10 +546,7 @@ def _expand_reply_message(
             text = f"{text}\n{quote_line[:available]}"
     else:
         text = quote_line[:_MAX_TEXT_CHARS]
-    # Lock command_text strictly to direct top-level text so quotes never invoke cmds.
-    if command_text is None:
-        command_text = "" if direct_text_before_extra.startswith("/") else direct_text_before_extra
-    return text, command_text
+    return text, command_text, missing_media
 
 
 def parse_telegram_update(
@@ -582,15 +622,23 @@ def parse_telegram_update(
     entities = msg.get("entities") if msg.get("text") is not None else msg.get("caption_entities")
     ent_list = entities if isinstance(entities, list) else []
 
-    text, command_text, addressed, attention_reason = normalize_command_and_mention(
-        raw_text,
-        ent_list,
-        bot_id=bot_id,
-        bot_username=bot_username,
-        kind=kind,
-        reply_to_bot=reply_to_bot,
-    )
-    direct_text_before_extra = text
+    forwarded = _is_forwarded(msg)
+    if forwarded:
+        # Forwarded mentions and slash commands are content, not instructions.
+        text = f"[转发消息] {raw_text}" if raw_text else ""
+        command_text = direct_text_before_extra = ""
+        addressed = kind == "private" or reply_to_bot
+        attention_reason = "private" if kind == "private" else "reply" if reply_to_bot else ""
+    else:
+        text, command_text, addressed, attention_reason = normalize_command_and_mention(
+            raw_text,
+            ent_list,
+            bot_id=bot_id,
+            bot_username=bot_username,
+            kind=kind,
+            reply_to_bot=reply_to_bot,
+        )
+        direct_text_before_extra = text
     hidden_bili_urls = _extract_bili_entity_urls(ent_list, text)
     if hidden_bili_urls:
         extra_links = " ".join(hidden_bili_urls)
@@ -613,9 +661,19 @@ def parse_telegram_update(
         remember_media=remember_media,
     )
 
-    # Expand single-level reply_to_message (text + media); never grant command authority.
-    if isinstance(reply_msg, dict) and reply_same_chat:
-        text, command_text = _expand_reply_message(
+    context_status = []
+    if not _MEDIA_FIELDS.isdisjoint(msg) and not (images or files or audios):
+        context_status.append("forward_unavailable" if forwarded else "truncated")
+
+    # Expand only same-chat references. An unsupported target must not silently
+    # resolve to a different attachment from the conversation.
+    reply_missing = reply_msg is not None
+    contains_forward = False
+    # A reply target supplies context, never the entire input of a turn.
+    # In particular a captionless, unsupported video must not turn someone
+    # else's quoted request into an Owner instruction.
+    if isinstance(reply_msg, dict) and reply_same_chat and (text or images or files or audios):
+        text, command_text, reply_missing = _expand_reply_message(
             reply_msg,
             bot_id=bot_id,
             text=text,
@@ -627,8 +685,11 @@ def parse_telegram_update(
             audios=audios,
             remember_media=remember_media,
         )
+        contains_forward = _is_forwarded(reply_msg)
 
-    if not text and not images and not files and not audios:
+    if reply_missing or msg.get("external_reply") is not None:
+        context_status.append("reply_unavailable")
+    if not context_status and not (text or images or files or audios):
         return None
 
     raw_date = msg.get("date")
@@ -650,6 +711,9 @@ def parse_telegram_update(
         "sender_nickname": sender_nickname,
         "group_name": group_name,
         "command_text": command_text,
+        **({"forwarded": True} if forwarded else {}),
+        **({"contains_forward": True} if contains_forward else {}),
+        **({"context_status": context_status} if context_status else {}),
         "reply_ids": reply_ids,
         "attention_reason": attention_reason,
         "images": images,

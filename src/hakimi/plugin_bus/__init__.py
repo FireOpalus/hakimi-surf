@@ -19,6 +19,7 @@ from .bus import PluginBus, log
 from .domain_bridge import (
     DomainFrameSpec,
     DomainHook,
+    OwnerChatPolicy,
     PluginBusDomainBridgeMixin,
     StateFallbackOutcome,
     StateFallbackProvider,
@@ -113,6 +114,7 @@ __all__ = [
     "BLOB_TRANSFER_TTL_SECONDS",
     "DomainFrameSpec",
     "DomainHook",
+    "OwnerChatPolicy",
     "HOTPLUG_PILOT_PLUGIN_IDS",
     "PLATFORM_ID_RE",
     "PLUGIN_ID_RE",

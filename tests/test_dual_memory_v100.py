@@ -122,8 +122,8 @@ async def test_old_database_migrates_twice_without_changing_ciphertext(settings,
         snap = await manager.snapshot(msg)
         assert snap["rolling_summary"] == "旧摘要" and snap["epoch"] == 3 and snap["version"] == 7
         async with manager.database(msg) as (db, _):
-            async with db.execute("SELECT payload FROM recent_messages") as cur:
-                assert (await cur.fetchone())[0] == payload
+            async with db.execute("SELECT payload,quote_sources FROM recent_messages") as cur:
+                assert tuple(await cur.fetchone()) == (payload, None)
             async with db.execute("PRAGMA journal_mode") as cur:
                 assert (await cur.fetchone())[0] == "wal"
             async with db.execute("PRAGMA secure_delete") as cur:

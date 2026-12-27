@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from .config import Settings
 from .context_budget import estimate_tokens, truncate_tokens
+from .life_agenda import GROUP_SCRUBBED_INTENT_NOTE, PUBLIC_PLAN_MOODS
 from .modules.actions import GateDecision, Origin
 from .modules.base import (
     ATTENTION_RANK,
@@ -316,6 +317,10 @@ class WorldStateManager:
         self.mc_until = 0.0
         self._subscribers: list[Callable[[MilestoneEvent], Any]] = []
         self._sensor_overrides: dict[str, str] = {}
+        self.public_event_filter: Callable[[str, str, dict[str, Any]], bool] | None = None
+        self.project_public_event: (
+            Callable[[str, str, str, dict[str, Any]], tuple[str, dict[str, Any]] | None] | None
+        ) = None
 
     async def initialize(self) -> WorldStateSnapshot:
         """Create plaintext JSON tables, ensure singleton row 1 exists, and load state."""
@@ -623,6 +628,16 @@ class WorldStateManager:
             ticket.pop(key, None)
         for key in ("arguments", "gate_condition", "intent_note"):
             ticket[key] = json.loads(ticket.pop(key + "_json") or "{}")
+        if (
+            ticket.get("origin") == "planner"
+            and not ticket["target_scope"].startswith(("owner:", "boundowner:"))
+            and ticket["gate_condition"].get("private_note") is not False
+        ):
+            ticket["intent_note"] = (
+                {"note": GROUP_SCRUBBED_INTENT_NOTE} if ticket["target_scope"] else {}
+            )
+            if ticket["mood"] not in PUBLIC_PLAN_MOODS:
+                ticket["mood"] = "calm"
         return ticket
 
     async def claim(
@@ -793,7 +808,7 @@ class WorldStateManager:
         if not cur.rowcount:
             row = await self.store.one("SELECT * FROM global_events WHERE id=?", (event.id,))
             return self.event_from_row(row), False
-        await self.experience.event_tx(event)
+        await self.experience.event_tx(self.public_event(event))
         return event, True
 
     async def publish_event(
@@ -829,11 +844,24 @@ class WorldStateManager:
             )
         return self.event_from_row(row) if row else None
 
+    def public_event(self, event: MilestoneEvent) -> MilestoneEvent:
+        """Keep the original pulse for local history, but project its public copy before use."""
+        if self.public_event_filter and not self.public_event_filter(
+            event.source_module, event.event_type, event.payload
+        ):
+            return event.model_copy(update={"payload": {"private_first": True}})
+        if self.project_public_event is None:
+            return event
+        view = self.project_public_event(event.source_module, event.event_type, "", event.payload)
+        payload = view[1] if view is not None else {"private_first": True}
+        return event if payload is event.payload else event.model_copy(update={"payload": payload})
+
     async def notify_event(self, event):
         await self.refresh()
+        public = self.public_event(event)
         for handler in list(self._subscribers):
             try:
-                res = handler(event)
+                res = handler(public)
                 if inspect.isawaitable(res):
                     await res
             except asyncio.CancelledError:
@@ -858,10 +886,19 @@ class WorldStateManager:
                 + ") DESC,created_at,rowid LIMIT ?",
                 (max(1, int(limit)),),
             )
-        return [self.event_from_row(row) for row in rows]
+        return [self.public_event_from_row(row) for row in rows]
 
-    @staticmethod
-    def event_from_row(row) -> MilestoneEvent:
+    def public_event_from_row(self, row) -> MilestoneEvent:
+        return self.public_event(self.event_from_row(row))
+
+    def event_from_row(self, row) -> MilestoneEvent:
+        payload = json.loads(row["payload_json"])
+        # Old pulses can predate the destination checks at plugin ingress. Preserve
+        # their IDs for cursor advancement while withholding content from public replay.
+        if self.public_event_filter and not self.public_event_filter(
+            row["source_module"], row["event_type"], payload
+        ):
+            payload = {"private_first": True}
         return MilestoneEvent(
             id=row["id"],
             created_at=float(row["created_at"]),
@@ -869,7 +906,7 @@ class WorldStateManager:
             event_type=row["event_type"],
             importance=row["importance"],
             consumed=bool(row["consumed"]),
-            payload=json.loads(row["payload_json"]),
+            payload=payload,
         )
 
     async def prune(

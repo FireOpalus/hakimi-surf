@@ -1,8 +1,11 @@
 import asyncio
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 
+from hakimi.file_reader import LoadedTextFile
+from hakimi.models import FileRef
 from hakimi.service import Service
 from hakimi.session_scheduler import SessionScheduler
 from tests.fakes import FakeBili, FakeGateway, FakeSender
@@ -160,3 +163,132 @@ async def test_local_reply_lookup_never_crosses_private_or_group_sessions(pipeli
     assert await pipeline.accept(group) == "accepted"
     stored = await pipeline.sessions.lookup_received(group, "101")
     assert "private-secret" not in stored.text
+
+
+@pytest.mark.parametrize("author", ["20000", "30000"])
+async def test_quoting_bot_text_does_not_reopen_a_withdrawn_upload(
+    pipeline, message, monkeypatch, author
+):
+    pipeline.s.group_policies["onebot:40000"] = "at_only"
+    upload = message.model_copy(
+        update={
+            "kind": "group",
+            "conversation_id": "40000",
+            "event_id": "9",
+            "user_id": author,
+            "sender_nickname": "原作者",
+            "text": "[文件：数据.csv]",
+            "files": [FileRef(file_id="original", name="数据.csv")],
+            "addressed": False,
+        }
+    )
+    assert await pipeline.accept(upload) == "ignored"
+    question = message.model_copy(
+        update={
+            "kind": "group",
+            "conversation_id": "40000",
+            "event_id": "10",
+            "sender_nickname": "提问者",
+            "text": "这份数据说了什么？",
+            "reply_ids": ["9"],
+        }
+    )
+    read = AsyncMock(return_value=LoadedTextFile("数据.csv", "sample", 6, 6, "utf-8", False))
+    monkeypatch.setattr(pipeline.files, "read_one", read)
+    assert await pipeline.accept(question) == "accepted"
+    await pipeline.process(await pipeline.store.claim())
+    generated = next(c[1] for c in pipeline.ai.calls if c[0] == "generate")
+    assert generated["file_sources"][0]["sender"] == "原作者"
+    assert generated["file_attachments"][0]["content"] == "sample"
+    assert await pipeline.deliver_once()
+    notice = {
+        "post_type": "notice",
+        "notice_type": "group_recall",
+        "self_id": upload.bot_id,
+        "group_id": upload.conversation_id,
+        "operator_id": author,
+        "user_id": author,
+        "message_id": "9",
+        "time": upload.created_at,
+    }
+    assert await pipeline.accept_event(notice) == "recalled"
+    pipeline.ai.calls.clear()
+    follow = question.model_copy(update={"event_id": "11", "text": "继续说", "reply_ids": ["1"]})
+    assert await pipeline.accept(follow) == "accepted"
+    expanded = pipeline.hot.lookup(follow, "11")
+    assert pipeline.sender.sent[0][1] in expanded.text and not expanded.files
+    assert not await pipeline._collect_owner_turn_attachment_refs(expanded, [expanded])
+    await pipeline.process(await pipeline.store.claim())
+    generated = next(c[1] for c in pipeline.ai.calls if c[0] == "generate")
+    assert not generated.get("file_attachments") and read.await_count == 1
+
+
+async def test_bot_receipt_drops_inherited_media_on_write_and_legacy_lookup(pipeline, message):
+    # A pre-upgrade bot receipt could inherit a forwarded file relabelled as an Owner quote.
+    inherited = {
+        "files": [
+            FileRef(name="旧.csv", file_id="old", sender_id=message.user_id, origin="引用消息")
+        ],
+        "video_ids": ["BV1xx411c7mD"],
+        "short_urls": ["https://b23.tv/example"],
+        "card_urls": ["https://example.org/article"],
+    }
+    target = message.model_copy(update=inherited)
+    sessions = pipeline.sessions
+    assert await sessions.receive_outgoing(target, "17", "只有文字", expected_epoch=0)
+    event = pipeline.store.event_key(message.model_copy(update={"event_id": "17"}))
+    async with sessions.database(message) as (db, key):
+        aad = key + ":incoming:" + event
+        async with db.execute(
+            "SELECT payload FROM received_messages WHERE event=?", (event,)
+        ) as cur:
+            raw = pipeline.store.vault.open(aad, (await cur.fetchone())[0])
+        assert not any(raw.get(field) for field in inherited)
+        # Recreate the old encrypted receipt without changing its state or identity.
+        raw.update(target.model_dump(include=set(inherited)))
+        await db.execute(
+            "UPDATE received_messages SET payload=? WHERE event=?",
+            (pipeline.store.vault.seal(aad, raw), event),
+        )
+    reply = message.model_copy(update={"event_id": "18", "reply_ids": ["17"]})
+    expanded = await pipeline.context_resolver.resolve(reply)
+    assert "只有文字" in expanded.text and not any(getattr(expanded, f) for f in inherited)
+    assert not await pipeline._collect_owner_turn_attachment_refs(expanded, [expanded])
+
+
+async def test_onebot_can_still_supply_a_real_bot_attachment(pipeline, message, monkeypatch):
+    reply = message.model_copy(update={"reply_ids": ["19"]})
+    get = AsyncMock(
+        return_value={
+            "message_id": 19,
+            "message_type": "private",
+            "target_id": message.conversation_id,
+            "sender": {"user_id": message.bot_id, "nickname": "机器人"},
+            "message": [{"type": "file", "data": {"file_id": "real", "name": "实际.csv"}}],
+        }
+    )
+    monkeypatch.setattr(pipeline.context_resolver, "_rpc", get)
+    expanded = await pipeline.context_resolver.resolve(reply)
+    get.assert_awaited_once_with("get_msg", {"message_id": 19})
+    assert [(f.file_id, f.sender_id) for f in expanded.files] == [("real", message.bot_id)]
+    assert not await pipeline._collect_owner_turn_attachment_refs(expanded, [expanded])
+
+
+async def test_file_labels_do_not_infer_authorship_from_an_old_quote(pipeline, message):
+    legacy = message.model_copy(
+        update={"sender_nickname": "提问者", "reply_ids": ["9"], "context_expanded": True}
+    )
+    refs = [
+        FileRef(file_id="direct", origin="当前消息"),
+        FileRef(file_id="old", sender_nickname="旧版误标", origin="引用消息"),
+        FileRef(file_id="forward", sender_nickname="转发作者", origin="转发记录（作者声明）"),
+    ]
+    _, sources = await pipeline.files.load_for_turn(
+        legacy, [(ref, legacy, "本批消息") for ref in refs], limit=0
+    )
+    assert [source["sender"] for source in sources] == [
+        "提问者",
+        "引用消息（作者未核实）",
+        "转发记录（作者未核实）",
+    ]
+    assert "作者声明" in sources[-1]["origin"]

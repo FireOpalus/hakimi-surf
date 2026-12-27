@@ -170,18 +170,15 @@ class _MinecraftPluginStatusMixin:
             parts.append(f"饱食:{_fmt_num(snap.food)}/20")
         if snap.nearby_players:
             parts.append(f"玩家:{','.join(snap.nearby_players[:3])}")
-        if self.session_intent:
+        # sensor.read is shared by every chat and the macro planner. Player chat
+        # and signs use the same field, and L2 next_goal can quote either one.
+        # Only an autonomous connect carries a host-approved public intent.
+        if self.planner_session and self.session_intent:
             clean_intent = _sanitize_text(self.session_intent, max_tokens=16)[:24]
             if clean_intent:
                 parts.append(f"意图:{clean_intent}")
-        if self.brain._active_plan:
-            clean_plan = _sanitize_text(self.brain._active_plan, max_tokens=16)[:24]
-            if clean_plan:
-                parts.append(f"计划:{clean_plan}")
         if snap.nearby_entities:
             parts.append(f"附近:{','.join(snap.nearby_entities)}")
-        if snap.recent_chat_or_sign:
-            parts.append(f"见闻:{snap.recent_chat_or_sign}")
         if snap.combat_mode == "guard":
             parts.append(f"模式:护卫({snap.guard_target})" if snap.guard_target else "模式:护卫")
         if snap.time_of_day:
@@ -191,7 +188,7 @@ class _MinecraftPluginStatusMixin:
     async def _sensor_summary(self, _params: dict[str, Any] | None = None) -> str:
         return self.format_sensor_summary()
 
-    def build_context_data(self, *, limit: int = 4) -> dict[str, Any]:
+    def build_context_data(self, *, limit: int = 4, owner_private: bool = False) -> dict[str, Any]:
         """Return compact, privacy-safe MC state for planner and chat context (online/offline)."""
         if not self.enabled:
             return {}
@@ -218,15 +215,17 @@ class _MinecraftPluginStatusMixin:
                 ctx["dimension"] = _sanitize_text(snap.dimension, max_tokens=12)
             if snap.activity:
                 ctx["activity"] = _sanitize_text(snap.activity, max_tokens=16)[:32]
-            if self.session_intent:
+            if (owner_private or self.planner_session) and self.session_intent:
                 ctx["session_intent"] = _sanitize_text(self.session_intent, max_tokens=20)[:40]
-            if self.brain._active_plan:
+            if owner_private and self.brain._active_plan:
                 ctx["active_plan"] = _sanitize_text(self.brain._active_plan, max_tokens=20)[:40]
         return ctx
 
     async def _rpc_context_read(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        raw_limit = params.get("limit", 4) if isinstance(params, dict) else 4
-        return self.build_context_data(limit=raw_limit)
+        request = params if isinstance(params, dict) else {}
+        return self.build_context_data(
+            limit=request.get("limit", 4), owner_private=request.get("audience") == "owner_private"
+        )
 
     def compute_unavailable_actions(self) -> dict[str, str | None]:
         """Compute macro-visible session availability for `PluginBus` `unavailable_actions`."""

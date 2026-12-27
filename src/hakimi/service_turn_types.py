@@ -16,6 +16,7 @@ from hakimi_plugin_sdk.bili_common import URL_RE, extract_url_video_ref
 from .models import Message
 from .security import Rejected, clean_text, safe_output
 from .vector_codec import supports_kwarg
+from .web_search import SearchRequest
 
 _FACADE_MODULE = f"{__package__}.service_turn" if __package__ else "hakimi.service_turn"
 
@@ -306,6 +307,7 @@ class TurnContext:
     neighbour_members: list[Message] = dataclasses.field(default_factory=list)
     recalled_members: list[Message] = dataclasses.field(default_factory=list)
     filtered_nearby: list[Message] = dataclasses.field(default_factory=list)
+    file_nearby: list[Message] = dataclasses.field(default_factory=list)
     image_nearby: list[Message] = dataclasses.field(default_factory=list)
     history_events: set[str] = dataclasses.field(default_factory=set)
     digested_events: set[str] = dataclasses.field(default_factory=set)
@@ -341,6 +343,10 @@ class TurnContext:
     bili_watch_available: bool = False
     direct_video_watched: bool = False
     gen_trace: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    @functools.cached_property
+    def search_request(self) -> SearchRequest:
+        return SearchRequest.from_members(self.members or [self.message])
 
 
 @dataclasses.dataclass

@@ -14,6 +14,7 @@ from .bot_server import is_persona_owner
 from .config import Settings
 from .gemini import GeminiGateway
 from .generation_policy import Scenario
+from .life_agenda import PUBLIC_PLAN_MOODS
 from .memory_compressor import check_memory_text
 from .models import Message
 from .security import CREDENTIAL_RE, Rejected, clean_text, configured_secrets, safe_output
@@ -94,6 +95,7 @@ class PatrolDiary:
         self.s, self.store = settings, store
         self.gateway = gateway
         self.service = service
+        self.plugin_bus = None
         self.zone = ZoneInfo(settings.roaming_timezone)
         self.summary_lock = asyncio.Lock()
         self._initialized = False
@@ -302,6 +304,90 @@ class PatrolDiary:
             "reply:" + reply_id, "bot_reply", formatted, event_kind=event_kind, now=now
         )
 
+    async def withheld_milestone_keys_tx(self, day: str) -> set[str]:
+        """Identify old private entries by their deterministic diary IDs, never by text."""
+        start = datetime.fromisoformat(day).replace(tzinfo=self.zone)
+        end = start + timedelta(days=1)
+        hidden = set()
+        # The old plan diary key was used even for free-form moods generated from
+        # private context. Match that key only, not a new public plan with the same mood.
+        if await self.store.one(
+            "SELECT 1 FROM pragma_table_info('life_plan_runs') WHERE name='plan_mood'"
+        ):
+            plans = await self.store.all(
+                "SELECT id,plan_mood FROM life_plan_runs WHERE day BETWEEN ? AND ?",
+                ((start.date() - timedelta(days=1)).isoformat(), end.date().isoformat()),
+            )
+            hidden.update(
+                self.store.vault.digest("diary-event", "life-block:" + plan["id"], "world_event")
+                for plan in plans
+                if plan["plan_mood"] and plan["plan_mood"] not in PUBLIC_PLAN_MOODS
+            )
+        bus = self.plugin_bus
+        if (
+            bus is not None
+            and (sources := bus.filtered_event_sources())
+            and await self.store.one(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='global_events'"
+            )
+        ):
+            slots = ",".join("?" for _ in sources)
+            events = await self.store.all(
+                "SELECT id,source_module,event_type,payload_json FROM global_events "
+                f"WHERE source_module IN ({slots}) AND created_at>=? AND created_at<?",
+                (*sources, start.timestamp(), end.timestamp()),
+            )
+            for event in events:
+                try:
+                    payload = json.loads(event["payload_json"])
+                except (TypeError, ValueError):
+                    payload = None
+                if not isinstance(payload, dict):
+                    withhold_event = True
+                else:
+                    src = event["source_module"]
+                    ev_type = event["event_type"]
+                    withhold_event = (
+                        not bus.allows_public_event(src, ev_type, payload)
+                        or bus.project_public_event(src, ev_type, "", payload) is None
+                    )
+                if withhold_event:
+                    for kind in ("world_event", "patrol"):
+                        hidden.add(
+                            self.store.vault.digest("diary-event", "milestone:" + event["id"], kind)
+                        )
+        if not hidden:
+            return set()
+        if not await self.store.one(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='roaming_events'"
+        ):
+            return set()
+        recorded = await self.store.all(
+            "SELECT id FROM roaming_events WHERE day=? AND event_kind IN ('patrol','world_life')",
+            (day,),
+        )
+        return hidden.intersection(row["id"] for row in recorded)
+
+    def summary_matches_filtered(
+        self, day: str, summary_row: Any, counts: dict, rows: list, withheld: bool
+    ) -> bool:
+        """Allow clean summaries generated from filtered inputs or public external digests."""
+        if not summary_row:
+            return False
+        if not withheld:
+            return True
+        digest = str(summary_row["source_digest"] or "")
+        if digest.startswith("ext:"):
+            return True
+        expected = self.store.vault.digest("diary-input", self._summary_input(day, counts, rows))
+        return digest == expected
+
+    async def summary_is_clean_tx(self, day: str, summary_row: Any) -> bool:
+        if not summary_row:
+            return False
+        counts, rows, withheld = await self._source_rows(day, archive_chats=False)
+        return self.summary_matches_filtered(day, summary_row, counts, rows, withheld)
+
     async def _source_rows(self, day, *, archive_chats):
         counts = await self.store.all(
             f"SELECT kind,n FROM roaming_counts WHERE day=? AND {VISIBLE_COUNTS}",
@@ -312,7 +398,8 @@ class PatrolDiary:
             "AND (? OR event_kind IN ('patrol','world_life')) ORDER BY rowid",
             (day, archive_chats),
         )
-        return dict(counts), rows
+        hidden = await self.withheld_milestone_keys_tx(day) if rows else set()
+        return dict(counts), [row for row in rows if row["id"] not in hidden], bool(hidden)
 
     def _summary_input(self, day: str, counts: dict, rows: list) -> dict:
         patrol_rows = [r for r in rows if "event_kind" in r.keys() and r["event_kind"] == "patrol"]
@@ -440,7 +527,7 @@ class PatrolDiary:
 
         await self.initialize()
         key = self.store.vault.digest("daily-summary", self.s.namespace, day_str)
-        source_digest = self.store.vault.digest(
+        source_digest = "ext:" + self.store.vault.digest(
             "diary-external-summary", clean_source, day_str, cleaned
         )
         sealed = self.store.vault.seal(key, cleaned)
@@ -518,7 +605,7 @@ class PatrolDiary:
         async with self.store.transaction():
             if await self.store.one("SELECT 1 FROM roaming_summaries WHERE day=?", (day,)):
                 return
-            counts, rows = await self._source_rows(day, archive_chats=self.s.roaming_enabled)
+            counts, rows, _ = await self._source_rows(day, archive_chats=self.s.roaming_enabled)
             if not counts and not rows:
                 return
             payload = self._summary_input(day, counts, rows)
@@ -569,7 +656,7 @@ class PatrolDiary:
     async def public_digest(self, day):
         await self.initialize()
         async with self.store.lock:
-            counts, rows = await self._source_rows(day, archive_chats=False)
+            counts, rows, _ = await self._source_rows(day, archive_chats=False)
         payload = self._summary_input(day, counts, rows)
         payload["group_activity"].pop(GROUP_TEXT["private_chat"], None)
         return payload
@@ -577,7 +664,9 @@ class PatrolDiary:
     async def render(self, day: str) -> str:
         await self.initialize()
         async with self.store.lock:
-            counts, rows = await self._source_rows(day, archive_chats=self.s.roaming_enabled)
+            counts, rows, withheld = await self._source_rows(
+                day, archive_chats=self.s.roaming_enabled
+            )
             summary = await self.store.one(
                 "SELECT * FROM roaming_summaries WHERE day=? AND (? OR day IN "
                 "(SELECT day FROM roaming_public_summaries))",
@@ -597,7 +686,7 @@ class PatrolDiary:
             f"时区：{self.s.roaming_timezone}",
             "",
         ]
-        if summary:
+        if summary and self.summary_matches_filtered(day, summary, counts, rows, withheld):
             lines += ["## 每日总结", ""]
             if summary["status"] == "done":
                 key = self.store.vault.digest("daily-summary", self.s.namespace, day)

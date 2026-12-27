@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -523,6 +524,183 @@ async def test_decision_gate_lowers_lookup_threshold_only_for_addressed_natural_
     assert res_unmentioned.need_external_lookup is False
 
 
+@pytest.mark.parametrize(
+    "mode,command,mention,expected",
+    [
+        ("smart_reply", "/搜索 ", False, "search"),
+        ("smart_reply", "/search ", False, "search"),
+        ("smart_reply", "", False, "chat"),
+        ("at_only", "/搜索 ", False, "ignore"),
+        ("at_only", "/搜索 ", True, "search"),
+    ],
+)
+async def test_single_group_search_command_respects_admission(
+    settings, store, mode, command, mention, expected
+):
+    from hakimi.service import Service
+
+    settings.group_policies["onebot:40000"] = mode
+    await enable_search(store)
+    queries = []
+
+    class Gateway(FakeGateway):
+        async def search(self, query, subject, **kwargs):
+            queries.append(query)
+            return "模拟搜索结果"
+
+    svc = Service(settings, store, Gateway(), FakeBili(), FakeSender())
+    segments = [{"type": "text", "data": {"text": command + "Python 发布日期"}}]
+    if mention:
+        segments.insert(0, {"type": "at", "data": {"qq": "10000"}})
+    try:
+        status = await svc.accept_event(
+            {
+                "post_type": "message",
+                "message_type": "group",
+                "group_id": 40000,
+                "self_id": 10000,
+                "user_id": 30000,
+                "message_id": 101,
+                "time": int(time.time()),
+                "message": segments,
+            }
+        )
+        if expected == "ignore":
+            assert status == "ignored" and await store.claim() is None
+        else:
+            assert status == "accepted"
+            await svc.process(await store.claim())
+        assert queries == (["Python 发布日期"] if expected == "search" else [])
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.parametrize(
+    "case,score,expected",
+    [
+        ("split", 0.35, "searched"),
+        ("split", 0.34, "requested"),
+        ("group", 0.42, "searched"),
+        ("bare_tail", 0.42, "requested"),
+        ("quote", 0.42, "none"),
+        ("forward", 0.42, "none"),
+        ("forward_tail", 0.9, "none"),
+        ("other_sender", 0.9, "none"),
+        ("photo_tail", 0.9, "requested"),
+        ("photo_first", 0.9, "requested"),
+        ("forward_photo_tail", 0.9, "none"),
+        ("ordinary", 0.64, "none"),
+        ("ordinary", 0.65, "searched"),
+    ],
+)
+async def test_search_intent_is_bound_to_direct_text_in_the_current_batch(
+    settings, store, message, sdk_pair, clock, case, score, expected
+):
+    from hakimi.bot_server import assemble_chat_input
+    from hakimi.models import Message
+    from hakimi.service import Service
+
+    settings.group_debounce_seconds = 1
+    settings.group_debounce_max_seconds = 3
+    await enable_search(store)
+
+    def handler(request):
+        response = decision_response()
+        response["answers"]["need_external_lookup"].update(noul=score, confidence=1 - score)
+        return httpx.Response(200, json=response)
+
+    class Gateway(FakeGateway):
+        async def search(self, query, subject, **kwargs):
+            self.calls.append(("search", query, subject))
+            return "模拟搜索结果"
+
+        async def generate(self, *args, **kwargs):
+            result = await super().generate(*args, **kwargs)
+            if case in {"other_sender", "forward_tail", "forward_photo_tail"}:
+                return action(bubbles=[""], search_query="Python 发布日期")
+            return result
+
+    ai = Gateway()
+    ai.screen = GeminiGateway(settings, store, *sdk_pair(handler)).screen
+    svc = Service(settings, store, ai, FakeBili(), FakeSender())
+    cue, subject = "帮我查一下", "Python 新版本日期"
+    parts = [cue, subject]
+    if case == "bare_tail":
+        parts.reverse()
+    elif case == "photo_first":
+        parts[1] = "帮我查一下这张图"
+    elif case == "ordinary":
+        parts[0] = "你好"
+    try:
+        for i, part in enumerate(parts):
+            if (i and case in {"photo_tail", "forward_photo_tail"}) or (
+                not i and case == "photo_first"
+            ):
+                from hakimi.media import normalize_image
+                from tests.test_image_context_v118 import _png_bytes
+
+                async def load_images(refs, **_kwargs):
+                    return [normalize_image(_png_bytes(), settings.image_max_pixels) for _ in refs]
+
+                svc.images.load_results = load_images
+                photo = {"type": "image", "data": {"file": "pic"}}
+                if case == "forward_photo_tail":
+                    photo = {"type": "node", "data": {"user_id": 30000, "content": [photo]}}
+                assert (
+                    await svc.accept_event(
+                        {
+                            "post_type": "message",
+                            "message_type": "private",
+                            "self_id": int(message.bot_id),
+                            "user_id": int(message.user_id),
+                            "message_id": 10 + i,
+                            "time": int(clock[0]),
+                            "message": [photo],
+                        }
+                    )
+                    == "accepted"
+                )
+                continue
+            fields = dict(text=part, command_text=part, event_id=str(i + 10), created_at=clock[0])
+            if case in {"group", "other_sender"}:
+                fields.update(
+                    kind="group",
+                    conversation_id="40000",
+                    user_id="30001" if i and case == "other_sender" else "30000",
+                    addressed=not i,
+                    attention_reason="" if i else "mention",
+                    mentioned_ids=[] if i else ["10000"],
+                )
+            if case == "quote" and i == 0:
+                fields.update(
+                    text=f"你好\n[引用：{cue}]",
+                    command_text="你好",
+                    context_expanded=True,
+                    reply_ids=["90"],
+                    context_reply_ids=[],
+                )
+            if (case == "forward" and i == 0) or (case == "forward_tail" and i == 1):
+                fields.update(command_text="", forwarded=True)
+            assert await svc.accept(message.model_copy(update=fields)) == "accepted"
+        clock[0] += 4
+        job = await store.claim()
+        merged = Message.model_validate(job["payload"])
+        assert len(job["batch_messages"]) == 2 and merged.command_text == ""
+        await svc.process(job)
+        assert svc.counters["job_done"] == 1 and not svc.counters["invalid_action_output"]
+        (payload,) = [data for kind, data, *_ in ai.calls if kind == "generate"]
+        queries = [data for kind, data, *_ in ai.calls if kind == "search"]
+        assert queries == ([" ".join(parts)] if expected == "searched" else [])
+        if case in {"other_sender", "forward_tail", "forward_photo_tail"}:
+            assert "web_search_available" not in payload
+        assert bool(payload.get("web_search_requested")) == (expected == "requested")
+        assert (
+            "对方本轮已明确要求你联网核实" in assemble_chat_input(payload, merged, settings)
+        ) == (expected == "requested")
+    finally:
+        await svc.stop()
+
+
 async def test_model_initiated_search_for_context_backref_is_bounded_and_scrubbed(
     settings, store, message
 ):
@@ -908,3 +1086,38 @@ async def test_decision_audit_preserves_search_status_and_merges_diagnostics(
         assert audit2["provider_diagnostics"][-1]["fallback"] == "succeeded"
     finally:
         await svc2.stop()
+
+
+def test_search_request_survives_bystander_chime_and_concrete_ask_then_forward(message):
+    from hakimi.web_search import SearchRequest
+
+    ask = message.model_copy(
+        update={
+            "kind": "group",
+            "conversation_id": "40000",
+            "user_id": "30000",
+            "addressed": True,
+            "text": "帮我查一下 Python 3.14 发布日期",
+            "command_text": "帮我查一下 Python 3.14 发布日期",
+            "event_id": "1",
+        }
+    )
+    bystander = ask.model_copy(
+        update={
+            "user_id": "30001",
+            "addressed": False,
+            "text": "哈哈我也想知道",
+            "command_text": "哈哈我也想知道",
+            "event_id": "2",
+        }
+    )
+    req = SearchRequest.from_members([ask, bystander])
+    assert req.eligible is True and req.natural is True and req.allow_model is True
+    assert SearchRequest.anchor_member([ask, bystander]) is ask
+
+    forwarded_tail = ask.model_copy(
+        update={"forwarded": True, "text": "某转发谣言", "command_text": "", "event_id": "3"}
+    )
+    req2 = SearchRequest.from_members([ask, forwarded_tail])
+    assert req2.eligible is True and req2.natural is True and req2.allow_model is True
+    assert SearchRequest.anchor_member([ask, forwarded_tail]) is ask

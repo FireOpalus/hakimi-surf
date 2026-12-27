@@ -278,7 +278,7 @@ async def test_phase2_end_to_end_milestone_gatekeeper_jit_receipts_and_admin(
             # High milestones can now wake an automatic plan independently of the
             # manual one. Each actual plan and each milestone has exactly one diary row.
             expected_entries = ["milestone:" + e.id for e in (ev1, ev2)] + [
-                "life-block:" + plan["id"] for plan in plans
+                "life-block:public:" + plan["id"] for plan in plans
             ]
             assert {r["id"] for r in world_diary} == {
                 svc.store.vault.digest("diary-event", entry, "world_event")

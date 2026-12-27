@@ -15,7 +15,7 @@ import aiohttp
 
 from .media import PublicResolver
 from .memory_compressor import check_memory_text
-from .models import FileRef, Message
+from .models import FileRef, Message, is_forwarded_origin
 from .net_safety import REDIRECT_STATUSES, validate_public_url
 from .security import Rejected, authorize, clean_text, configured_secrets
 
@@ -623,9 +623,19 @@ class FileReader:
             if not authorize(candidate_check, self.s):
                 continue
             name = self._display_name(ref)
+            if is_forwarded_origin(ref.origin):
+                sender = "转发记录（作者未核实）"
+            elif "引用" in ref.origin:
+                sender = (
+                    ref.sender_nickname.strip()[:40]
+                    if ref.sender_id and not owner_msg.legacy_expanded_reply
+                    else "引用消息（作者未核实）"
+                )
+            else:
+                sender = owner_msg.sender_nickname
             source_entry = {
                 "filename": name,
-                "sender": owner_msg.sender_nickname.strip()[:40] or "群友",
+                "sender": sender.strip()[:40] or "群友",
                 "origin": origin if ref.origin in {"", "当前消息"} else f"{origin} / {ref.origin}",
             }
             if len(attachments) >= limit:

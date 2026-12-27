@@ -748,6 +748,5 @@ async def test_real_plugin_bus_e2e_bili_search_rpc_and_disable_fallback(settings
         finally:
             await client.stop()
             await server_ws.close()
-            serve_task.cancel()
-            with pytest.raises((asyncio.CancelledError, Exception)):
-                await serve_task
+            await asyncio.wait_for(serve_task, timeout=3.0)
+            assert "bilibili_surf" not in bus._sessions

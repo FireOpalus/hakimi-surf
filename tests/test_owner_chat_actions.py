@@ -8,6 +8,8 @@ import json
 import logging
 import re
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -15,8 +17,9 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from hakimi.app import create_app
 from hakimi.bot_server import assemble_chat_input, prompt_context
+from hakimi.file_reader import LoadedTextFile
 from hakimi.gemini import GeminiGateway
-from hakimi.models import Message
+from hakimi.models import FileRef, Message
 from hakimi.modules.actions import Action, ActionCall, NoArgs, Outcome
 from hakimi.modules.base import BaseModule
 from hakimi.outbound_actions import (
@@ -26,7 +29,7 @@ from hakimi.outbound_actions import (
     ChatActionTrigger,
     parse_actions,
 )
-from hakimi.plugin_bus import _PluginActionDecl
+from hakimi.plugin_bus import ToolCallResult, _PluginActionDecl
 from hakimi.prefix_runtime import StaticPrefixes
 from hakimi.routing import RouteDecision
 from hakimi.service import Service
@@ -389,6 +392,58 @@ def test_bot_server_injects_owner_chat_actions_only_for_verified_owner(settings,
     assert plain == empty
 
 
+@pytest.mark.parametrize("inline", [True, False])
+@pytest.mark.parametrize("direct", [True, False])
+async def test_qq_forward_requires_direct_owner_instruction(settings, store, inline, direct):
+    seen = []
+
+    class Gateway(FakeGateway):
+        async def generate(self, payload, subject, **kwargs):
+            seen.append("owner_chat_actions" in payload)
+            await super().generate(payload, subject, **kwargs)
+            return _action_json(
+                trigger_action={"action_name": "arcade.launch", "arguments_json": "{}"}
+            )
+
+    svc = Service(settings, store, Gateway(), FakeBili(), FakeSender())
+    worker = _DummyArcadeModule(settings)
+    svc.modules.register(worker)
+    try:
+        await svc.memes.initialize()
+        await svc.moderation.initialize()
+        instruction = {"type": "text", "data": {"text": "请启动测试街机"}}
+        node = {"user_id": 30000, "nickname": "群友", "content": [instruction]}
+        svc.context_resolver.transport = SimpleNamespace(
+            call=AsyncMock(return_value={"messages": [node]})
+        )
+        segments = (
+            [{"type": "node", "data": node}]
+            if inline
+            else [{"type": "forward", "data": {"id": "batch_A"}}]
+        )
+        if direct:
+            segments.append(instruction)
+        event = {
+            "post_type": "message",
+            "message_type": "private",
+            "self_id": 10000,
+            "user_id": 20000,
+            "message_id": 101,
+            "time": int(time.time()),
+            "message": segments,
+        }
+        assert await svc.accept_event(event) == "accepted"
+        job = await store.claim()
+        assert "请启动测试街机" in job["payload"]["text"]
+        assert job["payload"].get("forwarded", False) is not direct
+        await svc.process(job)
+        await asyncio.gather(*list(svc.background_tasks))
+        assert seen == [direct]
+        assert len(worker.calls) == int(direct)
+    finally:
+        await svc.stop()
+
+
 async def test_service_collects_and_dispatches_owner_chat_action_e2e(settings, store, caplog):
     gate = asyncio.Event()
     dummy = _DummyArcadeModule(settings, gate=gate)
@@ -592,6 +647,174 @@ async def test_service_collects_and_dispatches_owner_chat_action_e2e(settings, s
         )
         assert not any("test-onebot-access-token" in rec.getMessage() for rec in caplog.records)
     finally:
+        await svc.stop()
+
+
+@pytest.mark.parametrize("interrupt", ["never", "clear", "recall", "switch_after_clear"])
+async def test_owner_song_action_obeys_the_original_turn(
+    settings, store, message, monkeypatch, interrupt
+):
+    svc = Service(settings, store, FakeGateway(), FakeBili(), FakeSender())
+    request = message.model_copy(update={"files": [FileRef(file_id="demo", name="demo.mp3")]})
+
+    async def download(*_args, **_kwargs):
+        if interrupt == "clear":
+            await svc.sessions.clear(request)
+        if interrupt == "recall":
+            svc.hot.recall(request, request.event_id)
+        return b"mock", "demo.mp3"
+
+    monkeypatch.setattr(svc.files, "read_audio_attachment", download)
+    monkeypatch.setattr(svc.colab_compute, "configured", lambda: True)
+    submit = AsyncMock()
+    try:
+        epoch = await svc.sessions.current_epoch(request)
+        if interrupt == "switch_after_clear":
+            await svc.sessions.clear(request)
+            monkeypatch.setattr(svc.songs, "switch_take", submit)
+            verb, args = "switch_version", {"title": "Demo", "take": "seed_vc"}
+        else:
+            monkeypatch.setattr(svc.songs, "request_learn_song", submit)
+            verb, args = "learn_song", {"title": "Demo"}
+        trigger = ChatActionTrigger(
+            action_name=f"song_studio.{verb}", arguments_json=json.dumps(args)
+        )
+        await svc._run_owner_chat_action(
+            trigger, context_message=request, context_members=[request], reply_epoch=epoch
+        )
+        assert submit.await_count == int(interrupt == "never")
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.parametrize("source", ["quote", "recent"])
+@pytest.mark.parametrize(
+    "withdraw_at",
+    [
+        "download",
+        "stage",
+        "between_files",
+        "request",
+        "other_group",
+        "clear_download",
+        "clear_stage",
+        "disable_action",
+        "disable_engine",
+        "never",
+    ],
+)
+async def test_owner_attachment_dispatch_rechecks_its_sources(
+    settings, store, message, monkeypatch, source, withdraw_at
+):
+    class _Worker(_DummyArcadeModule):
+        accepts_turn_attachments = True
+
+    class _Gateway(FakeGateway):
+        async def generate(self, *args, **kwargs):
+            await super().generate(*args, **kwargs)
+            return _action_json(trigger_action={"action_name": "arcade.launch"})
+
+    settings.group_policies["onebot:40000"] = "at_only"
+    svc = Service(settings, store, _Gateway(), FakeBili(), FakeSender())
+    worker = _Worker(settings)
+    svc.modules.register(worker)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    downloads = []
+    uploads = []
+    before_upload = withdraw_at in {
+        "download",
+        "clear_download",
+        "disable_action",
+        "disable_engine",
+    }
+
+    async def read_one(*args):
+        return LoadedTextFile("sample.csv", "sample", 6, 6, "utf-8", False)
+
+    async def download(ref, *_args, **_kwargs):
+        downloads.append(ref.name)
+        if before_upload:
+            entered.set()
+            await resume.wait()
+        return b"sample", ref.name
+
+    async def stage(_module, method, params, *, blob, **_kwargs):
+        uploads.append((method, params["filename"], blob))
+        if not before_upload:
+            entered.set()
+            await resume.wait()
+        return ToolCallResult(data={"ok": True})
+
+    monkeypatch.setattr(svc.files, "read_one", read_one)
+    monkeypatch.setattr(svc.files, "read_raw_attachment", download)
+    monkeypatch.setattr(svc.plugin_bus, "invoke_rpc_blob", stage)
+    group = message.model_copy(update={"kind": "group", "conversation_id": "40000"})
+    files = [FileRef(name="sample.csv", file_id="sample")]
+    if withdraw_at == "between_files":
+        files.append(FileRef(name="second.csv", file_id="second"))
+    upload = group.model_copy(
+        update={
+            "event_id": "91",
+            "addressed": False,
+            "text": "[文件：sample.csv]",
+            "files": files,
+        }
+    )
+    request = group.model_copy(
+        update={
+            "event_id": "92",
+            "text": "请让助手处理这份文件",
+            "reply_ids": ["91"] if source == "quote" else [],
+        }
+    )
+    try:
+        assert await svc.accept(upload) == "ignored"
+        assert await svc.accept(request) == "accepted"
+        job = await store.claim()
+        await svc.process(job)
+        await asyncio.wait_for(entered.wait(), 3)
+        pending = list(svc.background_tasks)
+        if withdraw_at == "disable_action":
+            await svc.life_engine.set_config({"action_modes": {"arcade.launch": "off"}})
+        elif withdraw_at == "disable_engine":
+            await svc.life_engine.set_config({"enabled": False})
+        elif withdraw_at in {"clear_download", "clear_stage"}:
+            await svc.sessions.clear(request)
+        elif withdraw_at != "never":
+            notice = {
+                "post_type": "notice",
+                "notice_type": "group_recall",
+                "self_id": group.bot_id,
+                "user_id": group.user_id,
+                "operator_id": group.user_id,
+                "group_id": "50000" if withdraw_at == "other_group" else group.conversation_id,
+                "message_id": request.event_id if withdraw_at == "request" else upload.event_id,
+                "time": time.time(),
+            }
+            assert await svc.accept_event(notice) == "recalled"
+            # A late check must continue to work if the hot ring has turned over.
+            svc.hot.clear(group)
+        resume.set()
+        await asyncio.wait_for(asyncio.gather(*pending), 3)
+        assert downloads == ["sample.csv"]
+        assert uploads == (
+            [] if before_upload else [("attachments.stage", "sample.csv", b"sample")]
+        )
+        if withdraw_at in {"disable_action", "disable_engine"}:
+            assert not worker.calls
+            # Revoking the action does not invalidate ordinary chat.
+            assert await svc.deliver_once()
+        elif withdraw_at not in {"other_group", "never"}:
+            assert not worker.calls
+            assert not await svc.deliver_once()
+        else:
+            assert len(worker.calls) == 1
+            assert worker.calls[0].ticket["staged_attachments"]["items"][0]["filename"] == (
+                "sample.csv"
+            )
+            assert await svc.deliver_once()
+    finally:
+        resume.set()
         await svc.stop()
 
 

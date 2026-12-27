@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -47,6 +47,30 @@ def domain_lock(request: Request, domain: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         locks[domain] = lock
     return lock
+
+
+async def publish_admin_change[T](
+    request: Request, domain: str, change: Callable[[], Awaitable[T]]
+) -> T:
+    """Finish persisting and publishing an accepted change if the HTTP client leaves."""
+    lock = domain_lock(request, domain)
+    started = False
+
+    async def run():
+        nonlocal started
+        async with lock:
+            started = True
+            return await change()
+
+    # SQLite can finish COMMIT after its caller is cancelled. Hold the same
+    # domain lock through the matching cache update and plugin notification.
+    task = service(request).background(run())
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if not started:
+            task.cancel()
+        raise
 
 
 def _validation_error_field(exc: ValidationError) -> str | None:

@@ -28,9 +28,10 @@ from .service_turn_types import (
 )
 from .url_context import extract_readable_urls
 from .web_search import (
+    SearchRequest,
+    direct_search_text,
     explicit_search,
     has_concrete_search_subject,
-    natural_search_cue,
     search_query,
 )
 
@@ -390,9 +391,11 @@ class _ServiceTurnLookupMixin:
     async def _prepare_lookup_and_search(self, ctx: TurnContext) -> bool:
         message = ctx.message
         allow_lookup = not ctx.sandbox and not self.bot_guard.known_bot(message)
-        raw_turn_text = ctx.members[-1].command_text or ctx.members[-1].text
-        explicit_web = _resolve_facade("explicit_search", explicit_search)(raw_turn_text)
-        natural_web_cue = _resolve_facade("natural_search_cue", natural_search_cue)(raw_turn_text)
+        anchor = SearchRequest.anchor_member(ctx.members, settings=self.s) or ctx.members[-1]
+        raw_turn_text = direct_search_text(anchor)
+        explicit_web = ctx.search_request.eligible and _resolve_facade(
+            "explicit_search", explicit_search
+        )(raw_turn_text)
         controller = self.store.runtime.web_search
         defer_to_model_search = False
         can_bili_lookup, can_bili_owner, can_bili_watch = self._bili_lookup_capability(
@@ -410,7 +413,7 @@ class _ServiceTurnLookupMixin:
         turn_urls = extract_urls_fn([*ctx.members, message], settings=self.s, limit=2)
         if allow_lookup and query_name in ctx.module_queries and not explicit_web:
             await self._message_guard(ctx)
-            outcome = await self.life_engine.query(query_name)
+            outcome = await self.life_engine.query(query_name, message=message)
             await self._message_guard(ctx)
             ctx.payload["module_query_result"] = {
                 "name": query_name,
@@ -503,6 +506,7 @@ class _ServiceTurnLookupMixin:
                     )
         elif (
             allow_lookup
+            and ctx.search_request.eligible
             and (not ctx.aff_active or ctx.caps.allow_search)
             and (explicit_web or getattr(ctx.intent, "need_external_lookup", False))
         ):
@@ -520,16 +524,24 @@ class _ServiceTurnLookupMixin:
             elif (
                 not explicit_web
                 and (message.kind != "group" or bool(message.addressed))
-                and not has_subject_fn(raw_turn_text)
+                and not has_subject_fn(
+                    raw_turn_text,
+                    message=anchor,
+                    settings=self.s,
+                    has_images=bool(ctx.images or anchor.images),
+                )
             ):
                 defer_to_model_search = True
             else:
                 search_query_fn = _resolve_facade("search_query", search_query)
+                anchor_batch = [
+                    m for m in ctx.members if m.user_id == anchor.user_id and not m.forwarded
+                ] or [anchor]
                 try:
                     query = search_query_fn(
-                        ctx.members[-1],
+                        anchor,
                         self.s,
-                        batch_messages=ctx.members,
+                        batch_messages=anchor_batch,
                         link_titles=[
                             p["title"]
                             for p in ctx.previews
@@ -574,6 +586,7 @@ class _ServiceTurnLookupMixin:
                 ctx.payload["bili_watch_available"] = True
         can_model_search = (
             allow_lookup
+            and ctx.search_request.allow_model
             and (not ctx.aff_active or ctx.caps.allow_search)
             and (message.kind != "group" or bool(message.addressed))
             and "web_search_status" not in ctx.payload
@@ -583,6 +596,6 @@ class _ServiceTurnLookupMixin:
         ctx.web_search_model_available = can_model_search
         if can_model_search:
             ctx.payload["web_search_available"] = True
-            if not bili_cue and (defer_to_model_search or natural_web_cue):
+            if not bili_cue and (defer_to_model_search or ctx.search_request.natural):
                 ctx.payload["web_search_requested"] = True
         return can_model_search

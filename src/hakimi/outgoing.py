@@ -16,7 +16,7 @@ from typing import Any
 from .bot_server import is_persona_owner
 from .doodle import record_doodle_attempt, render_doodle_async
 from .memes import explicit_meme_request
-from .models import Message
+from .models import Message, delivery_guard
 from .modules.adapters import farewell_send_bypass
 from .outbound_actions import (
     bubble_segments,
@@ -230,7 +230,7 @@ def _make_module_validity_gate(
         return (
             (before_send is None or await before_send())
             and authorize(message, service.s)
-            and time.time() - message.created_at <= service.s.event_ttl_seconds
+            and time.time() <= message.reply_deadline(service.s.event_ttl_seconds)
         )
 
     return still_valid
@@ -414,7 +414,7 @@ async def send_platform_image(
         return (
             (before_send is None or await before_send())
             and authorize(message, service.s)
-            and (proactive or time.time() - message.created_at <= service.s.event_ttl_seconds)
+            and (proactive or time.time() <= message.reply_deadline(service.s.event_ttl_seconds))
         )
 
     if not await still_valid():
@@ -483,7 +483,7 @@ async def send_platform_document(
         return (
             (before_send is None or await before_send())
             and authorize(message, service.s)
-            and (proactive or time.time() - message.created_at <= service.s.event_ttl_seconds)
+            and (proactive or time.time() <= message.reply_deadline(service.s.event_ttl_seconds))
         )
 
     if not await still_valid():
@@ -527,6 +527,8 @@ async def send_platform_card(
     if (before_send is not None and not await before_send()) or not authorize(message, service.s):
         raise Rejected("reply_invalidated")
     image_b64 = await render_card_async(rendered_text)
+    if before_send is not None and not await before_send():
+        raise Rejected("reply_invalidated")
     return await send_platform_meme(
         service, message, image_b64, before_send=before_send, as_sticker=False, reply_to=reply_to
     )
@@ -895,7 +897,7 @@ def safe_delivery_detail(exc: Rejected) -> str:
 def classify_delivery_rejection(exc: Rejected, *, has_confirmed: bool) -> tuple[str, str, bool]:
     """Map a ``Rejected`` delivery failure to ``(status, detail, record_uncertain)``."""
     code = str(exc).strip()
-    if code == "reply_invalidated":
+    if code in {"reply_invalidated", "plugin_dispatch_revoked"}:
         return ("cancelled", "reply_invalidated", False)
     if code in PRE_DISPATCH_REJECTED and not has_confirmed:
         return ("failed", code, False)
@@ -1211,6 +1213,13 @@ async def _deliver_reactions_and_poke(
                 did_any = True
         except asyncio.CancelledError:
             raise
+        except Rejected as exc:
+            if not did_any and str(exc) in {
+                "plugin_not_dispatched",
+                "plugin_dispatch_revoked",
+                "reply_invalidated",
+            }:
+                raise
         except Exception:
             pass
     if poke_qq and platform_supports(service, message, "poke"):
@@ -1221,6 +1230,13 @@ async def _deliver_reactions_and_poke(
                 did_any = True
         except asyncio.CancelledError:
             raise
+        except Rejected as exc:
+            if not did_any and str(exc) in {
+                "plugin_not_dispatched",
+                "plugin_dispatch_revoked",
+                "reply_invalidated",
+            }:
+                raise
         except Exception:
             pass
     return did_any
@@ -1231,45 +1247,82 @@ async def _deliver_reactions_and_poke(
 # ---------------------------------------------------------------------------
 
 
+class ReplyDispatch:
+    """Recheck volatile outbox grants at the socket after durable validation."""
+
+    def __init__(self, service, reply, message, members):
+        self.service, self.reply, self.message, self.members = service, reply, message, members
+        self.turn = service.hot.track_turn(message, members)
+        self.bypass_ids = extract_farewell_bypass_ids(reply.get("actions") or {}, message)
+        self.verified_uids: set[str] = set()
+        self.rejection_reason: str = ""
+
+    async def verify_bypass(self):
+        pairs, self.verified_uids = await verify_farewell_bypass_users(
+            self.service, [self.message, *self.members], self.bypass_ids
+        )
+        return pairs
+
+    def __call__(self) -> bool:
+        service, reply, message = self.service, self.reply, self.message
+        try:
+            service.store.queue.check_reply_transport(reply, message.platform)
+        except Rejected as exc:
+            self.rejection_reason = str(exc)
+            return False
+        if not reply.get("proactive") and time.time() > min(
+            reply["expires"], message.reply_deadline(service.s.event_ttl_seconds)
+        ):
+            self.rejection_reason = "reply_invalidated"
+            return False
+        if self.turn.revoked or not service.batch_authorized(
+            message, self.members, bypass_mute_user_ids=self.verified_uids
+        ):
+            self.rejection_reason = "reply_invalidated"
+            return False
+        self.rejection_reason = ""
+        return True
+
+
 def _build_action_validator(
     service: RuntimeServices | Any,
-    reply_id: str,
+    reply: dict[str, Any],
     message: Message,
     members: list[Message],
     epoch: int,
-    raw_bypass_ids: set[str],
+    dispatch: ReplyDispatch,
 ) -> Callable[[], Awaitable[bool]]:
     store = service.store
+    reply_id = reply["id"]
     identity = service_identity(service)
 
     async def valid() -> bool:
-        if await service.recalled(members) or time.time() > (
-            message.created_at + service.s.event_ttl_seconds
+        if await service.recalled(members) or time.time() > message.reply_deadline(
+            service.s.event_ttl_seconds
         ):
             return False
         if any(
-            service.hot.recalled(m) or any(service.hot.recalled(m, ref) for ref in m.reply_ids)
+            service.hot.recalled(m)
+            or any(service.hot.recalled(m, ref) for ref in m.quoted_event_ids)
             for m in members
         ):
             return False
-        verified_pairs, verified_uids = await verify_farewell_bypass_users(
-            service, [message, *members], raw_bypass_ids
-        )
+        verified_pairs = await dispatch.verify_bypass()
         if identity is not None and any(
             identity.is_muted(m.platform, m.user_id)
             and (m.platform, m.user_id) not in verified_pairs
             for m in members
         ):
             return False
-        if not service.batch_authorized(message, members, bypass_mute_user_ids=verified_uids):
-            return False
         if not await service.bot_guard.may_process(message, reply_id):
             return False
         async with store.lock:
-            row = await store.one("SELECT status FROM outbox WHERE id=?", (reply_id,))
-        return bool(
-            row and row[0] == "sending" and await session_epoch(service.sessions, message) == epoch
-        )
+            row = await store.one("SELECT status,expires FROM outbox WHERE id=?", (reply_id,))
+        if not row or row["status"] != "sending" or time.time() > row["expires"]:
+            return False
+        if await session_epoch(service.sessions, message) != epoch:
+            return False
+        return dispatch()
 
     return valid
 
@@ -1307,7 +1360,7 @@ async def _reserve_delivery_sticker(
     service: RuntimeServices | Any,
     message: Message,
     members: list[Message],
-    reply_id: str,
+    reply: dict[str, Any],
     actions: dict[str, Any],
     *,
     has_reply_body: bool,
@@ -1320,9 +1373,11 @@ async def _reserve_delivery_sticker(
         *(m.text for m in members), message.text
     )
     scope = service.store.session_scope(message)
-    if await service.memes.reserve_reply(
-        scope, reply_id, label, public=is_public, force=force_sticker
+    if reply.get("_meme_reserved") or await service.memes.reserve_reply(
+        scope, reply["id"], label, public=is_public, force=force_sticker
     ):
+        # A retry owns the original rate-limit slot, never cached image bytes.
+        reply["_meme_reserved"] = True
         return await service.memes.choose(label, scope)
     return None
 
@@ -1336,7 +1391,7 @@ async def _send_reserved_sticker(
         return
 
     async def image_valid() -> bool:
-        return await ctx.valid() and await ctx.service.memes.choice_valid(sticker_choice)
+        return await ctx.service.memes.choice_valid(sticker_choice) and await ctx.valid()
 
     if not await image_valid():
         raise Rejected("reply_invalidated")
@@ -1426,7 +1481,7 @@ async def _deliver_doodle(
 
 async def _deliver_action_body(
     ctx: _DeliveryContext,
-    reply_id: str,
+    reply: dict[str, Any],
     members: list[Message],
     actions: dict[str, Any],
 ) -> None:
@@ -1447,7 +1502,7 @@ async def _deliver_action_body(
     )
     has_reply_body = bool(raw_bubbles or voice_text or sing_song or doodle_spec)
     sticker_choice = await _reserve_delivery_sticker(
-        ctx.service, ctx.message, members, reply_id, actions, has_reply_body=has_reply_body
+        ctx.service, ctx.message, members, reply, actions, has_reply_body=has_reply_body
     )
     ctx.anchor = _resolve_delivery_anchor(ctx.service, ctx.message, members, actions)
 
@@ -1542,9 +1597,9 @@ async def deliver_actions(service: RuntimeServices | Any, reply: dict[str, Any])
     farewell_bypass_mute = bool(actions.get("farewell_bypass_mute")) and (
         await is_affection_muted_only(service, message)
     )
-    raw_bypass_ids = extract_farewell_bypass_ids(actions, message)
+    dispatch = ReplyDispatch(service, reply, message, members)
     status, detail, confirmed, position = "sent", "", [], 0
-    valid = _build_action_validator(service, reply["id"], message, members, epoch, raw_bypass_ids)
+    valid = _build_action_validator(service, reply, message, members, epoch, dispatch)
 
     async def targets() -> set[str]:
         allowed = set(reply.get("allowed_at_qqs", [])) - {
@@ -1589,12 +1644,16 @@ async def deliver_actions(service: RuntimeServices | Any, reply: dict[str, Any])
     )
 
     try:
-        with farewell_send_bypass(message) if farewell_bypass_mute else nullcontext():
+        with (
+            message.outbox_deadline(reply.get("video_deadline")),
+            delivery_guard(dispatch),
+            farewell_send_bypass(message) if farewell_bypass_mute else nullcontext(),
+        ):
             if not await valid():
-                raise Rejected("reply_invalidated")
+                raise Rejected(dispatch.rejection_reason or "reply_invalidated")
             await service.bot_guard.extend_cooldown(message, reply["id"], before_send=True)
             if not actions.get("abstain"):
-                await _deliver_action_body(ctx, reply["id"], members, actions)
+                await _deliver_action_body(ctx, reply, members, actions)
             did_reaction = await _deliver_reactions_and_poke(
                 service,
                 message,
@@ -1614,6 +1673,18 @@ async def deliver_actions(service: RuntimeServices | Any, reply: dict[str, Any])
         # ACKs already journalled; restart applies them once. Unknown sends stay uncertain.
         raise
     except Rejected as exc:
+        if (
+            str(exc) in {"plugin_dispatch_revoked", "reply_invalidated"}
+            and dispatch.rejection_reason
+        ):
+            exc = Rejected(dispatch.rejection_reason)
+        if str(exc) == "plugin_not_dispatched" and not confirmed:
+            # No first bubble left the host. Keep the chain and let the next
+            # claim recheck the epoch, expiry, recalls and chat permissions.
+            if await store.queue.defer_unsubmitted_reply(reply):
+                status = "pending"
+                return True
+            exc = Rejected("reply_invalidated")
         status, detail, uncertain = classify_delivery_rejection(exc, has_confirmed=bool(confirmed))
         if uncertain:
             service.record("delivery_uncertain")
@@ -1621,7 +1692,8 @@ async def deliver_actions(service: RuntimeServices | Any, reply: dict[str, Any])
         status, detail = "uncertain", "delivery_uncertain"
         service.record("delivery_uncertain")
     finally:
-        await _finalize_action_delivery(service, reply["id"], message, actions, status=status)
+        if status != "pending":
+            await _finalize_action_delivery(service, reply["id"], message, actions, status=status)
 
     finished = await store.finish_reply(reply["id"], status)
     await service._finish_delivery_audit(
@@ -1793,10 +1865,14 @@ async def deliver_proactive_jit(
 
     identity = service_identity(service)
 
+    hot = opt_attr(service, "hot")
+    turn = hot.track_turn(message, [message]) if hot is not None else None
+
     def permitted() -> bool:
         hooks = get_platform_hooks(message.platform)
         if not (
-            still_allowed()
+            not (turn and turn.revoked)
+            and still_allowed()
             and hooks is not None
             and authorize(message, service.s)
             and (identity is None or not identity.is_muted(message.platform, message.user_id))
@@ -1871,22 +1947,23 @@ async def deliver_proactive_jit(
     )
 
     try:
-        await _deliver_text_bubbles(ctx, plan.bubbles[:3])
-        await _deliver_audio_attachment(
-            ctx,
-            sing_song=plan.sing_song,
-            sing_segment=plan.sing_segment,
-            voice_text=plan.voice_text,
-        )
-        did_reaction = await _deliver_reactions_and_poke(
-            service,
-            message,
-            emoji_like=plan.emoji_like if plan.can_emoji else None,
-            reaction_target_id=plan.reaction_target_id if plan.can_emoji else None,
-            poke_qq=plan.poke_qq if plan.can_poke else None,
-            poke_pool=poke_pool,
-            before_send=valid,
-        )
+        with delivery_guard(permitted):
+            await _deliver_text_bubbles(ctx, plan.bubbles[:3])
+            await _deliver_audio_attachment(
+                ctx,
+                sing_song=plan.sing_song,
+                sing_segment=plan.sing_segment,
+                voice_text=plan.voice_text,
+            )
+            did_reaction = await _deliver_reactions_and_poke(
+                service,
+                message,
+                emoji_like=plan.emoji_like if plan.can_emoji else None,
+                reaction_target_id=plan.reaction_target_id if plan.can_emoji else None,
+                poke_qq=plan.poke_qq if plan.can_poke else None,
+                poke_pool=poke_pool,
+                before_send=valid,
+            )
         if confirmed:
             await apply_confirmed()
             return {
@@ -1911,7 +1988,10 @@ async def deliver_proactive_jit(
     except Rejected as exc:
         if str(exc) in {"onebot_not_dispatched", "plugin_not_dispatched"} and not confirmed:
             return {"status": "not_dispatched", "bubbles_sent": 0}
-        if str(exc) == "reply_invalidated" and not confirmed and not dispatched:
+        if not confirmed and (
+            str(exc) == "plugin_dispatch_revoked"
+            or (str(exc) == "reply_invalidated" and not dispatched)
+        ):
             return {"status": "cancelled", "bubbles_sent": 0}
         if confirmed:
             await apply_confirmed()

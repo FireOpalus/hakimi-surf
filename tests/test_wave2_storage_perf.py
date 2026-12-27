@@ -251,6 +251,24 @@ async def test_store_idle_claim_zero_writes_and_event_driven_wakeups(
         await t
 
 
+async def test_waiting_for_chat_reconnect_uses_read_only_queue_probes(store, message, monkeypatch):
+    first = message.model_copy(update={"platform": "customchat"})
+    second = first.model_copy(update={"event_id": "next", "conversation_id": "second"})
+    assert await store.admit(first) == "accepted"
+    job = await store.claim()
+    await store.enqueue_reply(job["id"], first, "waiting")
+    await store.finish(job["id"])
+    assert await store.admit(second) == "accepted"
+    store.queue.paused_chat_platforms = lambda: {"customchat"}
+    sqls = _spy_store_sql(store, monkeypatch)
+    assert await store.claim() is None
+    assert await store.claim_reply() is None
+    assert not any("BEGIN IMMEDIATE" in s for s in sqls)
+    store.queue.paused_chat_platforms = None
+    assert await store.claim()
+    assert await store.claim_reply()
+
+
 async def test_debounced_job_zero_write_while_waiting_and_wakes_on_deadline(
     settings, store, message, monkeypatch
 ):

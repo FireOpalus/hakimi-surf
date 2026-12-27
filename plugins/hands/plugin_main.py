@@ -2946,10 +2946,8 @@ class HandsPlugin:
                     need_turn_outbox_hint = False
         elif fork_source_session:
             sid = await hermes.fork_session(fork_source_session, title=f"[fork:{task_id}] {title}")
-            attempt.candidate_sid = sid
-            await hermes.lock_model(sid, model=target_model, provider=provider)
             await self._set_task_session_id(task_id, sid)
-            attempt.candidate_sid = ""
+            await hermes.lock_model(sid, model=target_model, provider=provider)
         else:
             sid = await hermes.create_session(
                 title=f"[task:{task_id}] {title}",
@@ -2957,10 +2955,8 @@ class HandsPlugin:
                     "task", workspace_dir=workspace_dir, outbox_dir=outbox_dir
                 ),
             )
-            attempt.candidate_sid = sid
-            await hermes.lock_model(sid, model=target_model, provider=provider)
             await self._set_task_session_id(task_id, sid)
-            attempt.candidate_sid = ""
+            await hermes.lock_model(sid, model=target_model, provider=provider)
 
         decorated_prompt = self._decorate_turn_prompt(
             prompt_to_send,

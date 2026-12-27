@@ -7,13 +7,14 @@ import json
 import random
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from .budget_policy import PROACTIVE_LANE, paid_lane_available
 from .config import Settings
 from .gemini import WireLifePlan
-from .life_agenda import agenda_day, agenda_items
+from .life_agenda import PUBLIC_PLAN_MOODS, agenda_day, agenda_items
 from .life_defaults import fallback_plan
 from .life_engine_config import (
     ACTIVE_SESSION_EVENT_COOLDOWN_SECONDS,
@@ -288,6 +289,10 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
         self, checkpoint: tuple[Any, Any], snapshot: _PlanSnapshot
     ) -> _AcquiredPlan:
         row, body = checkpoint
+        # The model saw the original snapshot. After a restart its private sources
+        # may no longer be present. Older sealed plans lack provenance, so fail closed.
+        body = dict(body)
+        snapshot.tainted_by_owner_memory = body.pop("_tainted_by_owner_memory", True) is not False
         calendar = self.calendar(date.fromisoformat(row["day"]))
         agenda_rows = snapshot.agenda_rows
         if calendar.day.isoformat() != snapshot.agenda_day_iso:
@@ -441,7 +446,9 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
             planner_funded=planner_funded,
             snapshot=snapshot,
         )
-        await self.journal.checkpoint(run_id, plan_source, plan.model_dump(), reasons)
+        checkpoint = plan.model_dump()
+        checkpoint["_tainted_by_owner_memory"] = snapshot.tainted_by_owner_memory
+        await self.journal.checkpoint(run_id, plan_source, checkpoint, reasons)
         return (
             _AcquiredPlan(
                 run_id=run_id,
@@ -480,6 +487,14 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
                 "intents_enqueued": 0,
             }
 
+        # Both text fields leave the planner via presence, world state, tickets and
+        # the public diary. Apply the same policy to freshly generated and resumed plans.
+        if acquired.plan_source == "llm" and snapshot.tainted_by_owner_memory:
+            mood = acquired.plan.mood
+            safe_plan = acquired.plan.model_copy(
+                update={"mood": mood if mood in PUBLIC_PLAN_MOODS else "calm", "mood_longnick": ""}
+            )
+            acquired = replace(acquired, plan=safe_plan)
         modules_reg = self.service.modules
         resolved_module, resolved_focus, resolved_mood = self._resolve_plan_world_state(
             acquired.plan, snapshot.known_modules, modules_reg

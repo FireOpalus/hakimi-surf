@@ -28,6 +28,7 @@ from .sqlite_ddl import exec_ddl_statements
 from .store import Store
 
 _AUDIO_TAG_RE = re.compile(r"\[语音(?:\s+(\d+)s)?\]")
+_QUOTE_START = re.compile(r"\n\[引用 [^\r\n\[\]]{1,128} 的消息: ")
 
 
 def apply_audio_memory_tags(
@@ -86,7 +87,8 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 CREATE INDEX IF NOT EXISTS turns_expiry ON turns(expires);
 CREATE TABLE IF NOT EXISTS recent_messages (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB NOT NULL, expires REAL NOT NULL
+  id INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB NOT NULL, expires REAL NOT NULL,
+  quote_sources BLOB
 );
 CREATE TABLE IF NOT EXISTS rolling_state (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1), summary BLOB, expires REAL NOT NULL DEFAULT 0,
@@ -460,6 +462,14 @@ class SessionManager:
                                         ),
                                     )
                             await db.execute("DELETE FROM turns")
+                        async with db.execute("PRAGMA table_info(recent_messages)") as cur:
+                            history_columns = {row[1] for row in await cur.fetchall()}
+                        if "quote_sources" not in history_columns:
+                            await db.execute(
+                                "ALTER TABLE recent_messages ADD COLUMN quote_sources BLOB"
+                            )
+                            if message.platform == "onebot":
+                                await self._migrate_quote_sources(db, message, key)
                         await db.execute("DELETE FROM turns WHERE expires<=?", (time.time(),))
                         await self.dual.migrate(db, key)
                     if not preserve_history:
@@ -571,6 +581,82 @@ class SessionManager:
                             self._maintenance_cache[key] = (next_maint_due, post_fp)
                         elif cached_maint is not None:
                             self._maintenance_cache[key] = (cached_maint[0], post_fp)
+
+    async def _migrate_quote_sources(self, db, message: Message, key: str) -> None:
+        """An earlier recall removed its own row but left copies in expanded replies."""
+        after = 0
+        trimmed = False
+        while True:
+            async with db.execute(
+                "SELECT id,payload FROM recent_messages WHERE id>? ORDER BY id LIMIT 64", (after,)
+            ) as cur:
+                rows = await cur.fetchall()
+            if not rows:
+                break
+            after = rows[-1][0]
+            candidates = []
+            for seq, blob in rows:
+                item = self.vault.open(key, blob)
+                if item.get("role") != "user" or not (event_id := item.get("event_id")):
+                    continue
+                match = _QUOTE_START.search(item["text"])
+                if not match:
+                    continue
+                event = self.store.event_key(message.model_copy(update={"event_id": event_id}))
+                candidates.append((seq, blob, item, match.start(), event))
+            if not candidates:
+                continue
+            # A live receipt can prove a single-level reply (or a literal
+            # marker), but not the sources of an old expanded chain.
+            events = [row[-1] for row in candidates]
+            receipts = {}
+            async with db.execute(
+                "SELECT event,payload FROM received_messages WHERE state='screened' AND expires>? "
+                f"AND event IN ({','.join('?' for _ in events)})",
+                (time.time(), *events),
+            ) as cur:
+                for event, payload in await cur.fetchall():
+                    raw = self.vault.open(key + ":incoming:" + event, payload)
+                    try:
+                        original = Message.model_validate(raw)
+                    except ValueError:
+                        continue
+                    if original.context_expanded and not original.untracked_quote_chain:
+                        receipts[event] = original
+            if receipts:
+                async with self.store.lock:
+                    withdrawn = await self.store.groups.withdrawn_events(receipts.items())
+                for event in withdrawn:
+                    receipts.pop(event)
+            updates = []
+            audio_tag_re = re.compile(r"\[语音(?: \d+s(?:: [^\]]*)?)?\]")
+            for seq, blob, item, start, event in candidates:
+                original = receipts.get(event)
+                expected_text = (
+                    original.text + (" [附图]" if original.images else "") if original else ""
+                )
+                if original and (
+                    item["text"] == expected_text
+                    or audio_tag_re.sub("[语音]", item["text"])
+                    == audio_tag_re.sub("[语音]", expected_text)
+                ):
+                    sources = self.vault.seal(key + ":quotes:" + event, original.quoted_event_ids)
+                else:
+                    had_image_tag = item["text"].endswith(" [附图]")
+                    kept = item["text"][:start]
+                    if had_image_tag and not kept.endswith(" [附图]"):
+                        kept += " [附图]"
+                    item["text"] = kept
+                    blob = self.vault.seal(key, item)
+                    sources = None
+                    trimmed = True
+                updates.append((blob, sources, seq))
+            await db.executemany(
+                "UPDATE recent_messages SET payload=?,quote_sources=? WHERE id=?", updates
+            )
+        if trimmed:
+            await db.execute("DELETE FROM interaction_chains")
+            await db.execute("UPDATE rolling_state SET trim_version=trim_version+1")
 
     async def _migrate_private(self, db, message: Message, key: str):
         # Legacy group memory was per-user. Never merge it into a shared group session.
@@ -1043,6 +1129,25 @@ class SessionManager:
             )
             return epoch
 
+    @staticmethod
+    def _text_receipt(target: Message, receipt_id: str, text: str, created_at: float) -> Message:
+        # The destination supplies the conversation, never the content of the bot's reply.
+        return Message(
+            platform=target.platform,
+            bot_id=target.bot_id,
+            kind=target.kind,
+            conversation_id=target.conversation_id,
+            group_name=target.group_name,
+            event_id=receipt_id,
+            user_id=target.bot_id,
+            sender_nickname="吉米奈喵",
+            text=text[:8000],
+            command_text="",
+            addressed=False,
+            created_at=created_at,
+            context_expanded=True,
+        )
+
     async def lookup_received(self, message, reply_id):
         # Reference identifiers cannot select another session's physical database.
         path = self.path(message)
@@ -1054,15 +1159,25 @@ class SessionManager:
         try:
             async with self.database(message, preserve_history=True, readonly=True) as (db, key):
                 async with db.execute(
-                    "SELECT payload FROM received_messages WHERE event=? AND expires>?",
+                    "SELECT payload,state FROM received_messages WHERE event=? AND expires>?",
                     (event, time.time()),
                 ) as cur:
                     row = await cur.fetchone()
-                return (
-                    Message.model_validate(self.vault.open(key + ":incoming:" + event, row[0]))
-                    if row
-                    else None
-                )
+                if not row:
+                    return None
+                found = Message.model_validate(self.vault.open(key + ":incoming:" + event, row[0]))
+                # Older local acknowledgements inherited files and links from the request.
+                # Only normalize our own cached text receipts, never protocol get_msg results.
+                if (
+                    row[1] == "screened"
+                    and found.user_id == message.bot_id
+                    and found.context_expanded
+                    and found.command_text == ""
+                    and not found.reply_ids
+                    and (found.files or found.video_ids or found.short_urls or found.card_urls)
+                ):
+                    return self._text_receipt(found, found.event_id, found.text, found.created_at)
+                return found
         except FileNotFoundError:
             return None
 
@@ -1070,22 +1185,7 @@ class SessionManager:
         self, target, receipt_id, text, *, expected_epoch, on_confirmed=None
     ):
         """Cache an acknowledged bot message in the target DB, not the bot's private DB."""
-        sent = target.model_copy(
-            update={
-                "event_id": str(receipt_id),
-                "user_id": target.bot_id,
-                "sender_nickname": "吉米奈喵",
-                "text": text[:8000],
-                "command_text": "",
-                "reply_ids": [],
-                "forward_ids": [],
-                "images": [],
-                "audios": [],
-                "mentioned_ids": [],
-                "created_at": time.time(),
-                "context_expanded": True,
-            }
-        )
+        sent = self._text_receipt(target, str(receipt_id), text, time.time())
         event = self.store.event_key(sent)
         async with self.database(target) as (db, key):
             async with db.execute("SELECT epoch FROM rolling_state") as cur:
@@ -1138,8 +1238,16 @@ class SessionManager:
                     durs = (audio_durations or {}).get(member.event_id)
                     if durs:
                         text = apply_audio_memory_tags(text, durs)
+                    # The 200-entry receipt journal may turn over long before
+                    # this history row expires. Keep references with that row,
+                    # separate from the content read by models and mirrors.
+                    sources = (
+                        self.vault.seal(key + ":quotes:" + event, member.quoted_event_ids)
+                        if "\n[引用 " in text
+                        else None
+                    )
                     await db.execute(
-                        "INSERT INTO recent_messages(payload,expires) VALUES (?,?)",
+                        "INSERT INTO recent_messages(payload,expires,quote_sources) VALUES (?,?,?)",
                         (
                             self.vault.seal(
                                 key,
@@ -1153,6 +1261,7 @@ class SessionManager:
                                 },
                             ),
                             time.time() + self.s.memory_ttl_seconds,
+                            sources,
                         ),
                     )
                 await db.execute(
@@ -1703,25 +1812,62 @@ class SessionManager:
 
     async def invalidate_chains(
         self, message: Message, *, recalled_event_id: str | None = None
-    ) -> None:
+    ) -> set[int]:
+        """Return changed history sequences so in-flight turns cannot use stale excerpts."""
+        changed: set[int] = set()
         if not self.path(message).exists():
-            return
+            return changed
         async with self.database(message) as (db, key):
             await db.execute("DELETE FROM interaction_chains")
             if recalled_event_id:
-                async with db.execute("SELECT id,payload FROM recent_messages ORDER BY id") as cur:
+                async with db.execute(
+                    "SELECT id,payload,quote_sources FROM recent_messages"
+                ) as cur:
                     rows = await cur.fetchall()
                 to_delete = []
-                for row_id, blob in rows:
-                    if self.vault.open(key, blob).get("event_id") == recalled_event_id:
+                updates = []
+                for row_id, blob, sources in rows:
+                    item = self.vault.open(key, blob)
+                    event_id = item.get("event_id")
+                    if event_id == recalled_event_id:
                         to_delete.append(row_id)
+                    elif (
+                        event_id
+                        and item.get("role") == "user"
+                        and (match := _QUOTE_START.search(item.get("text", "")))
+                    ):
+                        if sources is not None:
+                            event = self.store.event_key(
+                                message.model_copy(update={"event_id": event_id})
+                            )
+                            if recalled_event_id not in self.vault.open(
+                                key + ":quotes:" + event, sources
+                            ):
+                                continue
+                        # Old rows have no verifiable sources. Keep the author's
+                        # direct text (and any outer image tag), dropping only the expanded block.
+                        had_image_tag = item["text"].endswith(" [附图]")
+                        kept = item["text"][: match.start()]
+                        if had_image_tag and not kept.endswith(" [附图]"):
+                            kept += " [附图]"
+                        item["text"] = kept
+                        updates.append((self.vault.seal(key, item), row_id))
+                        changed.add(row_id)
+                if updates:
+                    await db.executemany(
+                        "UPDATE recent_messages SET payload=?,quote_sources=NULL WHERE id=?",
+                        updates,
+                    )
                 if to_delete:
+                    changed.update(to_delete)
                     placeholders = ",".join("?" for _ in to_delete)
                     await db.execute(
                         f"DELETE FROM recent_messages WHERE id IN ({placeholders})",
                         tuple(to_delete),
                     )
+                if changed:
                     await db.execute("UPDATE rolling_state SET trim_version=trim_version+1")
+        return changed
 
     async def index_existing(self):
         for path in self.root.glob("*/*.sqlite3"):

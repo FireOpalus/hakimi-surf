@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -200,6 +201,61 @@ async def test_at_only_followups_join_only_an_open_addressed_batch(settings, sto
         await store.admit(group(message, "later", addressed=False), continuation_only=True)
         == "ignored"
     )
+
+
+async def test_at_only_cannot_split_a_continuation_from_its_invitation(
+    settings, store, message, clock
+):
+    debounce(settings)
+    settings.group_policies["onebot:40000"] = "at_only"
+    first = group(message, "invitation", text="一" * 2406)
+    long = group(message, "long", text="二" * 2406, addressed=False)
+    short = group(message, "short", addressed=False)
+    assert await store.admit(first) == "accepted"
+    assert await store.admit(long, continuation_only=True) == "ignored"
+    assert await store.admit(short, continuation_only=True) == "accepted"
+    clock[0] += 4
+    job = await store.claim()
+    assert [m["event_id"] for m in job["batch_messages"]] == ["invitation", "short"]
+    await store.finish(job["id"])
+    assert await store.claim() is None
+
+
+@pytest.mark.parametrize("instant", [False, True])
+async def test_continuation_reuses_its_checked_invitation_even_with_zero_delay(
+    settings, store, message, clock, monkeypatch, instant
+):
+    debounce(settings)
+    settings.group_policies["onebot:40000"] = "at_only"
+    if instant:
+        settings.ordinary_incomplete_seconds = 0
+    first = group(message, "one", text="一" * 1150)
+    follow = group(message, "two", text="二" * 1150 + "你看这个", addressed=False)
+    assert await store.admit(first) == "accepted"
+    read = AsyncMock(wraps=store.groups._open_members)
+    monkeypatch.setattr(store.groups, "_open_members", read)
+    assert await store.admit(follow, continuation_only=True) == "accepted"
+    read.assert_awaited_once()
+    if not instant:
+        assert not await store.claim()
+        clock[0] += 4
+    job = await store.claim()
+    assert [m["event_id"] for m in job["batch_messages"]] == ["one", "two"]
+    await store.finish(job["id"])
+    assert await store.claim() is None
+
+
+async def test_short_debounce_needs_no_extra_member_reads(
+    settings, store, message, clock, monkeypatch
+):
+    debounce(settings)
+    assert await store.admit(group(message, "first")) == "accepted"
+    read = AsyncMock(wraps=store.groups._open_members)
+    monkeypatch.setattr(store.groups, "_open_members", read)
+    assert await store.admit(group(message, "second")) == "accepted"
+    read.assert_not_awaited()
+    clock[0] += 4
+    assert len((await store.claim())["batch_messages"]) == 2
 
 
 async def test_followup_rejects_expired_full_and_nonaddressed_batches(

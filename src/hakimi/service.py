@@ -41,7 +41,7 @@ from .config import Settings, is_external_plugin
 from .drive_client import FolderDrive
 from .file_reader import FileReader
 from .gemini import GeminiGateway
-from .group_pipeline import other_mentions
+from .group_pipeline import other_mentions, recall_queries, recall_targets
 from .hands_bridge import register_hands_plugin_bus_hooks
 from .hot_ring import HotRing
 from .life_engine import LifeEngine
@@ -67,7 +67,8 @@ from .media_turn import (
 )
 from .memory_client import MemoryServiceClient
 from .memory_compressor import check_memory_text
-from .message_context import MessageContextResolver
+from .message_context import MessageContextResolver, direct_quote_content
+from .minecraft_bridge import register_minecraft_plugin_bus_hooks
 from .models import Message, Video
 from .moderation import Moderation
 from .modules import ModuleRegistry, install_modules
@@ -263,7 +264,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         self.audios = audio_loader or AudioLoader(settings, transport=onebot_transport)
         self.files = FileReader(settings, store, transport=onebot_transport)
         self.context_resolver = MessageContextResolver(
-            settings, onebot_transport, lookup=self.lookup_received
+            settings, onebot_transport, lookup=self.lookup_received, recalled=self.recalled
         )
         self.ingress_scheduler = SessionScheduler()
         self.dialogue_scheduler = SessionScheduler()
@@ -351,8 +352,10 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 self.sessions.dual._embedder = self.embedder
         self.memes = self.modules.systems["meme_library"].library
         self.plugin_bus = self.modules.systems["plugin_bus"].plugin_bus
+        store.queue.paused_chat_platforms = self.plugin_bus.paused_chat_platforms
         register_bili_plugin_bus_hooks(self.plugin_bus)
         register_hands_plugin_bus_hooks(self.plugin_bus)
+        register_minecraft_plugin_bus_hooks(self.plugin_bus)
         self.images.plugin_bus = self.plugin_bus
         self.audios.plugin_bus = self.plugin_bus
         self.files.plugin_bus = self.plugin_bus
@@ -370,6 +373,12 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         self.kernel.provide_core("voice_companion", self.voice_companion)
         self.kernel.provide_core("plugin_bus", self.plugin_bus)
         self.world_state = WorldStateManager(settings, store, self.modules)
+        self.world_state.public_event_filter = self.plugin_bus.allows_public_event
+        self.event_ledger.public_event_filter = self.plugin_bus.allows_public_event
+        self.world_state.project_public_event = self.plugin_bus.project_public_event
+        self.event_ledger.project_public_event = self.plugin_bus.project_public_event
+        if isinstance(self.diary, PatrolDiary):
+            self.diary.plugin_bus = self.plugin_bus
         self.world_state.subscribe(self._broadcast_world_event)
         self.share_resonance = ShareResonanceEngine(
             self,
@@ -395,6 +404,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         settings._thinking_scenes = self.modules.thinking_scenes
         self.commands = build_default_command_registry()
         self.life_engine = LifeEngine(self)
+        store.groups.query_options = self.life_engine.query_options
 
     async def _sleep(self, seconds: float) -> None:
         await asyncio.sleep(seconds)
@@ -435,7 +445,10 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         # Strict privacy filter: private/scoped events NEVER enter public resonance probing.
         if not isinstance(payload, dict):
             return
-        if payload.get("private_first") or payload.get("owner_private") or payload.get("audience"):
+        if any(
+            payload.get(key)
+            for key in ("private_first", "owner_private", "audience", "reply_scope")
+        ):
             return
         if event_type in {"life_block", "heartbeat", "status_sync"}:
             return
@@ -588,32 +601,33 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
     async def lookup_received(self, message, event_id):
         if await self.recalled([message.model_copy(update={"event_id": event_id})]):
             raise Rejected("recalled_message")
-        return self.hot.lookup(message, event_id) or await self.sessions.lookup_received(
-            message, event_id
-        )
+        hot = self.hot.lookup(message, event_id)
+        found = hot or await self.sessions.lookup_received(message, event_id)
+        # A withdrawal can race the session read even for an upload that
+        # quotes nothing. A direct hot hit has no such intervening await.
+        if found and (hot is None or found.quoted_event_ids) and await self.recalled([found]):
+            if found.platform != "onebot" or not found.context_expanded:
+                raise Rejected("recalled_message")
+            found = direct_quote_content(found, status="reply_unavailable")
+            # The direct message itself may have been withdrawn during lookup.
+            if await self.recalled([found]):
+                raise Rejected("recalled_message")
+        return found
 
     async def recalled(self, members):
         events: list[str] = []
-        seen: set[str] = set()
         for member in members:
-            for ref in [member.event_id, *member.reply_ids]:
+            if member.untracked_quote_chain:
+                return True
+            for ref, event in recall_targets(self.store, member):
                 if self.hot.recalled(member, ref):
                     return True
-                event = self.store.event_key(member.model_copy(update={"event_id": ref}))
-                if event not in seen:
-                    seen.add(event)
-                    events.append(event)
+                events.append(event)
         if not events:
             return False
-        chunk_size = 500
         async with self.store.lock:
-            for offset in range(0, len(events), chunk_size):
-                chunk = events[offset : offset + chunk_size]
-                placeholders = ",".join("?" for _ in chunk)
-                if await self.store.one(
-                    f"SELECT 1 FROM message_recalls WHERE event IN ({placeholders}) LIMIT 1",
-                    tuple(chunk),
-                ):
+            for query, params in recall_queries(events):
+                if await self.store.one(f"SELECT 1 {query} LIMIT 1", params):
                     return True
         return False
 
@@ -635,7 +649,16 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         return task
 
     async def enrich(self, message):
+        turn = self.hot.track_turn(message, [message])
         try:
+            # Expansion and admission both yield before this background task
+            # can start fetching a quoted image, voice clip or URL.
+            if (
+                self.hot.recalled(message)
+                or (message.quoted_event_ids and await self.recalled([message]))
+                or turn.revoked
+            ):
+                return []
 
             async def hydrate():
                 if message.images and isinstance(self.images, ImageLoader):
@@ -647,7 +670,9 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                         message.audios, scope=self.store.session_scope(message)
                     )
 
-            _, links = await asyncio.gather(
+            # The consumer may already have popped the task from enrichments.
+            # Cancel just the fetches, never the chat worker awaiting the result.
+            fetches = asyncio.gather(
                 hydrate(),
                 preview_links(
                     message.text,
@@ -656,10 +681,19 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                     plugin_bus=self.plugin_bus,
                     extra_urls=message.card_urls,
                 ),
+                return_exceptions=True,
             )
-            return links
+            turn.on_revoke = fetches.cancel
+            _, links = await fetches
+            return [] if turn.revoked or isinstance(links, BaseException) else links
+        except asyncio.CancelledError:
+            if turn.revoked and not asyncio.current_task().cancelling():
+                return []
+            raise
         except Exception:
             return []
+        finally:
+            turn.on_revoke = None
 
     async def accept_event(self, payload):
         if self.modules.inactive_reason("qq_social"):
@@ -695,7 +729,18 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 ref = identifier(payload.get("message_id"))
                 self.hot.recall(message, ref)
                 self.store.groups.recall(message, ref)
-                await self.sessions.invalidate_chains(message, recalled_event_id=ref)
+                changed = await self.sessions.invalidate_chains(message, recalled_event_id=ref)
+                scope = self.store.session_scope(message)
+
+                def used_recalled_context(sources):
+                    return ref in sources.get("events", ()) or (
+                        changed and not changed.isdisjoint(sources.get("history", ()))
+                    )
+
+                active = self.store.groups.active.get(scope)
+                if active and used_recalled_context(active.job.get("_reply_sources", {})):
+                    active.reason = "recall"
+                    active.cancel.set()
                 prefix_runtime = opt_attr(self.ai, "prefix_runtime")
                 if prefix_runtime is not None:
                     prefix_runtime.invalidate_chain(
@@ -711,13 +756,21 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                     rows = await self.store.all(
                         "SELECT o.id,o.payload FROM outbox o JOIN jobs j ON j.id=o.id "
                         "WHERE j.scope=? AND o.status IN ('pending','sending')",
-                        (self.store.session_scope(message),),
+                        (scope,),
                     )
                     cancelled_outbox = False
                     for row in rows:
                         data = self.store.vault.open(row["id"], row["payload"])
                         originals = data.get("participants") or [data["message"]]
-                        if any(ref in {m["event_id"], *m.get("reply_ids", [])} for m in originals):
+                        if used_recalled_context(data.get("reply_sources", {})) or any(
+                            ref
+                            in {
+                                m["event_id"],
+                                *(m.get("reply_ids") or ()),
+                                *(m.get("context_reply_ids") or ()),
+                            }
+                            for m in originals
+                        ):
                             await self.store.db.execute(
                                 "UPDATE outbox SET status='cancelled',payload=NULL WHERE id=?",
                                 (row["id"],),
@@ -807,6 +860,15 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                     "context_expanded": True,
                 }
             )
+            if message.context_status and not (
+                message.text or message.images or message.files or message.audios
+            ):
+                # Unsupported media still ends a recent-file lookup. Do not
+                # create a turn or charge the model for an empty message.
+                if message.kind == "group":
+                    await self.store.groups.observe(message)
+                self.hot.observe(message)
+                return "ignored"
         await self.proactive.note_activity(message)
         if self._has_input_credential(message.text):
             self.counters["credential_in_input"] += 1
@@ -882,7 +944,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         if result in {"accepted", "ignored"}:
             self.hot.observe(message)
         if result == "accepted":
-            self.store.groups.interrupt(message)
+            await self.store.groups.interrupt(message)
         if (
             result == "limited"
             and self.store.runtime.affection.config.enabled
@@ -1130,9 +1192,17 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         filtered_nearby: list[Message],
         history_events: set[str],
         current_events: set[str],
+        *,
+        recalled_members: list[Message] | None = None,
     ) -> tuple[list[dict], list[dict], list[str]]:
         return await load_turn_files(
-            self, message, members, filtered_nearby, history_events, current_events
+            self,
+            message,
+            members,
+            filtered_nearby,
+            history_events,
+            current_events,
+            recalled_members=recalled_members,
         )
 
     async def expand_forwards(self, message: Message) -> Message:
@@ -1269,6 +1339,9 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
             )
             await self.store.finish(job["id"], "failed")
         else:
+            if job.pop("_defer_unstarted", False):
+                await self.store.queue.defer_unstarted_message(job)
+                return
             await self.store.finish(job["id"])
             self.counters["job_done"] += 1
 

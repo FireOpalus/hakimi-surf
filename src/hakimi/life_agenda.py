@@ -9,6 +9,11 @@ from .proactive_policy import hours_bounds, minute_of_day, within_hours
 
 MORNING_INTENT_LIMIT = 6
 REVISION_INTENT_LIMIT = 3
+# Older plans did not record whether the model had access to private memories.
+PUBLIC_PLAN_MOODS = frozenset(
+    "calm focused curious excited relaxed pleased happy sleepy playful creative cozy".split()
+)
+GROUP_SCRUBBED_INTENT_NOTE = "去群里看看大家在聊什么，顺势自然接话或结合公开见闻互动"
 
 
 async def agenda_items(store, day: str) -> list[dict]:
@@ -17,7 +22,12 @@ async def agenda_items(store, day: str) -> list[dict]:
         dict(row)
         for row in await store.all(
             "SELECT i.id,i.action_name,i.execute_after,i.expire_at,i.status,i.result_reason,"
-            "json_extract(i.intent_note_json,'$.note') AS note "
+            "CASE WHEN i.target_scope NOT LIKE 'owner:%' AND "
+            "i.target_scope NOT LIKE 'boundowner:%' AND "
+            "json_extract(i.gate_condition_json,'$.private_note') IS NOT 0 THEN '' "
+            "ELSE json_extract(i.intent_note_json,'$.note') END AS note, "
+            "(i.target_scope LIKE 'owner:%' OR i.target_scope LIKE 'boundowner:%') "
+            "AS owner_directed "
             "FROM life_agenda_items a JOIN scheduled_intents i ON i.id=a.intent_id "
             "WHERE a.day=? AND i.origin='planner' ORDER BY i.execute_after,i.rowid",
             (day,),

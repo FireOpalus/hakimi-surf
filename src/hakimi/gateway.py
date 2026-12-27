@@ -618,7 +618,7 @@ class FilterManager:
         return self.store.vault.digest("gateway-group", *message.session_parts(self.s.namespace))
 
     async def remember_group(self, message):
-        if message.kind != "group":
+        if message.kind != "group" or message.untracked_quote_chain:
             return
         await self.initialize()
         scope = self._group_scope(message)
@@ -638,21 +638,29 @@ class FilterManager:
                     event,
                     now,
                     message.created_at,
-                    self.store.vault.seal("group-context:" + scope + event, text),
+                    self.store.vault.seal(
+                        "group-context:" + scope + event,
+                        {
+                            "text": text,
+                            "event_id": message.event_id,
+                            "reply_ids": message.quoted_event_ids,
+                        },
+                    ),
                 ),
             )
             await self.store.db.execute(
                 "DELETE FROM gateway_group_context WHERE at<?", (now - 86400,)
             )
             await self.store.db.execute(
-                "DELETE FROM gateway_group_context WHERE scope=? AND event NOT IN "
-                "(SELECT event FROM gateway_group_context WHERE scope=? "
-                "ORDER BY at DESC,rowid DESC LIMIT 24)",
-                (scope, scope),
+                "DELETE FROM gateway_group_context WHERE rowid IN "
+                "(SELECT rowid FROM gateway_group_context WHERE scope=? "
+                "ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 24)",
+                (scope,),
             )
             await self.store.db.execute(
-                "DELETE FROM gateway_group_context WHERE rowid NOT IN "
-                "(SELECT rowid FROM gateway_group_context ORDER BY at DESC,rowid DESC LIMIT 10000)"
+                "DELETE FROM gateway_group_context WHERE rowid IN "
+                "(SELECT rowid FROM gateway_group_context "
+                "ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 10000)"
             )
 
     async def group_context(self, message, *, limit: int = 10):
@@ -682,10 +690,32 @@ class FilterManager:
                     limit,
                 ),
             )
-        return [
-            self.store.vault.open("group-context:" + scope + r["event"], r["payload"])
-            for r in reversed(rows)
-        ]
+        # A discarded batch member can precede the new anchor. Filter its
+        # excerpt and expanded quotes just as we filter the queued messages.
+        excerpts = {}
+        targets = []
+        for row in reversed(rows):
+            key = row["event"]
+            item = self.store.vault.open("group-context:" + scope + key, row["payload"])
+            if isinstance(item, str):
+                # Legacy excerpts have no source IDs for expanded quotes.
+                if "[引用 " in item:
+                    continue
+                item = {"text": item, "event_id": key, "reply_ids": []}
+            excerpts[key] = item["text"]
+            source = message.model_copy(
+                update={
+                    "event_id": item["event_id"],
+                    "reply_ids": [],
+                    "context_reply_ids": item["reply_ids"],
+                }
+            )
+            targets.append((key, source))
+        if not targets:
+            return []
+        async with self.store.lock:
+            withdrawn = await self.store.groups.withdrawn_events(targets)
+        return [text for key, text in excerpts.items() if key not in withdrawn]
 
     async def speaking_state(self, message):
         """Locally bucket timing/density; the zero-thought classifier receives no arithmetic."""

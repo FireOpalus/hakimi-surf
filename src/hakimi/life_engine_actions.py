@@ -6,10 +6,10 @@ import json
 import uuid
 from typing import Any
 
-from .life_engine_config import _facade_attr
+from .life_engine_config import _facade_attr, _has_free_text_arguments
 from .modules.actions import ActionCall, Outcome, reject_reason
 from .modules.base import sanitize_sensor_text
-from .social import resolve_owner_scope
+from .social import bound_owner, resolve_owner_scope
 from .world_state import (
     IntentTicketCreate,
     PrivateEventScope,
@@ -25,34 +25,40 @@ class _LifeEngineActionsMixin:
         module = self.service.modules.get(self.catalog.owners[spec.name])
         return module.scheduling(cfg)
 
-    def query_options(self) -> dict[str, str]:
+    def query_options(self, *, message=None) -> dict[str, str]:
         """Trusted, read-only capabilities available to this turn's router."""
         return {
             spec.name: spec.description
             for spec in self.catalog.actions.values()
-            if "query" in spec.origins and not self._query_issue(spec)
+            if "query" in spec.origins and not self._query_issue(spec, message)
         }
 
-    def _query_issue(self, spec) -> str | None:
+    def _query_issue(self, spec, message=None) -> str | None:
         if self.config.action_modes.get(spec.name) == "off":
             return "action_disabled"
-        return self.catalog.inactive_reason(self.catalog.owners[spec.name]) or spec.unavailable()
+        module_id = self.catalog.owners[spec.name]
+        module = self.service.modules.get(module_id)
+        if "owner_context_only" in getattr(module, "capabilities", ()) and (
+            message is None or message.kind != "private" or not bound_owner(message, self.s)
+        ):
+            return "owner_context_only"
+        return self.catalog.inactive_reason(module_id) or spec.unavailable()
 
-    async def query(self, name: str) -> Outcome:
+    async def query(self, name: str, *, message=None) -> Outcome:
         """Serve an immediate read for chat, an installed module or the admin console."""
         spec = self.catalog.get(name)
         if not spec or "query" not in spec.origins:
             return Outcome("gated_skip", "unknown_query")
-        if reason := self._query_issue(spec):
+        if reason := self._query_issue(spec, message):
             return Outcome("gated_skip", reason)
         call = ActionCall(
             {"origin": "query", "action_name": name},
             spec.arguments(),
             self.clock(),
-            still_allowed=lambda: not self._query_issue(spec),
+            still_allowed=lambda: not self._query_issue(spec, message),
         )
         result = await spec.run(call)
-        if reason := self._query_issue(spec):
+        if reason := self._query_issue(spec, message):
             return Outcome("gated_skip", reason)
         return result
 
@@ -106,7 +112,18 @@ class _LifeEngineActionsMixin:
                 raise ValueError("unauthorized_scope")
             if not self.service.modules.permits_recipient(scope, self.config):
                 raise ValueError("action_disabled")
-        return spec, spec.arguments.model_validate(ticket.get("arguments", {}))
+        args = spec.arguments.model_validate(ticket.get("arguments", {}))
+        if (
+            origin == "planner"
+            and not verified_owner
+            and "gate_condition" in ticket
+            and ticket["gate_condition"].get("private_note") is not False
+            and _has_free_text_arguments(args)
+        ):
+            # Old pending plans predate the validation at plan creation. Reject the
+            # operation as a whole instead of executing it with a different goal.
+            raise ValueError("invalid_action_arguments")
+        return spec, args
 
     async def enqueue_resonance_intent(
         self,
@@ -251,7 +268,7 @@ class _LifeEngineActionsMixin:
             return {}
         if not row:
             return {}
-        payload = json.loads(row["payload_json"])
+        payload = self.service.world_state.public_event_from_row(row).payload
         owner_check = _facade_attr("private_event_for_owner", private_event_for_owner)
         if payload.get("private_first") and not owner_check(
             payload, ticket["target_scope"], self.s

@@ -40,6 +40,8 @@ class _ShareResonanceDispatchMixin:
         experience = self._sanitize_experience(
             source=source, event_type=event_type, title=title, summary=summary, ref=ref
         )
+        if not self._can_redistribute(experience):
+            return []
         query_text = " ".join(
             part for part in (experience["title"], experience["summary"]) if part
         ).strip()
@@ -346,6 +348,9 @@ class _ShareResonanceDispatchMixin:
             row_topic_key = str(loaded.get("topic_key") or "").strip()
             row_event_id = str(loaded.get("source_event_id") or "").strip()
             exp = loaded.get("experience") or {}
+            if not self._can_redistribute(exp):
+                stale_share_ids.append(row_id)
+                continue
             exp_source = str(exp.get("source") or "").strip()
             exp_ref = str(exp.get("ref") or "").strip()
 

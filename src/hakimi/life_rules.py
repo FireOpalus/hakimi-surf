@@ -137,7 +137,7 @@ class RuleDispatcher:
             self.subscriptions.update(new)
 
     async def apply(self, rule: Rule, row, now: float) -> str | None:
-        ev = self.world.event_from_row(row)
+        ev = self.world.public_event_from_row(row)
         source = self.registry.get(ev.source_module)
         owner = self.registry.rule_owners.get(rule.name)
         if (owner is not None and self.registry.inactive_reason(owner)) or (
@@ -210,7 +210,7 @@ class RuleDispatcher:
         return intent_id
 
     async def observe_public(self, name, callback, row, now):
-        event = self.world.event_from_row(row)
+        event = self.world.public_event_from_row(row)
         if event.payload.get("private_first"):
             return
         async with self.observer_lock:

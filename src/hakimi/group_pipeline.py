@@ -1,17 +1,18 @@
 """Durable per-session debounce and a bounded, encrypted nearby-group window."""
 
 import asyncio
-import html
 import json
 import re
 import time
 from dataclasses import dataclass, field
 
 from .attention import WAKE_WORDS
-from .bot_server import is_persona_owner
+from .bot_server import escape_data, is_persona_owner
+from .context_budget import estimate_tokens
 from .debounce_policy import DebounceConfig
+from .gemini_wire import decision_batch_overhead
 from .models import Message
-from .security import authorize
+from .security import Rejected, authorize
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS message_recalls (event TEXT PRIMARY KEY, at REAL NOT NULL);
@@ -54,6 +55,19 @@ CREATE INDEX IF NOT EXISTS group_consumed_audios_scope ON group_consumed_audios(
 MAX_BATCH_MESSAGES = 16
 MAX_BATCH_CHARS = 24000
 CONTEXT_TTL = 300
+# A pending link's title and description can still be in flight. The gate sees
+# at most two (120 + 160) character previews after sanitize_previews_for_prompt.
+# Each escaped character costs at most three estimated tokens or six JSON bytes.
+_PREVIEW_CHARS = 2 * (120 + 160)
+_PREVIEW_TOKENS = 3 * _PREVIEW_CHARS + 64  # includes the JSON keys and delimiters
+_PREVIEW_BYTES = 6 * _PREVIEW_CHARS + 512  # includes the empty gate frame
+# Detection and requeue must agree. A withdrawn command could otherwise block
+# the merge forever, or a withdrawn message could invalidate the entire batch.
+_PENDING_FOLLOWUP = (
+    "kind='message' AND status='pending' AND expires>? "
+    "AND NOT EXISTS (SELECT 1 FROM message_recalls WHERE event=jobs.id) "
+    "AND rowid>(SELECT rowid FROM jobs WHERE id=?)"
+)
 
 
 def other_mentions(message: Message | None) -> bool:
@@ -71,6 +85,20 @@ def direct_command(message):
         return False
     direct = message.command_text if message.command_text is not None else message.text
     return direct.lstrip().startswith("/")
+
+
+def recall_targets(store, message, job_id=None):
+    """Use the same conversation-scoped keys for queued work and delivery checks."""
+    yield message.event_id, job_id or store.event_key(message)
+    for ref in message.quoted_event_ids:
+        yield ref, store.event_key(message.model_copy(update={"event_id": ref}))
+
+
+def recall_queries(events):
+    keys = list(dict.fromkeys(events))
+    for offset in range(0, len(keys), 500):
+        chunk = tuple(keys[offset : offset + 500])
+        yield f"FROM message_recalls WHERE event IN ({','.join('?' for _ in chunk)})", chunk
 
 
 def record_line(message):
@@ -100,8 +128,9 @@ class ActiveBatch:
 class GroupPipeline:
     def __init__(self, store, *, clock=None):
         self.store, self.s = store, store.s
-        self.clock = clock or time.time
+        self.clock = clock or (lambda: time.time())
         self.active = {}
+        self.query_options = None
 
     @property
     def config(self):
@@ -164,6 +193,12 @@ class GroupPipeline:
                 wakeup.set()
 
     def begin(self, job):
+        # A claimed job may still have been waiting for the dialogue lock
+        # when the platform was disabled and its active batches cancelled.
+        if "_platform_epoch" in job and job["_platform_epoch"] != self.store.queue.platform_epoch(
+            job["payload"]["platform"]
+        ):
+            raise Rejected("reply_invalidated")
         members = [Message.model_validate(m) for m in job.get("batch_messages", [])]
         members = members or [Message.model_validate(job["payload"])]
         batch = ActiveBatch(job, members)
@@ -175,26 +210,180 @@ class GroupPipeline:
         if batch:
             batch.phase = value
 
-    def interrupt(self, message):
-        batch = self.active.get(self.store.session_scope(message))
-        if (
-            batch
-            and batch.phase == "generating"
+    async def withdrawn_events(self, keyed_messages):
+        """Resolve messages and their quotes in one batch under the caller's store lock."""
+        hot = getattr(self.store.runtime, "hot_ring", None)
+        by_event = {}
+        withdrawn = set()
+        for key, msg in keyed_messages:
+            for ref, event in recall_targets(self.store, msg, key):
+                if hot is not None and hot.recalled(msg, ref):
+                    withdrawn.add(key)
+                by_event.setdefault(event, set()).add(key)
+        for query, params in recall_queries(by_event):
+            for event in await self.store.all(f"SELECT event {query}", params):
+                withdrawn.update(by_event[event["event"]])
+        return withdrawn
+
+    async def _current_members(self, rows, *, discard=False):
+        members = [
+            (row, Message.model_validate(self.store.vault.open(row["id"], row["payload"])))
+            for row in rows
+        ]
+        withdrawn = await self.withdrawn_events((row["id"], msg) for row, msg in members)
+        if withdrawn and discard:
+            await self.store.db.executemany(
+                "UPDATE jobs SET status='cancelled',payload=NULL WHERE id=?",
+                [(key,) for key in withdrawn],
+            )
+        return [(row, msg) for row, msg in members if row["id"] not in withdrawn]
+
+    async def begin_video(self, message):
+        """Catch follow-ups admitted during screening before starting a long watch."""
+        scope = self.store.session_scope(message)
+        batch = self.active.get(scope)
+        if not batch:
+            return
+        # Enable live interrupts first. Both sides of the transition use the
+        # same pending rows, recall checks and command boundaries.
+        batch.phase = "generating"
+        await self._interrupt_pending(scope, batch)
+        if batch.cancel.is_set():
+            raise asyncio.CancelledError
+
+    async def interrupt(self, message):
+        scope = self.store.session_scope(message)
+        batch = self.active.get(scope)
+        if batch and self._can_interrupt(batch, message):
+            await self._interrupt_pending(scope, batch, event_id=message.event_id)
+
+    @property
+    def _batch_byte_limit(self):
+        return min(MAX_BATCH_CHARS, self.s.max_context_bytes // 2)
+
+    def _decision_text_limit(self, message):
+        policy = (
+            self.s.group_policies.get(f"{message.platform}:{message.conversation_id}", "at_only")
+            if message.kind == "group"
+            else None
+        )
+        queries = self.query_options(message=message) if self.query_options else {}
+        ceiling = max(
+            self.store.runtime.provider_routing.config.decision_context_tokens,
+            self.s.decision_input_tokens,
+        )
+        return ceiling - decision_batch_overhead(message.kind, policy, tuple(queries.items()))
+
+    @staticmethod
+    def _escaped_record(message):
+        # Each record is embedded as JSON inside the decision input's JSON string.
+        # Its two outer quotes cover the escaped newline between records.
+        return escape_data(json.dumps(record_line(message), ensure_ascii=False))
+
+    def message_size(self, message):
+        return len(self._escaped_record(message).encode()) + 2
+
+    def _fitting_count(self, messages, tokens):
+        """Check full records with the same framing as screening, without truncation."""
+        limit = self._batch_byte_limit
+        size = 0
+        previews_reserved = False
+        for index, msg in enumerate(messages):
+            wire = self._escaped_record(msg)
+            size += len(wire.encode()) + 2
+            if not previews_reserved and (
+                msg.card_urls or "http://" in msg.text or "https://" in msg.text
+            ):
+                tokens -= _PREVIEW_TOKENS
+                limit = min(limit, self.s.max_context_bytes - _PREVIEW_BYTES)
+                previews_reserved = True
+            if size > limit:
+                return index
+            tokens -= estimate_tokens(wire)
+            if tokens < 0:
+                return index
+        return len(messages)
+
+    def _mergeable_followups(self, originals, pending):
+        """Keep the working turn and only the consecutive follow-ups that fit beside it."""
+        messages = list(originals)
+        for _, msg in pending:
+            if (
+                len(messages) >= MAX_BATCH_MESSAGES
+                or direct_command(msg)
+                or self.store.bot_guard.known_bot(msg)
+            ):
+                break
+            messages.append(msg)
+        if len(messages) == len(originals):
+            return []
+        limit = self._decision_text_limit(messages[0])
+        count = max(0, self._fitting_count(messages, limit) - len(originals))
+        # Never detach an at_only continuation from the invitation that admitted it.
+        if 0 < count < len(pending):
+            excluded = {row["batch_id"] for row, _ in pending[count:] if row["batch_id"]}
+            for index, (row, _) in enumerate(pending[:count]):
+                if row["batch_id"] in excluded:
+                    return pending[:index]
+        return pending[:count]
+
+    async def _interrupt_pending(self, scope, batch, *, event_id=None):
+        async with self.store.lock:
+            if self.active.get(scope) is not batch or batch.sealed or batch.cancel.is_set():
+                return
+            rows = await self.store.all(
+                "SELECT id,payload,"
+                "(SELECT batch_id FROM group_debounce_items WHERE job_id=jobs.id) "
+                f"AS batch_id FROM jobs WHERE scope=? AND {_PENDING_FOLLOWUP} "
+                "ORDER BY created,rowid LIMIT ?",
+                (scope, self.clock(), batch.job["id"], MAX_BATCH_MESSAGES),
+            )
+            candidates = self._mergeable_followups(batch.members, await self._current_members(rows))
+            for row, candidate in candidates:
+                if event_id is not None and candidate.event_id != event_id:
+                    continue
+                if not self._can_interrupt(batch, candidate):
+                    continue
+                if not authorize(candidate, self.s):
+                    # An unaddressed continuation depends on an invitation in
+                    # its own batch, which may have been withdrawn since admit().
+                    if not (
+                        candidate.kind == "group"
+                        and row["batch_id"]
+                        and authorize(candidate.model_copy(update={"addressed": True}), self.s)
+                        and any(
+                            item["batch_id"] == row["batch_id"] and self._invites_reply(member)
+                            for item, member in candidates
+                        )
+                    ):
+                        continue
+                batch.reason = "followup"
+                batch.cancel.set()
+                break
+
+    def _invites_reply(self, message):
+        return message.invites_group_review and authorize(message, self.s)
+
+    def _can_interrupt(self, batch, message):
+        return (
+            batch.phase == "generating"
             and not batch.sealed
+            and not batch.cancel.is_set()
             and not direct_command(message)
             and not self.store.bot_guard.known_bot(message)
             and message.user_id
             == next((m.user_id for m in batch.members if m.addressed), batch.members[0].user_id)
             and not any(
-                direct_command(m) or self.store.bot_guard.known_bot(m) for m in batch.members
+                m.event_id == message.event_id
+                or direct_command(m)
+                or self.store.bot_guard.known_bot(m)
+                for m in batch.members
             )
-        ):
-            batch.reason = "followup"
-            batch.cancel.set()
+        )
 
     def recall(self, message, event_id):
         batch = self.active.get(self.store.session_scope(message))
-        if batch and any(event_id in {m.event_id, *m.reply_ids} for m in batch.members):
+        if batch and any(event_id in {m.event_id, *m.quoted_event_ids} for m in batch.members):
             batch.reason = "recall"
             batch.cancel.set()
 
@@ -209,43 +398,57 @@ class GroupPipeline:
         return "debouncing" if row else "idle"
 
     async def requeue_interrupted(self, job):
-        # Old originals already passed the gate and are in append-only B. Keep at most
-        # six current originals; superseded older ones remain visible as history.
+        # The batch may contain several originals with distinct deadlines. Once
+        # the chat window closed, or a watch reached billable work, replaying
+        # any of them can select the same video again. Keep the new request pending.
+        chat_expires = job.get("_chat_expires")
+        if job.get("_watch_started") or (chat_expires is not None and chat_expires <= self.clock()):
+            await self.store.finish(job["id"], "superseded")
+            return
         async with self.store.transaction():
             rows = await self.store.all(
-                "SELECT * FROM jobs WHERE scope=? AND status IN ('working','pending') "
-                "ORDER BY created,rowid",
-                (job["scope"],),
+                "SELECT id,payload,status,created,"
+                "(SELECT batch_id FROM group_debounce_items WHERE job_id=jobs.id) "
+                "AS batch_id FROM jobs WHERE scope=? "
+                f"AND (status='working' OR ({_PENDING_FOLLOWUP})) ORDER BY created,rowid",
+                (job["scope"], self.clock(), job["id"]),
             )
-            eligible = []
-            for row in rows:
-                msg = Message.model_validate(self.store.vault.open(row["id"], row["payload"]))
-                if direct_command(msg) or self.store.bot_guard.known_bot(msg):
-                    break
-                eligible.append((row, msg))
-            if not eligible:
+            current = await self._current_members(rows, discard=True)
+            working = [(r, m) for r, m in current if r["status"] == "working"]
+            if not working:
                 return
-            selected = eligible[-MAX_BATCH_MESSAGES:]
-            batch_id = selected[0][0]["id"]
+            pending = [(r, m) for r, m in current if r["status"] == "pending"]
+            selected = working + self._mergeable_followups([m for _, m in working], pending)
+            # More input can arrive after cancellation. Leave overflow in its original
+            # queue and release this batch first, as on a full batch at admission.
+            closed = len(selected) < len(current) or len(selected) == MAX_BATCH_MESSAGES
+            batch_id = working[0][0]["id"]
             now = self.clock()
-            for row, _ in eligible[:-MAX_BATCH_MESSAGES]:
-                await self.store.db.execute(
-                    "UPDATE jobs SET status='superseded',payload=NULL WHERE id=?", (row["id"],)
-                )
+            delay = (
+                0
+                if closed
+                else min(self.delay(selected[-1][1]), self.config.group_debounce_max_seconds)
+            )
             await self.store.db.execute(
-                "INSERT OR REPLACE INTO group_debounce_batches VALUES (?,?,?,?,0,?,?)",
+                "INSERT OR REPLACE INTO group_debounce_batches VALUES (?,?,?,?,?,?,?)",
                 (
                     batch_id,
                     job["scope"],
                     now,
-                    now + min(self.delay(selected[-1][1]), self.config.group_debounce_max_seconds),
+                    now + delay,
+                    closed,
                     len(selected),
                     sum(self.message_size(m) for _, m in selected),
                 ),
             )
-            for row, _ in selected:
+            for row, original in selected:
+                # A video extension belongs to the interrupted turn, not its replacement.
+                deadline = min(row["created"], original.created_at) + self.s.event_ttl_seconds
+                if row["id"] == job["id"]:
+                    deadline = min(deadline, job.get("_chat_expires", deadline))
                 await self.store.db.execute(
-                    "UPDATE jobs SET status='pending' WHERE id=?", (row["id"],)
+                    "UPDATE jobs SET status='pending',expires=MIN(expires,?) WHERE id=?",
+                    (deadline, row["id"]),
                 )
                 await self.store.db.execute(
                     "INSERT OR REPLACE INTO group_debounce_items VALUES (?,?)",
@@ -262,18 +465,30 @@ class GroupPipeline:
                 if sql:
                     await self.store.db.execute(sql)
 
-    def message_size(self, message):
-        return (
-            len(
-                html.escape(
-                    json.dumps(record_line(message), ensure_ascii=False), quote=False
-                ).encode()
-            )
-            + 2
+    async def _open_members(self, batch, now):
+        rows = await self.store.all(
+            "SELECT j.id,j.payload FROM jobs j JOIN group_debounce_items i ON i.job_id=j.id "
+            "WHERE i.batch_id=? AND j.status='pending' AND j.expires>?",
+            (batch["id"], now),
         )
+        return [msg for _, msg in await self._current_members(rows)]
+
+    async def _fits_debounce(self, batch, message, size, now, *, members=None):
+        total = batch["chars"] + size
+        if batch["count"] >= MAX_BATCH_MESSAGES or total > self._batch_byte_limit:
+            return False
+        tokens = self._decision_text_limit(message)
+        # Each escaped UTF-8 byte costs at most one estimated token. Short batches
+        # can fit even with previews; avoid another query and decrypting any payloads.
+        if total + _PREVIEW_TOKENS <= tokens and total + _PREVIEW_BYTES <= self.s.max_context_bytes:
+            return True
+        if members is None:
+            members = await self._open_members(batch, now)
+        records = [*members, message]
+        return self._fitting_count(records, tokens) == len(records)
 
     async def continuation_in_transaction(self, message, now):
-        """An open at_only batch needs an original that invited a reply or a relevance check."""
+        """Return the specific batch that can admit this follow-up in this transaction."""
         if (
             message.kind != "group"
             or other_mentions(message)
@@ -283,39 +498,30 @@ class GroupPipeline:
             or self.config.group_debounce_seconds <= 0
             or self.config.group_debounce_max_seconds <= 0
         ):
-            return False
+            return None
         batch = await self.store.one(
             "SELECT b.* FROM group_debounce_batches b WHERE scope=? AND closed=0 "
             "AND ready_at>? ORDER BY first_at DESC,rowid DESC LIMIT 1",
             (self.store.session_scope(message), now),
         )
-        if (
-            not batch
-            or batch["count"] >= MAX_BATCH_MESSAGES
-            or batch["chars"] + self.message_size(message)
-            > min(MAX_BATCH_CHARS, self.s.max_context_bytes // 2)
-        ):
-            return False
-        rows = await self.store.all(
-            "SELECT j.id,j.payload FROM jobs j JOIN group_debounce_items i ON i.job_id=j.id "
-            "WHERE i.batch_id=? AND j.status='pending' AND j.expires>=?",
-            (batch["id"], now),
-        )
+        if not batch:
+            return None
+        members = await self._open_members(batch, now)
         # A historical smart_reply batch cannot turn into an at_only trigger after a
         # policy edit. The invitation must come from an actual admitted original.
-        return any(
-            Message.model_validate(
-                self.store.vault.open(r["id"], r["payload"])
-            ).invites_group_review
-            for r in rows
-        )
+        if not any(self._invites_reply(msg) for msg in members):
+            return None
+        size = self.message_size(message)
+        if not await self._fits_debounce(batch, message, size, now, members=members):
+            return None
+        return batch, size
 
     async def can_continue(self, message):
         # Advisory only; Store.admit repeats this check atomically with job insertion.
         async with self.store.lock:
-            return await self.continuation_in_transaction(message, self.clock())
+            return await self.continuation_in_transaction(message, self.clock()) is not None
 
-    async def register_in_transaction(self, message, job_id, now):
+    async def register_in_transaction(self, message, job_id, now, *, continuation=None):
         scope = self.store.session_scope(message)
         delay = self.delay(message)
         maximum = self.config.group_debounce_max_seconds
@@ -327,37 +533,38 @@ class GroupPipeline:
                 "WHERE scope=? AND closed=0",
                 (now, scope),
             )
-        if self.config.group_debounce_seconds <= 0 or delay <= 0 or maximum <= 0:
-            return
-        # Count the escaped UTF-8 representation as it will enter current_message,
-        # reserving half the main context limit for provenance/history and framing.
-        limit = min(MAX_BATCH_CHARS, self.s.max_context_bytes // 2)
-        size = self.message_size(message)
-        if size > limit:
-            return  # Never trim content before the safety gate just to fit a batch.
-        busy = bool(
-            await self.store.one(
-                "SELECT 1 FROM jobs WHERE scope=? AND status='working' LIMIT 1", (scope,)
-            )
-        )
-        batch = (
-            None
-            if standalone
-            else await self.store.one(
-                "SELECT b.* FROM group_debounce_batches b WHERE scope=? AND closed=0 "
-                "AND (ready_at>? OR ?=1) AND EXISTS "
-                "(SELECT 1 FROM group_debounce_items i JOIN jobs j "
-                "ON j.id=i.job_id WHERE i.batch_id=b.id AND j.status='pending') "
-                "ORDER BY first_at DESC,rowid DESC LIMIT 1",
-                (scope, now, int(busy)),
-            )
-        )
-        if batch and (batch["count"] >= MAX_BATCH_MESSAGES or batch["chars"] + size > limit):
-            await self.store.db.execute(
-                "UPDATE group_debounce_batches SET closed=1,ready_at=MIN(ready_at,?) WHERE id=?",
-                (now, batch["id"]),
-            )
+        if continuation is not None:
+            # Admission already checked membership, withdrawals and capacity
+            # under this same store lock. Never detach an unaddressed follow-up.
+            batch, size = continuation
+        else:
+            if self.config.group_debounce_seconds <= 0 or delay <= 0 or maximum <= 0:
+                return
+            size = self.message_size(message)
+            if size > self._batch_byte_limit:
+                return  # Never truncate user content just to fit a batch.
             batch = None
+            if not standalone:
+                busy = bool(
+                    await self.store.one(
+                        "SELECT 1 FROM jobs WHERE scope=? AND status='working' LIMIT 1", (scope,)
+                    )
+                )
+                batch = await self.store.one(
+                    "SELECT b.* FROM group_debounce_batches b WHERE scope=? AND closed=0 "
+                    "AND (ready_at>? OR ?=1) AND EXISTS "
+                    "(SELECT 1 FROM group_debounce_items i JOIN jobs j "
+                    "ON j.id=i.job_id WHERE i.batch_id=b.id AND j.status='pending') "
+                    "ORDER BY first_at DESC,rowid DESC LIMIT 1",
+                    (scope, now, int(busy)),
+                )
+            if batch and not await self._fits_debounce(batch, message, size, now):
+                await self.store.db.execute(
+                    "UPDATE group_debounce_batches SET closed=1,ready_at=MIN(ready_at,?) "
+                    "WHERE id=?",
+                    (now, batch["id"]),
+                )
+                batch = None
         if batch:
             batch_id = batch["id"]
             ready_at = min(now + delay, batch["first_at"] + maximum)
@@ -378,6 +585,7 @@ class GroupPipeline:
         count = (batch["count"] + 1) if batch else 1
         if (
             standalone
+            or delay <= 0
             or count >= MAX_BATCH_MESSAGES
             or now >= (batch["first_at"] + maximum if batch else now + maximum)
         ):
@@ -390,9 +598,9 @@ class GroupPipeline:
         item = await self.store.one(
             "SELECT batch_id FROM group_debounce_items WHERE job_id=?", (row["id"],)
         )
-        job = dict(row)
-        job["payload"] = self.store.vault.open(row["id"], row["payload"])
         if not item:
+            job = dict(row)
+            job["payload"] = self.store.vault.open(row["id"], row["payload"])
             await self.store.db.execute("UPDATE jobs SET status='working' WHERE id=?", (row["id"],))
             return job
         batch_id = item["batch_id"]
@@ -401,19 +609,30 @@ class GroupPipeline:
             "WHERE i.batch_id=? AND j.status='pending' ORDER BY j.created,j.rowid",
             (batch_id,),
         )
-        messages = [
-            Message.model_validate(self.store.vault.open(r["id"], r["payload"])) for r in rows
-        ]
+        # A quote can be withdrawn after a merge but before the next claim.
+        # Rebuild the anchor and deadline from the survivors only.
+        members = await self._current_members(rows, discard=True)
+        if not members:
+            self.store.job_wakeup.set()
+            return None
+        row, first = members[0]
+        job = dict(row)
+        job["payload"] = first.model_dump()
+        messages = [m for _, m in members]
+        job["_leader_expires"] = row["expires"]
+        job["expires"] = min(r["expires"] for r, _ in members)
+        # The outbox is keyed by the leading job, even if someone else in the
+        # batch arrived with an earlier deadline (e.g. before a TTL change).
         await self.store.db.execute(
-            "UPDATE jobs SET status='working' WHERE id IN "
+            "UPDATE jobs SET status='working',expires=CASE WHEN id=? THEN ? ELSE expires END "
+            "WHERE id IN "
             "(SELECT job_id FROM group_debounce_items WHERE batch_id=?) AND status='pending'",
-            (batch_id,),
+            (row["id"], job["expires"], batch_id),
         )
         await self.store.db.execute(
             "UPDATE group_debounce_batches SET closed=1 WHERE id=?", (batch_id,)
         )
         job["batch_messages"] = [m.model_dump() for m in messages]
-        job["expires"] = min(r["expires"] for r in rows)
         if len(messages) > 1:
             ordinary = [m for m in messages if not is_persona_owner(m, self.s)]
             anchor = (ordinary or messages)[-1]
@@ -436,7 +655,7 @@ class GroupPipeline:
                 update={
                     "text": "\n".join(record_line(m) for m in messages),
                     "command_text": "",  # No stitched input can become a privileged slash command.
-                    "event_id": Message.model_validate(job["payload"]).event_id,
+                    "event_id": first.event_id,
                     "created_at": min(m.created_at for m in messages),
                     "addressed": bool(addressed),
                     "attention_reason": attention_reason,
@@ -486,14 +705,15 @@ class GroupPipeline:
                 "DELETE FROM group_recent_messages WHERE at<?", (now - CONTEXT_TTL,)
             )
             await self.store.db.execute(
-                "DELETE FROM group_recent_messages WHERE scope=? AND event NOT IN "
-                "(SELECT event FROM group_recent_messages WHERE scope=? "
-                "ORDER BY at DESC,rowid DESC LIMIT 50)",
-                (scope, scope),
+                "DELETE FROM group_recent_messages WHERE rowid IN "
+                "(SELECT rowid FROM group_recent_messages WHERE scope=? "
+                "ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 50)",
+                (scope,),
             )
             await self.store.db.execute(
-                "DELETE FROM group_recent_messages WHERE rowid NOT IN "
-                "(SELECT rowid FROM group_recent_messages ORDER BY at DESC,rowid DESC LIMIT 1000)"
+                "DELETE FROM group_recent_messages WHERE rowid IN "
+                "(SELECT rowid FROM group_recent_messages "
+                "ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET 1000)"
             )
 
     async def previous_messages(self, message, batch_messages=None, *, limit=6):

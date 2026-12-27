@@ -15,6 +15,7 @@ from pydantic import SecretStr, ValidationError
 from hakimi.app import create_app
 from hakimi.models import Message
 from hakimi.modules.actions import ActionCall
+from hakimi.platform_hooks import get_platform_hooks
 from hakimi.plugin_admin import router as plugin_router
 from hakimi.plugin_bus import (
     RESERVED_PLUGIN_IDS,
@@ -24,6 +25,7 @@ from hakimi.plugin_bus import (
 )
 from hakimi.plugin_kernel import PluginKernel
 from hakimi.security import Rejected, configured_secrets
+from hakimi.social_chat_config import save_remote_chat_config
 from tests.fakes import FakeBili, FakeGateway, FakeSender
 from tests.test_admin import TOKEN
 
@@ -273,6 +275,295 @@ async def test_scope_violations_and_strict_json_close_1008(plugin_env, caplog):
         assert svc.modules.get("chat_plug") is None
         assert "chat_plug.ping" not in svc.modules.catalog.actions
         assert "chat_plug.think" not in svc.modules.thinking_scenes
+
+
+async def _start_chat_handshake(
+    bus, sock, plugin_id="chat_probe", *, reconnect=False, initial_status=None, sync_chat=False
+):
+    scopes = ["chat", "actions", "thinking_scenes"]
+    if not reconnect:
+        await bus.create_plugin(plugin_id, plugin_id, scopes)
+    await sock.push(
+        {
+            "type": "plugin.hello",
+            "protocol_version": 1,
+            "display_name": plugin_id,
+            "scopes": scopes,
+            "chat_platforms": ["probe_chat"],
+            "initial_status": initial_status or {},
+            "capabilities": ["chat_config_sync"] if sync_chat else [],
+            "actions": [{"name": f"{plugin_id}.ping", "description": "Ping"}],
+            "thinking_scenes": [{"key": f"{plugin_id}.think", "label": "Think"}],
+        }
+    )
+    return asyncio.create_task(
+        bus.serve(sock.receive, sock.send, sock.close, source_ip="127.0.0.1", plugin_id=plugin_id)
+    )
+
+
+def _assert_handshake_clean(svc, bus, sock):
+    assert "chat_probe" not in bus._sessions
+    assert "probe_chat" not in bus._chat_activations
+    assert "remote:chat_probe" not in svc.kernel.fibers()
+    assert svc.modules.get("chat_probe") is None
+    assert "chat_probe.ping" not in svc.modules.catalog.actions
+    assert "chat_probe.think" not in svc.s._thinking_scenes
+    assert "probe_chat" not in svc.modules.chat_platforms
+    assert get_platform_hooks("probe_chat") is None
+    assert sock.closed_codes == [1012]
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["verify", "last_seen", "plugin.welcome", "plugin.ready", "module.switch", "chat.ready"],
+)
+async def test_cancelled_chat_handshake_rolls_back_registration(plugin_env, monkeypatch, stage):
+    _, svc, bus, _, _ = plugin_env
+    sock = _PluginSocket()
+    paused = asyncio.Event()
+
+    async def pause(*args):
+        paused.set()
+        await asyncio.Event().wait()
+
+    if stage in {"verify", "last_seen"}:
+        name = "_verify_mounted_credentials" if stage == "verify" else "_touch_last_seen"
+        monkeypatch.setattr(bus, name, pause)
+    else:
+        send = sock.send
+
+        async def pause_frame(raw):
+            if json.loads(raw)["type"] == stage:
+                await pause()
+            await send(raw)
+
+        monkeypatch.setattr(sock, "send", pause_frame)
+
+    runner = await _start_chat_handshake(bus, sock, sync_chat=True)
+    await asyncio.wait_for(paused.wait(), 2)
+    assert get_platform_hooks("probe_chat") is not None
+    runner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(runner, 2)
+    _assert_handshake_clean(svc, bus, sock)
+
+
+async def test_chat_handshake_unexpected_mount_failure_rolls_back(plugin_env, monkeypatch):
+    _, svc, bus, _, _ = plugin_env
+    sock = _PluginSocket()
+
+    async def failed_write(*args):
+        raise RuntimeError("last seen write failed")
+
+    monkeypatch.setattr(bus, "_touch_last_seen", failed_write)
+    runner = await _start_chat_handshake(bus, sock)
+    with pytest.raises(RuntimeError, match="last seen write failed"):
+        await asyncio.wait_for(runner, 2)
+    _assert_handshake_clean(svc, bus, sock)
+
+
+@pytest.mark.parametrize("stage", ["plugin.welcome", "plugin.ready", "module.switch", "chat.ready"])
+async def test_failed_chat_handshake_frame_never_goes_online(plugin_env, monkeypatch, stage):
+    _, svc, bus, _, _ = plugin_env
+    sock = _PluginSocket()
+    frames, connections, online = [], [], []
+
+    async def send(raw):
+        frames.append(json.loads(raw)["type"])
+        if frames[-1] == stage:
+            online.append(bus.is_plugin_online("chat_probe"))
+            raise OSError("socket closed")
+
+    async def notify(platforms, online):
+        connections.append(online)
+
+    monkeypatch.setattr(sock, "send", send)
+    monkeypatch.setattr(bus, "_notify_proactive_connection", notify)
+    runner = await _start_chat_handshake(bus, sock, sync_chat=True)
+    await asyncio.wait_for(runner, 2)
+    assert online == [False]
+    assert connections == []
+    handshake = ["plugin.welcome", "plugin.ready", "module.switch", "chat.ready"]
+    assert frames == handshake[: handshake.index(stage) + 1]
+    _assert_handshake_clean(svc, bus, sock)
+
+
+@pytest.mark.parametrize("outcome", ["disconnect", "declined", "accepted"])
+async def test_legacy_chat_config_sync_is_bounded_and_allows_reverse_state(plugin_env, outcome):
+    _, svc, bus, _, _ = plugin_env
+    await save_remote_chat_config(svc.store, "probe_chat", {"private_mode": "owner_only"})
+    sock = _PluginSocket()
+    runner = await _start_chat_handshake(bus, sock, initial_status={"config_source": "env"})
+    try:
+        frames = await sock.recv_until(lambda m: m.get("method") == "config.update")
+        assert [f["type"] for f in frames] == ["plugin.welcome", "plugin.ready", "rpc.request"]
+        assert "chat_config_sync" not in frames[0]
+        # Legacy pollers ignore the ACK, so welcome must instruct them to wait.
+        assert frames[0]["enabled"] is frames[1]["enabled"] is False
+        assert bus.get_chat_proxy("probe_chat") is None
+        assert not bus.is_plugin_online("chat_probe")
+        if outcome == "disconnect":
+            await sock.push("__EOF__")
+        else:
+            await sock.push(
+                {"type": "chat.inbound", "id": "early", "platform": "probe_chat", "user_id": "x"}
+            )
+            early = (await sock.recv_until(lambda m: m.get("id") == "early"))[-1]
+            assert early["type"] == "chat.inbound.ack" and early["status"] == "full"
+            await sock.push({"type": "state.get", "id": "kv", "key": "probe"})
+            ack = (await sock.recv_until(lambda m: m.get("id") == "kv"))[-1]
+            assert ack["ok"] is True
+            await sock.push(
+                {
+                    "type": "rpc.result",
+                    "id": frames[-1]["id"],
+                    "ok": True,
+                    "result": {"applied": outcome == "accepted"},
+                }
+            )
+            if outcome == "accepted":
+                switch = (await sock.recv_until(lambda m: m["type"] == "module.switch"))[-1]
+                assert switch["enabled"] is True
+                await sock.push({"type": "plugin.status", "id": "status", "status": {}})
+                await sock.recv_until(lambda m: m.get("id") == "status")
+                assert bus.is_plugin_online("chat_probe")
+                await sock.push("__EOF__")
+        await asyncio.wait_for(runner, 2)
+        _assert_handshake_clean(svc, bus, sock)
+    finally:
+        if not runner.done():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.parametrize("stage", ["last_seen", "plugin.ready"])
+async def test_chat_delivery_waits_for_ready_and_skips_stale_proxy(plugin_env, monkeypatch, stage):
+    _, svc, bus, _, _ = plugin_env
+    sock = _PluginSocket()
+    send = sock.send
+    paused, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause(*args):
+        paused.set()
+        await resume.wait()
+
+    async def pause_ready(raw):
+        frame = json.loads(raw)
+        if frame["type"] == stage:
+            await pause()
+        if frame["type"] == "rpc.request" and not resume.is_set():
+            await send(raw)
+            raise OSError("RPC before handshake")
+        await send(raw)
+
+    if stage == "last_seen":
+        monkeypatch.setattr(bus, "_touch_last_seen", pause)
+    monkeypatch.setattr(sock, "send", pause_ready)
+    runner = await _start_chat_handshake(bus, sock)
+    await asyncio.wait_for(paused.wait(), 2)
+    proxy = svc.modules.get("chat_probe")
+    msg = Message(
+        platform="probe_chat",
+        bot_id="chat_probe",
+        event_id="ev1",
+        user_id="alice",
+        kind="private",
+        conversation_id="alice",
+        text="hi",
+        addressed=True,
+        created_at=100.0,
+    )
+    attempts = []
+
+    def before_send(delivery_id):
+        attempts.append(delivery_id)
+        return stage == "last_seen"
+
+    try:
+        with pytest.raises(Rejected, match="plugin_disconnected"):
+            await proxy.send_chat(msg, "too soon", before_send=before_send)
+        assert not attempts and not bus.uncertain_deliveries
+        assert not bus.is_plugin_online("chat_probe")
+        assert bus.get_chat_proxy("probe_chat") is None
+        resume.set()
+        frames = await sock.recv_until(lambda m: m["type"] == "plugin.ready")
+        assert [m["type"] for m in frames] == ["plugin.welcome", "plugin.ready"]
+        assert bus.get_chat_proxy("probe_chat") is proxy
+        delivery = asyncio.create_task(proxy.send_chat(msg, "ready"))
+        req = (await sock.recv_until(lambda m: m["type"] == "rpc.request"))[-1]
+        await sock.push({"type": "rpc.result", "id": req["id"], "ok": True, "result": "sent"})
+        assert await delivery == "sent"
+    finally:
+        resume.set()
+        await sock.push("__EOF__")
+        await asyncio.wait_for(runner, 2)
+    with pytest.raises(Rejected, match="plugin_disconnected"):
+        await proxy.send_chat(msg, "too late", before_send=before_send)
+    assert not attempts and not bus.uncertain_deliveries
+
+
+async def test_chat_registration_conflict_keeps_winning_hooks(plugin_env, monkeypatch):
+    _, svc, bus, _, _ = plugin_env
+    load_switch = bus._load_module_switch
+    paused, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_after_validation(pid):
+        if pid == "other_probe":
+            paused.set()
+            await resume.wait()
+        return await load_switch(pid)
+
+    monkeypatch.setattr(bus, "_load_module_switch", pause_after_validation)
+    loser, winner = _PluginSocket(), _PluginSocket()
+    rejected = await _start_chat_handshake(bus, loser, "other_probe")
+    await asyncio.wait_for(paused.wait(), 2)
+    accepted = await _start_chat_handshake(bus, winner)
+    try:
+        await winner.recv_until(lambda m: m["type"] == "plugin.ready")
+        hooks = get_platform_hooks("probe_chat")
+        assert hooks is not None
+        resume.set()
+        await asyncio.wait_for(rejected, 2)
+        assert loser.closed_codes == [1008]
+        assert svc.modules.get("other_probe") is None
+        assert svc.modules.chat_platforms["probe_chat"] is bus.get_chat_proxy("probe_chat")
+        assert get_platform_hooks("probe_chat") is hooks
+    finally:
+        resume.set()
+        await winner.push("__EOF__")
+        await asyncio.wait_for(accepted, 2)
+    _assert_handshake_clean(svc, bus, winner)
+
+
+async def test_replaced_chat_handshake_cannot_resume_or_unhook_new_session(plugin_env, monkeypatch):
+    _, svc, bus, _, _ = plugin_env
+    old, new = _PluginSocket(), _PluginSocket()
+    paused, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_welcome(raw):
+        assert json.loads(raw)["type"] == "plugin.welcome"
+        paused.set()
+        await resume.wait()
+
+    monkeypatch.setattr(old, "send", pause_welcome)
+    stale = await _start_chat_handshake(bus, old)
+    await asyncio.wait_for(paused.wait(), 2)
+    previous = svc.modules.get("chat_probe")
+    current = await _start_chat_handshake(bus, new, reconnect=True)
+    try:
+        await new.recv_until(lambda m: m["type"] == "plugin.ready")
+        hooks = get_platform_hooks("probe_chat")
+        assert hooks is not None and old.closed_codes == [1012]
+        resume.set()
+        await asyncio.wait_for(stale, 2)
+        assert get_platform_hooks("probe_chat") is hooks
+        assert bus.get_chat_proxy("probe_chat") is svc.modules.get("chat_probe") is not previous
+        assert bus.is_plugin_online("chat_probe")
+    finally:
+        resume.set()
+        await new.push("__EOF__")
+        await asyncio.wait_for(current, 2)
+    _assert_handshake_clean(svc, bus, new)
 
 
 async def test_proxy_mount_actions_sensors_chat_delivery_and_lifo_cleanup(plugin_env, caplog):

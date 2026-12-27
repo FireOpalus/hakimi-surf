@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import logging
 import os
 import time
@@ -68,6 +69,7 @@ from .inbound import (
     normalize_command_and_mention,
     parse_telegram_update,
 )
+from .media_access import MediaGrants
 from .tg_api import DEFAULT_TG_API_BASE, TelegramApiError, TelegramBotApi
 
 log = logging.getLogger("hakimi_plugin_telegram")
@@ -101,6 +103,13 @@ class TelegramPlugin:
         if clean_owner and not _NUMERIC_ID_RE.fullmatch(clean_owner):
             raise ValueError("TG_OWNER_USER_ID must be a numeric Telegram user ID")
         self.owner_user_id = clean_owner
+        # Let the kernel detect a changed local DM contact after a reconnect
+        # without publishing the Telegram user ID or a guessable hash of it.
+        self._env_contact_revision = (
+            hmac.digest(bot_token.encode(), f"env-contact:{clean_owner}".encode(), "sha256").hex()
+            if clean_owner
+            else ""
+        )
         self.allowed_users: set[str] = {
             u for u in (allowed_users or set()) if _NUMERIC_ID_RE.fullmatch(u)
         }
@@ -142,11 +151,14 @@ class TelegramPlugin:
         self.bot_username: str = ""
         self._offset: int | None = None
         self._module_enabled: bool = True
+        self._poll_welcome: dict[str, Any] | None = None
+        self._identity_publish_lock = asyncio.Lock()
         self._stopped: bool = False
         self._bootstrap_task: asyncio.Task[None] | None = None
         self._bootstrap_retry_after: float | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._media_registry: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._media_grants: MediaGrants | None = None
         self._rx_count: int = 0
         self._tx_count: int = 0
         self._last_error: str = ""
@@ -160,7 +172,7 @@ class TelegramPlugin:
             scopes=("chat", "media", "sensors"),
             node_region="KR",
             chat_platforms=("telegram",),
-            capabilities=_TELEGRAM_CAPABILITIES,
+            capabilities=(*_TELEGRAM_CAPABILITIES, "chat_config_sync"),
             voice_format="ogg_opus",
             attention_level="LOW",
             reconnect_min=reconnect_min,
@@ -189,9 +201,10 @@ class TelegramPlugin:
     def _status_snapshot(self, *, connected: bool) -> dict[str, Any]:
         return {
             "connected": bool(connected),
-            "bot_id": self.bot_id,
-            "bot_username": self.bot_username,
+            "bot_id": self.bot_id if connected else "",
+            "bot_username": self.bot_username if connected else "",
             "owner_configured": bool(self.owner_user_id),
+            "env_contact_revision": self._env_contact_revision,
             "private_mode": self.private_mode,
             "allowed_groups": sorted(self.allowed_groups),
             "allowed_users": sorted(self.allowed_users),
@@ -235,6 +248,13 @@ class TelegramPlugin:
     def _delivery_allowed(self, params: dict[str, Any]) -> tuple[str, str]:
         if str(params.get("platform") or "") != "telegram":
             raise PluginRpcError("delivery_not_authorized", "platform mismatch")
+        welcome = getattr(self.client, "welcome_payload", None)
+        if (
+            self._poll_welcome is not welcome
+            or (welcome is not None and (not self._can_poll() or "bot_id" not in params))
+            or params.get("bot_id", self.bot_id) != self.bot_id
+        ):
+            raise PluginRpcError("delivery_not_authorized", "bot identity mismatch")
         kind = str(params.get("kind") or "")
         conv_id = str(params.get("conversation_id") or "").strip()
         user_id = str(params.get("user_id") or "").strip()
@@ -271,24 +291,43 @@ class TelegramPlugin:
         *,
         connected: bool,
         configuration_issue: str | None,
-    ) -> None:
+    ) -> bool:
         snapshot = self._status_snapshot(connected=connected)
         if self.client.connected:
-            with contextlib.suppress(Exception):
+            try:
                 await self.client.push_status(
                     snapshot,
                     configuration_issue=configuration_issue,
                 )
+                return True
+            except Exception:
+                return False
         else:
             self.client.set_status_cache(
                 snapshot,
                 configuration_issue=configuration_issue,
             )
+            return False
 
     async def _complete_bootstrap(self) -> Literal["ready", "auth_failed", "transient"]:
+        welcome = getattr(self.client, "welcome_payload", None)
         try:
             me = await self.api.get_me()
-            self.bot_id = str(me["id"])
+            bot_id = str(me["id"])
+            if not _NUMERIC_ID_RE.fullmatch(bot_id) or bot_id.startswith("-"):
+                raise ValueError("invalid Telegram bot ID")
+            if welcome is not getattr(self.client, "welcome_payload", None):
+                return "transient"
+            if self.bot_id != bot_id:
+                # A previous getUpdates (or its ACK) belongs exclusively to that bot.
+                # Drain it before replacing the identity used by parse_update.
+                if self._poll_task is not None and not self._poll_task.done():
+                    self._poll_task.cancel()
+                    await asyncio.gather(self._poll_task, return_exceptions=True)
+                self._offset = None
+                self._media_registry.clear()
+                self._media_grants = MediaGrants(self.client, bot_id, self.clock)
+            self.bot_id = bot_id
             self.bot_username = str(me.get("username") or "").strip()
             self._last_error = ""
             self._tg_connected = True
@@ -323,22 +362,35 @@ class TelegramPlugin:
             )
             return "transient"
 
+        # Publish the verified identity before any resumed inbound frame. An
+        # existing same-account poll already owns its cursor, while a new poller
+        # still waits below for its saved offset.
+        # Keep config.update from queuing a stale offline snapshot behind getMe.
+        # Do not hold this lock over Telegram I/O or the reverse state RPC.
+        async with self._identity_publish_lock:
+            if welcome is not getattr(self.client, "welcome_payload", None):
+                return "transient"
+            if not await self._push_or_cache_status(connected=True, configuration_issue=None):
+                self._poll_welcome = None
+                self._tg_connected = False
+                return "transient"
+            self._poll_welcome = welcome
         try:
-            saved_offset = await self.client.state_get("tg_update_offset")
+            # A legacy integer has no verified owner. Replay unconfirmed updates
+            # through kernel deduplication instead of skipping another bot's mail.
+            cursor = await self.client.state_get("tg_update_offset")
+            saved_offset = cursor.get("offset") if isinstance(cursor, dict) else None
             if (
                 isinstance(saved_offset, int)
                 and not isinstance(saved_offset, bool)
                 and saved_offset >= 0
+                and cursor.get("bot_id") == self.bot_id
             ):
                 if self._offset is None or saved_offset > self._offset:
                     self._offset = saved_offset
         except Exception:
             pass
 
-        await self._push_or_cache_status(
-            connected=True,
-            configuration_issue=None,
-        )
         log.info(
             "event=tg_connected bot_id=%s bot_username=%s owner_configured=%s groups=%d",
             self.bot_id,
@@ -369,15 +421,12 @@ class TelegramPlugin:
 
     async def _on_connect(self, welcome: dict[str, Any]) -> None:
         self._module_enabled = bool(welcome.get("enabled", True))
+        if self._bootstrap_task is not None and not self._bootstrap_task.done():
+            self._bootstrap_task.cancel()
+            await asyncio.gather(self._bootstrap_task, return_exceptions=True)
         self._bootstrap_retry_after = None
         outcome = await self._complete_bootstrap()
-        if outcome in {"ready", "auth_failed"}:
-            if self._bootstrap_task is not None and not self._bootstrap_task.done():
-                self._bootstrap_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._bootstrap_task
-            return
-        if self._bootstrap_task is None or self._bootstrap_task.done():
+        if outcome == "transient":
             self._bootstrap_task = asyncio.create_task(
                 self._bootstrap_loop(), name="tg-bootstrap-loop"
             )
@@ -443,10 +492,42 @@ class TelegramPlugin:
             clock=self.clock,
         )
 
+    def _can_poll(self) -> bool:
+        # A long poll can outlive its WS. Wait for this session's switch and
+        # verified getMe identity before filtering or confirming a returned batch.
+        return (
+            self.client.connected
+            and self._module_enabled
+            and getattr(self.client, "module_enabled", True)
+            and self._poll_welcome is getattr(self.client, "welcome_payload", None)
+        )
+
     async def _emit_parsed_update(self, parsed: dict[str, Any]) -> bool:
-        if not self._module_enabled or not self.client.connected:
+        if not self._can_poll():
             return False
-        await self.client.emit_chat_inbound(**parsed)
+        if parsed.get("images") or parsed.get("files") or parsed.get("audios"):
+            if self._media_grants is None or parsed["bot_id"] != self.bot_id:
+                return False
+            # A job may be claimed as soon as chat.inbound reaches the host.
+            # Make its media recoverable first, then recheck any concurrent reset.
+            await self._media_grants.remember(parsed)
+            if (
+                not self._can_poll()
+                or parsed["bot_id"] != self.bot_id
+                or (parsed["kind"] == "private" and not self._private_allowed(parsed["user_id"]))
+                or (
+                    parsed["kind"] == "group" and not self._group_allowed(parsed["conversation_id"])
+                )
+            ):
+                return False
+        status = await self.client.emit_chat_inbound(**parsed, wait_for_ack=True)
+        # Policy decisions are final for this update. Only confirm known terminal
+        # outcomes so that backpressure or a missing acknowledgement cannot lose it.
+        if status not in {"accepted", "duplicate", "ignored", "limited", "resting"}:
+            log.warning(
+                "event=tg_inbound_retry reason=%s", "full" if status == "full" else "unknown_ack"
+            )
+            return False
         self._rx_count += 1
         return True
 
@@ -465,10 +546,15 @@ class TelegramPlugin:
             or type(self).process_update is not TelegramPlugin.process_update
         )
         for upd in updates:
-            if not self.client.connected or not self._module_enabled:
+            if not self._can_poll():
                 return max_offset, True
             try:
-                parsed = self.parse_update(upd)
+                # A resumed poll must filter against any config already queued
+                # behind getMe, including its reset marker. Never lock across ACKs.
+                async with self._identity_publish_lock:
+                    if not self._can_poll():
+                        return max_offset, True
+                    parsed = self.parse_update(upd)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -498,7 +584,7 @@ class TelegramPlugin:
     async def _poll_loop(self) -> None:
         backoff = self._reconnect_min
         while not self._stopped:
-            if not self.client.connected or not self._module_enabled or not self.bot_id:
+            if not self._can_poll() or not self.bot_id:
                 await asyncio.sleep(min(1.0, self._reconnect_min))
                 continue
             try:
@@ -506,7 +592,7 @@ class TelegramPlugin:
                     offset=self._offset,
                     timeout=self.poll_timeout,
                 )
-                if self._last_error or not self._tg_connected:
+                if self._can_poll() and (self._last_error or not self._tg_connected):
                     self._last_error = ""
                     self._tg_connected = True
                     with contextlib.suppress(Exception):
@@ -539,7 +625,9 @@ class TelegramPlugin:
                 self._offset = max_offset
                 if self.client.connected:
                     with contextlib.suppress(Exception):
-                        await self.client.state_set("tg_update_offset", self._offset)
+                        await self.client.state_set(
+                            "tg_update_offset", {"bot_id": self.bot_id, "offset": self._offset}
+                        )
 
             if batch_failed:
                 await asyncio.sleep(backoff)
@@ -573,7 +661,8 @@ class TelegramPlugin:
         return validate_config_id_list(raw, field_name=field_name)
 
     async def _handle_config_update(self, params: dict[str, Any]) -> dict[str, Any]:
-        return await handle_config_update(self, params)
+        async with self._identity_publish_lock:
+            return await handle_config_update(self, params)
 
 
 def build_telegram_plugin_from_env(**overrides: Any) -> TelegramPlugin:

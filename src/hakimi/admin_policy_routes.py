@@ -16,7 +16,14 @@ from hakimi_plugin_sdk.doodle_schema import (
     DoodleTheme,
 )
 
-from .admin_common import body, domain_lock, invalid_input_http_error, partial_body, service
+from .admin_common import (
+    body,
+    domain_lock,
+    invalid_input_http_error,
+    partial_body,
+    publish_admin_change,
+    service,
+)
 from .admin_dashboard_routes import Input
 from .admission_policy import (
     AdmissionConfig,
@@ -444,6 +451,11 @@ async def _social_chat_config_payload(
     saved: RemoteChatConfig | None = None,
     saved_loaded: bool = False,
 ) -> dict[str, Any]:
+    effective_saved = (
+        saved
+        if saved_loaded
+        else await load_remote_chat_config(svc.store, platform, settings=svc.s)
+    )
     bus = _plugin_bus(svc)
     proxy = bus.get_chat_proxy(platform) if bus is not None else None
     if proxy is None:
@@ -464,20 +476,20 @@ async def _social_chat_config_payload(
     plugin_id = str(getattr(proxy, "module_id", "") or platform)
     status = proxy.status_dict() if proxy is not None and hasattr(proxy, "status_dict") else {}
     binding = (getattr(svc.s, "social_owner_bindings", None) or {}).get(platform)
-    bot_id = str(status.get("bot_id") or "").strip() or (
-        binding.bot_id if binding is not None else ""
-    )
+    reported_bot = str(status.get("bot_id") or "").strip()
+    bot_id = reported_bot or (binding.bot_id if binding is not None else "")
     bot_username = str(status.get("bot_username") or "").strip()
-    owner_configured = bool(status.get("owner_configured") or binding is not None)
+    # A plugin-local contact may chat under the environment defaults without
+    # any kernel Owner rights. A fallback ID is not a live identity check.
+    owner_bot_matches = (
+        reported_bot == binding.bot_id if binding is not None and online and reported_bot else None
+    )
     caps = list(getattr(proxy, "capabilities", ()) or ()) if proxy is not None else []
     if not caps and isinstance(status.get("capabilities"), list):
         caps = [c for c in status["capabilities"] if isinstance(c, str)]
 
-    effective_saved = (
-        saved
-        if saved_loaded
-        else await load_remote_chat_config(svc.store, platform, settings=svc.s)
-    )
+    confirmed = getattr(proxy, "chat_config_confirmed", None)
+    pushed = confirmed(platform, effective_saved) if online and callable(confirmed) else None
     env_raw = status.get("env_defaults")
     if isinstance(env_raw, dict):
         env_cfg = RemoteChatConfig.from_untrusted(env_raw, platform=platform)
@@ -499,8 +511,11 @@ async def _social_chat_config_payload(
         "online": online,
         "bot_id": bot_id,
         "bot_username": bot_username,
-        "owner_configured": owner_configured,
+        "owner_configured": binding is not None,
+        "owner_bot_matches": owner_bot_matches,
+        "plugin_contact_configured": status.get("owner_configured") is True,
         "source": source,
+        **({"pushed": pushed} if pushed is not None else {}),
         "capabilities": caps,
         "config": active_cfg.to_dict(),
         "environment": env_cfg.to_dict(),
@@ -514,41 +529,41 @@ async def social_chat_config_get(request: Request, platform: str):
     return await _social_chat_config_payload(svc, plat)
 
 
-@router.put("/social-chat/{platform}/config")
-async def social_chat_config_save(request: Request, platform: str):
-    plat = _validate_social_platform_param(platform)
-    value = await body(request, RemoteChatConfig)
+async def _write_social_chat_config(request: Request, plat: str, value: RemoteChatConfig | None):
     svc = service(request)
-    async with domain_lock(request, "groups"):
-        saved = await save_remote_chat_config(svc.store, plat, value, settings=svc.s)
+
+    async def save_and_publish():
+        if value is None:
+            await delete_remote_chat_config(svc.store, plat, settings=svc.s)
+            saved = None
+        else:
+            saved = await save_remote_chat_config(svc.store, plat, value, settings=svc.s)
         bus = _plugin_bus(svc)
         pushed = False
+        reset = {"reset_to_env": True} if saved is None else {}
         if bus is not None and hasattr(bus, "push_remote_chat_config"):
-            pushed = await bus.push_remote_chat_config(plat, saved)
+            pushed = await bus.push_remote_chat_config(plat, saved, **reset)
         else:
             mod = chat_module(svc.s, plat)
             if mod is not None and hasattr(mod, "push_config"):
-                pushed = await mod.push_config(saved, platform=plat)
+                pushed = await mod.push_config(saved, platform=plat, **reset)
         payload = await _social_chat_config_payload(svc, plat, saved=saved, saved_loaded=True)
-        return {**payload, "pushed": bool(pushed)}
+        # A tagged reset status can confirm application even if the RPC
+        # response itself was lost.
+        return {"pushed": bool(pushed), **payload}
+
+    return await publish_admin_change(request, "groups", save_and_publish)
+
+
+@router.put("/social-chat/{platform}/config")
+async def social_chat_config_save(request: Request, platform: str):
+    plat = _validate_social_platform_param(platform)
+    return await _write_social_chat_config(request, plat, await body(request, RemoteChatConfig))
 
 
 @router.delete("/social-chat/{platform}/config")
 async def social_chat_config_reset(request: Request, platform: str):
-    plat = _validate_social_platform_param(platform)
-    svc = service(request)
-    async with domain_lock(request, "groups"):
-        await delete_remote_chat_config(svc.store, plat, settings=svc.s)
-        bus = _plugin_bus(svc)
-        pushed = False
-        if bus is not None and hasattr(bus, "push_remote_chat_config"):
-            pushed = await bus.push_remote_chat_config(plat, None, reset_to_env=True)
-        else:
-            mod = chat_module(svc.s, plat)
-            if mod is not None and hasattr(mod, "push_config"):
-                pushed = await mod.push_config(None, platform=plat, reset_to_env=True)
-        payload = await _social_chat_config_payload(svc, plat, saved=None, saved_loaded=True)
-        return {**payload, "pushed": bool(pushed)}
+    return await _write_social_chat_config(request, _validate_social_platform_param(platform), None)
 
 
 @router.put("/filter")

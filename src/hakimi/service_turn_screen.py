@@ -40,10 +40,9 @@ class _ServiceTurnScreenMixin:
         history = session["recent_messages"]
         ctx.session = session
         ctx.history = history
+        ctx.job["_reply_sources"] = {"history": [m["seq"] for m in history if "seq" in m]}
         redact_fn = _resolve_facade("redact_excerpt", redact_excerpt)
-        if message.kind == "group":
-            ctx.frozen_relevance = await self.store.runtime.filters.group_context(message, limit=24)
-        elif message.kind == "private" and session.get("enabled") and history:
+        if message.kind == "private" and session.get("enabled") and history:
             ctx.frozen_relevance = [
                 redact_fn(
                     f"{item.get('role', 'user')}: {item.get('text', '')}",
@@ -138,16 +137,20 @@ class _ServiceTurnScreenMixin:
 
     async def _screen_and_admit_history(self, ctx: TurnContext, current: dict[str, Any]) -> bool:
         message = ctx.message
+        if message.kind == "group":
+            # A recall can arrive while link previews are still in flight.
+            ctx.frozen_relevance = await self.store.runtime.filters.group_context(message, limit=24)
         ctx.audit_id = uuid.uuid4().hex
         ctx.job["_audit_id"] = ctx.audit_id
         try:
-            ctx.module_queries = self.life_engine.query_options()
+            ctx.module_queries = self.life_engine.query_options(message=message)
             ctx.intent = await self.ai.screen(
                 current,
                 ctx.job["subject"],
                 purpose="message",
                 group=message.kind == "group",
                 message=message,
+                search_request=ctx.search_request,
                 before_call=ctx.guard,
                 audit_id=ctx.audit_id,
                 audit_job_id=ctx.job["id"],
@@ -266,6 +269,7 @@ class _ServiceTurnScreenMixin:
             ctx.payload.pop("owner_core_memory", None)
             ctx.payload.pop("owner_recalled_memories", None)
             ctx.payload.pop("近期群聊巡逻记忆（只读背景）", None)
+        ctx.job["_reply_sources"] = {"history": [m["seq"] for m in ctx.history if "seq" in m]}
         # Ambient group traffic only becomes a conversation once the gate opts in.
         if not ctx.direct_chat:
             await ctx.turn.enter_async_context(self.world_state.experience.chatting())

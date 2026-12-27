@@ -53,6 +53,7 @@ from .modules.actions import HourlyAction as HourlyAction
 from .modules.actions import Mode as Mode
 from .modules.actions import Outcome as Outcome
 from .modules.actions import reject_reason as reject_reason
+from .modules.base import BaseModule
 from .modules.base import sanitize_sensor_text as sanitize_sensor_text
 from .planning_journal import PlannerJournal as PlannerJournal
 from .proactive_policy import hours_bounds as hours_bounds
@@ -172,11 +173,15 @@ class LifeEngine(_LifeEngineActionsMixin, _LifeEngineScheduleMixin):
             return False
         return outcome.status == "done"
 
-    async def set_module_enabled(self, module, enabled: bool) -> None:
+    async def set_module_enabled(self, module: BaseModule, enabled: bool) -> BaseModule:
         await self.initialize()
         async with self._config_lock:
-            changed = module.enabled != enabled
             async with self.store.transaction():
+                # A reconnect can replace the proxy while the request waits for a lock.
+                # Mounting reads module_switches under this same store lock, so either
+                # we update its registered instance or its mount reads our committed value.
+                module = self.service.modules.get(module.module_id) or module
+                changed = module.enabled != enabled
                 await self.store.db.execute(
                     "INSERT INTO module_switches VALUES (?,?) ON CONFLICT(module_id) "
                     "DO UPDATE SET enabled=excluded.enabled",
@@ -240,11 +245,16 @@ class LifeEngine(_LifeEngineActionsMixin, _LifeEngineScheduleMixin):
                         (module.module_id,),
                     )
             module.enabled = enabled
-            await self.planner.sync_wake(self.clock())
-            self.wakeup.set()
-            if changed:
-                await module.on_switch(self.service)
-                await self.service.world_state.refresh()
+            try:
+                # Publish the committed switch first. A failed planner read followed
+                # by a same-value retry would otherwise skip the notification.
+                if changed:
+                    await module.on_switch(self.service)
+                    await self.service.world_state.refresh()
+                await self.planner.sync_wake(self.clock())
+            finally:
+                self.wakeup.set()
+            return module
 
     async def initialize(self) -> None:
         async with self._init_lock:

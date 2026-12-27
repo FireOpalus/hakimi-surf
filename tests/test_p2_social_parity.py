@@ -255,6 +255,7 @@ async def test_social_chat_config_api_offline_handshake_push_and_hot_reload(
             assert d0["online"] is False
             assert d0["bot_id"] == BOT_ID
             assert d0["owner_configured"] is True
+            assert d0["owner_bot_matches"] is None
             assert d0["source"] == "env"
             assert d0["config"] == {
                 "allowed_groups": [],
@@ -343,6 +344,7 @@ async def test_social_chat_config_api_offline_handshake_push_and_hot_reload(
                 assert d_on["bot_id"] == BOT_ID
                 assert d_on["bot_username"] == "hakimi_test_bot"
                 assert d_on["owner_configured"] is True
+                assert d_on["owner_bot_matches"] is True
                 assert d_on["source"] == "admin"
                 assert "sticker" in d_on["capabilities"]
                 assert "emoji_like" in d_on["capabilities"]

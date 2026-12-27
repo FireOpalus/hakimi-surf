@@ -17,10 +17,12 @@ from pydantic import ValidationError
 
 from ..attention import classify_attention
 from ..config import Settings
+from ..memory_client import MemoryServiceError
 from ..models import AudioRef, FileRef, ImageRef, Message
 from ..modules.actions import reject_reason
 from ..modules.base import sanitize_sensor_text
 from ..rich_message_parser import extract_bili_links
+from ..runtime_services import signal_queue_wakeup
 from ..security import Rejected, clean_text, safe_output
 from ..world_state import IntentTicketCreate
 from .protocol import (
@@ -64,7 +66,7 @@ _WORLD_EVENT_CONTROL_KEYS = frozenset(
         "target_module",
     }
 )
-_LEDGER_COMPACT_KEYS = ("topic", "title", "reason", "summary")
+_LEDGER_COMPACT_KEYS = ("topic", "title", "reason", "summary", "reply_scope")
 
 _CORE_FRAME_TYPES = frozenset(
     {
@@ -112,11 +114,12 @@ class StateFallbackProvider:
     on_state_set: Callable[[Any, _PluginSession, str, Any], Awaitable[None]] | None = None
     on_state_delete: Callable[[Any, _PluginSession, str], Awaitable[bool]] | None = None
     max_kv_value_bytes: int | None = None
+    filter_stored_state: Callable[[Any, str, Any], Any] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.plugin_id, str) or not self.plugin_id.strip():
             raise ValueError("plugin_id must be a non-empty string")
-        for attr in ("load_fallback", "on_state_set", "on_state_delete"):
+        for attr in ("load_fallback", "on_state_set", "on_state_delete", "filter_stored_state"):
             cb = getattr(self, attr)
             if cb is not None and not callable(cb):
                 raise TypeError(f"StateFallbackProvider.{attr} must be callable or None")
@@ -151,6 +154,14 @@ class DomainFrameSpec:
 
 
 @dataclass(frozen=True)
+class OwnerChatPolicy:
+    """Host policy for an action bound to its originating conversation."""
+
+    requires_delivery: bool = True
+    accepts_attachments: bool = False
+
+
+@dataclass(frozen=True)
 class DomainHook:
     """Generic per-plugin domain extension bundle registered with `PluginBus`."""
 
@@ -166,6 +177,20 @@ class DomainHook:
     allowed_budget_lanes: frozenset[str] = frozenset()
     node_response_sanitizer: Callable[[Any, _PluginSession, str, dict[str, Any]], Any] | None = None
     on_session_close: Callable[[Any, _PluginSession], None] | None = None
+    # A trusted host hook can withhold directed results from both public event buses.
+    allow_public_event: Callable[[Any, str, dict[str, Any]], bool] | None = None
+    project_public_event: (
+        Callable[[str, str, dict[str, Any]], tuple[str, dict[str, Any]] | None] | None
+    ) = None
+    # Older peers may mix private fields into shared sensors and context.read.
+    legacy_public_sensor: Callable[[dict[str, Any]], str] | None = None
+    legacy_public_context: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    owner_chat_policy: Callable[[str, dict[str, Any]], OwnerChatPolicy] | None = None
+    # State writes drain independently of world events. Capture a local guard
+    # before queueing, so later writes can revoke a pending event's delivery.
+    world_event_guard: (
+        Callable[[Any, _PluginSession, dict[str, Any]], Callable[[], bool] | None] | None
+    ) = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.plugin_id, str) or not self.plugin_id.strip():
@@ -183,7 +208,17 @@ class DomainHook:
                 raise ValueError("activity_handlers keys must be non-empty strings")
             if not callable(cb):
                 raise TypeError(f"activity_handlers[{kind!r}] must be callable")
-        for attr in ("on_world_event", "node_response_sanitizer", "on_session_close"):
+        for attr in (
+            "on_world_event",
+            "node_response_sanitizer",
+            "on_session_close",
+            "allow_public_event",
+            "project_public_event",
+            "legacy_public_sensor",
+            "legacy_public_context",
+            "owner_chat_policy",
+            "world_event_guard",
+        ):
             cb = getattr(self, attr)
             if cb is not None and not callable(cb):
                 raise TypeError(f"DomainHook.{attr} must be callable or None")
@@ -360,6 +395,35 @@ class PluginBusDomainBridgeMixin:
         hook = self._get_domain_hook(plugin_id)
         return hook is not None and lane in hook.allowed_budget_lanes
 
+    def owner_chat_policy(
+        self, source: str, action: str, args: dict[str, Any]
+    ) -> OwnerChatPolicy | None:
+        hook = self._get_domain_hook(source)
+        if hook is None or hook.owner_chat_policy is None:
+            return None
+        return hook.owner_chat_policy(action, args)
+
+    def allows_public_event(self, source: str, event_type: str, payload: dict[str, Any]) -> bool:
+        hook = self._get_domain_hook(source)
+        if hook is None or hook.allow_public_event is None:
+            return True
+        return hook.allow_public_event(self, event_type, payload)
+
+    def filtered_event_sources(self) -> tuple[str, ...]:
+        return tuple(
+            name
+            for name, hook in self._effective_domain_hooks().items()
+            if hook.allow_public_event is not None or hook.project_public_event is not None
+        )
+
+    def project_public_event(
+        self, source: str, event_type: str, summary: str, payload: dict[str, Any]
+    ) -> tuple[str, dict[str, Any]] | None:
+        hook = self._get_domain_hook(source)
+        if hook is None or hook.project_public_event is None:
+            return summary, payload
+        return hook.project_public_event(event_type, summary, payload)
+
     def all_secrets(self) -> list[str]:
         """Return all configured and runtime secret values for redaction inside hooks."""
         return self._all_secrets()
@@ -450,7 +514,7 @@ class PluginBusDomainBridgeMixin:
         encoded_lp = json.dumps(ledger_payload, ensure_ascii=False, separators=(",", ":"))
         if len(encoded_lp) > 960:
             ledger_payload = {
-                k: (v[:120] if isinstance(v, str) else v)
+                k: (v[:120] if isinstance(v, str) and k != "reply_scope" else v)
                 for k in _LEDGER_COMPACT_KEYS
                 if k in ledger_payload
                 for v in (ledger_payload[k],)
@@ -810,7 +874,13 @@ class PluginBusDomainBridgeMixin:
             },
         )
 
-    async def _handle_world_event(self, session: _PluginSession, frame: dict[str, Any]) -> None:
+    async def _handle_world_event(
+        self,
+        session: _PluginSession,
+        frame: dict[str, Any],
+        *,
+        guard: Callable[[], bool] | None = None,
+    ) -> None:
         if "sensors" not in session.scopes:
             raise Rejected("plugin_scope_rejected")
         raw_type = frame.get("event_type")
@@ -865,18 +935,30 @@ class PluginBusDomainBridgeMixin:
         if not clean_type:
             raise Rejected("plugin_invalid_schema")
 
+        hook = self._get_domain_hook(session.plugin_id)
+        if guard is None and hook is not None and hook.world_event_guard is not None:
+            guard = hook.world_event_guard(self, session, raw_payload)
+
+        def may_publish() -> bool:
+            return (guard is None or guard()) and self.allows_public_event(
+                session.plugin_id, clean_type, raw_payload
+            )
+
+        public = may_publish()
         ws = getattr(self.service, "world_state", None)
-        if ws is not None and hasattr(ws, "publish_event"):
+        if public and ws is not None and hasattr(ws, "publish_event"):
             exp = getattr(ws, "experience", None)
             if exp is not None and not getattr(exp, "ready", True) and hasattr(ws, "initialize"):
                 await ws.initialize()
-            await ws.publish_event(
-                session.plugin_id,
-                clean_type,
-                clean_payload,
-                importance=importance,
-                business_key=clean_key,
-            )
+                public = may_publish()
+            if public:
+                await ws.publish_event(
+                    session.plugin_id,
+                    clean_type,
+                    clean_payload,
+                    importance=importance,
+                    business_key=clean_key,
+                )
 
         want_owner_recap = frame.get("owner_recap") is True
         raw_summary = frame.get("summary")
@@ -893,7 +975,9 @@ class PluginBusDomainBridgeMixin:
             # owner_recap/chronicle) by default. Persisting a stateful event_ledger TODO requires
             # explicit opt-in via write_ledger=True so completed recaps never linger as unconsumable
             # pending rows.
-            if want_write_ledger:
+            # The source may have closed or changed audience while the
+            # transient event was publishing. Do not create a new public TODO.
+            if public and want_write_ledger and may_publish():
                 await self._post_world_event_ledger(
                     session,
                     frame=frame,
@@ -904,18 +988,19 @@ class PluginBusDomainBridgeMixin:
                     importance=importance,
                     raw_summary=raw_summary,
                 )
-            if want_owner_recap:
+            if want_owner_recap and (guard is None or guard()):
                 await self._record_world_event_owner_recap(
                     session,
-                    frame=frame,
+                    frame=frame
+                    if public and may_publish()
+                    else {**frame, "tainted_by_owner": True},
                     raw_payload=raw_payload,
                     clean_type=clean_type,
                     clean_key=clean_key,
                     raw_summary=raw_summary,
                 )
 
-        hook = self._get_domain_hook(session.plugin_id)
-        if hook is not None and hook.on_world_event is not None:
+        if hook is not None and hook.on_world_event is not None and (guard is None or guard()):
             await hook.on_world_event(self, session, clean_type, raw_payload, frame)
 
         if isinstance(frame.get("id"), str) and frame["id"]:
@@ -965,15 +1050,30 @@ class PluginBusDomainBridgeMixin:
         ledger = getattr(self.service, "event_ledger", None)
         consumed = False
         if ledger is not None and hasattr(ledger, "consume"):
-            consumed = bool(
-                await ledger.consume(
-                    clean_ref,
-                    consumer=session.plugin_id,
-                    allow_owner_private=False,
-                    allowed_sources={session.plugin_id},
-                    now=self.clock(),
+            try:
+                consumed = bool(
+                    await ledger.consume(
+                        clean_ref,
+                        consumer=session.plugin_id,
+                        allow_owner_private=False,
+                        allowed_sources={session.plugin_id},
+                        raise_transient_errors=True,
+                        now=self.clock(),
+                    )
                 )
-            )
+            except MemoryServiceError:
+                # A definitive False settles an absent or already-consumed key.
+                # A temporary transport failure must stay retryable by the plugin.
+                await self._send_frame(
+                    session,
+                    {
+                        "type": "kernel.result",
+                        "id": req_id,
+                        "ok": False,
+                        "error": "ledger_unavailable",
+                    },
+                )
+                return
         await self._send_frame(
             session,
             {
@@ -1053,6 +1153,9 @@ class PluginBusDomainBridgeMixin:
             if not isinstance(raw_cmd_text, str):
                 raise Rejected("plugin_invalid_schema")
             command_text = clean_text(raw_cmd_text)[:24000]
+        forwarded = frame.get("forwarded") is True
+        if forwarded:
+            command_text = ""
         raw_attention = frame.get("attention_reason", "")
         if (
             not isinstance(raw_attention, str)
@@ -1111,6 +1214,9 @@ class PluginBusDomainBridgeMixin:
                 sender_nickname=sender_nickname,
                 group_name=group_name,
                 command_text=command_text,
+                forwarded=forwarded,
+                contains_forward=frame.get("contains_forward") is True,
+                context_status=frame.get("context_status", []),
                 reply_ids=reply_ids,
                 attention_reason=raw_attention,  # type: ignore[arg-type]
                 images=images,
@@ -1123,8 +1229,29 @@ class PluginBusDomainBridgeMixin:
             raise Rejected("plugin_invalid_schema") from None
 
         status = "ignored"
-        if hasattr(self.service, "accept_from"):
-            status = await self.service.accept_from(session.proxy, msg)
+        # A switch can overtake a frame waiting in the domain queue. A disabled
+        # bridge is a temporary condition, not a decision to discard the update.
+        if not getattr(session.proxy, "enabled", True):
+            status = "full"
+        elif msg.created_at + self.s.event_ttl_seconds < self.clock():
+            # Replayed updates past the queue deadline cannot start work. Validate
+            # the frame above, but don't create a session or spend rate capacity.
+            status = "ignored"
+        elif hasattr(self.service, "accept_from"):
+            if hasattr(session.proxy, "prepare_inbound"):
+                msg = session.proxy.prepare_inbound(msg)
+            try:
+                status = await self.service.accept_from(session.proxy, msg)
+            except Rejected as exc:
+                if str(exc) != "session_capacity":
+                    raise
+                # Retrying a new session at the file cap would stall the shared
+                # cursor for existing chats. Queue backpressure still returns full.
+                status = "limited"
+                if hasattr(self.service, "record"):
+                    self.service.record("session_capacity")
+            if status == "ignored" and not getattr(session.proxy, "enabled", True):
+                status = "full"
         if isinstance(frame.get("id"), str) and frame["id"]:
             await self._send_frame(
                 session,
@@ -1208,12 +1335,19 @@ class PluginBusDomainBridgeMixin:
         if row is not None:
             try:
                 value = self.store.vault.open(aad, row[0])
+                provider = self._get_state_fallback(session.plugin_id)
+                if provider is not None and provider.filter_stored_state is not None:
+                    value = provider.filter_stored_state(self, state_key, value)
             except Exception:
                 await self._send_frame(
                     session,
                     {"type": "kernel.result", "id": req_id, "ok": False, "error": "state_corrupt"},
                 )
                 return
+            # Seed session domain_state on reconnect reads too so source-liveness
+            # guards do not fail open before the plugin issues its next state_set.
+            if provider is not None and provider.on_state_set is not None:
+                await provider.on_state_set(self, session, state_key, value)
             await self._send_frame(
                 session,
                 {
@@ -1341,8 +1475,13 @@ class PluginBusDomainBridgeMixin:
                 },
             )
             return
+        stored_value = value
+        if provider is not None and provider.filter_stored_state is not None:
+            stored_value = provider.filter_stored_state(
+                self, state_key, json.loads(encoded.decode("utf-8"))
+            )
         aad = f"{_VAULT_KV_PREFIX}{session.plugin_id}:{state_key}"
-        blob = self.store.vault.seal(aad, value)
+        blob = self.store.vault.seal(aad, stored_value)
         now = self.clock()
         key_limit_exceeded = False
         async with self.store.transaction():
@@ -1377,7 +1516,7 @@ class PluginBusDomainBridgeMixin:
             )
             return
         if provider is not None and provider.on_state_set is not None:
-            await provider.on_state_set(self, session, state_key, value)
+            await provider.on_state_set(self, session, state_key, stored_value)
         await self._send_frame(
             session,
             {"type": "kernel.result", "id": req_id, "ok": True, "result": {"saved": True}},
@@ -1671,6 +1810,10 @@ class PluginBusDomainBridgeMixin:
                 return_exceptions=True,
             )
 
+    def _wake_chat_queue(self) -> None:
+        signal_queue_wakeup(self.store, "job_wakeup")
+        signal_queue_wakeup(self.store, "reply_wakeup")
+
     async def _handle_plugin_status(self, session: _PluginSession, frame: dict[str, Any]) -> None:
         proxy = session.proxy
         if proxy is None:
@@ -1679,7 +1822,14 @@ class PluginBusDomainBridgeMixin:
             raw_status = frame["status"]
             if not isinstance(raw_status, dict):
                 raise Rejected("plugin_invalid_schema")
+            offline = [p for p in proxy.chat_platforms if not proxy.chat_connected(p)]
             proxy.apply_remote_status(raw_status)
+            resumed = [p for p in offline if proxy.chat_connected(p)]
+            if resumed:
+                self._wake_chat_queue()
+                proactive = getattr(self.service, "proactive", None)
+                if getattr(proactive, "platform", None) in resumed:
+                    signal_queue_wakeup(proactive, "wakeup")
         if "configuration_issue" in frame:
             raw_issue = frame["configuration_issue"]
             if raw_issue is None or raw_issue == "":

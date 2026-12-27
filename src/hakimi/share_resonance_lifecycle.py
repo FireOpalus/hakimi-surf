@@ -42,7 +42,7 @@ class _ShareResonanceLifecycleMixin:
         items: list[dict[str, Any]] = []
         for row in rows:
             loaded = self._unseal_row(row, expected_scope=scope)
-            if loaded is not None:
+            if loaded is not None and self._can_redistribute(loaded["experience"]):
                 items.append(loaded)
         return items
 
@@ -79,6 +79,8 @@ class _ShareResonanceLifecycleMixin:
         if not include_delivered and float(row["expires_at"]) <= ts:
             return None
         loaded = self._unseal_row(row, expected_scope=scope)
+        if loaded is not None and not self._can_redistribute(loaded["experience"]):
+            return None
         if loaded is not None and not include_delivered and loaded["status"] == "pending":
             exp = loaded.get("experience") or {}
             async with self.store.lock:

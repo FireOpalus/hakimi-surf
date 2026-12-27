@@ -8,9 +8,12 @@ from typing import Any
 
 import pytest
 
+from hakimi.bot_server import assemble_chat_input
 from hakimi.modules.actions import ActionCall
+from hakimi.outbound_actions import ChatActionTrigger
 from hakimi.plugin_bus import RemoteModuleProxy
 from hakimi.plugin_bus.protocol import _sanitize_payload
+from hakimi_plugin_sdk import HakimiPluginClient
 from plugins.minecraft.play_brain import McBrainConfig
 from plugins.minecraft.plugin_main import MinecraftPlugin
 from tests.helpers.mc_play_brain import (
@@ -26,6 +29,99 @@ from tests.helpers.mc_play_brain import (
 )
 from tests.helpers.mc_play_brain import brain_bus_env as brain_bus_env
 from tests.test_phase2_hotplug_plugins import _BiPipe
+from tests.test_planning_journal import setup_model
+from tests.test_proactive_dm import dm as dm
+from tests.test_social_integration import group, process
+
+
+@pytest.mark.asyncio
+async def test_local_mc_sensor_keeps_player_text_in_admin_only(dm):
+    module = dm.service.modules.get("minecraft")
+    await module.update_snapshot(connected_snapshot(recent_chat_or_sign="A: CHAT_ONLY"))
+    sensor = await module.get_sensor_summary()
+    assert "生命:20/20" in sensor and "CHAT_ONLY" not in sensor
+    assert module.status_dict()["recent_chat_or_sign"] == "A: CHAT_ONLY"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_online_mc_scopes_live_chat_owner_intent_and_plan(dm, message, monkeypatch, legacy):
+    svc = dm.service
+    svc.modules.unregister("minecraft")
+    svc.plugin_bus.clock = dm.clock
+    svc.node_transport = make_mc_node_transport()
+    if legacy:
+        hello = HakimiPluginClient.hello_payload
+
+        def legacy_hello(client):
+            return {**hello(client), "capabilities": ["context_data"]}
+
+        monkeypatch.setattr(HakimiPluginClient, "hello_payload", legacy_hello)
+
+    async with connect_mc_plugin_on_bus(
+        svc.plugin_bus, clock=dm.clock, brain_config=McBrainConfig(pure_virtual_clock=True)
+    ) as (plugin, _):
+        if legacy:
+            # Unscoped peers mixed player text and private goals into a single sensor string.
+            plugin.client.sensor(
+                lambda _: "MC在线 见闻:A: CHAT_ONLY 意图:OWNER_ONLY 计划:PLAN_ONLY"
+            )
+            plugin.client.register_rpc(
+                "context.read", lambda _: plugin.build_context_data(owner_private=True)
+            )
+        # The node can be ready locally before plugin.status reaches the
+        # kernel. Wait for the same availability gate the Owner action uses.
+        proxy = svc.modules.get("minecraft")
+        await wait_until(lambda: proxy.status_dict().get("bridge_ready") is True)
+        assert svc.life_engine.catalog.actions["mc.connect"].unavailable() is None
+        await svc._run_owner_chat_action(
+            ChatActionTrigger(action_name="mc.connect", arguments_json='{"intent":"OWNER_ONLY"}'),
+            context_message=message,
+        )
+        assert plugin.session_intent == "OWNER_ONLY"
+        plugin.brain._active_plan = "PLAN_ONLY"
+        await svc.plugin_bus.relay_node_event(
+            {
+                "type": "event",
+                "event": "mc.snapshot",
+                "payload": connected_snapshot(
+                    recent_chat_or_sign="A: CHAT_ONLY", updated_at=dm.clock()
+                ),
+            }
+        )
+        await wait_until(lambda: proxy.status_dict().get("connected"))
+        assert proxy.status_dict()["recent_chat_or_sign"] == "A: CHAT_ONLY"
+        owner = await proxy.context_data(limit=4, now=dm.clock(), message=message)
+        assert owner["session_intent"] == "OWNER_ONLY" and owner["active_plan"] == "PLAN_ONLY"
+
+        def check_public(data):
+            for marker in ("CHAT_ONLY", "OWNER_ONLY", "PLAN_ONLY"):
+                assert marker not in str(data)
+
+        sensor = await proxy.get_sensor_summary()
+        assert "MC在线" in sensor and "生命:20/20" in sensor
+        assert "玩家:M1haiier" in sensor and "附近:sheep" in sensor
+        check_public(sensor)
+        for public in (
+            group(message, user_id=message.user_id),
+            message.model_copy(update={"user_id": "30000", "conversation_id": "30000"}),
+            None,
+        ):
+            data = await proxy.context_data(limit=4, now=dm.clock(), message=public)
+            assert data["dimension"] == "overworld"
+            check_public(data)
+
+        incoming = group(message, text="猫猫现在在做什么？")
+        await process(svc, incoming)
+        payload = next(call[1] for call in svc.ai.calls if call[0] == "generate")
+        chat = assemble_chat_input(payload, incoming, svc.s)
+        assert "overworld" in chat
+        check_public(chat)
+        model = setup_model(dm, intents=[])
+        await svc.life_engine.trigger_plan_once()
+        plan = next(call[1] for call in model.calls if call[0] == "life_plan")
+        assert "MC在线" in plan["module_sensors"]["minecraft"]
+        check_public(plan)
 
 
 @pytest.mark.asyncio
@@ -35,6 +131,8 @@ async def test_peaceful_solo_recap_progression_milestones_and_patrol_summary_e2e
     """Verify solo recaps, stage/dim milestones, rare-find patrol_summary, and chat privacy."""
     _, svc, bus, gw = brain_bus_env
     now_box = [NOW]
+    notices = []
+    svc.world_state.subscribe(notices.append)
     action_queue: list[dict[str, Any]] = [
         {"ok": True, "accepted": True, "block": "oak_log", "collected_count": 4},
         {"ok": True, "accepted": True, "summary": "周围是一片橡树林"},
@@ -222,6 +320,25 @@ async def test_peaceful_solo_recap_progression_milestones_and_patrol_summary_e2e
         assert "M1haiier" not in coop_recap.get("patrol_summary", "")
         assert "SECRET_CHAT_99" not in plugin.format_sensor_summary()
         assert "SECRET_CHAT_99" not in json.dumps(plugin.build_context_data(), ensure_ascii=False)
+        public_pulses = await svc.world_state.unconsumed_events()
+        # Resuming an old social ticket reads the persisted event directly by ID.
+        # It must supply exactly the same projection as a new planner wake-up.
+        latest = next(e for e in reversed(public_pulses) if e.event_type == "mc_session_recap")
+        evidence = await svc.life_engine.evidence(
+            {
+                "origin": "legacy",
+                "gate_condition": {"milestone_event_id": latest.id},
+                "target_module": "minecraft",
+                "target_scope": "qq:group:12345",
+            }
+        )
+        assert evidence["payload"] == latest.payload
+        for events in (notices, public_pulses):
+            recent = [e for e in events if e.event_type == "mc_session_recap"][-1]
+            assert "SECRET_CHAT_99" not in str(recent.payload)
+            assert "M1haiier" not in str(recent.payload)
+            assert recent.payload["summary"] == coop_recap["patrol_summary"]
+            assert recent.payload["milestone_count"] == coop_recap["milestone_count"]
         # Re-connecting with iron gear (<= highest_stage 'nether') does NOT re-emit milestone.
         assert len(await _events_of("mc_progression_milestone")) == 2
 
@@ -268,7 +385,9 @@ async def test_offline_progression_kv_rich_sensors_context_read_and_fingerprint_
         assert "connected=0" in fp_idle
 
         # Go online -> advance to iron, set intent/plan/waypoints/players, verify online sensor & fp
-        await plugin1.dispatch_goal({"action_type": "connect", "intent": "建铁器营地"})
+        await plugin1.dispatch_goal(
+            {"action_type": "connect", "intent": "建铁器营地"}, planner_session=True
+        )
         plugin1.brain._active_plan = "挖铁矿做盾牌"
         plugin1.brain.record_waypoint("home", (10, 64, -20), dimension="overworld")
         plugin1.brain.record_waypoint("chest", (12, 64, -18), dimension="overworld")
@@ -295,7 +414,10 @@ async def test_offline_progression_kv_rich_sensors_context_read_and_fingerprint_
         assert "阶段:iron" in online_sensor
         assert "玩家:M1haiier" in online_sensor
         assert "意图:建铁器营地" in online_sensor
-        assert "计划:挖铁矿做盾牌" in online_sensor
+        assert "挖铁矿做盾牌" not in online_sensor
+        assert proxy1.status_dict()["brain"]["active_plan"] == "挖铁矿做盾牌"
+        public = await proxy1.context_data(limit=4, now=now_box[0])
+        assert public["session_intent"] == "建铁器营地" and "active_plan" not in public
 
         fp_online = proxy1.planning_fingerprint()
         assert "stage=iron" in fp_online

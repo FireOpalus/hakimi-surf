@@ -74,9 +74,10 @@ class _ServiceTurnMediaMixin:
             ) = await self._load_turn_files(
                 ctx.message,
                 ctx.members,
-                ctx.filtered_nearby,
+                ctx.file_nearby,
                 ctx.history_events,
                 ctx.current_events,
+                recalled_members=ctx.recalled_members,
             )
             await self._message_guard(ctx)
             if ctx.file_sources:
@@ -93,6 +94,14 @@ class _ServiceTurnMediaMixin:
                     before_call=ctx.guard,
                 )
                 ctx.payload["file_attachments"] = ctx.file_attachments
+
+        # These sources can invalidate a reply after generation. They are
+        # not participants and must not grant attention or reply privileges.
+        sources = [*ctx.neighbour_members, *ctx.recalled_members]
+        if sources:
+            ctx.job.setdefault("_reply_sources", {})["events"] = sorted(
+                {ref for m in sources for ref in (m.event_id, *m.quoted_event_ids)}
+            )
 
     def _bot_nearby_screen_cache(self) -> OrderedDict[str, tuple[bool, float]]:
         cache = getattr(self, "_bot_nearby_screen_results", None)
@@ -178,14 +187,22 @@ class _ServiceTurnMediaMixin:
         )
         ctx.history_events = {item.get("event_id") for item in ctx.history if item.get("event_id")}
         valid_nearby: list[Message] = []
+        ctx.file_nearby = []
         for m in nearby:
-            if m.event_id in ctx.history_events or m.event_id in ctx.current_events:
+            if m.event_id in ctx.current_events:
+                continue
+            # History removes duplicate content, not the boundary imposed by
+            # a later incomplete upload. Never reinsert it into the prompt.
+            if m.event_id in ctx.history_events and not m.blocks_file_fallback:
                 continue
             if not self._neighbour_authorized(m):
                 continue
             if self.hot.recalled(m) or await self.recalled([m]):
                 continue
-            valid_nearby.append(m)
+            if not self.bot_guard.known_bot(m) and (m.files or m.blocks_file_fallback):
+                ctx.file_nearby.append(m)
+            if m.event_id not in ctx.history_events:
+                valid_nearby.append(m)
         ctx.filtered_nearby = valid_nearby
         ctx.neighbour_members[:] = ctx.filtered_nearby
         await self._screen_bot_nearby_messages(ctx, message)

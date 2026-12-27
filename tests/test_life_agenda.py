@@ -2,15 +2,23 @@
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
 
-from hakimi.life_engine import LifeEngine
+from hakimi.life_engine import GROUP_SCRUBBED_INTENT_NOTE, LifeEngine
+from hakimi.modules.base import BaseModule, sanitize_sensor_text
 from hakimi.planning_journal import PlannerJournal
 from hakimi.rest_policy import RestHoursConfig
 from hakimi.thinking_policy import ModelSettingsUpdate, preferences
 from hakimi.world_observations import overview
+from tests.helpers.mc_play_brain import (
+    McBrainConfig,
+    connect_mc_plugin_on_bus,
+    make_mc_node_transport,
+)
+from tests.test_event_ledger import _FarmModule
 from tests.test_planning_journal import setup_model
 from tests.test_proactive_dm import dm as dm
 from tests.test_proactive_dm import stamp
@@ -45,6 +53,329 @@ async def waking_day(dm, *, level="medium"):
         )
     await engine.planner.initialize()
     return engine
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "module",
+        "checkpoint",
+        "clean_checkpoint",
+        "owner",
+        "boundowner",
+        "agenda",
+        "public",
+        "empty",
+    ],
+)
+async def test_planner_keeps_private_context_out_of_group_tickets(dm, monkeypatch, source):
+    engine = await waking_day(dm)
+    dm.time[0] = at("07:30")
+    marker = "合成测试内容"
+    private = source not in {"public", "empty", "clean_checkpoint"}
+
+    class ContextModule(BaseModule):
+        module_id = "research"
+        display_name = "研究"
+        capabilities = ("owner_context_only",)
+
+        async def _raw_sensor_summary(self):
+            return "待命"
+
+        async def context_data(self, **kwargs):
+            return {"result": marker} if source in {"module", "checkpoint"} else {}
+
+    dm.service.modules.register(ContextModule(engine.s))
+    if source in {"owner", "boundowner", "agenda", "public"}:
+        scope = {
+            "agenda": "owner:20000",
+            "owner": "owner:20000",
+            "boundowner": "boundowner:sample",
+            "public": "",
+        }[source]
+        async with dm.store.transaction():
+            await dm.store.db.execute(
+                "INSERT INTO scheduled_intents(id,created_at,execute_after,expire_at,"
+                "target_module,target_scope,action_type,action_name,intent_note_json,status,"
+                "updated_at,origin,gate_condition_json) "
+                "VALUES ('past',?,?,?,'qq_social',?,'speak','qq.speak',?,'done',?,'planner',?)",
+                (
+                    dm.clock() - 1,
+                    dm.clock(),
+                    dm.clock() + 300,
+                    scope,
+                    json.dumps({"note": marker}),
+                    dm.clock() - (90000 if source == "agenda" else 1),
+                    json.dumps({"private_note": False} if source == "public" else {}),
+                ),
+            )
+            if source == "agenda":
+                await dm.store.db.execute(
+                    "INSERT INTO life_agenda_items VALUES ('2026-11-15','past')"
+                )
+
+    fake = setup_model(dm, intents=[{**activity("09:00"), "intent_note": marker}])
+    if source in {"checkpoint", "clean_checkpoint"}:
+
+        async def interrupt(*args, **kwargs):
+            raise RuntimeError("after checkpoint")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.planner.journal, "commit", interrupt)
+            with pytest.raises(RuntimeError, match="after checkpoint"):
+                await engine.trigger_plan_once()
+        dm.service.modules.unregister("research")
+        if source == "clean_checkpoint":
+            await dm.service.event_ledger.post(
+                "owner_chat", "reminder", "恢复后新建", visibility="owner_private", now=dm.clock()
+            )
+        engine = LifeEngine(dm.service, clock=dm.clock)
+
+    result = await engine.trigger_plan_once()
+    assert result["intents_enqueued"] == 1
+    assert len(fake.calls) == 1
+    prompt = fake.calls[0][1]
+    assert "owner_recent_context" not in prompt
+    if source not in {"empty", "clean_checkpoint"}:
+        assert marker in str(prompt)
+    note = await dm.store.one(
+        "SELECT intent_note_json FROM scheduled_intents WHERE target_scope='onebot:40000'"
+    )
+    expected = sanitize_sensor_text(GROUP_SCRUBBED_INTENT_NOTE, engine.s) if private else marker
+    assert json.loads(note[0])["note"] == expected
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_unscoped_private_note_stays_out_of_dispatch_agenda_and_history(dm, legacy):
+    engine = await waking_day(dm)
+    dm.time[0] = at("07:30")
+    svc = dm.service
+    svc.modules.register(_FarmModule(engine.s))
+    marker = "私有测试代号"
+    private = await svc.event_ledger.post(
+        "owner_chat", "reminder", marker, visibility="owner_private", now=dm.clock()
+    )
+    choice = {
+        "action_name": "farm.harvest",
+        "target_scope": "",
+        "arguments_json": "{}",
+        "intent_note": marker,
+        "at_local_time": "16:00",
+    }
+    first = setup_model(dm, intents=[choice])
+    assert (await engine.trigger_plan_once())["intents_enqueued"] == 1
+    assert marker in str(first.calls[0][1])
+    if legacy:
+        async with dm.store.transaction():
+            await dm.store.db.execute(
+                "UPDATE scheduled_intents SET gate_condition_json='{}' "
+                "WHERE action_name='farm.harvest'"
+            )
+    row = await dm.store.one("SELECT * FROM scheduled_intents WHERE action_name='farm.harvest'")
+    assert json.loads(row["intent_note_json"])["note"] == marker
+    assert not svc.world_state.intent_from_row(row)["intent_note"]
+    assert await svc.event_ledger.consume(private.id, allow_owner_private=True, now=dm.clock())
+    dm.time[0] = at("09:00")
+    second = setup_model(dm, intents=[activity("11:00")])
+    await engine.trigger_plan_once()
+    prompt = second.calls[0][1]
+    assert any(i["id"] == row["id"] for i in prompt["today_agenda"])
+    assert marker not in str(prompt)
+    async with dm.store.transaction():
+        await dm.store.db.execute(
+            "UPDATE scheduled_intents SET status='done', updated_at=? WHERE id=?",
+            (dm.clock(), row["id"]),
+        )
+    done = await engine.planner._recent_completed_intents(dm.clock())
+    assert done and marker not in str(done)
+
+
+@pytest.mark.parametrize("action,field", [("mc.connect", "intent"), ("mc.build_plan", "topic")])
+@pytest.mark.parametrize("private", [True, False])
+async def test_mc_planner_free_text_obeys_original_context(dm, private, action, field):
+    engine = await waking_day(dm)
+    dm.time[0] = at("10:00")
+    svc = dm.service
+    svc.modules.unregister("minecraft")
+    svc.plugin_bus.clock = dm.clock
+    svc.node_transport = make_mc_node_transport()
+    marker = "建造空中花园"
+    if private:
+        await svc.event_ledger.post(
+            "owner_chat", "reminder", marker, visibility="owner_private", now=dm.clock()
+        )
+    async with connect_mc_plugin_on_bus(
+        svc.plugin_bus,
+        clock=dm.clock,
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+    ):
+        intent = {
+            "action_name": action,
+            "arguments_json": json.dumps({field: marker}),
+            "target_scope": "",
+            "intent_note": "去看看",
+            "at_local_time": "10:02",
+        }
+        fake = setup_model(dm, intents=[intent])
+        result = await engine.trigger_plan_once()
+        actions = {a["name"]: a["arguments"] for a in fake.calls[0][1]["available_actions"]}
+        assert (field in actions[action]) is not private
+        assert result["intents_enqueued"] == int(not private)
+        if private:
+            assert not await dm.store.one("SELECT * FROM scheduled_intents")
+        else:
+            row = await dm.store.one("SELECT arguments_json FROM scheduled_intents")
+            assert json.loads(row[0])[field] == marker
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_pending_plan_checks_free_text_before_dispatch_after_restart(dm, legacy):
+    engine = await waking_day(dm)
+    dm.time[0] = at("10:00")
+    svc = dm.service
+    svc.modules.unregister("minecraft")
+    svc.plugin_bus.clock = dm.clock
+    svc.node_transport = make_mc_node_transport()
+    topic = "搭建林间小屋"
+    async with connect_mc_plugin_on_bus(
+        svc.plugin_bus,
+        clock=dm.clock,
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+    ):
+        setup_model(
+            dm,
+            intents=[
+                {
+                    "action_name": "mc.build_plan",
+                    "arguments_json": json.dumps({"topic": topic}),
+                    "target_scope": "",
+                    "intent_note": topic,
+                    "at_local_time": "10:02",
+                }
+            ],
+        )
+        assert (await engine.trigger_plan_once())["intents_enqueued"] == 1
+        if legacy:
+            async with dm.store.transaction():
+                await dm.store.db.execute(
+                    "UPDATE scheduled_intents SET gate_condition_json='{}' WHERE origin='planner'"
+                )
+        dm.time[0] = at("10:03")
+        svc.life_engine = LifeEngine(svc, clock=dm.clock)
+        await svc.life_engine.initialize()
+        result = await svc.life_engine.tick_gatekeeper_once(now=dm.clock())
+        assert result["executed"] == int(not legacy)
+        assert (topic in str(svc.node_transport.calls)) is not legacy
+        if legacy:
+            assert result["outcomes"] == {"gated_skip": 1}
+            assert topic not in str(await svc.event_ledger.read(now=dm.clock()))
+            assert topic not in str(
+                await svc.automation_bridge.build_export_payload(now=dm.clock())
+            )
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_group_plan_provenance_survives_restart(dm, message, monkeypatch, legacy):
+    from hakimi.bot_server import assemble_chat_input
+    from tests.test_social_integration import group
+
+    engine = await waking_day(dm)
+    dm.time[0] = at("10:00")
+    svc = dm.service
+    marker = "茶会改到周五"
+    fake = setup_model(dm, intents=[dict(activity("10:02"), intent_note=marker)])
+    fake.plan_json = json.dumps({**json.loads(fake.plan_json), "mood": marker})
+    if legacy:
+        write_event = svc.diary.world_event
+
+        async def old_event(key, *args, **kwargs):
+            return await write_event(
+                key.replace("life-block:public:", "life-block:"), *args, **kwargs
+            )
+
+        monkeypatch.setattr(svc.diary, "world_event", old_event)
+    assert (await engine.trigger_plan_once())["intents_enqueued"] == 1
+    if legacy:
+        async with dm.store.transaction():
+            await dm.store.db.execute(
+                "UPDATE scheduled_intents SET gate_condition_json='{}' WHERE origin='planner'"
+            )
+    dm.time[0] = at("10:03")
+    svc.life_engine = LifeEngine(svc, clock=dm.clock)
+    await svc.life_engine.initialize()
+    planner = svc.life_engine.planner
+    agenda = await planner.agenda_context(planner.calendar(dm.local().date()), dm.clock(), False)
+    assert (marker in str(agenda["today_agenda"])) is not legacy
+    export = await svc.automation_bridge.build_export_payload(now=dm.clock())
+    assert (marker in str(export["patrol_diary"])) is not legacy
+    for i in range(7):
+        msg = group(
+            message,
+            event_id=f"grp{i}",
+            user_id=str(31000 + i),
+            created_at=dm.clock() - 120 + i * 10,
+        )
+        svc.hot.observe(msg)
+    assert (await svc.life_engine.tick_gatekeeper_once(now=dm.clock()))["executed"] == 1
+    payload = next(call[1] for call in fake.calls if call[0] == "generate")
+    assert (marker in assemble_chat_input(payload, msg, svc.s)) is not legacy
+
+
+async def test_planner_rechecks_legacy_directed_events_before_use(dm):
+    engine = await waking_day(dm)
+    dm.time[0] = at("10:00")
+    svc = dm.service
+    ledger = svc.event_ledger
+    kind = "hands_task_completed"
+    pulse = await svc.world_state.publish_event(
+        "hands", kind, {"reply_scope": "owner:20000", "result_excerpt": "私聊脉冲"}, now=dm.clock()
+    )
+    for scope, summary in (
+        ("owner:20000", "私聊工单"),
+        ("", "旧版工单"),
+        ("onebot:40000", "群工单"),
+    ):
+        await ledger.post(
+            "hands", kind, summary, payload={"reply_scope": scope} if scope else {}, now=dm.clock()
+        )
+    fake = setup_model(dm, intents=[])
+    await engine.trigger_plan_once()
+    prompt = str(fake.calls[0][1])
+    assert "私聊脉冲" not in prompt
+    assert (await dm.store.one("SELECT consumed FROM global_events WHERE id=?", (pulse.id,)))[0]
+    assert [ev.summary for ev in await ledger.read(now=dm.clock())] == ["群工单"]
+    assert "私聊工单" not in prompt and "旧版工单" not in prompt
+    assert "群工单" in prompt
+
+
+@pytest.mark.parametrize("private", [True, False])
+async def test_private_plan_cannot_publish_free_text_mood_or_signature(dm, monkeypatch, private):
+    engine = await waking_day(dm)
+    dm.time[0] = at("10:00")
+    svc = dm.service
+    marker = "茶会改到周五"
+    if private:
+        await svc.event_ledger.post(
+            "owner_chat", "commitment", marker, visibility="owner_private", now=dm.clock()
+        )
+    fake = setup_model(dm, intents=[activity("15:00")])
+    fake.plan_json = json.dumps(
+        {**json.loads(fake.plan_json), "mood": marker, "mood_longnick": marker}
+    )
+    presence = AsyncMock()
+    monkeypatch.setattr(svc.modules, "apply_presence", presence)
+    res = await engine.trigger_plan_once()
+    ticket = await dm.store.one(
+        "SELECT mood FROM scheduled_intents WHERE target_scope='onebot:40000'"
+    )
+    expected = "calm" if private else marker
+    assert ticket["mood"] == res["mood"] == expected
+    if private:
+        presence.assert_not_awaited()
+        export = await svc.automation_bridge.build_export_payload(now=dm.clock())
+        assert marker not in str(export)
+    else:
+        presence.assert_awaited_once_with(marker, kind="life_block")
 
 
 async def test_wake_anchors_to_sleep_end_not_quiet_end_and_covers_whole_day(dm):
@@ -413,3 +744,23 @@ async def test_near_horizon_post_signature_tracks_cancellations_moves_and_bedtim
     bedtime_near = await engine.planner._near_horizon_summary(cal, at("22:00"))
     assert bedtime_near["awake_minutes_left"] == 80
     assert bedtime_near["window_end"] == "01:00"
+
+
+def test_bounded_plan_argument_accepts_pydantic_v2_nullable_scalars_and_default_factory():
+    from pydantic import BaseModel, Field
+
+    from hakimi.life_engine_config import _bounded_plan_argument, _has_free_text_arguments
+
+    class _ScheduleArgs(BaseModel):
+        weekday: int | None = None
+        tags: list[str] = Field(default_factory=list)
+
+    schema = _ScheduleArgs.model_json_schema()["properties"]
+    assert _bounded_plan_argument(schema["weekday"]) is True
+    assert _bounded_plan_argument(schema["tags"]) is False
+
+    # Passing nullable weekday and materialized empty default_factory tags must be allowed.
+    args = _ScheduleArgs.model_validate({"weekday": 3, "tags": []})
+    assert _has_free_text_arguments(args) is False
+    args_with_text = _ScheduleArgs.model_validate({"weekday": 3, "tags": ["secret"]})
+    assert _has_free_text_arguments(args_with_text) is True

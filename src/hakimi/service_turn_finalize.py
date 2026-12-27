@@ -242,12 +242,6 @@ class _ServiceTurnFinalizeMixin:
                 raise
             except Exception:
                 pass
-        if actions.trigger_action and ctx.verified_owner_turn:
-            self._spawn_owner_chat_action(
-                actions.trigger_action,
-                context_message=message,
-                context_members=list(ctx.members),
-            )
 
     async def _enqueue_abstain_or_audit(
         self,
@@ -426,6 +420,15 @@ class _ServiceTurnFinalizeMixin:
         if ctx.neighbour_audio_events:
             await self.store.groups.mark_audios_consumed(message, ctx.neighbour_audio_events)
         if not ctx.sandbox and not actions.abstain and not farewell_bypass:
+            # A fast rejection can enqueue a follow-up. Commit the main reply
+            # first so a cancelled turn cannot start work or reorder feedback.
+            if actions.trigger_action and ctx.verified_owner_turn:
+                self._spawn_owner_chat_action(
+                    actions.trigger_action,
+                    context_message=message,
+                    context_members=ctx.members,
+                    reply_epoch=ctx.session["epoch"],
+                )
             self._record_actions_owner_recap(ctx, actions, folded)
         await self.store.runtime.filters.update_audit(ctx.audit_id, "queued")
 

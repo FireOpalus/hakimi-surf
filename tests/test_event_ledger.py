@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -13,6 +15,7 @@ from hakimi.app import create_app
 from hakimi.dual_memory import Extraction
 from hakimi.event_ledger import EventLedger
 from hakimi.life_engine import GROUP_SCRUBBED_INTENT_NOTE, LifeEngine
+from hakimi.memory_client import MemoryServiceError
 from hakimi.modules.actions import Action, ActionCall, NoArgs, Outcome
 from hakimi.modules.adapters import Sender
 from hakimi.modules.base import BaseModule, sanitize_sensor_text
@@ -58,6 +61,71 @@ class _FarmModule(BaseModule):
 
     async def _raw_sensor_summary(self) -> str:
         return "农场状态:" + self.fp
+
+
+async def test_settled_history_bounds_first_sort_and_continues_after_hidden_ties(settings, store):
+    now = _ts("2026-11-15T10:00")
+    ledger = EventLedger(settings, store, clock=lambda: now)
+    for i in range(8):
+        event = await ledger.post("shared" if i in (0, 6, 7) else "direct", "note", f"item{i}")
+        await ledger.consume(event.id, now=now)
+
+    sql = []
+    await store.db.set_trace_callback(sql.append)
+    try:
+        first = await ledger.read(limit=3, include_settled=True)
+    finally:
+        await store.db.set_trace_callback(None)
+    assert [item.summary for item in first] == ["item0", "item1", "item2"]
+    reads = [query for query in sql if "SELECT * FROM event_ledger" in query]
+    assert len(reads) == 1 and reads[0].endswith("LIMIT 3")
+
+    ledger.public_event_filter = lambda source, kind, payload: source != "direct"
+    visible = await ledger.read(limit=3, include_settled=True)
+    assert [item.summary for item in visible] == ["item0", "item6", "item7"]
+    assert await ledger.read(limit=5, include_settled=True) == visible
+
+
+async def test_directed_events_do_not_crowd_out_visible_ledger_results(settings, store):
+    now = _ts("2026-11-15T10:00")
+    ledger = EventLedger(settings, store, clock=lambda: now)
+    ledger.public_event_filter = lambda source, kind, payload: source != "direct"
+    rows = []
+    for i in range(14):
+        event = await ledger.post(
+            "direct" if i < 12 else "shared", "note", f"item{i}", now=now - 14 + i
+        )
+        rows.append(event.model_dump())
+    expected = ["item12", "item13"]
+    assert [i.summary for i in await ledger.read(limit=2)] == expected
+    assert [i.summary for i in (await ledger.planner_state(now))[0]] == expected
+
+    reader = AsyncMock()
+    reader.read_ledger.side_effect = lambda **kw: {"items": rows[: kw["limit"]], "due_digest": "ok"}
+    ledger._memory_client = SimpleNamespace(
+        world_enabled=True, owner_enabled=False, world_client=lambda: reader
+    )
+    assert [i.summary for i in await ledger.read(limit=2)] == expected
+    items, digest, _ = await ledger.planner_state(now)
+    assert [i.summary for i in items] == expected
+    # Local visibility filtering dropped hidden rows, so due_digest is recomputed
+    # strictly from the visible items rather than trusting the unfiltered remote digest.
+    assert digest and digest != "ok"
+    assert [c.kwargs["limit"] for c in reader.read_ledger.await_args_list] == [2, 50, 10, 50]
+    latest = await ledger.read(limit=1, include_settled=True, newest_first=True)
+    assert [item.summary for item in latest] == ["item13"]
+    assert reader.read_ledger.await_args.kwargs["limit"] == 50
+    assert "newest_first" not in reader.read_ledger.await_args.kwargs
+
+    first = {"items": [rows[-1], *rows[:9]], "due_digest": "valid", "next_upcoming": now + 10}
+    timeout = MemoryServiceError("timeout", transient=True)
+    reader.read_ledger.side_effect = [first, timeout, first, timeout]
+    assert [i.summary for i in await ledger.read(limit=2)] == ["item13"]
+    items, digest, upcoming = await ledger.planner_state(now)
+    assert [i.summary for i in items] == ["item13"]
+    assert digest and digest != "valid" and upcoming is None
+    reader.read_ledger.side_effect = [first, MemoryServiceError("forbidden", status_code=403)]
+    assert not await ledger.read(limit=2)
 
 
 async def test_event_ledger_encryption_and_privacy_isolation(settings, store):
@@ -556,7 +624,8 @@ async def test_transient_mc_session_recap_consumed_once_without_ledger_zombie(se
                 "duration_minutes": 15,
                 "players": ["M1haiier"],
                 "reason": "disconnect",
-                "summary": "MC游玩小记（15分钟）：见闻: 食物告急、意外阵亡",
+                "summary": "MC游玩小记（15分钟）：聊天: 私人聊天，见闻: 食物告急、意外阵亡",
+                "patrol_summary": "MC游玩小记（15分钟）：见闻: 食物告急、意外阵亡",
             },
             importance="normal",
             business_key="mc-recap:1700000100",
@@ -579,6 +648,7 @@ async def test_transient_mc_session_recap_consumed_once_without_ledger_zombie(se
             for ev in payload2["unconsumed_events"]
         )
         assert "pending_ledger_events" not in payload2
+        assert "私人聊天" not in str(payload2) and "M1haiier" not in str(payload2)
         assert await svc.world_state.unconsumed_events() == []
 
         # Subsequent automatic tick stays quiet (no unconsumable ledger zombie re-feeding planner)

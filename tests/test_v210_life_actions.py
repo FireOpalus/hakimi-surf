@@ -89,9 +89,9 @@ def test_registry_is_atomic_and_denies_unregistered_names():
 async def test_due_tickets_compare_and_swap_and_ambiguous_node_reply(settings, store):
     async with setup(settings, store) as (svc, wire, node):
         engine = svc.life_engine
-        ident = await svc.world_state.enqueue_intent(
-            ticket("mc.build_plan", arguments={"topic": "红石"})
-        )
+        public_plan = ticket("mc.build_plan", arguments={"topic": "红石"})
+        public_plan["gate_condition"] = {"private_note": False}
+        ident = await svc.world_state.enqueue_intent(public_plan)
         due = (await svc.world_state.list_due_intents(now=NOW))[0]
         node.responses["mc.dispatch_goal"] = Rejected("mc_rpc_timeout")
         results = await asyncio.gather(engine.jit.execute(due), engine.jit.execute(due))

@@ -54,7 +54,9 @@ from .protocol import (
 )
 
 if TYPE_CHECKING:
+    from ..platform_hooks import PlatformPolicyHooks
     from .bus import PluginBus
+    from .domain_bridge import DomainHook
 
 _RESERVED_DELIVERY_RPCS = _RESERVED_CONTROL_RPCS
 _MAX_PLUGIN_SONG_BLOB_BYTES = 25 * 1024 * 1024
@@ -128,6 +130,14 @@ class _PendingRpc:
     method: str
     delivery_id: str | None = None
     barrier_seq: int = 0
+    dispatched: bool = False
+
+
+@dataclass(slots=True)
+class _PendingChatReset:
+    config: RemoteChatConfig
+    reset_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    through: int | None = None
 
 
 @dataclass
@@ -144,12 +154,14 @@ class _PluginSession:
     connected_at: float
     last_seen_at: float
     proxy: RemoteModuleProxy | None = None
+    chat_hooks: PlatformPolicyHooks | None = None
     event_subscriptions: frozenset[str] = frozenset()
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending: dict[str, _PendingRpc] = field(default_factory=dict)
     domain_state: dict[str, Any] = field(default_factory=dict)
     inflight_node_calls: int = 0
     inflight_ai_calls: int = 0
+    syncing_chat: bool = False
     ready: bool = False
     closed: bool = False
     close_code: int = 1012
@@ -157,6 +169,11 @@ class _PluginSession:
     domain_completed_seq: int = 0
     domain_closed: bool = False
     _domain_waiters: list[tuple[int, asyncio.Future[None]]] = field(default_factory=list)
+
+    def can_request(self, method: str) -> bool:
+        return not self.closed and (
+            self.ready or (self.syncing_chat and method == CONFIG_UPDATE_RPC)
+        )
 
     def mark_domain_completed(self, seq: int) -> None:
         if seq > self.domain_completed_seq:
@@ -261,14 +278,26 @@ class RemoteModuleProxy(BaseModule):
         self.supports_quick_ack = bool({"quick_ack", "supports_quick_ack"} & cap_set)
         self.preferred_voice_format = voice_format or "ogg_opus"
         self.enabled = enabled
+        self.module_disable_seq = 0
         self._configuration_issue: str | None = configuration_issue
         self._remote_status: dict[str, Any] = (
             _sanitize_payload(initial_status, settings, dict_limit=64)
             if isinstance(initial_status, dict)
             else {}
         )
+        # A reconnect replays the SDK's cached hello, including the previous
+        # account. Only a live plugin.status can confirm the new transport.
+        self._verify_chat_identity = (
+            "chat_config_sync" in cap_set and "bot_id" in self._remote_status
+        )
+        if self._verify_chat_identity:
+            self._remote_status.update(connected=False, bot_id="", bot_username="")
         self._status_seq: int = 0
+        # Older plugins cannot establish continuity across connections.
+        self._session_revision = uuid.uuid4().hex
         self._remote_configs: dict[str, RemoteChatConfig] = {}
+        self._chat_config_acks: dict[str, bool] = {}
+        self._pending_resets: dict[str, _PendingChatReset] = {}
         self._last_sensor_summary: str = ""
         self._action_unavailable: dict[str, str] = {}
         self._current_activity: str | None = None
@@ -280,19 +309,47 @@ class RemoteModuleProxy(BaseModule):
         return self._configuration_issue
 
     def status_dict(self) -> dict[str, Any]:
-        return _sanitize_payload(self._remote_status, self.settings, dict_limit=64)
+        status = _sanitize_payload(self._remote_status, self.settings, dict_limit=64)
+        status.pop("env_contact_revision", None)
+        status.pop("config_reset_id", None)
+        return status
 
     def apply_remote_status(self, status: dict[str, Any]) -> None:
         """Apply a pushed `plugin.status` snapshot and advance the status sequence."""
         self._remote_status = _sanitize_payload(status, self.settings, dict_limit=64)
         self._status_seq += 1
+        reset_id = self._remote_status.pop("config_reset_id", None)
+        if (
+            reset_id
+            and self._remote_status.get("config_source") == "env"
+            and isinstance(self._remote_status.get("env_defaults"), dict)
+        ):
+            # Status and inbound chat share a FIFO queue. A matching status is
+            # the first point at which all pre-reset chat frames have drained,
+            # even if the separate RPC result is delayed or never arrives.
+            for platform in self.chat_platforms:
+                pending = self._pending_resets.get(platform)
+                if pending is not None and pending.reset_id == reset_id:
+                    self._pending_resets.pop(platform)
+                    self._chat_config_acks[platform] = True
+                    break
 
     def actions(self) -> tuple[Action, ...]:
         return self._actions
 
+    def _legacy_context_hook(self) -> DomainHook | None:
+        if "scoped_context" in self.capabilities:
+            return None
+        lookup = getattr(self._bus, "_get_domain_hook", None)
+        return lookup(self.module_id) if lookup else None
+
     async def _raw_sensor_summary(self) -> str:
         if "sensors" not in self._scopes:
             return ""
+        hook = self._legacy_context_hook()
+        if hook and hook.legacy_public_sensor:
+            # Never cache mixed-audience text, even for an RPC timeout fallback.
+            return hook.legacy_public_sensor(self.status_dict())
         if not self._session.ready or self._session.closed:
             return self._last_sensor_summary
         try:
@@ -330,6 +387,11 @@ class RemoteModuleProxy(BaseModule):
     def _effective_remote_config(
         self, platform: str, settings: Any = None
     ) -> RemoteChatConfig | None:
+        pending = self._pending_resets.get(platform)
+        if pending is not None:
+            if pending.through is None or self._session.domain_completed_seq < pending.through:
+                return pending.config
+            self._pending_resets.pop(platform)
         cfg = self._remote_configs.get(platform)
         if cfg is not None:
             return cfg
@@ -370,6 +432,7 @@ class RemoteModuleProxy(BaseModule):
         plat = self._resolve_chat_platform(platform)
         if not plat:
             return
+        self._pending_resets.pop(plat, None)
         if config is None:
             self._remote_configs.pop(plat, None)
             cache_remote_chat_config(self.settings, plat, None)
@@ -400,6 +463,12 @@ class RemoteModuleProxy(BaseModule):
         self._remote_status["allowed_groups_count"] = len(cfg.allowed_groups)
         self._remote_status["config_source"] = "admin"
 
+    def chat_config_confirmed(self, platform: str, saved: RemoteChatConfig | None) -> bool | None:
+        """Whether this session confirmed the saved policy. Initial env needs no push."""
+        if self._remote_configs.get(platform) != saved:
+            return False
+        return self._chat_config_acks.get(platform)
+
     async def push_config(
         self,
         config: RemoteChatConfig | dict[str, Any] | None,
@@ -409,11 +478,22 @@ class RemoteModuleProxy(BaseModule):
     ) -> bool:
         """Apply config locally and hot-push via `config.update` RPC when plugin is online."""
         plat = self._resolve_chat_platform(platform)
+        pending_reset = None
         if reset_to_env or config is None:
             self.apply_remote_config(None, platform=plat or None)
             params: dict[str, Any] = {"reset_to_env": True}
             if plat:
                 params["platform"] = plat
+                # Until reset is confirmed the peer may still admit its old allowlist.
+                # Keep this guard local to this proxy, never persist it as an override.
+                pending_reset = _PendingChatReset(
+                    RemoteChatConfig.from_untrusted(
+                        self._remote_status.get("env_defaults"), platform=plat
+                    )
+                )
+                self._pending_resets[plat] = pending_reset
+                if self._session.ready and "chat_config_sync" in self.capabilities:
+                    params["config_reset_id"] = pending_reset.reset_id
         else:
             cfg = (
                 config
@@ -423,7 +503,12 @@ class RemoteModuleProxy(BaseModule):
             self.apply_remote_config(cfg, platform=plat or None)
             params = cfg.to_rpc_params(platform=plat or None)
 
-        if not self._session.ready or self._session.closed:
+        # Local filtering must take effect immediately, even if the peer
+        # never receives the request. Only a matching reset marker or an
+        # applied RPC response confirms the plugin's state across admin GETs.
+        if plat:
+            self._chat_config_acks[plat] = False
+        if not self._session.can_request(CONFIG_UPDATE_RPC):
             return False
         seq_before = self._status_seq
         try:
@@ -440,8 +525,22 @@ class RemoteModuleProxy(BaseModule):
         if not isinstance(resp, dict) or not resp.get("ok", False):
             return False
         raw_res = resp.get("result") if "result" in resp else resp.get("data")
+        applied = raw_res.get("applied") if isinstance(raw_res, dict) else None
+        if applied is False or ("chat_config_sync" in self.capabilities and applied is not True):
+            return False
+        if plat:
+            self._chat_config_acks[plat] = True
+        if pending_reset is not None:
+            # Peers without a tagged status still need to drain older frames
+            # that a successful RPC can overtake on the way back to the host.
+            pending_reset.through = self._session.domain_enqueued_seq
         if isinstance(raw_res, dict) and isinstance(raw_res.get("status"), dict):
             incoming = _sanitize_payload(raw_res["status"], self.settings, dict_limit=64)
+            if self._verify_chat_identity:
+                # config.update confirms a policy, never an account. Its status
+                # snapshot may predate getMe, even if the response arrives later.
+                for key in ("connected", "bot_id", "bot_username"):
+                    incoming[key] = self._remote_status.get(key)
             if self._status_seq != seq_before:
                 # A fresher plugin.status frame arrived while config.update was in flight.
                 # Preserve the fresher runtime status (e.g. connected=True) and only overlay
@@ -457,7 +556,11 @@ class RemoteModuleProxy(BaseModule):
                 ):
                     if cfg_key in incoming:
                         self._remote_status[cfg_key] = incoming[cfg_key]
-                if plat and plat in self._remote_configs:
+                if (
+                    plat
+                    and plat in self._remote_configs
+                    and self._remote_configs[plat] == cached_remote_chat_config(self.settings, plat)
+                ):
                     self.apply_remote_config(self._remote_configs[plat], platform=plat)
             else:
                 if (
@@ -479,6 +582,35 @@ class RemoteModuleProxy(BaseModule):
         ident = str(self_id or "").strip() or self._bot_id()
         return super().channel_prompt(ident, plat)
 
+    def _env_contact_revision(self) -> str:
+        revision = self._remote_status.get("env_contact_revision")
+        if isinstance(revision, str) and re.fullmatch("[0-9a-f]{64}", revision):
+            return revision
+        return self._session_revision
+
+    def prepare_inbound(self, message: Message) -> Message:
+        """Preserve plugin-local DM admission separately from admin-granted access."""
+        if (
+            message.kind == "private"
+            and self._effective_remote_config(message.platform) is None
+            and self._remote_status.get("config_source") == "env"
+            and self._remote_status.get("owner_configured") is True
+            and owner_binding(self.settings, message.platform) is None
+        ):
+            # A plugin may permit a local contact without a kernel Owner binding.
+            # Do not infer that contact's identity or persist their ID in status.
+            env = RemoteChatConfig.from_untrusted(
+                self._remote_status.get("env_defaults"), platform=message.platform
+            )
+            if (
+                env.private_mode != "owner_and_allowlist"
+                or message.user_id not in env.allowed_users
+            ):
+                return message.model_copy(
+                    update={"plugin_env_revision": self._env_contact_revision()}
+                )
+        return message
+
     def authorize_chat(self, message: Message, settings: Any, *, bot_exempt: bool = False) -> bool:
         if (
             "chat" not in self._scopes
@@ -486,10 +618,18 @@ class RemoteModuleProxy(BaseModule):
             or not self._session.ready
             or self._session.closed
             or message.platform not in self.chat_platforms
+            or (self._verify_chat_identity and not self.chat_connected(message.platform))
             or message.user_id == message.bot_id
         ):
             return False
         if message.kind == "private" and message.conversation_id != message.user_id:
+            return False
+        current_bot = self._remote_status.get("bot_id")
+        if (
+            isinstance(current_bot, str)
+            and current_bot.strip()
+            and message.bot_id != current_bot.strip()
+        ):
             return False
         runtime = getattr(getattr(self._bus.store, "runtime", None), "identity", None) or getattr(
             self._bus.service, "identity", None
@@ -515,6 +655,18 @@ class RemoteModuleProxy(BaseModule):
                 or policy == "smart_reply"
             )
         cfg = self._effective_remote_config(message.platform, settings)
+        if cfg is None and isinstance(self._remote_status.get("env_defaults"), dict):
+            # Jobs and pending replies can outlive a reset and the WS session
+            # that admitted them. Recheck against the current environment.
+            if (
+                message.plugin_env_revision == self._env_contact_revision()
+                and self._remote_status.get("owner_configured") is True
+                and owner_binding(settings, message.platform) is None
+            ):
+                return True
+            cfg = RemoteChatConfig.from_untrusted(
+                self._remote_status["env_defaults"], platform=message.platform
+            )
         if cfg is not None:
             if bound_owner(message, settings):
                 return True
@@ -524,6 +676,14 @@ class RemoteModuleProxy(BaseModule):
         return True
 
     def chat_connected(self, platform: str) -> bool:
+        if self._verify_chat_identity:
+            bot = self._remote_status.get("bot_id")
+            if (
+                self._remote_status.get("connected") is not True
+                or not isinstance(bot, str)
+                or not bot.strip()
+            ):
+                return False
         return bool(
             self.enabled
             and "chat" in self._scopes
@@ -679,15 +839,28 @@ class RemoteModuleProxy(BaseModule):
         payload: dict[str, Any],
         *,
         before_send=None,
+        still_allowed: Callable[[], bool] | None = None,
         timeout: float | None = None,  # noqa: ASYNC109
     ) -> str:
+        if not self._session.ready:
+            raise Rejected("plugin_disconnected")
+        if self._session.closed:
+            raise Rejected("plugin_not_dispatched")
         delivery_id = uuid.uuid4().hex
+        disable_seq = self.module_disable_seq
         if before_send is not None:
             allowed = await _call_before_send(before_send, delivery_id)
             if not allowed:
                 raise Rejected("reply_invalidated")
-        if not self._session.ready or self._session.closed:
-            raise Rejected("plugin_disconnected")
+        if (
+            not self._session.ready
+            or self._session.closed
+            or not self.enabled
+            or self.module_disable_seq != disable_seq
+        ):
+            # The durable gate may have committed while the session closed.
+            # No delivery frame has reached the transport at this point.
+            raise Rejected("plugin_not_dispatched")
         params = {"delivery_id": delivery_id, **payload}
         try:
             resp = await self._bus._rpc(
@@ -696,11 +869,18 @@ class RemoteModuleProxy(BaseModule):
                 params,
                 timeout=timeout,
                 delivery_id=delivery_id,
+                **({"still_allowed": still_allowed} if still_allowed is not None else {}),
             )
         except asyncio.CancelledError:
             self._bus.uncertain_deliveries.append(delivery_id)
             raise
         except Rejected as exc:
+            if str(exc) in {
+                "plugin_not_dispatched",
+                "plugin_dispatch_revoked",
+                "reply_invalidated",
+            }:
+                raise
             self._bus.uncertain_deliveries.append(delivery_id)
             if str(exc) in {
                 "plugin_disconnected",
@@ -713,6 +893,13 @@ class RemoteModuleProxy(BaseModule):
             self._bus.uncertain_deliveries.append(delivery_id)
             raw_err = str(resp.get("error") or "")
             code = raw_err if _CODE_RE.fullmatch(raw_err) else "plugin_delivery_failed"
+            # Only the local transport can prove that the request never left.
+            if code in {
+                "plugin_not_dispatched",
+                "onebot_not_dispatched",
+                "plugin_dispatch_revoked",
+            }:
+                code = "plugin_delivery_uncertain"
             raise Rejected(code)
         res = resp.get("result") if "result" in resp else resp.get("data")
         msg_id = res.get("message_id") if isinstance(res, dict) else res
@@ -785,8 +972,9 @@ class RemoteModuleProxy(BaseModule):
         if not supports_blob:
             raise Rejected(too_large_error)
         if not self._session.ready or self._session.closed:
-            raise Rejected("plugin_disconnected")
+            raise Rejected("plugin_not_dispatched")
 
+        disable_seq = self.module_disable_seq
         upload_timeout = max(
             self._bus.rpc_timeout,
             blob_timeout
@@ -795,17 +983,30 @@ class RemoteModuleProxy(BaseModule):
         )
         loop = asyncio.get_running_loop()
         deadline = loop.time() + upload_timeout
-        blob_desc, uploaded_transfer_id = await self._bus._prepare_request_blob(
-            self._session,
-            raw_bytes,
-            rpc_params={"delivery_id": "0" * 32, **base_payload},
-            blob_mime_type=blob_mime_type,
-            blob_filename=blob_filename,
-            req_cap=blob_req_cap,
-            deadline=deadline,
-        )
+        try:
+            blob_desc, uploaded_transfer_id = await self._bus._prepare_request_blob(
+                self._session,
+                raw_bytes,
+                rpc_params={"delivery_id": "0" * 32, **base_payload},
+                blob_mime_type=blob_mime_type,
+                blob_filename=blob_filename,
+                req_cap=blob_req_cap,
+                deadline=deadline,
+            )
+        except Rejected as exc:
+            # Uploading chunks only stages bytes. No delivery RPC has been issued.
+            if str(exc) in {"plugin_disconnected", "plugin_rpc_timeout", "plugin_backpressure"}:
+                raise Rejected("plugin_not_dispatched") from None
+            raise
         blob_payload = {**base_payload, BLOB_FIELD: blob_desc}
         try:
+            if (
+                not self._session.ready
+                or self._session.closed
+                or not self.enabled
+                or self.module_disable_seq != disable_seq
+            ):
+                raise Rejected("plugin_not_dispatched")
             rem = max(5.0, deadline - loop.time())
             return await self._deliver_rpc(
                 method,
@@ -827,6 +1028,7 @@ class RemoteModuleProxy(BaseModule):
         *,
         reply_to: str | None = None,
         before_send=None,
+        still_allowed: Callable[[], bool] | None = None,
     ) -> str:
         if "chat" not in self._scopes or message.platform not in self.chat_platforms:
             raise Rejected("delivery_not_authorized")
@@ -839,6 +1041,7 @@ class RemoteModuleProxy(BaseModule):
                 "text": text,
             },
             before_send=before_send,
+            still_allowed=still_allowed,
         )
 
     async def send_voice(
@@ -1057,6 +1260,8 @@ class RemoteModuleProxy(BaseModule):
             if not allowed:
                 raise Rejected("reply_invalidated")
         if not self._session.ready or self._session.closed:
+            if before_send is not None:
+                raise Rejected("plugin_not_dispatched")
             return False
         try:
             resp = await self._bus._rpc(
@@ -1072,6 +1277,14 @@ class RemoteModuleProxy(BaseModule):
             )
         except asyncio.CancelledError:
             raise
+        except Rejected as exc:
+            if str(exc) in {
+                "plugin_not_dispatched",
+                "plugin_dispatch_revoked",
+                "reply_invalidated",
+            }:
+                raise
+            return False
         except Exception:
             return False
         if not isinstance(resp, dict) or not resp.get("ok", False):
@@ -1202,20 +1415,34 @@ class RemoteModuleProxy(BaseModule):
                 }
             return {}
         if "context_data" in self.capabilities and self._session.ready and not self._session.closed:
-            if "owner_context_only" in self.capabilities and message is not None:
-                if message.kind != "private" or not bound_owner(message, self.settings):
-                    return {}
+            params: dict[str, Any] = {"limit": int(limit), "now": float(now)}
+            owner_private = (
+                message is not None
+                and message.kind == "private"
+                and bound_owner(message, self.settings)
+            )
+            owner_only = "owner_context_only" in self.capabilities
+            if owner_only and message is not None and not owner_private:
+                return {}
+            if owner_only or "scoped_context" in self.capabilities:
+                params["audience"] = (
+                    "planner" if message is None else "owner_private" if owner_private else "public"
+                )
             try:
                 resp = await self._bus._rpc(
                     self._session,
                     "context.read",
-                    {"limit": int(limit), "now": float(now)},
+                    params,
                     timeout=min(self._bus.rpc_timeout, _SENSOR_RPC_TIMEOUT_SECONDS),
                 )
                 if resp.get("ok", True):
                     raw = resp.get("result") if "result" in resp else resp.get("data")
                     if isinstance(raw, dict):
-                        return _sanitize_payload(raw, self.settings)
+                        data = _sanitize_payload(raw, self.settings)
+                        hook = self._legacy_context_hook()
+                        if not owner_private and hook and hook.legacy_public_context:
+                            return hook.legacy_public_context(data)
+                        return data
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1406,13 +1633,20 @@ class RemoteModuleProxy(BaseModule):
         return self._parse_goal_result(resp)
 
     async def on_switch(self, service: Any) -> None:
+        if not self.enabled:
+            # A later re-enable cannot restore the authority of in-flight work.
+            self.module_disable_seq += 1
+            if self.chat_platforms:
+                self._bus._chat_transports.pop(self.module_id, None)
+        elif self.chat_platforms:
+            self._bus._chat_transports[self.module_id] = tuple(self.chat_platforms)
         if (
             not self.enabled
             and self.chat_platforms
             and hasattr(service, "store")
             and hasattr(service.store, "cancel_platform_work")
         ):
-            await service.store.cancel_platform_work(self.chat_platforms)
+            await self._bus._cancel_chat_work(self.chat_platforms)
         if not self.enabled and self.module_id == "minecraft":
             world = getattr(service, "world_state", None)
             if world is not None and hasattr(world, "experience"):
@@ -1432,10 +1666,19 @@ class RemoteModuleProxy(BaseModule):
                 ts = world.clock() if hasattr(world, "clock") else self._bus.clock()
                 await exp.bili_reading(False, ts)
         if self._session.ready and not self._session.closed:
-            await self._bus._send_frame(
-                self._session,
-                {"type": "module.switch", "enabled": bool(self.enabled)},
-            )
+            frame = {"type": "module.switch", "enabled": bool(self.enabled)}
+            try:
+                await self._bus._send_frame(self._session, frame, required=True)
+            except ConnectionError:
+                # Chat switches are idempotent. Retry the frame only, never the
+                # cancellation/cleanup above. A stale session must re-handshake.
+                if "chat_config_sync" in self.capabilities:
+                    try:
+                        await self._bus._send_frame(self._session, frame, required=True)
+                        return
+                    except ConnectionError:
+                        pass
+                await self._session.fiber.dispose()
 
     def admin_status(self, request: Any = None) -> dict[str, Any]:
         base = {

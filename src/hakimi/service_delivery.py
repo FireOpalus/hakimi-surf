@@ -12,19 +12,18 @@ from typing import Any
 
 from .bot_server import is_persona_owner
 from .memes import explicit_meme_request
-from .models import Message
+from .models import Message, delivery_guard
 from .modules.adapters import farewell_send_bypass
 from .outbound_actions import valid_receipt
 from .outgoing import (
+    ReplyDispatch,
     classify_delivery_rejection,
     deliver_actions,
-    extract_farewell_bypass_ids,
     is_affection_muted_only,
     numeric_reply_to_id,
     platform_supports_quick_ack,
     send_module_chat,
     send_platform_meme,
-    verify_farewell_bypass_users,
 )
 from .runtime_services import (
     clear_queue_wakeup,
@@ -365,35 +364,32 @@ class _ServiceDeliveryMixin:
         message: Message,
         participants: list[Message],
         delivery_epoch: int,
-        raw_bypass_ids: set[str],
+        dispatch: ReplyDispatch,
     ) -> Callable[[], Awaitable[bool]]:
         members = participants or [message]
 
         async def valid_after_delay() -> bool:
+            self.store.queue.check_reply_transport(reply, message.platform)
             if not chat_module(self.s, message.platform):
                 return False
             async with self.store.lock:
-                row = await self.store.one("SELECT status FROM outbox WHERE id=?", (reply["id"],))
-            if not row or row[0] != "sending":
+                row = await self.store.one(
+                    "SELECT status,expires FROM outbox WHERE id=?", (reply["id"],)
+                )
+            if not row or row["status"] != "sending":
                 return False
-            if (
-                not reply["proactive"]
-                and time.time() - message.created_at > self.s.event_ttl_seconds
+            if not reply["proactive"] and time.time() > min(
+                row["expires"], message.reply_deadline(self.s.event_ttl_seconds)
             ):
                 return False
-            if any(
-                self.hot.recalled(m) or any(self.hot.recalled(m, ref) for ref in m.reply_ids)
-                for m in members
-            ):
+            if await self.recalled(members):
                 return False
             if not await self.bot_guard.may_process(message, reply["id"]):
                 return False
-            _, bypass_uids = await verify_farewell_bypass_users(
-                self, [message, *members], raw_bypass_ids
-            )
-            return (
-                await session_epoch(self.sessions, message) == delivery_epoch
-            ) and self.batch_authorized(message, members, bypass_mute_user_ids=bypass_uids)
+            await dispatch.verify_bypass()
+            if await session_epoch(self.sessions, message) != delivery_epoch:
+                return False
+            return dispatch()
 
         return valid_after_delay
 
@@ -424,6 +420,7 @@ class _ServiceDeliveryMixin:
     ) -> tuple[dict[str, Any] | None, bool]:
         """Dispatch text on legacy outbox path; return ``(receipt, cancelled_unauthorized)``."""
         if message.platform not in {"onebot", "qq"}:
+            self.store.queue.check_reply_transport(reply, message.platform)
             module = chat_module(self.s, message.platform)
             has_body = bool(reply["text"]) or bool(
                 reply.get("meme_eligible") and reply.get("meme_tag")
@@ -520,7 +517,7 @@ class _ServiceDeliveryMixin:
         ):
             return False
         force_meme = explicit_meme_request(*(m.text for m in participants), message.text)
-        allowed = await self.memes.reserve_reply(
+        allowed = reply.get("_meme_reserved") or await self.memes.reserve_reply(
             self.store.session_scope(message),
             reply["id"],
             reply.get("meme_tag"),
@@ -528,6 +525,7 @@ class _ServiceDeliveryMixin:
         )
         if not allowed:
             return False
+        reply["_meme_reserved"] = True
         image_confirmed = False
         try:
             await self._sleep(0.6)
@@ -535,8 +533,8 @@ class _ServiceDeliveryMixin:
 
             async def image_still_allowed() -> bool:
                 return (
-                    await valid_after_delay()
-                    and await self.memes.get_base64(reply["meme_tag"]) == data
+                    await self.memes.get_base64(reply["meme_tag"]) == data
+                    and await valid_after_delay()
                 )
 
             if not (data and await image_still_allowed()):
@@ -569,6 +567,14 @@ class _ServiceDeliveryMixin:
                 )
         except asyncio.CancelledError:
             raise
+        except Rejected as exc:
+            if not text_confirmed and str(exc) in {
+                "plugin_not_dispatched",
+                "plugin_dispatch_revoked",
+                "reply_invalidated",
+            }:
+                raise
+            self.record("meme_send_failed")
         except Exception:
             self.record("meme_send_failed")
         return image_confirmed
@@ -624,11 +630,15 @@ class _ServiceDeliveryMixin:
         if reply_actions and not is_legacy_farewell_only:
             return await deliver_actions(self, reply)
 
+        with message.outbox_deadline(reply.get("video_deadline")):
+            return await self._deliver_legacy_reply(reply, message, reply_actions)
+
+    async def _deliver_legacy_reply(self, reply, message, reply_actions) -> bool:
         farewell_bypass = bool(reply_actions.get("farewell_bypass_mute")) and (
             await is_affection_muted_only(self, message)
         )
-        raw_bypass_ids = extract_farewell_bypass_ids(reply_actions, message)
         participants = [Message.model_validate(m) for m in reply.get("participants", [])]
+        dispatch = ReplyDispatch(self, reply, message, participants or [message])
         for original in participants or [message]:
             if self.bot_guard.known_bot(original):
                 await self.bot_guard.prepare(original)
@@ -647,12 +657,15 @@ class _ServiceDeliveryMixin:
         text_confirmed = False
         image_confirmed = False
         valid_after_delay = self._build_legacy_delivery_validator(
-            reply, message, participants, delivery_epoch, raw_bypass_ids
+            reply, message, participants, delivery_epoch, dispatch
         )
         current_at_targets = self._build_at_target_resolver(reply, message)
 
         try:
-            with farewell_send_bypass(message) if farewell_bypass else nullcontext():
+            with (
+                delivery_guard(dispatch),
+                farewell_send_bypass(message) if farewell_bypass else nullcontext(),
+            ):
                 await self.bot_guard.extend_cooldown(message, reply["id"], before_send=True)
                 receipt, cancelled_unauth = await self._dispatch_legacy_text(
                     reply,
@@ -661,6 +674,8 @@ class _ServiceDeliveryMixin:
                     current_at_targets=current_at_targets,
                 )
             if cancelled_unauth:
+                if dispatch.rejection_reason == "plugin_not_dispatched":
+                    raise Rejected("plugin_not_dispatched")
                 await self.store.finish_reply(reply["id"], "cancelled")
                 await self._finish_delivery_audit(reply, "cancelled", "unauthorized")
                 return True
@@ -677,20 +692,30 @@ class _ServiceDeliveryMixin:
                     await self.store.finish_reply(reply["id"], "cancelled")
                     await self._finish_delivery_audit(reply, "cancelled", "epoch_changed")
                     return True
-            image_confirmed = await self._deliver_legacy_meme(
-                reply,
-                message,
-                participants,
-                delivery_epoch,
-                text_confirmed=text_confirmed,
-                valid_after_delay=valid_after_delay,
-            )
+            with delivery_guard(dispatch):
+                image_confirmed = await self._deliver_legacy_meme(
+                    reply,
+                    message,
+                    participants,
+                    delivery_epoch,
+                    text_confirmed=text_confirmed,
+                    valid_after_delay=valid_after_delay,
+                )
             if not text_confirmed and not image_confirmed:
                 status = "cancelled"
         except asyncio.CancelledError:
             # Leave 'sending': startup recovery will mark it uncertain without resending.
             raise
         except Rejected as exc:
+            if (
+                str(exc) in {"plugin_dispatch_revoked", "reply_invalidated"}
+                and dispatch.rejection_reason
+            ):
+                exc = Rejected(dispatch.rejection_reason)
+            if str(exc) == "plugin_not_dispatched" and not (text_confirmed or image_confirmed):
+                if await self.store.queue.defer_unsubmitted_reply(reply):
+                    return True
+                exc = Rejected("reply_invalidated")
             status, detail, uncertain = classify_delivery_rejection(
                 exc, has_confirmed=(text_confirmed or image_confirmed)
             )

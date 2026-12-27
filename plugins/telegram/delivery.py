@@ -296,9 +296,19 @@ async def handle_typing_delivery(plugin: TelegramPlugin, params: dict[str, Any])
 
 async def handle_media_fetch(plugin: TelegramPlugin, params: dict[str, Any]) -> BlobResult:
     media_id = str(params.get("media_id") or "").strip()
-    if not media_id or media_id not in plugin._media_registry:
+    kind = params.get("kind")
+    if (
+        not media_id
+        or kind not in ("image", "audio", "file")
+        or not plugin._can_poll()
+        or plugin._media_grants is None
+        or not await plugin._media_grants.allows(kind, media_id)
+    ):
         raise PluginRpcError("media_not_found", "unknown or unallowlisted media_id")
-    kind, hint_name = plugin._media_registry[media_id]
+    # After a restart only the grant survives. Telegram supplies the file name.
+    hint_kind, hint_name = plugin._media_registry.get(media_id, ("", ""))
+    if hint_kind != kind:
+        hint_name = ""
     raw_cap = params.get("max_bytes")
     cap = (
         min(max(1, int(raw_cap)), _MAX_FETCH_BYTES)
@@ -377,11 +387,22 @@ async def handle_config_update(plugin: TelegramPlugin, params: dict[str, Any]) -
         plugin.memory_mirror_enabled = new_mirror
         plugin._config_source = "admin"
 
-    snapshot = plugin._status_snapshot(connected=plugin._tg_connected)
+    # A config update can arrive while the previous socket's identity is
+    # still cached or while this session is waiting to publish getMe.
+    snapshot = plugin._status_snapshot(
+        connected=plugin._tg_connected
+        and plugin._poll_welcome is getattr(plugin.client, "welcome_payload", None)
+    )
     if plugin.client.connected:
+        # Queue the reset marker before any newly admitted env-only DM. The
+        # kernel can then distinguish it from the previous admin allowlist.
+        reset_id = params.get("config_reset_id")
+        status = snapshot
+        if params.get("reset_to_env") is True and isinstance(reset_id, str):
+            status = {**snapshot, "config_reset_id": reset_id}
         with contextlib.suppress(Exception):
             await plugin.client.push_status(
-                snapshot,
+                status,
                 configuration_issue=plugin.client._configuration_issue,
             )
     else:

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .admin_common import body, domain_lock, require_component, service
+from .admin_common import body, domain_lock, publish_admin_change, require_component, service
 from .plugin_bus import (
     PLUGIN_ID_RE,
     RESERVED_PLUGIN_IDS,
@@ -158,33 +159,35 @@ async def plugins_update(request: Request, plugin_id: str):
     pid = _validate_path_plugin_id(plugin_id)
     value = await body(request, PluginUpdateBody)
     bus = _bus(request)
-    async with domain_lock(request, "plugins"):
-        try:
-            return await bus.update_plugin(
-                pid,
-                display_name=value.display_name,
-                scopes=value.scopes,
-                enabled=value.enabled,
-                node_region=value.node_region,
-            )
-        except Rejected as exc:
-            raise _http_from_rejected(exc) from None
+    update = partial(
+        bus.update_plugin,
+        pid,
+        display_name=value.display_name,
+        scopes=value.scopes,
+        enabled=value.enabled,
+        node_region=value.node_region,
+    )
+    try:
+        return await publish_admin_change(request, "plugins", update)
+    except Rejected as exc:
+        raise _http_from_rejected(exc) from None
 
 
 @router.post("/{plugin_id}/rotate")
 async def plugins_rotate_token(request: Request, plugin_id: str):
     pid = _validate_path_plugin_id(plugin_id)
     bus = _bus(request)
-    async with domain_lock(request, "plugins"):
-        try:
-            token, state = await bus.rotate_token(pid)
-        except Rejected as exc:
-            raise _http_from_rejected(exc) from None
-        return {
-            "plugin_id": pid,
-            "token": token,
-            "state": state,
-        }
+    try:
+        token, state = await publish_admin_change(
+            request, "plugins", partial(bus.rotate_token, pid)
+        )
+    except Rejected as exc:
+        raise _http_from_rejected(exc) from None
+    return {
+        "plugin_id": pid,
+        "token": token,
+        "state": state,
+    }
 
 
 @router.post("/{plugin_id}/disconnect")
@@ -202,8 +205,7 @@ async def plugins_disconnect(request: Request, plugin_id: str):
 async def plugins_delete(request: Request, plugin_id: str):
     pid = _validate_path_plugin_id(plugin_id)
     bus = _bus(request)
-    async with domain_lock(request, "plugins"):
-        try:
-            return await bus.delete_plugin(pid)
-        except Rejected as exc:
-            raise _http_from_rejected(exc) from None
+    try:
+        return await publish_admin_change(request, "plugins", partial(bus.delete_plugin, pid))
+    except Rejected as exc:
+        raise _http_from_rejected(exc) from None

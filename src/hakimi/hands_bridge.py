@@ -8,6 +8,9 @@ with that `reply_scope`, this hook delivers the summary straight back to that ex
 or Owner DM via `speak_proactive` (preserving public group persona with zero
 private-memory leakage), pulls any bounded outbox artifacts via `hands.artifacts.fetch`,
 and consumes the ledger row on success.
+
+New planner-owned tasks return only through the planner's private ledger.
+Unscoped legacy and admin tasks never infer planner ownership.
 """
 
 from __future__ import annotations
@@ -16,15 +19,34 @@ import asyncio
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from pathlib import PurePosixPath
 from typing import Any
 
+from hakimi_plugin_sdk.hands_privacy import detect_sensitive_goal
+from hakimi_plugin_sdk.hands_results import hands_failure_flags
+
 from .bot_server import is_persona_owner
+from .memory_client import MemoryServiceError
+from .models import delivery_guard
 from .modules.actions import ActionCall, NoArgs
 from .modules.base import sanitize_sensor_text
 from .outgoing import send_platform_document, send_platform_image
-from .plugin_bus import DomainHook, register_default_domain_hook
-from .security import Rejected, authorize, clean_text, configured_secrets
+from .plugin_bus import (
+    _MAX_KV_VALUE_BYTES,
+    DomainHook,
+    OwnerChatPolicy,
+    StateFallbackProvider,
+    register_default_domain_hook,
+)
+from .security import (
+    Rejected,
+    authorize,
+    clean_text,
+    configured_secrets,
+    redact_secrets,
+    safe_output,
+)
 from .social_speak import resolve_social_message, speak_proactive
 
 log = logging.getLogger("hakimi")
@@ -149,7 +171,45 @@ def _parse_artifacts(raw_artifacts: Any, settings: Any) -> list[dict[str, Any]]:
     return parsed
 
 
-def _select_trigger_message(*, event_type: str, private_owner: bool) -> str:
+def _failure_state(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep typed radar failure details on both private and direct return paths."""
+    if event_type != "hands_task_failed":
+        return {}
+    state: dict[str, Any] = hands_failure_flags(
+        payload.get("error"), not_submitted=payload.get("not_submitted")
+    )
+    if not payload.get("topic_key"):
+        return state
+    if isinstance(payload.get("auto_paused"), bool):
+        state["auto_paused"] = payload["auto_paused"]
+    count = payload.get("consecutive_failures")
+    if type(count) is int and 0 < count <= 1_000_000:
+        state["consecutive_failures"] = count
+    return state
+
+
+def _select_trigger_message(
+    *,
+    event_type: str,
+    private_owner: bool,
+    auto_paused: bool,
+    unconfirmed: bool = False,
+    not_submitted: bool = False,
+) -> str:
+    if event_type == "hands_task_failed":
+        audience = "用私聊口吻" if private_owner else "保持公开群聊口吻，不要泄露任何私密记忆，"
+        status = "执行结果未确认" if unconfirmed else "执行失败"
+        if not_submitted:
+            status = "准备失败，本次任务未提交执行"
+        next_step = "请先核对执行记录，避免重复提交。" if unconfirmed else ""
+        if auto_paused:
+            next_step += "明确说明周期专题已自动暂停，恢复订阅后才会继续定时巡查。"
+        elif not unconfirmed:
+            next_step = "询问是否需要重试。"
+        return (
+            f"[系统任务通知。请{audience}简短说明{status}和可确认的原因。"
+            f"{next_step}不要编造调研结论，不要把 abstain 设为 true]"
+        )
     if event_type == "hands_topic_updated":
         return (
             _HANDS_TOPIC_UPDATE_TRIGGER_OWNER
@@ -164,6 +224,7 @@ async def _deliver_hands_artifacts(
     bus: Any,
     target_msg: Any,
     artifacts: list[dict[str, Any]],
+    still_allowed: Callable[[], bool],
 ) -> None:
     if not artifacts:
         return
@@ -174,14 +235,14 @@ async def _deliver_hands_artifacts(
     )
     if effective_bus is None or not hasattr(effective_bus, "invoke_rpc_blob"):
         return
-    if not authorize(target_msg, service.s):
-        return
 
     async def _still_ok() -> bool:
-        return bool(authorize(target_msg, service.s))
+        return still_allowed()
 
     settings = getattr(service, "s", None)
     for item in artifacts[:_MAX_HANDS_ARTIFACTS]:
+        if not still_allowed():
+            return
         aid = str(item.get("artifact_id") or "").strip()
         item_kind = str(item.get("kind") or "document").strip().lower()
         if not aid:
@@ -214,26 +275,27 @@ async def _deliver_hands_artifacts(
                 or getattr(res, "blob_mime_type", "")
                 or item.get("mime_type")
             )
-            if eff_kind == "image":
-                await send_platform_image(
-                    service,
-                    target_msg,
-                    bytes(raw_blob),
-                    mime_type=eff_mime,
-                    filename=eff_filename or "artifact.png",
-                    before_send=_still_ok,
-                    proactive=True,
-                )
-            else:
-                await send_platform_document(
-                    service,
-                    target_msg,
-                    bytes(raw_blob),
-                    filename=eff_filename or "artifact.bin",
-                    mime_type=eff_mime,
-                    before_send=_still_ok,
-                    proactive=True,
-                )
+            with delivery_guard(still_allowed):
+                if eff_kind == "image":
+                    await send_platform_image(
+                        service,
+                        target_msg,
+                        bytes(raw_blob),
+                        mime_type=eff_mime,
+                        filename=eff_filename or "artifact.png",
+                        before_send=_still_ok,
+                        proactive=True,
+                    )
+                else:
+                    await send_platform_document(
+                        service,
+                        target_msg,
+                        bytes(raw_blob),
+                        filename=eff_filename or "artifact.bin",
+                        mime_type=eff_mime,
+                        before_send=_still_ok,
+                        proactive=True,
+                    )
             log.info(
                 "event=hands_artifact_delivered scope_kind=%s kind=%s status=done",
                 target_msg.kind,
@@ -274,6 +336,140 @@ def _is_target_session_busy(service: Any, target_msg: Any) -> bool:
     return False
 
 
+_HANDS_SOURCES = {
+    "hands_sessions_v1": ("active_tasks", "task_id"),
+    "hands_radar_v1": ("topics", "topic_key"),
+}
+
+
+def hidden_hands_text(value: str, settings) -> bool:
+    if not value:
+        return False
+    return (
+        detect_sensitive_goal(value) is not None
+        or redact_secrets(value, settings) != value
+        or "[REDACTED]" in sanitize_sensor_text(value, settings, max_tokens=4096)
+    )
+
+
+def mask_hands_history(row: dict, settings) -> None:
+    # The same task can have independent copies in the session registry,
+    # the completion history and the radar. Inspect each before truncation.
+    for field in ("title", "summary", "error", "last_summary", "last_error"):
+        value = row.get(field)
+        if isinstance(value, str) and hidden_hands_text(value, settings):
+            row[field] = "[已隐去]"
+
+
+def _filter_hands_state(bus, key, value):
+    """Filter the decrypted read before a restored timer can use host-only secrets."""
+    if key not in _HANDS_SOURCES or not isinstance(value, dict):
+        return value
+    for collection in ("topics", "active_tasks", "recent_completed"):
+        rows = value.get(collection)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            mask_hands_history(row, bus.s)
+            if key == "hands_radar_v1" and (
+                row.get("title") == "[已隐去]"
+                or hidden_hands_text(str(row.get("goal") or ""), bus.s)
+            ):
+                # Keep the identity, audience and schedule available for
+                # removal. Never let a derived title restore a hidden goal.
+                row.update(goal="[已隐去]", title="[已隐去]", enabled=False)
+    return value
+
+
+async def _track_hands_sources(_bus, session, key, value):
+    """Preserve a delivery token only while the same task or subscription remains authorized."""
+    if key not in _HANDS_SOURCES:
+        return
+    collection, field = _HANDS_SOURCES[key]
+    items = value.get(collection) if isinstance(value, dict) else None
+    previous = session.domain_state.get(key, {})
+    current = {}
+    for item in items if isinstance(items, list) else ():
+        if not isinstance(item, dict) or not isinstance(ident := item.get(field), str):
+            continue
+        # Retain no report or task contents. Updating unrelated work and saving
+        # post-notification metadata must leave this result deliverable.
+        policy = (
+            item.get("reply_scope"),
+            item.get("enabled", True),
+            item.get("planner_owned", False),
+            # Replacing the goal under the same topic key supersedes a report
+            # still being composed. Keep no copy of the private goal.
+            hash(str(item.get("goal", ""))) if key == "hands_radar_v1" else None,
+        )
+        prior = previous.get(ident)
+        current[ident] = prior if prior and prior[0] == policy else (policy, object())
+    session.domain_state[key] = current
+
+
+async def _clear_hands_sources(_bus, session, key):
+    if key in _HANDS_SOURCES:
+        session.domain_state.pop(key, None)
+    return False
+
+
+def _hands_source_check(
+    bus, session, payload, *, check_destination: bool = False
+) -> Callable[[], bool] | None:
+    scope = payload.get("reply_scope")
+    planner_owned = payload.get("planner_owned") is True
+    if not scope and not planner_owned:
+        return None
+    if scope is not None and scope != "" and (not isinstance(scope, str) or len(scope) > 128):
+        return lambda: False
+    target = (
+        resolve_social_message(bus.service, scope, event_id="hands_queued", created_at=bus.clock())
+        if isinstance(scope, str) and scope
+        else None
+    )
+    if check_destination and (not scope or target is None):
+        return lambda: False
+    queue = bus.service.store.queue
+    enforce_dest = target is not None and (check_destination or target.kind == "group")
+    epoch = queue.platform_epoch(target.platform) if enforce_dest and target is not None else None
+    destination = (
+        bus.service.modules.chat_platforms.get(target.platform)
+        if enforce_dest and target is not None
+        else None
+    )
+    proxy = getattr(session, "proxy", None)
+    enabled = getattr(proxy, "enabled", True)
+    disable_seq = getattr(proxy, "module_disable_seq", 0)
+    state = getattr(session, "domain_state", {})
+    key, ident = "", ""
+    if "scheduled" in payload and payload.get("topic_key"):
+        key, ident = "hands_radar_v1", str(payload["topic_key"])
+    elif payload.get("mode") == "task":
+        key, ident = "hands_sessions_v1", str(payload.get("task_id") or "")
+    source = state.get(key, {}).get(ident)
+
+    def current() -> bool:
+        if not (
+            enabled
+            and not getattr(session, "closed", False)
+            and getattr(session, "ready", True)
+            and getattr(proxy, "enabled", True)
+            and getattr(proxy, "module_disable_seq", 0) == disable_seq
+            and (source is None or state.get(key, {}).get(ident) is source)
+        ):
+            return False
+        if enforce_dest and target is not None:
+            return (
+                queue.platform_epoch(target.platform) == epoch
+                and bus.service.modules.chat_platforms.get(target.platform) is destination
+            )
+        return True
+
+    return current
+
+
 async def _deliver_hands_direct_reply(
     service: Any,
     *,
@@ -285,7 +481,10 @@ async def _deliver_hands_direct_reply(
     clock_fn: Any,
     bus: Any = None,
     artifacts: list[dict[str, Any]] | None = None,
+    source_current: Callable[[], bool] | None = None,
 ) -> None:
+    if source_current is not None and not source_current():
+        return
     now = float(clock_fn()) if callable(clock_fn) else 0.0
     delivery_id = f"hands_direct_{uuid.uuid4().hex[:10]}"
     target_msg = resolve_social_message(
@@ -315,7 +514,21 @@ async def _deliver_hands_direct_reply(
         )
         return
 
+    queue = service.store.queue
+    platform = target_msg.platform
+    platform_epoch = queue.platform_epoch(platform)
+
+    def current_grants() -> bool:
+        return (
+            (source_current is None or source_current())
+            and queue.platform_epoch(platform) == platform_epoch
+            and modules.chat_platforms.get(platform) is mod
+            and mod.chat_connected(platform)
+        )
+
     for attempt in range(_BUSY_RETRY_ATTEMPTS):
+        if not current_grants():
+            return
         if not _is_target_session_busy(service, target_msg):
             break
         if attempt + 1 < _BUSY_RETRY_ATTEMPTS:
@@ -328,7 +541,12 @@ async def _deliver_hands_direct_reply(
         event_id=f"hands:{delivery_id}",
         created_at=now,
     )
-    if target_msg is None or not authorize(target_msg, service.s):
+    if (
+        not current_grants()
+        or target_msg is None
+        or target_msg.platform != platform
+        or not authorize(target_msg, service.s)
+    ):
         return
 
     private_owner = target_msg.kind == "private" and is_persona_owner(target_msg, service.s)
@@ -344,10 +562,31 @@ async def _deliver_hands_direct_reply(
         "trigger_message": _select_trigger_message(
             event_type=event_type,
             private_owner=private_owner,
+            auto_paused=evidence_payload.get("auto_paused") is True,
+            unconfirmed=evidence_payload.get("result_unconfirmed") is True,
+            not_submitted=evidence_payload.get("not_submitted") is True,
         ),
         "intent_note": {"note": intent_note},
         "gate_condition": {},
     }
+
+    def still_allowed() -> bool:
+        # A group can still accept replies to incoming messages after it
+        # opts out of proactive delivery. Re-resolve the original destination
+        # after generation and each file download, including the bot identity.
+        if not current_grants():
+            return False
+        current = resolve_social_message(
+            service, reply_scope, event_id=target_msg.event_id, created_at=now
+        )
+        return (
+            current is not None
+            and current.session_parts(service.s.namespace)
+            == target_msg.session_parts(service.s.namespace)
+            and current.user_id == target_msg.user_id
+            and authorize(current, service.s)
+        )
+
     call = ActionCall(
         ticket=ticket,
         args=NoArgs(),
@@ -357,7 +596,7 @@ async def _deliver_hands_direct_reply(
             "source_module": "hands",
             "payload": evidence_payload,
         },
-        still_allowed=lambda: bool(authorize(target_msg, service.s)),
+        still_allowed=still_allowed,
     )
     try:
         outcome = await speak_proactive(service, target_msg, call)
@@ -379,9 +618,17 @@ async def _deliver_hands_direct_reply(
     )
     if outcome.status == "done":
         if artifacts:
-            await _deliver_hands_artifacts(service, bus, target_msg, list(artifacts))
+            await _deliver_hands_artifacts(service, bus, target_msg, list(artifacts), still_allowed)
         if business_key:
             ledger = getattr(service, "event_ledger", None)
+            # Hosts with public-event filtering never post a private result
+            # to the public ledger. Older local bridges can still have a
+            # pending row. Never send a private business key to a remote ledger.
+            if target_msg.kind != "group" and (
+                callable(getattr(bus, "allows_public_event", None))
+                or getattr(ledger, "is_remote", True)
+            ):
+                return
             if ledger is not None and hasattr(ledger, "consume"):
                 ledger_ref = (
                     business_key if business_key.startswith("hands:") else f"hands:{business_key}"
@@ -400,6 +647,49 @@ async def _deliver_hands_direct_reply(
                     pass
 
 
+async def _post_planner_result(
+    bus: Any, event_type: str, payload: dict[str, Any], frame: dict[str, Any]
+) -> None:
+    """Return a planner-initiated run privately without granting Hands ledger access."""
+    ledger = getattr(bus.service, "event_ledger", None)
+    key, summary = frame.get("business_key"), frame.get("summary")
+    if (
+        ledger is None
+        or frame.get("write_ledger") is not True
+        or not isinstance(key, str)
+        or not key.startswith("hands:")
+        or not isinstance(summary, str)
+    ):
+        return
+    now = bus.clock()
+    # Only the planner can settle this memo. Its future due time also wakes
+    # the planner, unlike a self-memo posted for the current planning turn.
+    ref = bus.service.store.vault.digest("hands-planner", key)[:24]
+    evidence = {
+        k: payload[k] for k in ("task_id", "topic_key", "error") if isinstance(payload.get(k), str)
+    }
+    evidence.update(_failure_state(event_type, payload))
+    if evidence.get("result_unconfirmed"):
+        summary = f"执行结果未确认（{evidence['error']}），请先核对执行记录，避免重复派单。"
+        if evidence.get("auto_paused"):
+            summary += "专题已自动暂停。"
+    try:
+        await ledger.post(
+            "planner",
+            event_type,
+            safe_output(summary, bus.all_secrets(), limit=420),
+            payload=evidence,
+            target_module="planner",
+            dedupe_key=f"hands:{ref}",
+            visibility="owner_private",
+            now=now,
+            due_at=now + 1,
+        )
+    except (MemoryServiceError, PermissionError, Rejected, ValueError) as exc:
+        # The owner ledger may not be configured. Never fall back to a public event.
+        log.warning("event=hands_planner_result_skipped reason=%s", type(exc).__name__)
+
+
 async def _hands_on_world_event(
     bus: Any,
     session: Any,
@@ -408,6 +698,10 @@ async def _hands_on_world_event(
     frame: dict[str, Any],
 ) -> None:
     if event_type not in _HANDS_DIRECT_EVENTS:
+        return
+    if raw_payload.get("planner_owned") is True:
+        if "reply_scope" not in raw_payload:
+            await _post_planner_result(bus, event_type, raw_payload, frame)
         return
     raw_scope = str(raw_payload.get("reply_scope") or "").strip()
     if not raw_scope:
@@ -473,10 +767,23 @@ async def _hands_on_world_event(
         )
     else:
         evidence_payload["error"] = clean_error or "execution_failed"
-        intent_note = (
-            f"BOISER 刚才委托的调研任务「{title}」后台执行失败（{evidence_payload['error']}），"
-            "请简短如实告知并询问是否重试"
-        )
+        evidence_payload.update(_failure_state(event_type, raw_payload))
+        kind = "周期专题雷达" if topic_key else "调研任务"
+        unconfirmed = evidence_payload.get("result_unconfirmed") is True
+        status = "执行结果未确认" if unconfirmed else "执行失败"
+        if evidence_payload.get("not_submitted"):
+            status = "准备失败，本次任务未提交执行"
+        intent_note = f"{kind}「{title}」{status}（{evidence_payload['error']}）。"
+        if unconfirmed:
+            intent_note += "请先核对执行记录，避免重复提交。"
+        if evidence_payload.get("auto_paused"):
+            count = evidence_payload.get("consecutive_failures")
+            failures = f"连续失败 {count} 次" if count else "连续失败达到上限"
+            if unconfirmed:
+                failures = f"连续 {count} 次未取得结果" if count else "连续未取得结果"
+            intent_note += f"{failures}，已自动暂停。请告知需恢复订阅才能继续定时巡查。"
+        elif not unconfirmed:
+            intent_note += "请简短如实告知并询问是否重试。"
 
     coro = _deliver_hands_direct_reply(
         service,
@@ -488,6 +795,7 @@ async def _hands_on_world_event(
         clock_fn=getattr(bus, "clock", None),
         bus=bus,
         artifacts=artifacts,
+        source_current=_hands_source_check(bus, session, raw_payload, check_destination=True),
     )
     bg_fn = getattr(service, "background", None)
     if callable(bg_fn):
@@ -496,11 +804,48 @@ async def _hands_on_world_event(
         asyncio.create_task(coro)
 
 
+def _allow_public_event(bus: Any, event_type: str, payload: dict[str, Any]) -> bool:
+    # Direct results can contain owner attachments, task names and research excerpts.
+    # An absent, stale or unresolvable destination is never evidence of a public request.
+    if event_type not in _HANDS_DIRECT_EVENTS:
+        return True
+    scope = payload.get("reply_scope")
+    if payload.get("planner_owned") is True or not isinstance(scope, str) or not scope:
+        return False
+    target = resolve_social_message(
+        bus.service, scope, event_id="hands_public_check", created_at=bus.clock()
+    )
+    return target is not None and target.kind == "group" and authorize(target, bus.s)
+
+
+def _owner_chat_policy(action: str, args: dict[str, Any]) -> OwnerChatPolicy:
+    # A push opt-out must not prevent the originating chat from stopping
+    # existing work. Starting, resuming and running still need a destination.
+    stopping = action == "hands.close_task" or (
+        action == "hands.unsubscribe_topic" and args.get("action", "delete") in ("pause", "delete")
+    )
+    return OwnerChatPolicy(
+        requires_delivery=not stopping, accepts_attachments=action == "hands.dispatch"
+    )
+
+
 def build_hands_domain_hook() -> DomainHook:
     """Build the modular `PluginBus` DomainHook for the Hermes `hands` plugin."""
     return DomainHook(
         plugin_id="hands",
+        # With 20 active tasks and 20 topics even the recovery metadata can
+        # outgrow the legacy limit. Leave every other plugin's budget unchanged.
+        state_fallback=StateFallbackProvider(
+            plugin_id="hands",
+            max_kv_value_bytes=_MAX_KV_VALUE_BYTES,
+            on_state_set=_track_hands_sources,
+            on_state_delete=_clear_hands_sources,
+            filter_stored_state=_filter_hands_state,
+        ),
         on_world_event=_hands_on_world_event,
+        world_event_guard=_hands_source_check,
+        owner_chat_policy=_owner_chat_policy,
+        allow_public_event=_allow_public_event,
     )
 
 

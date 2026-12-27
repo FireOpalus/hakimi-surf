@@ -141,7 +141,7 @@ class MinecraftPlugin(
             display_name="Minecraft",
             description="游戏连接、活动目标与建造计划",
             scopes=scopes,
-            capabilities=("context_data",),
+            capabilities=("context_data", "scoped_context"),
             node_region="CN",
             admin_panel="minecraft",
             attention_level="HIGH",

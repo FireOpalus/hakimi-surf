@@ -191,6 +191,80 @@ class _CapturingSpeakGateway(FakeGateway):
         return self.reply_text
 
 
+async def test_directed_results_skip_resonance_before_probing(settings, store):
+    now = [_ts(15)]
+    svc, _ = await _make_service(settings, store, now_ref=now)
+    embedder = _SpyEmbedder()
+    svc.share_resonance = ShareResonanceEngine(svc, embedder=embedder, clock=lambda: now[0])
+    try:
+        for source in ("hands", "sample"):
+            await svc.world_state.publish_event(
+                source,
+                "hands_task_completed" if source == "hands" else "completed",
+                {"title": "仅原群接收", "reply_scope": "onebot:50000"},
+                importance="high",
+                now=now[0],
+            )
+        await asyncio.gather(*list(svc.background_tasks))
+        assert not embedder.calls
+        # Ordinary high-priority discoveries must still reach the same subscriber.
+        await svc.world_state.publish_event(
+            "sample", "discovery", {"title": "公开见闻"}, importance="high", now=now[0]
+        )
+        await asyncio.gather(*list(svc.background_tasks))
+        assert len(embedder.calls) == 1 and "公开见闻" in embedder.calls[0]["text"]
+    finally:
+        await svc.stop()
+
+
+@pytest.mark.parametrize("queued", [True, False])
+async def test_legacy_direct_result_cannot_reach_another_chat(settings, store, monkeypatch, queued):
+    now = [_ts(15)]
+    gw = _CapturingSpeakGateway()
+    svc, engine = await _make_service(settings, store, now_ref=now, gateway=gw, groups={"40000"})
+    scope = "onebot:40000"
+    memories = _SpyDualMemory(
+        {scope: [{"id": "m1", "source": "chronicle", "text": "红石电梯", "score": 0.95}]}
+    )
+    resonance = ShareResonanceEngine(svc, dual_memory=memories, clock=lambda: now[0])
+    svc.share_resonance = resonance
+    try:
+        if queued:
+            _seed_active_group(svc, "40000", now[0])
+        # The previous host materialized a group share from a private Hands result.
+        # Its sealed snapshot carries the source and type but no reply_scope.
+        with monkeypatch.context() as previous:
+            previous.setattr(svc.world_state, "public_event_filter", None)
+            hits = await resonance.on_public_experience(
+                source="hands",
+                event_type="hands_task_completed",
+                title="红石电梯私人报价",
+                summary="定向结果",
+                source_event_id="old-hands-result",
+                novelty=0.9,
+                now=now[0],
+            )
+        assert len(hits) == 1 and hits[0]["enqueued"] is queued
+        assert not await resonance.pending_for_context(scope, now=now[0])
+        if queued:
+            tick = await engine.tick_gatekeeper_once(now=now[0] + 2)
+            assert tick["outcomes"] == {"gated_skip": 1}
+            ticket = await store.one(
+                "SELECT result_reason FROM scheduled_intents WHERE id=?", (hits[0]["intent_id"],)
+            )
+            assert ticket["result_reason"] == "resonance_share_unavailable"
+        else:
+            _seed_active_group(svc, "40000", now[0])
+            assert not await resonance.pop_due_shares(scope, now=now[0] + 2)
+            row = await store.one(
+                "SELECT status FROM pending_shares WHERE id=?", (hits[0]["share_id"],)
+            )
+            assert row["status"] == "dismissed"
+        assert not any(call[0] == "generate" for call in gw.calls)
+    finally:
+        await svc.stop()
+
+
 # ---------------------------------------------------------------------------
 # 1. Strict One-Way Privacy Isolation + Vault Encryption + Scope Binding
 # ---------------------------------------------------------------------------

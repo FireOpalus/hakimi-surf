@@ -26,6 +26,90 @@ from .security import Rejected, clean_text, safe_output
 class RemoteBiliWatcherHistoryMixin:
     """Video public material, cover thumbnails, and KV/legacy watched-history lookups."""
 
+    async def public_patrol_snapshot(
+        self, *, now: float
+    ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+        """Read the remote plugin's local cache without RPC. None means no KV seed yet."""
+        missing = object()
+        raw_runs = await self._kv_get("recent_runs", missing=missing)
+        runs = None if raw_runs is missing else []
+        if isinstance(raw_runs, list):
+            runs = []
+            for row in raw_runs:
+                if (
+                    not isinstance(row, dict)
+                    or (created := _finite_float(row.get("created"))) is None
+                ):
+                    continue
+                run = {k: row.get(k) or "" for k in ("id", "day", "slot", "status", "reason")}
+                run["created"] = created
+                runs.append(run)
+            runs.sort(key=lambda row: row["created"], reverse=True)
+            runs = runs[:10]
+
+        index = await self._kv_get("watched_index", missing=missing)
+        if index is missing:
+            return None, runs
+        if not isinstance(index, dict) or not isinstance(index.get("items"), dict):
+            return [], runs
+
+        def public(meta: dict[str, Any]) -> bool:
+            if "private_scope" in meta or "private_expires_at" in meta:
+                if (
+                    not meta.get("private_scope")
+                    or _finite_float(meta.get("private_expires_at")) is None
+                ):
+                    return False
+            return _private_priority_visible(meta, session_scope="", now=now)[0]
+
+        eligible = {
+            bv: item
+            for bv, item in index["items"].items()
+            if BVID_RE.fullmatch(bv)
+            and isinstance(item, dict)
+            and item.get("status") == "done"
+            and item.get("has_summary", True)
+            and public(item)
+        }
+        blocked = await self._active_private_priority_map(now)
+        ordered = sorted(
+            eligible.keys() - blocked.keys(),
+            key=lambda bv: (_finite_float(eligible[bv].get("created")) or 0.0, bv),
+            reverse=True,
+        )
+        # The index and documents are written separately. Recheck the document itself
+        # and batch the bounded reads so a missing/corrupt document cannot cause N+1 RPCs.
+        history = []
+        for start in range(0, len(ordered), 15):
+            batch = ordered[start : start + 15]
+            keys = tuple(f"watched.{bv}" for bv in batch)
+            slots = ",".join("?" for _ in keys)
+            async with self.store.lock:
+                rows = await self.store.all(
+                    "SELECT state_key, payload FROM plugin_kv_state "
+                    f"WHERE plugin_id='bilibili_surf' AND state_key IN ({slots})",
+                    keys,
+                )
+            blobs = dict(rows)
+            for bv, key in zip(batch, keys, strict=True):
+                if key not in blobs:
+                    continue
+                try:
+                    doc = self.store.vault.open(f"plugin-kv:bilibili_surf:{key}", blobs[key])
+                except Exception:
+                    continue
+                if not isinstance(doc, dict) or doc.get("bvid", bv) != bv or not public(doc):
+                    continue
+                if not isinstance(doc.get("summary"), str) or not doc["summary"]:
+                    continue
+                created = _finite_float(doc.get("created")) or _finite_float(
+                    eligible[bv].get("created")
+                )
+                history.append({"bvid": bv, "created": created or 0.0, "summary": doc["summary"]})
+                if len(history) == 15:
+                    return history, runs
+        return history, runs
+
     async def public_material(
         self,
         video: Video | dict[str, Any] | str,

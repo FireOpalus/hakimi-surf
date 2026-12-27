@@ -116,16 +116,16 @@ class RemoteBiliWatcherCoreMixin:
         )
         return row is not None
 
-    async def _kv_get(self, state_key: str) -> Any | None:
+    async def _kv_get(self, state_key: str, *, missing: Any = None) -> Any | None:
         async with self.store.lock:
             if not await self._table_exists("plugin_kv_state"):
-                return None
+                return missing
             row = await self.store.one(
                 "SELECT payload FROM plugin_kv_state WHERE plugin_id=? AND state_key=?",
                 ("bilibili_surf", state_key),
             )
         if row is None:
-            return None
+            return missing
         try:
             return self.store.vault.open(f"plugin-kv:bilibili_surf:{state_key}", row[0])
         except Exception:

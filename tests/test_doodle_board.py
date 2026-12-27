@@ -562,6 +562,51 @@ def test_chat_actions_and_prompt_hint_for_doodle(settings, message):
     assert "doodle_hint" not in assembled_sandbox
 
 
+@pytest.mark.parametrize("audience", ["group", "guest", "owner"])
+async def test_diary_doodle_rechecks_legacy_public_summary(settings, store, message, audience):
+    from tests.test_social_integration import group, process
+
+    settings.doodle_enabled = True
+
+    class Doodler(FakeSender):
+        async def send_meme(self, msg, data_b64, **kwargs):
+            return {"message_id": 7001}
+
+    svc = Service(settings, store, FakeGateway(), FakeBili(), Doodler())
+    try:
+        await svc.life_engine.initialize()
+        now = time.time()
+        day = svc.diary.local(now).date().isoformat()
+        event = await svc.world_state.publish_event(
+            "hands", "hands_task_completed", {"reply_scope": "owner:20000"}, "high", now=now
+        )
+        await svc.diary.world_event(
+            "milestone:" + event.id, "hands", event.event_type, "旧私聊标题", now=now
+        )
+        await svc.diary.world_event("safe", "other", "test", "公开动态", now=now)
+        async with store.transaction():
+            key = store.vault.digest("daily-summary", settings.namespace, day)
+            await store.db.execute(
+                "INSERT INTO roaming_summaries VALUES (?,?,?,?,?)",
+                (day, "legacy", store.vault.seal(key, "旧私聊摘要"), "done", now),
+            )
+            await store.db.execute("INSERT INTO roaming_public_summaries VALUES (?)", (day,))
+        msg = message.model_copy(update={"text": "/涂鸦 日记", "command_text": "/涂鸦 日记"})
+        if audience == "group":
+            msg = group(msg, text=msg.text, command_text=msg.command_text)
+        elif audience == "guest":
+            msg = msg.model_copy(update={"conversation_id": "30000", "user_id": "30000"})
+        await process(svc, msg)
+        spec = (await store.claim_reply())["actions"]["doodle_spec"]
+        if audience == "owner":
+            assert "旧私聊摘要" in spec
+        else:
+            assert "旧私聊" not in spec
+            assert "公开动态" in spec
+    finally:
+        await svc.stop()
+
+
 async def test_doodle_commands_qq_and_telegram_delivery_quota_and_offline_fallback(
     settings, store, message
 ):

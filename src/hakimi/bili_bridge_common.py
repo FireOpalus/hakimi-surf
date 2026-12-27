@@ -146,7 +146,10 @@ def _coin_balance_from_account(account_state: dict[str, Any]) -> float | int | N
 def _finite_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
-    fval = float(value)
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
     return fval if math.isfinite(fval) else None
 
 

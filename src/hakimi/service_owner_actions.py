@@ -8,18 +8,19 @@ import logging
 import mimetypes
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .bot_server import is_persona_owner
-from .models import FileRef, ImageRef, Message
+from .models import FileRef, ImageRef, Message, delivery_guard, is_forwarded_origin
 from .modules.actions import ActionCall, reject_reason
 from .outbound_actions import ChatActionTrigger
 from .security import Rejected, authorize
-from .social import is_configured_owner_id, owner_target_scope
+from .session_manager import session_epoch
+from .social import owner_target_scope
 from .social_speak import resolve_social_message
 
 log = logging.getLogger("hakimi")
@@ -34,6 +35,28 @@ _MAX_OWNER_ATTACHMENT_FILE_BYTES = 10 * 1024 * 1024
 _MAX_OWNER_ATTACHMENT_IMAGE_BYTES = 5 * 1024 * 1024
 _MAX_OWNER_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024
 _HOT_RING_FILE_FALLBACK_SECONDS = 180
+_REJECTED_ACTION_NOTICES = {
+    "reply_scope_mismatch": "这次操作没有执行。请回到原会话处理，或在这里新建任务。",
+    "fork_source_not_ready": "分叉没有启动。请等原工单首次执行成功后再试。",
+    "fork_source_not_found": "分叉没有启动。原工单已过期或不存在。",
+    "task_not_found": "这次操作没有执行。工单已过期或不存在。",
+    "topic_not_found": "这次操作没有执行。当前会话没有找到这个专题订阅。",
+    "task_already_running": "工单还在执行，本次追问没有加入队列。请等本轮完成后再试。",
+    "task_dispatching": "工单正在派发，尚未关闭。请稍后再试。",
+    "hands_busy": "当前执行中的任务已达上限，这次没有入队。请稍后再试。",
+}
+_HANDS_REJECTION_NOTICES = {
+    "hands_unavailable": "双手模块暂时不可用，这次操作没有执行。请稍后再试。",
+    "attachment_bind_failed": "附件未能交给双手模块，这次任务未启动。请重新上传附件后再试。",
+    "sensitive_goal_blocked": "任务标题或内容疑似含有敏感凭证。请移除凭证后再试。",
+    "topic_already_running": "这个专题正在巡查，本次没有重复入队。",
+    "previous_run_active": ("旧巡查还在收尾，结果不会按新设置推送。本次巡查未入队，请稍后再试。"),
+    "topic_cooldown": "距上次手动巡查不足两分钟，本次没有入队。请稍后再试。",
+    "invalid_schedule": "专题没有保存。固定间隔须为 60–10080 分钟，每日或每周巡查请指定有效时间。",
+    "topic_limit_reached": "专题数量已达上限。请删除不再需要的订阅后再试。",
+    "topic_limit_or_budget": "专题没有保存。请精简目标或清理不再需要的订阅。",
+    "hermes_unconfigured": "双手模块还未配置好，任务没有启动。请在管理台检查配置。",
+}
 _ATTACHMENT_MIME_BY_EXT: dict[str, str] = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -64,20 +87,21 @@ _ATTACHMENT_MIME_BY_EXT: dict[str, str] = {
 }
 
 
-def _is_forwarded_origin(origin: str) -> bool:
-    raw = str(origin or "").strip()
-    if not raw:
-        return False
-    lower = raw.lower()
-    return any(tok in raw for tok in ("转发", "作者声明")) or "forward" in lower
-
-
 def _is_quoted_origin(origin: str) -> bool:
     raw = str(origin or "").strip()
     if not raw:
         return False
     lower = raw.lower()
     return "引用" in raw or any(tok in lower for tok in ("quote", "reply"))
+
+
+def _owner_turn_sources(message: Message, members: Sequence[Message] | None) -> list[Message]:
+    # A merged message may inherit another member's reply metadata. Prefer
+    # the original for both authorship and withdrawal checks.
+    sources = list(members or ())
+    if not any(m.event_id == message.event_id for m in sources):
+        sources.append(message)
+    return sources
 
 
 def _detect_image_magic(raw: bytes) -> tuple[str, str] | None:
@@ -220,6 +244,10 @@ def _compact_action_arguments(raw_arguments: Any) -> tuple[dict[str, Any], list[
 class _ServiceOwnerActionsMixin:
     """Mixin managing owner-private chat-triggered module and song-studio actions."""
 
+    def _owner_chat_policy(self, module: str, action: str, args: dict[str, Any]):
+        policy = getattr(getattr(self, "plugin_bus", None), "owner_chat_policy", None)
+        return policy(module, action, args) if callable(policy) else None
+
     def _collect_owner_chat_actions(self) -> list[dict[str, Any]]:
         engine = getattr(self, "life_engine", None)
         catalog = getattr(engine, "catalog", None)
@@ -251,7 +279,9 @@ class _ServiceOwnerActionsMixin:
                 modules.get(owner_mod) if modules is not None and hasattr(modules, "get") else None
             )
             if bool(getattr(mod, "accepts_turn_attachments", False)):
-                entry["accepts_attachments"] = True
+                policy = self._owner_chat_policy(owner_mod, spec.name, {})
+                if policy is None or policy.accepts_attachments:
+                    entry["accepts_attachments"] = True
             items.append(entry)
             if len(items) >= 12:
                 break
@@ -313,6 +343,7 @@ class _ServiceOwnerActionsMixin:
         *,
         context_message: Message | None = None,
         context_members: Sequence[Message] | None = None,
+        reply_epoch: int | None = None,
     ) -> asyncio.Task[None]:
         members_snapshot = list(context_members) if context_members is not None else None
         return self.background(
@@ -320,6 +351,7 @@ class _ServiceOwnerActionsMixin:
                 trigger,
                 context_message=context_message,
                 context_members=members_snapshot,
+                reply_epoch=reply_epoch,
             )
         )
 
@@ -329,6 +361,7 @@ class _ServiceOwnerActionsMixin:
         engine: Any,
         cfg: Any,
         *,
+        still_valid: Callable[[], Awaitable[bool]],
         context_message: Message | None = None,
     ) -> None:
         if context_message is not None and not is_persona_owner(context_message, self.s):
@@ -438,6 +471,8 @@ class _ServiceOwnerActionsMixin:
                 req_kwargs["candidate_id"] = raw_source
             if args.ref_voice.strip():
                 req_kwargs["ref_voice"] = args.ref_voice.strip()
+            if not await still_valid():
+                return
             await songs.request_learn_song(title, **req_kwargs)
         except Rejected as exc:
             reason = self._safe_action_reason(exc)
@@ -618,17 +653,15 @@ class _ServiceOwnerActionsMixin:
         ref_sender_id = str(getattr(ref, "sender_id", "") or "").strip()
         origin = str(getattr(ref, "origin", "") or "").strip()
         # Forwarded node sender metadata is self-declared and unverified: always reject.
-        if _is_forwarded_origin(origin):
+        if is_forwarded_origin(origin) or context_message.legacy_inline_forward:
             return False
-        if _is_quoted_origin(origin):
-            return bool(ref_sender_id) and is_configured_owner_id(
-                self.s, context_message.platform, ref_sender_id
-            )
-        if ref_sender_id and not is_configured_owner_id(
-            self.s, context_message.platform, ref_sender_id
+        if _is_quoted_origin(origin) and (
+            not ref_sender_id or context_message.legacy_expanded_reply
         ):
             return False
-        return True
+        # The enclosing message was checked against the exact bot and persona
+        # binding. Legacy OneBot administrators do not share that identity.
+        return not ref_sender_id or ref_sender_id == context_message.user_id
 
     def _is_excluded_attachment_image(self, context_message: Message, ref: ImageRef) -> bool:
         if getattr(ref, "is_sticker", False) or getattr(ref, "is_card_preview", False):
@@ -654,21 +687,30 @@ class _ServiceOwnerActionsMixin:
         self,
         context_message: Message | None,
         context_members: Sequence[Message] | None,
+        *,
+        recent_sources: dict[str, Message] | None = None,
     ) -> list[tuple[Literal["file", "image"], FileRef | ImageRef]]:
         """Collect strictly verified Owner-only files (first) and images for this turn."""
         if context_message is None or not is_persona_owner(context_message, self.s):
             return []
-        batch = list(context_members) if context_members else [context_message]
-        if not all(is_persona_owner(m, self.s) for m in batch):
+        pool = _owner_turn_sources(context_message, context_members)
+        if not all(is_persona_owner(m, self.s) for m in pool):
             return []
-
-        pool = list(batch)
-        if not any(m is context_message for m in pool):
-            pool.append(context_message)
 
         candidates: list[tuple[Literal["file", "image"], FileRef | ImageRef]] = []
         seen_files: set[str] = set()
         seen_images: set[str] = set()
+
+        def blocks_fallback(msg: Message) -> bool:
+            return bool(
+                msg.blocks_file_fallback
+                or any(
+                    not self._is_owner_verified_attachment_ref(ref, msg)
+                    for ref in (*msg.images, *msg.audios)
+                )
+            )
+
+        rejected_media = False
 
         for msg in pool:
             for fref in getattr(msg, "files", ()) or ():
@@ -677,7 +719,8 @@ class _ServiceOwnerActionsMixin:
                 ident = fref.identity
                 if not ident or ident in seen_files:
                     continue
-                if not self._is_owner_verified_attachment_ref(fref, context_message):
+                if not self._is_owner_verified_attachment_ref(fref, msg):
+                    rejected_media = True
                     continue
                 seen_files.add(ident)
                 candidates.append(("file", fref))
@@ -691,16 +734,18 @@ class _ServiceOwnerActionsMixin:
                     continue
                 if self._is_excluded_attachment_image(context_message, iref):
                     continue
-                if not self._is_owner_verified_attachment_ref(iref, context_message):
+                if not self._is_owner_verified_attachment_ref(iref, msg):
+                    rejected_media = True
                     continue
                 seen_images.add(ident)
                 candidates.append(("image", iref))
 
-        if candidates:
+        # Do not substitute an unrelated recent file for a refused attachment.
+        if candidates or rejected_media or any(blocks_fallback(m) for m in pool):
             return candidates
 
         hot = getattr(self, "hot", None)
-        recent_fn = getattr(hot, "recent_with_files", None) if hot is not None else None
+        recent_fn = getattr(hot, "recent_attachment_sources", None)
         if not callable(recent_fn):
             return []
 
@@ -740,32 +785,41 @@ class _ServiceOwnerActionsMixin:
                     raise
                 except Exception:
                     continue
+            blocked = blocks_fallback(item)
             for fref in item.files:
                 if not isinstance(fref, FileRef):
                     continue
                 ident = fref.identity
                 if not ident or ident in seen_files:
                     continue
-                if not self._is_owner_verified_attachment_ref(fref, context_message):
+                if not self._is_owner_verified_attachment_ref(fref, item):
+                    blocked = True
                     continue
                 seen_files.add(ident)
                 candidates.append(("file", fref))
+                if recent_sources is not None:
+                    recent_sources[ident] = item
+            if blocked:
+                # Never walk past a refused upload to substitute older files.
+                break
         return candidates
 
     async def _stage_owner_turn_attachments(
         self,
         owner_mod: str,
-        context_message: Message | None,
-        context_members: Sequence[Message] | None,
+        context_message: Message,
+        dispatch_sources: list[Message],
+        still_valid: Callable[[], Awaitable[bool]],
     ) -> dict[str, Any] | None:
-        """Fetch and stage verified Owner turn attachments via generic `attachments.stage` RPC."""
+        """Stage verified attachments and retain their sources for the final dispatch check."""
         bus = getattr(self, "plugin_bus", None)
         if bus is None or not hasattr(bus, "invoke_rpc_blob"):
             return None
+        recent_sources: dict[str, Message] = {}
         candidates = await self._collect_owner_turn_attachment_refs(
-            context_message, context_members
+            context_message, dispatch_sources, recent_sources=recent_sources
         )
-        if not candidates or context_message is None:
+        if not candidates:
             return None
 
         batch_id = f"att_{uuid.uuid4().hex[:16]}"
@@ -781,29 +835,36 @@ class _ServiceOwnerActionsMixin:
                 or total_bytes >= _MAX_OWNER_ATTACHMENT_TOTAL_BYTES
             ):
                 break
-            remaining = _MAX_OWNER_ATTACHMENT_TOTAL_BYTES - total_bytes
+            cap = min(
+                _MAX_OWNER_ATTACHMENT_FILE_BYTES
+                if kind == "file"
+                else _MAX_OWNER_ATTACHMENT_IMAGE_BYTES,
+                _MAX_OWNER_ATTACHMENT_TOTAL_BYTES - total_bytes,
+            )
+            if ref.file_size is not None and ref.file_size > cap:
+                continue
+            # A recent upload is not a turn participant. Track the selected
+            # file's original message, including its own quote dependencies.
+            if kind == "file" and (source := recent_sources.get(ref.identity)) is not None:
+                dispatch_sources.append(source)
+            if not await still_valid():
+                return None
             try:
                 if kind == "file":
                     assert isinstance(ref, FileRef)
-                    file_cap = min(_MAX_OWNER_ATTACHMENT_FILE_BYTES, remaining)
-                    if file_cap <= 0 or (ref.file_size is not None and ref.file_size > file_cap):
-                        continue
                     if files_reader is None or not hasattr(files_reader, "read_raw_attachment"):
                         continue
                     raw, raw_name = await files_reader.read_raw_attachment(
-                        ref, context_message, max_bytes=file_cap
+                        ref, context_message, max_bytes=cap
                     )
                     safe_name = _dedupe_attachment_name(raw_name, used_names)
                     mime_type = _guess_file_mime(safe_name, raw)
                 else:
                     assert isinstance(ref, ImageRef)
-                    image_cap = min(_MAX_OWNER_ATTACHMENT_IMAGE_BYTES, remaining)
-                    if image_cap <= 0 or (ref.file_size is not None and ref.file_size > image_cap):
-                        continue
                     if images_loader is None or not hasattr(images_loader, "fetch_raw"):
                         continue
-                    raw = await images_loader.fetch_raw(ref, max_bytes=image_cap)
-                    if not raw or len(raw) > image_cap:
+                    raw = await images_loader.fetch_raw(ref, max_bytes=cap)
+                    if not raw or len(raw) > cap:
                         continue
                     img_info = _detect_image_magic(raw)
                     if img_info is None:
@@ -815,6 +876,8 @@ class _ServiceOwnerActionsMixin:
 
                 if not raw or total_bytes + len(raw) > _MAX_OWNER_ATTACHMENT_TOTAL_BYTES:
                     continue
+                if not await still_valid():
+                    return None
                 res = await bus.invoke_rpc_blob(
                     owner_mod,
                     _ATTACHMENTS_STAGE_RPC,
@@ -862,6 +925,8 @@ class _ServiceOwnerActionsMixin:
                 raise
             except Rejected as exc:
                 reason = self._safe_action_reason(exc, fallback="rejected")
+                if reason == "plugin_dispatch_revoked":
+                    raise
                 log.info(
                     "event=owner_attachment_stage_skipped module=%s kind=%s reason=%s",
                     owner_mod,
@@ -893,6 +958,7 @@ class _ServiceOwnerActionsMixin:
         context_message: Message | None = None,
         *,
         context_members: Sequence[Message] | None = None,
+        reply_epoch: int | None = None,
     ) -> None:
         raw_name = (trigger.action_name or "").strip()
         engine = getattr(self, "life_engine", None)
@@ -904,9 +970,54 @@ class _ServiceOwnerActionsMixin:
                 "reason=engine_disabled"
             )
             return
+        dispatch_sources = (
+            _owner_turn_sources(context_message, context_members)
+            if context_message is not None
+            else []
+        )
+        # Recent uploads join the recall check, but were not members of
+        # the original batch and may legitimately have been unaddressed.
+        original_members = tuple(dispatch_sources)
+        chat_epoch = (
+            self.store.queue.platform_epoch(context_message.platform) if context_message else None
+        )
+        turn = self.hot.track_turn(context_message, dispatch_sources) if context_message else None
+
+        def turn_allowed() -> bool:
+            return (
+                bool(engine.config.enabled)
+                and not (turn and turn.revoked)
+                and engine.config.action_modes.get(raw_name, "active") != "off"
+                and (
+                    context_message is None
+                    or (
+                        self.store.queue.platform_epoch(context_message.platform) == chat_epoch
+                        and self.batch_authorized(context_message, original_members)
+                        and is_persona_owner(context_message, self.s)
+                        and all(is_persona_owner(m, self.s) for m in original_members)
+                    )
+                )
+            )
+
+        async def turn_current() -> bool:
+            if context_message is not None:
+                if await self.recalled(dispatch_sources):
+                    return False
+                if (
+                    reply_epoch is not None
+                    and await session_epoch(self.sessions, context_message) != reply_epoch
+                ):
+                    return False
+            return turn_allowed()
+
+        if (
+            raw_name in {_LEARN_SONG_ACTION_NAME, _SWITCH_SONG_VERSION_ACTION_NAME}
+            and not await turn_current()
+        ):
+            return
         if raw_name == _LEARN_SONG_ACTION_NAME:
             await self._run_learn_song_owner_action(
-                trigger, engine, cfg, context_message=context_message
+                trigger, engine, cfg, context_message=context_message, still_valid=turn_current
             )
             return
         if raw_name == _SWITCH_SONG_VERSION_ACTION_NAME:
@@ -953,17 +1064,8 @@ class _ServiceOwnerActionsMixin:
                 reason_code,
             )
             return
-        if context_message is not None:
-            batch_check = list(context_members) if context_members else [context_message]
-            if not (
-                is_persona_owner(context_message, self.s)
-                and all(is_persona_owner(m, self.s) for m in batch_check)
-            ):
-                log.info(
-                    "event=owner_chat_action_done action=%s status=gated_skip reason=owner_only",
-                    spec.name,
-                )
-                return
+        if not turn_allowed():
+            return
         parsed_args: dict[str, Any] = {}
         raw_args_json = trigger.arguments_json
         if isinstance(raw_args_json, str) and raw_args_json.strip():
@@ -985,7 +1087,21 @@ class _ServiceOwnerActionsMixin:
                 return
             parsed_args = loaded
         alias = next((a for a in spec.aliases if a[0] == owner_mod), None)
-        reply_scope = self._resolve_verified_reply_scope(context_message)
+        policy = self._owner_chat_policy(owner_mod, spec.name, parsed_args)
+
+        def current_scope() -> str:
+            if (
+                policy is not None
+                and not policy.requires_delivery
+                and context_message is not None
+                and context_message.kind == "group"
+            ):
+                # Only an authenticated inbound command can control its own
+                # chat's existing work. It grants no future delivery rights.
+                return f"{context_message.platform}:{context_message.conversation_id}"
+            return self._resolve_verified_reply_scope(context_message)
+
+        reply_scope = current_scope()
         ticket = {
             "action_name": spec.name,
             "target_module": owner_mod,
@@ -1014,23 +1130,76 @@ class _ServiceOwnerActionsMixin:
             return
         modules = getattr(self, "modules", None)
         mod = modules.get(owner_mod) if modules is not None and hasattr(modules, "get") else None
-        if context_message is not None and bool(getattr(mod, "accepts_turn_attachments", False)):
-            staged = await self._stage_owner_turn_attachments(
-                owner_mod, context_message, context_members
+        disable_seq = getattr(mod, "module_disable_seq", 0)
+
+        def action_allowed() -> bool:
+            return (
+                not catalog.inactive_reason(owner_mod)
+                and (mod is None or modules.get(owner_mod) is mod)
+                and getattr(mod, "module_disable_seq", 0) == disable_seq
+                and engine.config.action_modes.get(resolved_spec.name, "active") != "off"
+                and not resolved_spec.unavailable()
+                and reply_scope == current_scope()
             )
+
+        def dispatch_allowed() -> bool:
+            return turn_allowed() and action_allowed()
+
+        async def still_valid() -> bool:
+            # Downloads, staging and the action itself may outlive the chat
+            # batch. Check its participants (including any newly selected
+            # upload), session and return address at each outbound boundary.
+            return await turn_current() and action_allowed()
+
+        async def notify_action(notice: str) -> None:
+            # Error notices (including hands_unavailable / module disabled) only
+            # depend on the originating chat turn remaining valid, not on the
+            # target action plugin still being active.
+            if reply_epoch is None or context_message is None or not await turn_current():
+                return
+            await self.store.enqueue_reply(
+                self.store.vault.digest("action-feedback", self.store.event_key(context_message)),
+                context_message,
+                notice,
+                session_epoch=reply_epoch,
+                participants=dispatch_sources,
+            )
+
+        if not reply_scope and policy is not None:
+            # A reply to the current request is allowed even when later
+            # proactive delivery to the chat is disabled. Do not stage files.
+            await notify_action(
+                "当前会话无法接收任务结果，这次操作没有执行。请在私聊中发起，或在管理台确认本群允许主动推送。"
+                if context_message is not None and context_message.kind == "group"
+                else "当前会话无法接收任务结果，这次操作没有执行。请检查账号绑定和推送设置。"
+            )
+            return
+        if (
+            context_message is not None
+            and bool(getattr(mod, "accepts_turn_attachments", False))
+            and (policy is None or policy.accepts_attachments)
+        ):
+            try:
+                with delivery_guard(dispatch_allowed):
+                    staged = await self._stage_owner_turn_attachments(
+                        owner_mod, context_message, dispatch_sources, still_valid
+                    )
+            except Rejected as exc:
+                if str(exc) == "plugin_dispatch_revoked":
+                    return
+                raise
             if staged:
                 ticket["staged_attachments"] = staged
+        # This task outlives the chat batch. A withdrawal during the last stage
+        # RPC must stop the action even if the plugin already accepted the bytes.
+        if not await still_valid():
+            return
         try:
             call = ActionCall(
                 ticket,
                 validated,
                 engine.clock(),
-                still_allowed=lambda: (
-                    bool(engine.config.enabled)
-                    and not catalog.inactive_reason(owner_mod)
-                    and engine.config.action_modes.get(resolved_spec.name, "active") != "off"
-                    and not resolved_spec.unavailable()
-                ),
+                still_allowed=dispatch_allowed,
             )
             outcome = await resolved_spec.run(call)
             raw_status = str(getattr(outcome, "status", "done") or "done")
@@ -1045,6 +1214,34 @@ class _ServiceOwnerActionsMixin:
                 status_code,
                 reason_code,
             )
+            # Do not forward plugin text, task IDs or the previous chat's
+            # destination. Use the original turn's revocation and epoch checks.
+            notice = (
+                _REJECTED_ACTION_NOTICES.get(reason_code) if status_code == "gated_skip" else None
+            )
+            if owner_mod == "hands" and status_code in {"gated_skip", "not_dispatched"}:
+                notice = notice or _HANDS_REJECTION_NOTICES.get(reason_code)
+                if status_code == "gated_skip" and not notice:
+                    notice = "双手模块没有执行这次操作，请核对请求和模块状态。"
+            if (
+                owner_mod == "hands"
+                and resolved_spec.name == "hands.subscribe_topic"
+                and status_code == "done"
+                and reason_code == "subscribed"
+                and outcome.details.get("queued") is False
+            ):
+                reason = outcome.details.get("run_reason")
+                topic = outcome.details.get("topic")
+                previous_run = isinstance(topic, dict) and topic.get("previous_run_active") is True
+                if parsed_args.get("run_immediately") is True or reason:
+                    if reason in ("previous_run_active", "topic_already_running", "topic_cooldown"):
+                        notice = "专题已保存。" + _HANDS_REJECTION_NOTICES[reason]
+                    else:
+                        notice = "专题已保存，本次即时巡查未入队。请核对专题和双手模块状态。"
+                elif previous_run:
+                    notice = "专题已保存，旧巡查结果不会按新设置推送。新配置将在下个周期生效。"
+            if notice:
+                await notify_action(notice)
             if status_code == "done" and resolved_spec.name != "mc.connect":
                 planner = getattr(engine, "planner", None)
                 replan = getattr(planner, "request_replan", None)

@@ -12,7 +12,7 @@ from .audio_media import MAX_INLINE_AUDIO_BYTES, AudioLoader, ModelAudio
 from .group_pipeline import other_mentions
 from .media import ImageLoader
 from .memes import MAX_UPLOAD_BYTES
-from .models import Message
+from .models import AudioRef, ImageRef, Message, is_forwarded_origin
 from .rich_message_parser import parse_forward
 from .security import Rejected, authorize
 
@@ -30,6 +30,17 @@ PRIOR_FILE_REF_RE = re.compile(
     r"|\.(?:log|txt|py|json|ya?ml|toml|md|js|ts|sh|sql)\b",
     re.I,
 )
+
+
+def _media_sender(service: Any, member: Message, ref: ImageRef | AudioRef) -> str:
+    if is_forwarded_origin(ref.origin):
+        return "转发记录（作者未核实）"
+    if ref.sender_id:
+        channel = "QQ" if member.platform in {"onebot", "qq"} else member.platform
+        return f"{ref.sender_nickname or '群友'}({channel}:{ref.sender_id})"
+    if "引用" in ref.origin:
+        return "引用消息（作者未核实）"
+    return service.image_sender(member)
 
 
 def _is_muted_sender(service: Any, item: Message) -> bool:
@@ -123,11 +134,8 @@ async def load_message_images(
     images, sources = [], []
     valid_loaded = sum(1 for item in results if item is not None)
     for (ref, member, origin), loaded in zip(selected, results, strict=True):
-        sender_channel = "QQ" if member.platform in {"onebot", "qq"} else member.platform
         data: dict[str, Any] = {
-            "sender": f"{ref.sender_nickname or '群友'}({sender_channel}:{ref.sender_id})"
-            if ref.sender_id
-            else service.image_sender(member),
+            "sender": _media_sender(service, member, ref),
             "origin": origin if ref.origin in {"", "当前消息"} else origin + " / " + ref.origin,
         }
         if loaded is None:
@@ -233,11 +241,8 @@ async def load_message_audios(
     sources: list[dict[str, Any]] = []
     durations_by_event: dict[str, list[float]] = {}
     for (ref, member, origin), loaded in zip(selected, results, strict=True):
-        sender_channel = "QQ" if member.platform in {"onebot", "qq"} else member.platform
         data: dict[str, Any] = {
-            "sender": f"{ref.sender_nickname or '群友'}({sender_channel}:{ref.sender_id})"
-            if ref.sender_id
-            else service.image_sender(member),
+            "sender": _media_sender(service, member, ref),
             "origin": origin if ref.origin in {"", "当前消息"} else origin + " / " + ref.origin,
         }
         if loaded is None:
@@ -266,6 +271,8 @@ async def load_turn_files(
     filtered_nearby: list[Message],
     history_events: set[str],
     current_events: set[str],
+    *,
+    recalled_members: list[Message] | None = None,
 ) -> tuple[list[dict], list[dict], list[str]]:
     candidates: list[tuple] = []
     seen_ids: set[str] = set()
@@ -287,6 +294,8 @@ async def load_turn_files(
         if ref.identity not in seen_ids and ref.identity not in blocked_ids:
             seen_ids.add(ref.identity)
             candidates.append((ref, message, "引用或转发材料"))
+    if not candidates and any(m.blocks_file_fallback for m in (message, *members)):
+        return [], [], []
     if not candidates and (message.kind == "group" or PRIOR_FILE_REF_RE.search(message.text)):
         consumed = (
             await service.store.groups.consumed_file_events(message)
@@ -294,23 +303,12 @@ async def load_turn_files(
             else set()
         )
         mention_any = bool(PRIOR_FILE_REF_RE.search(message.text))
-        nearby_pool = [
-            m
-            for m in filtered_nearby
-            if m.files and not _is_known_bot(service, m) and m.event_id not in consumed
-        ]
-        hot_pool = [
-            m
-            for m in service.hot.recent_with_files(
-                message, exclude_events={*current_events, *consumed}
-            )
-            if m.event_id not in history_events and not _is_known_bot(service, m)
-        ]
-        seen_events: set[str] = set()
-        for item in reversed([*hot_pool, *nearby_pool]):
-            if item.event_id in seen_events:
-                continue
-            seen_events.add(item.event_id)
+        file_pool = service.hot.recent_with_files(
+            message,
+            nearby=filtered_nearby,
+            exclude_events={*current_events, *consumed, *history_events},
+        )
+        for item in reversed(file_pool):
             if item.user_id != message.user_id and (message.kind != "group" or not mention_any):
                 continue
             if _is_known_bot(service, item) or _is_muted_sender(service, item):
@@ -330,6 +328,8 @@ async def load_turn_files(
     attachments, sources = await service.files.load_for_turn(
         message, candidates, limit=1, selected_members=selected
     )
+    if recalled_members is not None:
+        recalled_members.extend(m for m in selected if m.event_id not in current_events)
     consumed_events = [
         m.event_id for m in selected if m.event_id and m.event_id not in current_events
     ]
@@ -394,6 +394,7 @@ async def expand_forwards(service: Any, message: Message) -> Message:
             "short_urls": shorts[:5],
             "card_urls": card_urls[:4],
             "forward_ids": [],
+            "contains_forward": message.contains_forward or bool(message.forward_ids),
             "context_expanded": True,
             "context_status": sorted(statuses),
         }

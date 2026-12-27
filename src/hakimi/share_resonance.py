@@ -186,6 +186,19 @@ class ShareResonanceEngine(
         if not self.ready:
             await self.initialize()
 
+    def _can_redistribute(self, experience: dict[str, Any]) -> bool:
+        """Check whether a source can be shared without a verified destination.
+
+        Legacy bundles retain the event type but no original audience. A result
+        that requires a reply scope must stay out of automatic sharing, even
+        when a ticket was already queued for a different group.
+        """
+        world = getattr(self.service, "world_state", None)
+        allowed = getattr(world, "public_event_filter", None)
+        return allowed is None or allowed(
+            experience.get("source", ""), experience.get("event_type", ""), {}
+        )
+
     # ------------------------------------------------------------------
     # Duck-typed collaborator resolution
     # ------------------------------------------------------------------

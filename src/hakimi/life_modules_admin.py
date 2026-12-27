@@ -11,8 +11,16 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
-from .admin_common import body, domain_lock, partial_body, require_component, service
+from .admin_common import (
+    body,
+    domain_lock,
+    partial_body,
+    publish_admin_change,
+    require_component,
+    service,
+)
 from .modules.actions import HourlyAction
+from .modules.base import BaseModule
 from .modules.platforms.weather.weather_admin import (
     WeatherCityQuery,
     _raise_weather_rpc_http_error,
@@ -92,6 +100,12 @@ async def module_directory(request: Request):
 async def module_detail(request: Request, module_id: str):
     svc = service(request)
     module = require_component(svc.modules.get(module_id), "module_not_registered", status_code=404)
+    return await _describe_module(request, module)
+
+
+async def _describe_module(request: Request, module: BaseModule):
+    svc = service(request)
+    module_id = module.module_id
     engine = getattr(svc, "life_engine", None)
     modes = engine.config.action_modes if engine else {}
     actions = svc.modules.catalog.view(modes, module_id=module_id)
@@ -149,9 +163,14 @@ async def set_module_switch(request: Request, module_id: str):
     svc = service(request)
     module = require_component(svc.modules.get(module_id), "module_not_registered", status_code=404)
     value = await body(request, ModuleSwitch)
-    async with domain_lock(request, "life"):
-        await svc.life_engine.set_module_enabled(module, value.enabled)
-        return await module_detail(request, module_id)
+
+    async def apply_switch():
+        updated = await svc.life_engine.set_module_enabled(module, value.enabled)
+        # A broken socket may detach the proxy while publishing the saved
+        # switch. Report the saved state and its offline status in that case.
+        return await _describe_module(request, svc.modules.get(module_id) or updated)
+
+    return await publish_admin_change(request, "life", apply_switch)
 
 
 @router.put("/modules/{module_id}/schedule")

@@ -11,12 +11,19 @@ from .life_agenda import agenda_items
 from .life_engine_config import (
     NEAR_HORIZON_SECONDS,
     LifeEngineConfig,
+    _bounded_plan_argument,
     _facade_attr,
     _PlanPreflight,
     _PlanSnapshot,
     _zone,
 )
 from .modules.base import sanitize_sensor_text
+
+
+def _agenda_prompt_rows(rows: list[dict]) -> list[dict]:
+    remaining = [r for r in rows if r["status"] in ("pending", "executing")]
+    history = [r for r in rows if r["status"] not in ("pending", "executing")]
+    return history[-6:] + remaining[:16]
 
 
 class _PlannerContextMixin:
@@ -37,7 +44,11 @@ class _PlannerContextMixin:
         async with self.store.lock:
             rows = await self.store.all(
                 "SELECT COALESCE(NULLIF(action_name,''), action_type) AS action, "
-                "updated_at, intent_note_json FROM scheduled_intents "
+                "updated_at, CASE WHEN origin='planner' AND target_scope='' AND "
+                "json_extract(gate_condition_json,'$.private_note') IS NOT 0 "
+                "THEN '{}' ELSE intent_note_json END AS intent_note_json, "
+                "target_scope <> '' AS owner_directed "
+                "FROM scheduled_intents "
                 "WHERE status='done' AND updated_at>=? "
                 "AND (target_scope='' OR target_scope LIKE 'owner:%' "
                 "OR target_scope LIKE 'boundowner:%') "
@@ -57,6 +68,7 @@ class _PlannerContextMixin:
                     "time": self._local(float(row["updated_at"])).strftime("%m-%d %H:%M"),
                     "action": str(row["action"] or ""),
                     "note": note_clean,
+                    **({"visibility": "owner_private"} if row["owner_directed"] else {}),
                 }
             )
         return items
@@ -132,6 +144,13 @@ class _PlannerContextMixin:
         current = ws.current
         events = await ws.unconsumed_events(limit=20)
         modules_reg = self.service.modules
+        # Remember providers before their asynchronous reads. A plugin can disconnect
+        # after supplying private context and disappear from the active registry.
+        owner_only_modules = {
+            module.module_id
+            for module in modules_reg.active()
+            if "owner_context_only" in getattr(module, "capabilities", ())
+        }
         module_data = await modules_reg.context_data(limit=4, now=ts)
         sensors = await modules_reg.collect_sensor_summaries()
         active_modules = list(modules_reg.active())
@@ -145,8 +164,10 @@ class _PlannerContextMixin:
         else:
             ledger_items, ledger_due_digest, next_ledger_due = ([], "", None)
         owner_ctx = await self._collect_owner_planning_context(ts)
-        tainted_by_owner_memory = bool(owner_ctx) or any(
-            item.visibility == "owner_private" for item in ledger_items
+        tainted_by_owner_memory = (
+            bool(owner_ctx)
+            or any(item.visibility == "owner_private" for item in ledger_items)
+            or any(key in owner_only_modules for key in module_data.get("module_context", {}))
         )
 
         budget = await self.store.budget_status()
@@ -170,6 +191,8 @@ class _PlannerContextMixin:
         agenda_items_fn = _facade_attr("agenda_items", agenda_items)
         async with self.store.lock:
             agenda_rows = await agenda_items_fn(self.store, agenda_day_iso)
+        if any(r.get("owner_directed") for r in _agenda_prompt_rows(agenda_rows)):
+            tainted_by_owner_memory = True
         near_horizon = await self._near_horizon_summary(preflight.calendar, ts, rows=agenda_rows)
         zone = _facade_attr("_zone", _zone)(self.s.bot_timezone)
         current_world_state: dict[str, Any] = {
@@ -253,6 +276,24 @@ class _PlannerContextMixin:
             recent_done = await self._recent_completed_intents(ts)
             if recent_done:
                 planner_payload["recent_completed_intents"] = recent_done
+                if any(item.get("visibility") == "owner_private" for item in recent_done):
+                    tainted_by_owner_memory = True
+
+        if tainted_by_owner_memory and not preflight.checkpoint:
+            # A module with no chat target can still post a public event or submit
+            # a search. Don't invite text that cannot safely be sent to it.
+            safe_actions = []
+            for action in available_actions:
+                if action["audience"] == "internal":
+                    fields = {
+                        k: v for k, v in action["arguments"].items() if _bounded_plan_argument(v)
+                    }
+                    if not fields.keys() >= set(action["required"]):
+                        continue
+                    action = {**action, "arguments": fields}
+                safe_actions.append(action)
+            planner_payload["available_actions"] = safe_actions
+            offered = {action["name"] for action in safe_actions}
 
         signature = self._opportunity_signature(
             offered=offered,
@@ -328,8 +369,6 @@ class _PlannerContextMixin:
             agenda_items_fn = _facade_attr("agenda_items", agenda_items)
             async with self.store.lock:
                 rows = await agenda_items_fn(self.store, calendar.day.isoformat())
-        remaining = [r for r in rows if r["status"] in ("pending", "executing")]
-        history = [r for r in rows if r["status"] not in ("pending", "executing")]
         reserved = []
         for module in self.service.modules.active():
             for slot in self.service.modules.schedules_for(module):
@@ -364,7 +403,7 @@ class _PlannerContextMixin:
                     "status": r["status"],
                     "note": r["note"],
                 }
-                for r in (history[-6:] + remaining[:16])
+                for r in _agenda_prompt_rows(rows)
             ],
             "reserved_activities": reserved,
         }

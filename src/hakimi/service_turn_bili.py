@@ -9,7 +9,7 @@ from typing import Any
 from hakimi_plugin_sdk.bili_common import RANKING_RID_NAMES, extract_bvid, resolve_ranking_rid
 
 from .attention import can_watch_video
-from .models import Video
+from .models import MAX_REPLY_WINDOW_SECONDS, Video
 from .outbound_actions import BILI_LOOKUP_OWNER_MODES, BiliLookup, parse_bili_watch_query
 from .output_links import filter_reply_links
 from .security import Rejected, clean_text, configured_secrets, safe_output
@@ -46,6 +46,8 @@ class _ServiceTurnBiliMixin:
             return None
         extract_bvid_fn = _resolve_facade("extract_bvid", extract_bvid)
         bvid = message.video_ids[0] if message.video_ids else extract_bvid_fn(message.text)
+        if (bvid or message.short_urls) and self.video_watch.config.enabled:
+            await self.store.groups.begin_video(message)
         if not bvid and message.short_urls:
             bvid = await self.bili.resolve_short(message.short_urls[0])
         return bvid
@@ -86,6 +88,23 @@ class _ServiceTurnBiliMixin:
         )
         return True, allow_owner_browse, allow_watch
 
+    async def _extend_video_deadline(self, ctx: TurnContext) -> None:
+        deadline = min(ctx.message.created_at, ctx.job["created"]) + MAX_REPLY_WINDOW_SECONDS
+        # An interrupted turn may be requeued after a restart changed the chat TTL.
+        ctx.job.setdefault("_chat_expires", ctx.job["expires"])
+        async with self.store.transaction():
+            # A slow link lookup or lock wait can outlast the batch or its persisted job.
+            now = _resolve_facade("time", time).time()
+            if now >= ctx.job["expires"]:
+                raise Rejected("video_watch_invalidated")
+            cursor = await self.store.db.execute(
+                "UPDATE jobs SET expires=? WHERE id=? AND status='working' AND expires>?",
+                (deadline, ctx.job["id"], now),
+            )
+            if cursor.rowcount != 1:
+                raise Rejected("video_watch_invalidated")
+        ctx.job["expires"] = deadline
+
     async def _execute_bili_watch(self, ctx: TurnContext, lookup: BiliLookup) -> None:
         message = ctx.message
         self.store.groups.phase(message, "generating")
@@ -110,14 +129,8 @@ class _ServiceTurnBiliMixin:
         ):
             return
         if getattr(getattr(video_watch, "config", None), "enabled", False):
-            deadline = message.created_at + 900
-            if deadline > float(ctx.job.get("expires", 0) or 0):
-                ctx.job["expires"] = deadline
-                async with self.store.transaction():
-                    await self.store.db.execute(
-                        "UPDATE jobs SET expires=? WHERE id=? AND status='working'",
-                        (deadline, ctx.job["id"]),
-                    )
+            await self.store.groups.begin_video(message)
+            await self._extend_video_deadline(ctx)
         rethrow_errors = _resolve_facade("_SEARCH_RETHROW_ERRORS", _SEARCH_RETHROW_ERRORS)
         supports_kwarg_fn = _resolve_facade("_callable_supports_kwarg", _callable_supports_kwarg)
         model_work_fn = _resolve_facade("model_work", model_work)
@@ -162,6 +175,7 @@ class _ServiceTurnBiliMixin:
                 if prior and isinstance(material, dict):
                     material = {**material, "patrol_deja_vu": prior}
             with model_work_fn("bili.chat_watch", message.event_id or ctx.job["id"]):
+                ctx.job["_watch_started"] = True
                 if not ctx.aff_active or ctx.caps.allow_video_watch:
                     analysis = await video_watch.analyze(
                         bvid,
@@ -352,15 +366,9 @@ class _ServiceTurnBiliMixin:
     async def _run_bili_video_turn(self, ctx: TurnContext, bvid: str) -> str:
         ctx.direct_video_watched = True
         message = ctx.message
-        deadline = message.created_at + (
-            900 if self.video_watch.config.enabled else self.s.event_ttl_seconds
-        )
         if self.video_watch.config.enabled:
-            async with self.store.transaction():
-                await self.store.db.execute(
-                    "UPDATE jobs SET expires=? WHERE id=? AND status='working'",
-                    (deadline, ctx.job["id"]),
-                )
+            await self._extend_video_deadline(ctx)
+        deadline = ctx.job["expires"]
 
         time_mod = _resolve_facade("time", time)
         session_epoch_fn = _resolve_facade("session_epoch", session_epoch)
@@ -400,6 +408,7 @@ class _ServiceTurnBiliMixin:
             if prior:
                 material = {**material, "patrol_deja_vu": prior}
         filter_links_fn = _resolve_facade("filter_reply_links", filter_reply_links)
+        ctx.job["_watch_started"] = True
         if not ctx.aff_active or ctx.caps.allow_video_watch:
             analysis = await self.video_watch.analyze(
                 bvid,

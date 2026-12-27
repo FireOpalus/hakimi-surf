@@ -45,7 +45,7 @@ from hakimi_plugin_sdk import (
 from plugins.telegram import TelegramBotApi, TelegramPlugin
 from tests.fakes import FakeGateway
 from tests.test_admin import TOKEN
-from tests.test_plugin_telegram import _LoopbackBridge
+from tests.test_plugin_telegram import _LoopbackBridge, _wait_until
 
 TG_BOT_TOKEN = "99887766:AAFakeSecretTelegramTokenForDocTests"
 TG_BOT_ID = "99887766"
@@ -641,15 +641,14 @@ async def test_telegram_send_document_and_image_e2e(settings: Any) -> None:
             await plugin.client.start()
             try:
                 assert await plugin.client.wait_connected(timeout=3.0)
-                # Wait for _on_connect bootstrap status push
-                for _ in range(30):
-                    if plugin.bot_id == TG_BOT_ID:
-                        break
-                    await asyncio.sleep(0.05)
-                assert plugin.bot_id == TG_BOT_ID
-
                 tg_proxy = svc.modules.get("telegram")
                 assert tg_proxy is not None
+                # getMe sets the local ID before the host can accept outbound RPCs.
+                await _wait_until(
+                    lambda: plugin._can_poll() and tg_proxy.chat_connected("telegram"),
+                    max_wait=1.5,
+                )
+                assert plugin.bot_id == tg_proxy.bot_id_for("telegram") == TG_BOT_ID
                 assert tg_proxy.supports_document is True
                 assert tg_proxy.admin_status()["supports_document"] is True
 

@@ -678,7 +678,10 @@ async def test_minecraft_plugin_e2e_actions_node_events_inspiration_and_reconnec
         assert "正在:草原探险" in summary
         assert "饱食:20/20" in summary
         assert "附近:sheep,cow" in summary
-        assert "见闻:欢迎来到村庄" in summary
+        # The same field can hold private player chat. Keep it in the game and
+        # its admin status, out of the sensor shared with other platforms.
+        assert "欢迎来到村庄" not in summary
+        assert proxy.status_dict()["recent_chat_or_sign"] == "欢迎来到村庄"
 
         # node.event mc.milestone -> publishes world event on kernel
         await bus.relay_node_event(
@@ -884,18 +887,25 @@ async def test_minecraft_plugin_e2e_actions_node_events_inspiration_and_reconnec
         await bus.relay_node_state(True)
         await _wait_until(lambda: any(a == "mc.status" for a, _ in nt.calls))
 
-        # on_switch(False) sends stop goal & keeps activity cleared; on_switch(True) re-syncs
+        # A module pause cancels motion without latching a player's explicit stop.
         nt.calls.clear()
         proxy.enabled = False
         await proxy.on_switch(svc)
         await _wait_until(
             lambda: any(
-                a == "mc.dispatch_goal" and p.get("action_type") == "stop" for a, p in nt.calls
+                a == "mc.dispatch_goal" and p.get("action_type") == "idle" for a, p in nt.calls
             )
         )
+        assert not plugin.enabled
+        assert svc.world_state.current.focus_level == "LOW"
+        assert not any(
+            a == "mc.dispatch_goal" and p.get("action_type") == "stop" for a, p in nt.calls
+        )
+        nt.calls.clear()
         proxy.enabled = True
         await proxy.on_switch(svc)
         await _wait_until(lambda: any(a == "mc.status" for a, _ in nt.calls))
+        assert plugin.enabled
     finally:
         await plugin.client.stop()
         await pipe.shutdown()

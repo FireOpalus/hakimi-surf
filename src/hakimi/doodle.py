@@ -363,10 +363,14 @@ async def read_today_diary_mood_text(
                     )
                     if pub_table:
                         row = await store.one(
-                            "SELECT status, payload FROM roaming_summaries "
+                            "SELECT status, payload, source_digest FROM roaming_summaries "
                             "WHERE day=? AND day IN (SELECT day FROM roaming_public_summaries)",
                             (day,),
                         )
+                        # A legacy public summary may include a now-withheld event.
+                        # Preserve clean summaries generated from filtered inputs.
+                        if row and not await diary.summary_is_clean_tx(day, row):
+                            row = None
         if row and row["status"] == "done" and row["payload"]:
             key = store.vault.digest("daily-summary", service.s.namespace, day)
             opened = store.vault.open(key, row["payload"])
