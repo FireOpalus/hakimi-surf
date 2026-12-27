@@ -650,6 +650,14 @@ class WorkerState:
             "untracked_active_sessions": untracked_active,
             "running_job_id": self.running_job_id,
             "worker_draining": self.worker_draining,
+            # Cancellation/termination can return before the usage probe. The
+            # authenticated status poll recovers charges from the bounded job
+            # history, without replaying results or retaining another queue.
+            "settled_job_cu": {
+                job.job_id: job.cu_used
+                for job in self.jobs.values()
+                if job.finished_at is not None and job.cu_used > 0
+            },
             "supported_job_types": list(self.supported_job_types()),
             "warm_sessions": warm_sessions,
             "warm_pool": warm_pool,
@@ -668,6 +676,13 @@ class WorkerState:
             raise HTTPException(400, "colab_invalid_job") from None
 
         async with self.lock:
+            # A delayed POST can arrive after the controller's retry has already
+            # finished. Keep the original record, including failed/cancelled jobs.
+            existing = self.jobs.get(req.job_id)
+            if existing is not None:
+                if existing.job_type != req.job_type:
+                    raise HTTPException(400, "colab_invalid_job")
+                return {"job_id": req.job_id, "status": existing.status}
             if self.running_job_id is not None:
                 active = self.jobs.get(self.running_job_id)
                 if active is not None and active.status == "running":
@@ -702,6 +717,14 @@ class WorkerState:
                 )
             )
             self.tasks[req.job_id] = task
+
+            def forget_task(done: asyncio.Task[None]) -> None:
+                # Cancellation can precede the coroutine's first instruction,
+                # or interrupt the usage probe before its cleanup block.
+                if self.tasks.get(record.job_id) is done:
+                    self.tasks.pop(record.job_id)
+
+            task.add_done_callback(forget_task)
         return {"job_id": req.job_id, "status": "running"}
 
     async def _execute_job(
@@ -736,7 +759,14 @@ class WorkerState:
                 self.running_job_id = None
 
         def _run_sync_tracked(ctx: WorkerJobContext, parsed_arg: Any) -> tuple[dict[str, Any], str]:
+            # A cancelled executor submission may never enter this function. Only
+            # a real thread can own the draining guard, and a late start must
+            # observe a stop issued while the work was waiting for a free slot.
+            with self._inflight_lock:
+                self._inflight_threads.add(record.job_id)
             try:
+                if record.cancel_event.is_set():
+                    raise asyncio.CancelledError
                 return handler.run_sync(ctx, parsed_arg)
             finally:
                 with self._inflight_lock:
@@ -761,8 +791,6 @@ class WorkerState:
             )
             if record.cancelled or record.cancel_event.is_set():
                 raise asyncio.CancelledError
-            with self._inflight_lock:
-                self._inflight_threads.add(record.job_id)
             try:
                 async with asyncio.timeout(timeout_seconds):
                     res, assigned_gpu = await asyncio.to_thread(_run_sync_tracked, job_ctx, parsed)
@@ -835,7 +863,6 @@ class WorkerState:
                     record.job_id
                 ):
                     self.running_job_id = None
-                self.tasks.pop(record.job_id, None)
 
     async def cancel_job(self, job_id: str) -> dict[str, Any]:
         if not VALID_JOB_ID_RE.fullmatch(job_id):
@@ -861,7 +888,7 @@ class WorkerState:
         return record.to_dict()
 
     async def terminate_all_sessions(self) -> dict[str, Any]:
-        cancelled_jobs = 0
+        cancelled_job_ids: list[str] = []
         extra_sessions: list[str] = []
         async with self.lock:
             for job_id, record in self.jobs.items():
@@ -871,7 +898,7 @@ class WorkerState:
                     record.status = "cancelled"
                     record.error_code = "emergency_terminated"
                     record.finished_at = self._clock()
-                    cancelled_jobs += 1
+                    cancelled_job_ids.append(job_id)
                     extra_sessions.append(record.session_name)
                     task = self.tasks.get(job_id)
                     if task is not None and not task.done():
@@ -885,7 +912,8 @@ class WorkerState:
         stop_res = await asyncio.to_thread(self._stop_all_fn, extra_sessions)
         return {
             "terminated_sessions": int(stop_res.get("terminated_sessions", 0)),
-            "cancelled_jobs": cancelled_jobs,
+            "cancelled_jobs": len(cancelled_job_ids),
+            "cancelled_job_ids": cancelled_job_ids,
             "detail": f"sessions={','.join(stop_res.get('sessions') or []) or 'none'}",
         }
 

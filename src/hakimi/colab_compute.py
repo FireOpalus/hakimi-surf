@@ -45,6 +45,8 @@ log = logging.getLogger("hakimi")
 GpuType = Literal["H100", "A100", "G4", "L4", "T4"]
 VALID_GPUS: tuple[GpuType, ...] = ("H100", "A100", "G4", "L4", "T4")
 MAX_QUEUED_JOBS = 20
+_FINAL_CU_GRACE_SECONDS = 60.0
+_MAX_WORKER_USAGE_ENTRIES = 100  # scripts/colab_worker.py MAX_JOB_HISTORY
 
 _CONFIG_KEY = "colab_compute_config"
 _VAULT_CFG_CTX = "admin:colab_compute_config"
@@ -72,6 +74,7 @@ CREATE TABLE IF NOT EXISTS colab_jobs (
   assigned_gpu TEXT,
   payload BLOB NOT NULL,
   result BLOB,
+  pending_outcome BLOB,
   error_code TEXT,
   error TEXT,
   cu_used REAL NOT NULL DEFAULT 0.0,
@@ -192,6 +195,40 @@ def _normalize_fallback_gpus(
     return tuple(clean)
 
 
+def _settled_job_usage(reported: Any) -> dict[str, float]:
+    if not isinstance(reported, dict) or len(reported) > _MAX_WORKER_USAGE_ENTRIES:
+        return {}
+    paid = {}
+    for jid, amount in reported.items():
+        if not _JOB_ID_RE.fullmatch(jid) or type(amount) not in (int, float):
+            continue
+        with contextlib.suppress(OverflowError):
+            if (value := _safe_float(amount)) > 0:
+                paid[jid] = value
+    return paid
+
+
+def _dispatch_acknowledged(resp: httpx.Response, job_id: str) -> bool:
+    """A proxy can return a login page or another job's receipt with HTTP 200."""
+    if not resp.content:
+        return resp.status_code == 202  # Legacy workers may only send Accepted.
+    try:
+        data = resp.json()
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or data.get("job_id", job_id) != job_id:
+        return False
+    if "status" not in data:
+        return data.get("accepted") is True
+    # Repeated submissions can acknowledge a job already in a terminal state.
+    # Its full result still comes from the subsequent per-job GET.
+    return (
+        data.get("job_id") == job_id
+        and data.get("accepted", True) is True
+        and data["status"] in ("running", "succeeded", "failed", "cancelled")
+    )
+
+
 def _extract_worker_400_code(resp: httpx.Response) -> str:
     try:
         err_data = resp.json()
@@ -225,6 +262,7 @@ class ColabComputeHub:
         self._init_lock = asyncio.Lock()
         self._op_lock = asyncio.Lock()
         self._sched_lock = asyncio.Lock()
+        self._termination_lock = asyncio.Lock()
         self._wake = asyncio.Event()
         self.initialized = False
         self._closed = False
@@ -235,6 +273,7 @@ class ColabComputeHub:
         self._in_flight_dispatch_ids: set[str] = set()
         self._dispatch_backoff_until: dict[str, float] = {}
         self._dispatch_backoff_attempts: dict[str, int] = {}
+        self._dispatch_first_attempt_at: dict[str, float] = {}
 
         # Non-blocking cached operational summary for SystemModule.status()
         self._active_jobs = 0
@@ -248,6 +287,10 @@ class ColabComputeHub:
         self._last_worker_status_ok = False
         self._status_poll_seq = 0
         self._status_applied_seq = 0
+        self._cancel_checked_seq = 0
+        self._refresh_after_stop = False
+        self._settled_job_cu: dict[str, float] = {}
+        self._reconciled_settled_cu: dict[str, float] = {}
         self._status_refresh_task: asyncio.Task[dict[str, Any]] | None = None
         self._status_cache_ttl_seconds: float = 60.0
         self._status_error_cooldown_seconds: float = 15.0
@@ -439,6 +482,16 @@ class ColabComputeHub:
                     await self.store.db.execute(
                         "ALTER TABLE colab_jobs ADD COLUMN fallback_gpus TEXT"
                     )
+                if "pending_outcome" not in cols:
+                    await self.store.db.execute(
+                        "ALTER TABLE colab_jobs ADD COLUMN pending_outcome BLOB"
+                    )
+                # Recovered queued rows may have been waiting for a retry when
+                # the process stopped. Probe once before sending, without delay.
+                for queued in await self.store.all(
+                    "SELECT id FROM colab_jobs WHERE status='queued'"
+                ):
+                    self._dispatch_backoff_attempts[queued["id"]] = 0
                 row = await self.store.one(
                     "SELECT payload FROM admin_config WHERE key=?", (_CONFIG_KEY,)
                 )
@@ -755,11 +808,21 @@ class ColabComputeHub:
                 "active_sessions": active_sessions,
                 "untracked_active_sessions": untracked_active,
                 "running_job_id": data.get("running_job_id"),
+                "worker_draining": data.get("worker_draining") is True,
                 "warm_sessions": [dict(item) for item in warm_sessions],
                 "supported_job_types": supported_types,
                 "error": clean_err,
             }
             if poll_seq > self._status_applied_seq:
+                # Merge the worker's bounded usage report so a subsequent worker
+                # restart cannot wipe un-reconciled CU entries while another job
+                # is still active.
+                new_settled = _settled_job_usage(data.get("settled_job_cu"))
+                if new_settled:
+                    self._settled_job_cu.update(new_settled)
+                    if len(self._settled_job_cu) > 256:
+                        for old_key in list(self._settled_job_cu)[:-256]:
+                            self._settled_job_cu.pop(old_key, None)
                 if has_cu:
                     self._last_cu_balance = float(cu)
                 self._worker_reachable = reachable
@@ -1055,43 +1118,74 @@ class ColabComputeHub:
             )
         return [self._row_to_job(r) for r in rows]
 
-    def _schedule_dispatch_backoff(self, job_id: str, now: float) -> float:
+    async def _schedule_dispatch_backoff(self, job_id: str) -> None:
+        # A cancellation may already have cleared both maps while HTTP was in flight.
+        if not await self._is_still_dispatching(job_id):
+            # The worker may have accepted the POST after the stop, even if the
+            # proxy lost both its acknowledgement and the subsequent GET.
+            await self._retry_cancelled_worker_job(job_id)
+            return
         attempts = self._dispatch_backoff_attempts.get(job_id, 0) + 1
         delay = min(120.0, 5.0 * (2 ** min(attempts - 1, 5)))
         self._dispatch_backoff_attempts[job_id] = attempts
-        self._dispatch_backoff_until[job_id] = now + delay
-        return delay
+        self._dispatch_backoff_until[job_id] = self._clock() + delay
 
     def _clear_dispatch_backoff(self, job_id: str) -> None:
         self._dispatch_backoff_attempts.pop(job_id, None)
         self._dispatch_backoff_until.pop(job_id, None)
+        self._dispatch_first_attempt_at.pop(job_id, None)
+
+    async def _cancel_worker_job(self, job_id: str) -> httpx.Response | None:
+        with contextlib.suppress(Rejected):
+            return await self._request("POST", f"/v1/jobs/{job_id}/cancel", timeout_sec=8.0)
+        return None
+
+    async def _retry_cancelled_worker_job(self, job_id: Any) -> None:
+        # Worker status is external input. Only retry a durable, local stop for
+        # this exact job, never terminate other sessions or a replacement job.
+        if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
+            return
+        async with self.store.lock:
+            stopped = await self.store.one(
+                "SELECT 1 FROM colab_jobs WHERE id=? AND "
+                "(status='cancelled' OR (status='failed' AND error_code='job_timeout'))",
+                (job_id,),
+            )
+        if stopped:
+            await self._cancel_worker_job(job_id)
 
     async def cancel_job(self, job_id: str) -> dict[str, Any]:
         await self.initialize()
         if not isinstance(job_id, str) or not _JOB_ID_RE.fullmatch(job_id):
             raise Rejected("colab_job_not_found")
         async with self._op_lock:
-            async with self.store.lock:
-                row = await self.store.one("SELECT * FROM colab_jobs WHERE id=?", (job_id,))
-            if row is None:
-                raise Rejected("colab_job_not_found")
-            job = self._row_to_job(row)
-            if job["status"] in {"succeeded", "failed", "cancelled"}:
-                raise Rejected("colab_job_not_cancellable")
-            was_active = job["status"] in {"running", "dispatching"}
-            now = self._clock()
             async with self.store.transaction():
-                await self.store.db.execute(
-                    "UPDATE colab_jobs SET status='cancelled', error_code='cancelled', "
-                    "finished_at=?, updated_at=? WHERE id=?",
+                row = await self.store.one(
+                    "SELECT status, pending_outcome FROM colab_jobs WHERE id=?", (job_id,)
+                )
+                if row is None:
+                    raise Rejected("colab_job_not_found")
+                if row["status"] not in {"queued", "dispatching", "running"}:
+                    raise Rejected("colab_job_not_cancellable")
+                # Once the worker has confirmed completion (artifacts already uploaded)
+                # and is only settling final CU, do not discard the paid result.
+                if row["pending_outcome"]:
+                    raise Rejected("colab_job_not_cancellable")
+                was_active = (
+                    row["status"] in {"running", "dispatching"}
+                    or job_id in self._dispatch_backoff_attempts
+                )
+                now = self._clock()
+                row = await self.store.one(
+                    "UPDATE colab_jobs SET status='cancelled', pending_outcome=NULL, "
+                    "error_code='cancelled', finished_at=?, updated_at=? WHERE id=? RETURNING *",
                     (now, now, job_id),
                 )
-                row = await self.store.one("SELECT * FROM colab_jobs WHERE id=?", (job_id,))
             self._clear_dispatch_backoff(job_id)
             await self._refresh_cached_counts()
         if was_active and self.configured():
-            with contextlib.suppress(Rejected):
-                await self._request("POST", f"/v1/jobs/{job_id}/cancel", timeout_sec=8.0)
+            await self._cancel_worker_job(job_id)
+            self._refresh_after_stop = True
         assert row is not None
         return self._row_to_job(row)
 
@@ -1099,39 +1193,54 @@ class ColabComputeHub:
         await self.initialize()
         if not self.configured():
             raise Rejected("colab_unconfigured")
+        # Pause dispatch until we know which work was terminated, without blocking
+        # submission, cancellation or status queries on the worker's HTTP response.
+        async with self._termination_lock:
+            return await self._terminate_worker_sessions()
+
+    async def _terminate_worker_sessions(self) -> dict[str, Any]:
         resp = await self._request("POST", "/v1/sessions/terminate", timeout_sec=20.0)
-        if resp.status_code >= 400:
+        if resp.status_code != 200:
             raise Rejected("colab_worker_unavailable")
         try:
             worker_data = resp.json()
         except ValueError:
-            worker_data = {}
+            raise Rejected("colab_worker_unavailable") from None
+        if not isinstance(worker_data, dict):
+            raise Rejected("colab_worker_unavailable")
 
+        # A late POST can start during retry backoff. A worker restart will lose
+        # that cancellation, so record matching retry IDs now. Older workers
+        # only report a count, which cannot identify a queued job.
+        reported = worker_data.get("cancelled_job_ids")
+        if not isinstance(reported, list):
+            reported = []
+        retry_ids = {
+            jid
+            for jid in reported
+            if isinstance(jid, str) and jid in self._dispatch_backoff_attempts
+        }
         now = self._clock()
-        cancelled_jobs = 0
         async with self._op_lock:
-            async with self.store.lock:
-                running_rows = await self.store.all(
-                    "SELECT id FROM colab_jobs WHERE status IN ('running', 'dispatching')"
+            async with self.store.transaction():
+                cancelled = await self.store.all(
+                    "UPDATE colab_jobs SET status='cancelled', pending_outcome=NULL, "
+                    "error_code='emergency_terminated', finished_at=?, updated_at=? "
+                    "WHERE (status IN ('running', 'dispatching') AND pending_outcome IS NULL) OR "
+                    "(status='queued' AND id IN (SELECT value FROM json_each(?))) RETURNING id",
+                    (now, now, json.dumps(list(retry_ids))),
                 )
-            if running_rows:
-                async with self.store.transaction():
-                    for r in running_rows:
-                        await self.store.db.execute(
-                            "UPDATE colab_jobs SET status='cancelled', "
-                            "error_code='emergency_terminated', finished_at=?, updated_at=? "
-                            "WHERE id=?",
-                            (now, now, r["id"]),
-                        )
-                        self._clear_dispatch_backoff(str(r["id"]))
-                        cancelled_jobs += 1
+            for r in cancelled:
+                self._clear_dispatch_backoff(str(r["id"]))
             await self._refresh_cached_counts()
 
         self._orphan_seen_since = None
         self._clear_cached_worker_sessions(bump_seq=True)
+        self._refresh_after_stop = bool(cancelled) or self._refresh_after_stop
+        worker_count = max(0, _safe_int(worker_data.get("cancelled_jobs")))
         return {
-            "terminated_sessions": int(worker_data.get("terminated_sessions") or 0),
-            "cancelled_jobs": cancelled_jobs or int(worker_data.get("cancelled_jobs") or 0),
+            "terminated_sessions": max(0, _safe_int(worker_data.get("terminated_sessions"))),
+            "cancelled_jobs": len(cancelled) or worker_count,
             "detail": str(worker_data.get("detail") or "ok")[:120],
         }
 
@@ -1177,10 +1286,13 @@ class ColabComputeHub:
             result = {"error_code": clean_code}
         sealed_res = self._seal_blob(job_id, "result", result)
         async with self.store.transaction():
-            await self.store.db.execute(
+            # Worker replies and pre_dispatch results may arrive after cancellation.
+            # Only the first transition to a terminal state may notify completion hooks.
+            row = await self.store.one(
                 "UPDATE colab_jobs SET status=?, assigned_gpu=COALESCE(?, assigned_gpu), "
-                "result=?, error_code=?, error=?, cu_used=?, finished_at=?, updated_at=? "
-                "WHERE id=?",
+                "result=?, pending_outcome=NULL, error_code=?, error=?, cu_used=?, "
+                "finished_at=?, updated_at=? "
+                "WHERE id=? AND status IN ('queued', 'dispatching', 'running') RETURNING *",
                 (
                     status,
                     assigned_gpu,
@@ -1193,9 +1305,10 @@ class ColabComputeHub:
                     job_id,
                 ),
             )
-            row = await self.store.one("SELECT * FROM colab_jobs WHERE id=?", (job_id,))
+        if row is None:
+            return None
         await self._refresh_cached_counts()
-        return self._row_to_job(row) if row is not None else None
+        return self._row_to_job(row)
 
     async def _finalize_and_collect(
         self,
@@ -1210,9 +1323,9 @@ class ColabComputeHub:
         cu_used: float = 0.0,
         hold_op_lock: bool = True,
     ) -> None:
-        """Finalize a job, clear dispatch backoff, and queue completion notifications."""
+        """Serialize scheduler results with emergency stop, then queue completion hooks."""
         if hold_op_lock:
-            async with self._op_lock:
+            async with self._termination_lock, self._op_lock:
                 done = await self._finalize_job(
                     job_id,
                     status=status,
@@ -1224,6 +1337,7 @@ class ColabComputeHub:
                 )
                 self._clear_dispatch_backoff(job_id)
         else:
+            # The queued-job validation path already holds both locks.
             done = await self._finalize_job(
                 job_id,
                 status=status,
@@ -1238,8 +1352,9 @@ class ColabComputeHub:
             finished_to_notify.append(done)
 
     async def _revert_dispatching_to_queued(self, job_id: str) -> None:
-        now = self._clock()
-        async with self._op_lock:
+        # A cancelled pre_dispatch must not hide an active job from emergency stop.
+        async with self._termination_lock, self._op_lock:
+            now = self._clock()
             async with self.store.transaction():
                 await self.store.db.execute(
                     "UPDATE colab_jobs SET status='queued', updated_at=? "
@@ -1250,7 +1365,7 @@ class ColabComputeHub:
 
     async def _promote_dispatching_to_running(self, job_id: str, started_at: float) -> bool:
         """Transition `'dispatching' -> 'running'`; return False if concurrently cancelled."""
-        async with self._op_lock:
+        async with self._termination_lock, self._op_lock:
             async with self.store.transaction():
                 cur = await self.store.db.execute(
                     "UPDATE colab_jobs SET status='running', started_at=?, updated_at=? "
@@ -1263,51 +1378,136 @@ class ColabComputeHub:
             await self._refresh_cached_counts()
         return promoted
 
+    @staticmethod
+    def _parse_worker_reply(
+        job_id: str, resp: httpx.Response | None
+    ) -> Literal["unknown", "missing", "running"] | dict[str, Any]:
+        if resp is None or resp.status_code not in {200, 404}:
+            return "unknown"
+        try:
+            data = resp.json()
+        except ValueError:
+            return "unknown"
+        # Legacy workers can omit the ID. A different ID or a proxy's own 404
+        # gives no evidence about this job, which must remain cancellable.
+        if not isinstance(data, dict) or data.get("job_id", job_id) != job_id:
+            return "unknown"
+        if resp.status_code == 404:
+            return "missing" if data.get("detail") == "job_not_found" else "unknown"
+        status = data.get("status")
+        if status == "running":
+            return "running"
+        if status not in ("succeeded", "failed", "cancelled"):
+            return "unknown"
+        if data.get("result") is not None and not isinstance(data["result"], dict):
+            return "unknown"
+        for field in ("assigned_gpu", "error_code", "error"):
+            if data.get(field) is not None and not isinstance(data[field], str):
+                return "unknown"
+        cu_used = data.get("cu_used")
+        if cu_used is not None:
+            try:
+                cu_used = _safe_float(cu_used, -1.0)
+            except OverflowError:
+                return "unknown"
+            if cu_used < 0:
+                return "unknown"
+            data["cu_used"] = cu_used
+        return data
+
+    async def _accept_worker_outcome(
+        self,
+        job_id: str,
+        data: dict[str, Any],
+        finished_to_notify: list[dict[str, Any]],
+        *,
+        overdue_seconds: float,
+    ) -> Literal["settling", "finished"]:
+        status = data["status"]
+        # A verified outcome can precede the final CU sample. Older workers omit
+        # finished_at entirely. Keep the handler's outcome if the probe stalls.
+        if status != "cancelled" and "finished_at" in data and data["finished_at"] is None:
+            if overdue_seconds < _FINAL_CU_GRACE_SECONDS:
+                # A transient error or a restart during accounting must not turn
+                # confirmed work into a timeout. Never extend the original deadline.
+                snapshot = {
+                    k: data.get(k)
+                    for k in ("status", "result", "assigned_gpu", "cu_used", "finished_at")
+                }
+                snapshot["settle_by"] = self._clock() + _FINAL_CU_GRACE_SECONDS - overdue_seconds
+                for field in ("error_code", "error"):
+                    if data.get(field):
+                        snapshot[field] = self._scrub(data[field])
+                async with self.store.transaction():
+                    await self.store.db.execute(
+                        "UPDATE colab_jobs SET pending_outcome=? WHERE id=? "
+                        "AND status IN ('dispatching','running') AND pending_outcome IS NULL",
+                        (self._seal_blob(job_id, "pending", snapshot), job_id),
+                    )
+                return "settling"
+            log.warning("colab final usage probe overdue job=%s", job_id)
+        await self._finalize_and_collect(
+            job_id,
+            status=status,
+            finished_to_notify=finished_to_notify,
+            result=data.get("result"),
+            error_code=data.get("error_code"),
+            error=data.get("error"),
+            assigned_gpu=data.get("assigned_gpu"),
+            cu_used=data.get("cu_used") or 0.0,
+        )
+        return "finished"
+
+    async def _poll_and_finalize_worker_job(
+        self,
+        job_id: str,
+        finished_to_notify: list[dict[str, Any]],
+        *,
+        overdue_seconds: float = 0,
+        pending: dict[str, Any] | None = None,
+    ) -> Literal["unknown", "missing", "running", "settling", "finished"]:
+        """Only a matching worker reply can end a dispatch or a running job."""
+        try:
+            resp = await self._request("GET", f"/v1/jobs/{job_id}", timeout_sec=5.0)
+        except Rejected:
+            resp = None
+        outcome = self._parse_worker_reply(job_id, resp)
+        if pending is not None and (
+            not isinstance(outcome, dict) or outcome.get("finished_at", 0) is None
+        ):
+            if outcome != "missing" and self._clock() < pending["settle_by"]:
+                return "settling"
+            if not isinstance(outcome, dict):
+                outcome = pending
+            overdue_seconds = _FINAL_CU_GRACE_SECONDS
+        if not isinstance(outcome, dict):
+            return outcome
+        return await self._accept_worker_outcome(
+            job_id, outcome, finished_to_notify, overdue_seconds=overdue_seconds
+        )
+
     async def _reconcile_dispatching_job(
         self,
         job_id: str,
         *,
         started_at: float,
         finished_to_notify: list[dict[str, Any]],
-        revert_on_404: bool = True,
+        on_missing: Literal["wait", "requeue", "submit"],
     ) -> bool:
-        """Probe `GET /v1/jobs/{job_id}` to avoid duplicate dispatch after HTTP timeout."""
-        try:
-            probe = await self._request("GET", f"/v1/jobs/{job_id}", timeout_sec=5.0)
-        except Rejected:
-            self._schedule_dispatch_backoff(job_id, self._clock())
+        """Return True only when a retry can proceed with a new POST."""
+        state = await self._poll_and_finalize_worker_job(job_id, finished_to_notify)
+        if state == "finished":
             return False
-
-        if probe.status_code == 200:
-            try:
-                w_job = probe.json()
-            except ValueError:
-                w_job = {}
-            w_status = str(w_job.get("status") or "") if isinstance(w_job, dict) else ""
-            if w_status in {"succeeded", "failed", "cancelled"}:
-                await self._finalize_and_collect(
-                    job_id,
-                    status=w_status,  # type: ignore[arg-type]
-                    finished_to_notify=finished_to_notify,
-                    result=w_job.get("result"),
-                    error_code=w_job.get("error_code"),
-                    error=w_job.get("error"),
-                    assigned_gpu=w_job.get("assigned_gpu"),
-                    cu_used=float(w_job.get("cu_used") or 0.0),
-                )
-                return True
+        if state in {"running", "settling"}:
             promoted = await self._promote_dispatching_to_running(job_id, started_at)
             if not promoted:
-                with contextlib.suppress(Rejected):
-                    await self._request("POST", f"/v1/jobs/{job_id}/cancel", timeout_sec=8.0)
-            return True
-
-        if probe.status_code == 404 and revert_on_404:
-            self._schedule_dispatch_backoff(job_id, self._clock())
+                await self._cancel_worker_job(job_id)
+            return False
+        if state == "missing" and on_missing == "submit":
+            return await self._is_still_dispatching(job_id)
+        await self._schedule_dispatch_backoff(job_id)
+        if state == "missing" and on_missing == "requeue":
             await self._revert_dispatching_to_queued(job_id)
-            return True
-
-        self._schedule_dispatch_backoff(job_id, self._clock())
         return False
 
     @staticmethod
@@ -1326,7 +1526,61 @@ class ColabComputeHub:
                     "WHERE status IN ('running', 'dispatching') "
                     "ORDER BY created_at ASC"
                 )
-            return [self._row_to_job(r) for r in active_rows]
+            jobs = []
+            for row in active_rows:
+                job = self._row_to_job(row)
+                if row["pending_outcome"]:
+                    job["_pending_outcome"] = self._open_blob(
+                        job["id"], "pending", row["pending_outcome"]
+                    )
+                jobs.append(job)
+            return jobs
+
+    async def _handle_job_timeout(
+        self,
+        job_id: str,
+        *,
+        overdue_seconds: float,
+        error: str,
+        finished_to_notify: list[dict[str, Any]],
+    ) -> None:
+        # The handler may have finished between polls or before a lost POST ack.
+        # Only a confirmed result gets extra time, measured from the original deadline.
+        state = await self._poll_and_finalize_worker_job(
+            job_id, finished_to_notify, overdue_seconds=overdue_seconds
+        )
+        if state in {"finished", "settling"}:
+            return
+        # If the handler won the race with this timeout, cancel returns the
+        # finished job itself. A generic acknowledgement is not a job result.
+        late = self._parse_worker_reply(job_id, await self._cancel_worker_job(job_id))
+        if (
+            isinstance(late, dict)
+            and late.get("job_id") == job_id
+            and late["status"] != "cancelled"
+        ):
+            await self._accept_worker_outcome(
+                job_id,
+                late,
+                finished_to_notify,
+                overdue_seconds=overdue_seconds,
+            )
+            return
+        late_cu = (
+            float(late.get("cu_used") or 0.0)
+            if isinstance(late, dict) and late.get("job_id") == job_id
+            else 0.0
+        )
+        await self._finalize_and_collect(
+            job_id,
+            status="failed",
+            finished_to_notify=finished_to_notify,
+            error_code="job_timeout",
+            error=error,
+            cu_used=late_cu,
+        )
+        if self.configured():
+            self._refresh_after_stop = True
 
     async def _poll_dispatching_job(
         self,
@@ -1339,12 +1593,15 @@ class ColabComputeHub:
         if job_id in self._in_flight_dispatch_ids:
             return
         effective_timeout = self._effective_timeout(job["job_type"])
-        if now - (job["updated_at"] or job["created_at"]) > effective_timeout:
-            await self._finalize_and_collect(
+        dispatch_started = (
+            self._dispatch_first_attempt_at.get(job_id) or job["updated_at"] or job["created_at"]
+        )
+        overdue = now - dispatch_started - effective_timeout
+        if overdue > 0:
+            await self._handle_job_timeout(
                 job_id,
-                status="failed",
+                overdue_seconds=overdue,
                 finished_to_notify=finished_to_notify,
-                error_code="job_timeout",
                 error=f"Exceeded {effective_timeout}s dispatch timeout",
             )
             return
@@ -1354,6 +1611,9 @@ class ColabComputeHub:
             job_id,
             started_at=job["updated_at"] or now,
             finished_to_notify=finished_to_notify,
+            # Backoff is process-local. A restart may poll while the original
+            # POST is still in transit, before any local probe has completed.
+            on_missing="requeue" if job_id in self._dispatch_backoff_attempts else "wait",
         )
 
     async def _poll_running_job(
@@ -1366,47 +1626,24 @@ class ColabComputeHub:
         job_id = job["id"]
         started = job["started_at"] or job["created_at"]
         effective_timeout = self._effective_timeout(job["job_type"])
-        if now - started > effective_timeout:
-            with contextlib.suppress(Rejected):
-                await self._request("POST", f"/v1/jobs/{job_id}/cancel", timeout_sec=8.0)
-            await self._finalize_and_collect(
+        overdue = now - started - effective_timeout
+        if overdue > 0:
+            await self._handle_job_timeout(
                 job_id,
-                status="failed",
+                overdue_seconds=overdue,
                 finished_to_notify=finished_to_notify,
-                error_code="job_timeout",
                 error=f"Exceeded {effective_timeout}s timeout",
             )
             return
 
-        try:
-            resp = await self._request("GET", f"/v1/jobs/{job_id}", timeout_sec=5.0)
-        except Rejected:
-            return
-
-        if resp.status_code == 404:
+        state = await self._poll_and_finalize_worker_job(job_id, finished_to_notify)
+        if state == "missing":
             await self._finalize_and_collect(
                 job_id,
                 status="failed",
                 finished_to_notify=finished_to_notify,
                 error_code="worker_job_lost",
                 error="Worker restarted or lost job state",
-            )
-            return
-        if resp.status_code != 200:
-            return
-
-        w_job = resp.json()
-        w_status = str(w_job.get("status") or "")
-        if w_status in {"succeeded", "failed", "cancelled"}:
-            await self._finalize_and_collect(
-                job_id,
-                status=w_status,  # type: ignore[arg-type]
-                finished_to_notify=finished_to_notify,
-                result=w_job.get("result"),
-                error_code=w_job.get("error_code"),
-                error=w_job.get("error"),
-                assigned_gpu=w_job.get("assigned_gpu"),
-                cu_used=float(w_job.get("cu_used") or 0.0),
             )
 
     async def _poll_active_jobs(
@@ -1417,33 +1654,90 @@ class ColabComputeHub:
         finished_to_notify: list[dict[str, Any]],
     ) -> None:
         for job in active_jobs:
-            if job["status"] == "dispatching":
+            if pending := job.get("_pending_outcome"):
+                # Accounting is bounded from the first confirmation, even when
+                # a short job finishes far ahead of its execution deadline.
+                await self._poll_and_finalize_worker_job(
+                    job["id"], finished_to_notify, pending=pending
+                )
+            elif job["status"] == "dispatching":
                 await self._poll_dispatching_job(
                     job, now=now, finished_to_notify=finished_to_notify
                 )
             else:
                 await self._poll_running_job(job, now=now, finished_to_notify=finished_to_notify)
 
+    async def _reconcile_settled_job_cu(self) -> None:
+        if not self._settled_job_cu:
+            return
+        pending = {
+            jid: cu
+            for jid, cu in self._settled_job_cu.items()
+            if cu > 0 and self._reconciled_settled_cu.get(jid) != cu
+        }
+        if not pending:
+            return
+        # A stopped job stays stopped. Repeated reports can only bring a
+        # previously missing charge up to the worker's final measurement.
+        async with self.store.transaction():
+            cur = await self.store.db.execute(
+                "UPDATE colab_jobs AS j SET cu_used=u.value FROM json_each(?) AS u "
+                "WHERE j.id=u.key AND j.status IN ('cancelled','failed','succeeded') "
+                "AND j.cu_used=0 AND u.value>0",
+                (json.dumps(pending),),
+            )
+        if cur.rowcount:
+            self._invalidate_analytics_cache()
+        self._reconciled_settled_cu.update(pending)
+        for jid in pending:
+            self._settled_job_cu.pop(jid, None)
+        if len(self._reconciled_settled_cu) > 512:
+            for old_key in list(self._reconciled_settled_cu)[:-512]:
+                self._reconciled_settled_cu.pop(old_key, None)
+
     async def _check_and_evict_orphan_sessions(self, *, now: float) -> None:
         """Orphan Colab session watchdog when no job is running (runs outside _op_lock)."""
-        if self._orphan_seen_since is None and now - self._last_status_poll_at < 60.0:
-            return
+        cached = (
+            not self._refresh_after_stop
+            and self._orphan_seen_since is None
+            and self._last_worker_status is not None
+            and self._last_worker_status_ok
+            and now - self._last_status_poll_at < self._status_cache_ttl_seconds
+        )
         in_flight = self._status_refresh_task
-        if in_flight is not None and not in_flight.done():
+        if cached:
+            # An admin refresh may already have fetched the first status after
+            # a restart. Inspect each snapshot once, even under frequent refreshes.
+            if self._cancel_checked_seq == self._status_applied_seq:
+                return
+            worker = self._last_worker_status or {}
+        elif in_flight is not None and not in_flight.done():
             worker = await asyncio.shield(in_flight)
         else:
             worker = await self._poll_worker_status()
 
-        has_orphan = (
-            bool(worker.get("reachable"))
-            and self._untracked_sessions(worker) > 0
+        await self._reconcile_settled_job_cu()
+        self._cancel_checked_seq = self._status_applied_seq
+        if (
+            self._refresh_after_stop
+            and bool(worker.get("reachable"))
             and not worker.get("running_job_id")
-        )
+            and not worker.get("worker_draining")
+        ):
+            self._refresh_after_stop = False
+        if running_id := worker.get("running_job_id"):
+            self._orphan_seen_since = None
+            if not worker.get("worker_draining"):
+                await self._retry_cancelled_worker_job(running_id)
+            return
+        has_orphan = bool(worker.get("reachable")) and self._untracked_sessions(worker) > 0
         if not has_orphan:
             self._orphan_seen_since = None
             return
         if self._orphan_seen_since is None:
             self._orphan_seen_since = now
+            return
+        if cached:
             return
         if now - self._orphan_seen_since < self.config.auto_terminate_orphan_minutes * 60.0:
             return
@@ -1459,9 +1753,9 @@ class ColabComputeHub:
         finished_to_notify: list[dict[str, Any]],
     ) -> tuple[dict[str, Any], _RegisteredJobSpec] | None:
         """Atomically transition the next eligible queued job to `dispatching` under _op_lock."""
-        if not self.config.enabled:
+        if not self.config.enabled or self._termination_lock.locked():
             return None
-        async with self._op_lock:
+        async with self._termination_lock, self._op_lock:
             async with self.store.lock:
                 still_active = await self.store.one(
                     "SELECT 1 FROM colab_jobs WHERE status IN ('running', 'dispatching') LIMIT 1"
@@ -1479,6 +1773,18 @@ class ColabComputeHub:
 
             next_job = self._row_to_job(next_row)
             jid = next_job["id"]
+            first_attempt = self._dispatch_first_attempt_at.get(jid)
+            effective_timeout = self._effective_timeout(next_job["job_type"])
+            if first_attempt is not None and now - first_attempt > effective_timeout:
+                await self._finalize_and_collect(
+                    jid,
+                    status="failed",
+                    finished_to_notify=finished_to_notify,
+                    error_code="job_timeout",
+                    error=f"Exceeded {effective_timeout}s dispatch timeout",
+                    hold_op_lock=False,
+                )
+                return None
             if now < self._dispatch_backoff_until.get(jid, 0.0):
                 return None
 
@@ -1513,6 +1819,7 @@ class ColabComputeHub:
                 transitioned = cur.rowcount == 1
             if not transitioned:
                 return None
+            self._dispatch_first_attempt_at.setdefault(jid, now)
             await self._refresh_cached_counts()
             self._in_flight_dispatch_ids.add(jid)
             return next_job, spec
@@ -1565,8 +1872,8 @@ class ColabComputeHub:
         return True, dispatch_ctx
 
     async def _is_still_dispatching(self, job_id: str) -> bool:
-        """Confirm job was not cancelled while pre_dispatch ran outside _op_lock."""
-        async with self._op_lock:
+        """Confirm job was not cancelled while awaiting external work outside _op_lock."""
+        async with self._termination_lock, self._op_lock:
             async with self.store.lock:
                 st_row = await self.store.one("SELECT status FROM colab_jobs WHERE id=?", (job_id,))
         return st_row is not None and str(st_row["status"]) == "dispatching"
@@ -1596,26 +1903,48 @@ class ColabComputeHub:
     async def _handle_dispatch_response(
         self,
         job_id: str,
-        disp: httpx.Response,
+        disp: httpx.Response | None,
         *,
         finished_to_notify: list[dict[str, Any]],
     ) -> None:
+        if (
+            disp is None
+            or disp.is_server_error
+            or disp.status_code in {408, 499}
+            or (disp.status_code in {200, 202} and not _dispatch_acknowledged(disp, job_id))
+        ):
+            # Gateways can lose a 202 after the worker has started. Even a first
+            # GET can overtake the POST, so keep dispatching until a later poll
+            # confirms absence. Cancellation and emergency stop still see it.
+            await self._reconcile_dispatching_job(
+                job_id,
+                started_at=self._clock(),
+                finished_to_notify=finished_to_notify,
+                on_missing="wait",
+            )
+            return
         if disp.status_code in {200, 202}:
             promoted = await self._promote_dispatching_to_running(job_id, self._clock())
             if not promoted:
-                with contextlib.suppress(Rejected):
-                    await self._request("POST", f"/v1/jobs/{job_id}/cancel", timeout_sec=8.0)
+                await self._cancel_worker_job(job_id)
             return
-        if disp.status_code == 400:
+        if 400 <= disp.status_code < 500 and disp.status_code not in {408, 409, 429, 499}:
+            error_code = (
+                _extract_worker_400_code(disp)
+                if disp.status_code == 400
+                else f"worker_http_{disp.status_code}"
+            )
             await self._finalize_and_collect(
                 job_id,
                 status="failed",
                 finished_to_notify=finished_to_notify,
-                error_code=_extract_worker_400_code(disp),
-                error="Worker rejected job payload",
+                error_code=error_code,
+                error="Worker rejected job payload"
+                if disp.status_code == 400
+                else f"Worker rejected job request (HTTP {disp.status_code})",
             )
             return
-        self._schedule_dispatch_backoff(job_id, self._clock())
+        await self._schedule_dispatch_backoff(job_id)
         await self._revert_dispatching_to_queued(job_id)
 
     async def _dispatch_claimed_job(
@@ -1629,27 +1958,36 @@ class ColabComputeHub:
         job_id = claimed_job["id"]
         dispatch_ctx: dict[str, Any] | None = None
         body: dict[str, Any] = {}
+
+        async def retry_allowed() -> bool:
+            return await self._reconcile_dispatching_job(
+                job_id,
+                started_at=claimed_job["updated_at"],
+                finished_to_notify=finished_to_notify,
+                on_missing="submit",
+            )
+
         try:
+            # Older workers accept the same ID again after completion. An earlier
+            # POST may reach them during backoff or slow credential preparation.
+            retry = job_id in self._dispatch_backoff_attempts
+            if retry and not await retry_allowed():
+                return
             ok, dispatch_ctx = await self._run_pre_dispatch(
                 claimed_job, claimed_spec, finished_to_notify=finished_to_notify
             )
             if not ok or not await self._is_still_dispatching(job_id):
                 return
+            if retry and claimed_spec.pre_dispatch is not None and not await retry_allowed():
+                return
             body = self._build_dispatch_body(claimed_job, claimed_spec, dispatch_ctx)
             try:
                 disp = await self._request("POST", "/v1/jobs", json_body=body, timeout_sec=8.0)
             except Rejected:
-                # On HTTP timeout/network ambiguity, probe worker GET /v1/jobs/{id}
-                # before ever re-dispatching.
-                await self._reconcile_dispatching_job(
-                    job_id,
-                    started_at=self._clock(),
-                    finished_to_notify=finished_to_notify,
-                )
-            else:
-                await self._handle_dispatch_response(
-                    job_id, disp, finished_to_notify=finished_to_notify
-                )
+                disp = None
+            await self._handle_dispatch_response(
+                job_id, disp, finished_to_notify=finished_to_notify
+            )
         finally:
             dispatch_ctx = None
             body.pop("dispatch_context", None)
@@ -1664,6 +2002,7 @@ class ColabComputeHub:
         finished_to_notify: list[dict[str, Any]] = []
         async with self._sched_lock:
             now = self._clock()
+            await self._reconcile_settled_job_cu()
             active_jobs = await self._load_active_jobs()
             if active_jobs:
                 self._orphan_seen_since = None
