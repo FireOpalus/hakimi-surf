@@ -1850,6 +1850,24 @@ class MemoryHub:
                 break
         return cleaned
 
+    async def public_experience_summaries(self, *, now: float, limit: int = 16) -> list[str]:
+        """Bounded, query-free Zone 0 projection. No embeddings or private fallback."""
+        mc = self._memory_client()
+        world = mc.world_client() if mc is not None and mc.world_enabled else None
+        if world is None:
+            return []
+        limit = max(1, min(limit, 32))
+        items = await world.recall_public_experiences("", limit=limit, now=now)
+        return [
+            item["summary"][:320]
+            for item in items[:limit]
+            if isinstance(item, dict)
+            and item.get("visibility", "public") == "public"
+            and not item.get("tainted_by_owner")
+            and not item.get("private_first")
+            and isinstance(item.get("summary"), str)
+        ]
+
     async def _recall_public_self_experiences(
         self,
         query: str,

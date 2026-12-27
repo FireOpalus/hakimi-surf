@@ -59,6 +59,7 @@ RESERVED_PLUGIN_IDS = frozenset(
         "memory_compressor",
         "meme_library",
         "automation_bridge",
+        "dreams",
         "admin",
         "system",
         "core",

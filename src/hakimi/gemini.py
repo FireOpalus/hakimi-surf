@@ -69,6 +69,7 @@ from .streaming import StreamProgress, upstream_http_status
 from .thinking_policy import FLEX_MODELS, MODEL_LANES, PRIMARY_MODELS
 from .usage_accounting import VALID_THINKING_LEVELS, TokenUsage
 from .video_files import VideoFiles, run_guard
+from .work_usage import dispatch_limit
 
 __all__ = [
     "BILI_SELECTION_RESPONSE_SCHEMA",
@@ -1128,6 +1129,8 @@ class GeminiGateway(_GeminiSearchScreenMixin, _GeminiGenerateMixin):
                 self, spec, serialized=serialized, byte_count=byte_count
             ) as lease:
                 await run_guard(spec.before_call)
+                if limit := dispatch_limit(spec.work_kind):
+                    await limit.before_dispatch()
                 outcome = await self._run_leased_operation(spec, lease, recorder)
                 if outcome.kind == "success":
                     health_key = self._health_provider_key(spec.model_lane, spec.budget_lane)

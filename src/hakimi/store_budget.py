@@ -103,6 +103,8 @@ def _classify_usage_category(lane: str, work_kind: str, subject: str) -> str:
 
 
 def _classify_proactive_category(kind: str, subject: str) -> str:
+    if kind == "dreams.prose":
+        return "dreams"
     if kind.startswith("world.plan"):
         return "world_plan"
     if (
@@ -712,6 +714,16 @@ class BudgetLedgerStore:
         extra = microdollars(digest_review.usd) if hold is None else 0
         return hold, extra
 
+    async def work_cost_tx(self, root_kind: str, day: str) -> tuple[int, int]:
+        """Current day and month in microdollars, including outstanding reservations."""
+        row = await self._store.one(
+            "SELECT COALESCE(SUM(CASE WHEN l.day=? THEN l.amount ELSE 0 END),0), "
+            "COALESCE(SUM(l.amount),0) FROM ledger_work w JOIN ledger l ON l.id=w.id "
+            "WHERE w.root_kind=? AND l.day BETWEEN ? AND ?",
+            (day, root_kind, day[:7] + "-01", day[:7] + "-31"),
+        )
+        return int(row[0]), int(row[1])
+
     async def reserve(
         self,
         subject: str,
@@ -747,6 +759,13 @@ class BudgetLedgerStore:
                     raise Rejected("budget_circuit_open")
                 if budget_detail:
                     raise Rejected("budget_exhausted", budget_detail)
+            work = reservation_work(lane, reservation)
+            if work.limit:
+                today, month = await self.work_cost_tx(work.root_kind, day)
+                daily_limit = microdollars(work.limit.daily_usd)
+                monthly_limit = microdollars(work.limit.monthly_usd)
+                if today + amount > daily_limit or month + amount > monthly_limit:
+                    raise Rejected("budget_exhausted", "work_limit")
             if digest_review is not None and model_lane != "decision" and hold is None:
                 await store.db.execute(
                     "INSERT INTO owner_digest_review_holds VALUES (?,?,?,?)",
@@ -758,7 +777,6 @@ class BudgetLedgerStore:
                 "INSERT INTO ledger VALUES (?,?,?,?,?,?,'reserved')",
                 (reservation, day, subject, lane, amount, amount),
             )
-            work = reservation_work(lane, reservation)
             await store.db.execute(
                 "INSERT INTO ledger_work VALUES (?,?,?,?,?)",
                 (reservation, work.kind, work.key, work.root_kind, work.root_key),

@@ -710,6 +710,7 @@ async def test_wave2_system_modules_wiring_reserved_ids_and_admin_panels(setting
         "automation_bridge",
         "colab_compute",
         "database_backup",
+        "dreams",
         "drive_sync",
         "event_ledger",
         "gcp_billing",
@@ -741,7 +742,8 @@ async def test_wave2_system_modules_wiring_reserved_ids_and_admin_panels(setting
         svc = app.state.service
         names = list(svc.modules.systems.keys())
         assert set(names) == expected_all
-        assert len(names) == 22
+        assert len(names) == 23
+        assert svc.dreams is svc.modules.systems["dreams"].engine
         assert "automation_bridge" in RESERVED_PLUGIN_IDS
         assert svc.automation_bridge is svc.modules.systems["automation_bridge"].bridge
 
