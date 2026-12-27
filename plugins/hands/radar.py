@@ -3,24 +3,36 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
+import secrets
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
+
+from hakimi_plugin_sdk.hands_results import hands_failure_flags
 
 from .session_store import (
     DEFAULT_MODEL_TIERS,
     ModelTier,
     compact_text,
     derive_title,
+    detect_sensitive_goal,
+    history_excerpt,
+    is_group_reply_scope,
     sanitize_reply_scope,
+    trim_kv_text,
     validate_topic_key,
 )
 
 STATE_RADAR_KV_KEY = "hands_radar_v1"
+RADAR_FORMAT_VERSION = 2
+# A masked row still needs a version for pause/delete. Keep it opaque even
+# for predictable titles and require a fresh status read on plugin restart.
+_EDIT_KEY = secrets.token_bytes(32)
 RADAR_TZ = ZoneInfo("Asia/Shanghai")
 
 MAX_RADAR_TOPICS = 12
@@ -32,7 +44,7 @@ STAGGER_GAP_SECONDS = 15.0
 MAX_CONSECUTIVE_FAILURES = 5
 BASE_FAILURE_BACKOFF_SECONDS = 900.0  # 15 min
 MAX_FAILURE_BACKOFF_SECONDS = 6 * 3600.0  # 6 hours
-MAX_RADAR_KV_BYTES = 15_500  # Safely under PluginBus 16 KiB per-key KV ceiling.
+MAX_RADAR_KV_BYTES = 15_500  # Configuration budget. Runtime metadata can use the Hands 64 KiB slot.
 
 ScheduleKind = Literal["interval", "daily", "weekly"]
 TopicRunStatus = Literal["never", "updated", "no_update", "failed"]
@@ -151,6 +163,7 @@ class TopicSubscription:
     weekday: int | None = None
     model_tier: ModelTier = "standard"
     reply_scope: str = ""
+    planner_owned: bool = False
     enabled: bool = True
     created_at: float = 0.0
     updated_at: float = 0.0
@@ -160,12 +173,18 @@ class TopicSubscription:
     last_status: TopicRunStatus = "never"
     last_summary: str = ""
     last_error: str = ""
+    not_submitted: bool = False
     last_content_hash: str = ""
     run_count: int = 0
     update_count: int = 0
     consecutive_failures: int = 0
 
-    def to_dict(self, *, running: bool = False) -> dict[str, Any]:
+    def mark_notified(self, now: float, content_hash: str) -> None:
+        self.last_notified_at = now
+        if content_hash:
+            self.last_content_hash = content_hash[:32]
+
+    def configuration(self) -> dict[str, Any]:
         return {
             "topic_key": self.topic_key,
             "title": self.title,
@@ -176,18 +195,39 @@ class TopicSubscription:
             "weekday": self.weekday,
             "model_tier": self.model_tier,
             "reply_scope": self.reply_scope,
+            "planner_owned": self.planner_owned,
             "enabled": self.enabled,
+        }
+
+    def edit_revision(self) -> str:
+        # Counters, errors, and run times change during routine background work.
+        raw = json.dumps(self.configuration(), ensure_ascii=False).encode()
+        return hmac.digest(_EDIT_KEY, raw, "sha256").hex()[:24]
+
+    def sensitive_reason(self) -> str | None:
+        return detect_sensitive_goal(self.goal) or detect_sensitive_goal(self.title)
+
+    def to_dict(self, *, running: bool = False) -> dict[str, Any]:
+        row = {
+            **self.configuration(),
             "next_run_at": self.next_run_at,
             "last_run_at": self.last_run_at,
             "last_notified_at": self.last_notified_at,
             "last_status": self.last_status,
             "last_summary": self.last_summary,
             "last_error": self.last_error,
+            **({"not_submitted": True} if self.not_submitted else {}),
             "run_count": self.run_count,
             "update_count": self.update_count,
             "consecutive_failures": self.consecutive_failures,
             "running": bool(running),
         }
+        if self.sensitive_reason():
+            # Historical titles and reports may include a copy of the goal.
+            row.update(
+                goal="[已隐去]", title="[已隐去]", last_summary="", last_error="", editable=False
+            )
+        return row
 
     def to_kv_dict(self, *, summary_limit: int = 240) -> dict[str, Any]:
         return {
@@ -201,6 +241,7 @@ class TopicSubscription:
             "model_tier": self.model_tier,
             "reply_scope": self.reply_scope,
             "enabled": self.enabled,
+            **({"planner_owned": True} if self.planner_owned else {}),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "next_run_at": self.next_run_at,
@@ -209,6 +250,7 @@ class TopicSubscription:
             "last_status": self.last_status,
             "last_summary": compact_text(self.last_summary, summary_limit),
             "last_error": self.last_error,
+            **({"not_submitted": True} if self.not_submitted else {}),
             "last_content_hash": self.last_content_hash,
             "run_count": self.run_count,
             "update_count": self.update_count,
@@ -257,6 +299,7 @@ class TopicSubscription:
             weekday=wd,
             model_tier=tier,
             reply_scope=sanitize_reply_scope(raw.get("reply_scope")),
+            planner_owned=raw.get("planner_owned") is True and not raw.get("reply_scope"),
             enabled=bool(raw.get("enabled", True)),
             created_at=float(raw.get("created_at") or 0.0),
             updated_at=float(raw.get("updated_at") or 0.0),
@@ -264,8 +307,9 @@ class TopicSubscription:
             last_run_at=float(raw.get("last_run_at") or 0.0),
             last_notified_at=float(raw.get("last_notified_at") or 0.0),
             last_status=last_status,
-            last_summary=compact_text(str(raw.get("last_summary") or ""), 240),
-            last_error=compact_text(str(raw.get("last_error") or ""), 120),
+            last_summary=history_excerpt(str(raw.get("last_summary") or ""), 240),
+            last_error=history_excerpt(str(raw.get("last_error") or ""), 120),
+            not_submitted=raw.get("not_submitted") is True,
             last_content_hash=str(raw.get("last_content_hash") or "")[:32],
             run_count=max(0, int(raw.get("run_count") or 0)),
             update_count=max(0, int(raw.get("update_count") or 0)),
@@ -287,21 +331,38 @@ class TopicRadarStore:
         for item in raw.get("topics") or []:
             sub = TopicSubscription.from_dict(item)
             if sub is not None and len(self.topics) < self.max_topics:
+                if raw.get("version") != RADAR_FORMAT_VERSION:
+                    sub.planner_owned = False
+                    if is_group_reply_scope(sub.reply_scope):
+                        # Old upserts could move a subscription without replacing the
+                        # previous audience's title or briefing. Retain its job and timing.
+                        sub.title = derive_title("", sub.goal, topic_key=sub.topic_key)
+                        sub.last_summary = sub.last_error = sub.last_content_hash = ""
+                if sub.sensitive_reason():
+                    sub.enabled = False
                 self.topics[sub.topic_key] = sub
 
-    def export_dict(self) -> dict[str, Any]:
+    @staticmethod
+    def _snapshot(ordered: list[TopicSubscription]) -> tuple[dict[str, Any], bool]:
+        topics = [t.to_kv_dict(summary_limit=240) for t in ordered]
         payload = {
-            "version": 1,
-            "topics": [t.to_kv_dict(summary_limit=240) for t in self.ordered_topics()],
+            "version": RADAR_FORMAT_VERSION,
+            "topics": topics,
         }
-        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if len(encoded) <= MAX_RADAR_KV_BYTES:
-            return payload
-        # Compact summaries if total approaches PluginBus 16 KiB KV ceiling.
-        return {
-            "version": 1,
-            "topics": [t.to_kv_dict(summary_limit=80) for t in self.ordered_topics()],
-        }
+        # A subscription can grow after admission when it acquires a summary,
+        # a dedupe hash or an error. Keep the schedule, hash and audience intact.
+        fits = trim_kv_text(
+            payload,
+            MAX_RADAR_KV_BYTES,
+            (topics, "last_summary", 80),
+            (topics, "last_summary", 0),
+            # Preserve compact result codes even when summaries need trimming.
+            (topics, "last_error", 32),
+        )
+        return payload, fits
+
+    def export_dict(self) -> dict[str, Any]:
+        return self._snapshot(self.ordered_topics())[0]
 
     def would_exceed_kv_budget(self, candidate: TopicSubscription) -> bool:
         trial = dict(self.topics)
@@ -310,12 +371,21 @@ class TopicRadarStore:
             trial.values(),
             key=lambda r: (not r.enabled, r.next_run_at, r.topic_key),
         )
-        payload = {
-            "version": 1,
-            "topics": [t.to_kv_dict(summary_limit=80) for t in ordered],
-        }
-        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        return len(encoded) > MAX_RADAR_KV_BYTES
+        _, fits = self._snapshot(ordered)
+        if fits:
+            return False
+        # Measure the original subscription footprint without accumulated
+        # counters, hashes and timestamps. Keep these intact in the real export.
+        initial = [
+            TopicSubscription(
+                **sub.configuration(),
+                created_at=sub.created_at,
+                updated_at=sub.created_at,
+                next_run_at=sub.next_run_at,
+            )
+            for sub in ordered
+        ]
+        return not self._snapshot(initial)[1]
 
     def ordered_topics(self) -> list[TopicSubscription]:
         return sorted(
@@ -335,6 +405,7 @@ class TopicRadarStore:
         weekday: int | None = None,
         model_tier: ModelTier = "standard",
         reply_scope: str | None = None,
+        planner_owned: bool = False,
         enabled: bool | None = None,
         now: float | None = None,
     ) -> TopicSubscription:
@@ -365,6 +436,14 @@ class TopicRadarStore:
         else:
             eff_scope = ""
 
+        # An explicit admin move may keep the schedule, never the old audience's brief.
+        if existing is not None and (
+            existing.reply_scope != eff_scope
+            or existing.planner_owned != planner_owned
+            or existing.sensitive_reason()
+        ):
+            existing = None
+
         next_run = compute_next_run_at(
             skind, now=ts, interval_minutes=mins, run_time=rt, weekday=wd
         )
@@ -384,6 +463,7 @@ class TopicRadarStore:
             weekday=wd,
             model_tier=tier,
             reply_scope=eff_scope,
+            planner_owned=planner_owned,
             enabled=eff_enabled,
             created_at=existing.created_at if existing is not None else ts,
             updated_at=ts,
@@ -392,7 +472,8 @@ class TopicRadarStore:
             last_notified_at=existing.last_notified_at if existing is not None else 0.0,
             last_status=existing.last_status if existing is not None else "never",
             last_summary=existing.last_summary if existing is not None else "",
-            last_error="" if eff_enabled else (existing.last_error if existing is not None else ""),
+            last_error=existing.last_error if existing is not None else "",
+            not_submitted=existing.not_submitted if existing is not None else False,
             last_content_hash=existing.last_content_hash if existing is not None else "",
             run_count=existing.run_count if existing is not None else 0,
             update_count=existing.update_count if existing is not None else 0,
@@ -417,11 +498,11 @@ class TopicRadarStore:
         sub = self.topics.get(key)
         if sub is None:
             return None
-        sub.enabled = bool(enabled)
-        sub.updated_at = ts
+        # Like an upsert, an explicit toggle supersedes pending results for
+        # the previous subscription even when both share the same timestamp.
+        sub = replace(sub, enabled=bool(enabled), updated_at=ts)
         if sub.enabled:
             sub.consecutive_failures = 0
-            sub.last_error = ""
             sub.next_run_at = compute_next_run_at(
                 sub.schedule_kind,
                 now=ts,
@@ -429,6 +510,7 @@ class TopicRadarStore:
                 run_time=sub.run_time,
                 weekday=sub.weekday,
             )
+        self.topics[key] = sub
         return sub
 
     def delete(self, topic_key: str) -> bool:
@@ -460,6 +542,7 @@ class TopicRadarStore:
         updated: bool,
         summary: str = "",
         content_hash: str = "",
+        notified: bool = True,
         now: float | None = None,
     ) -> TopicSubscription | None:
         ts = time.time() if now is None else float(now)
@@ -471,13 +554,13 @@ class TopicRadarStore:
         sub.updated_at = ts
         sub.consecutive_failures = 0
         sub.last_error = ""
+        sub.not_submitted = False
         if updated:
             sub.update_count += 1
-            sub.last_notified_at = ts
             sub.last_status = "updated"
-            sub.last_summary = compact_text(summary, 240)
-            if content_hash:
-                sub.last_content_hash = content_hash[:32]
+            sub.last_summary = history_excerpt(summary, 240)
+            if notified:
+                sub.mark_notified(ts, content_hash)
         else:
             sub.last_status = "no_update"
         sub.next_run_at = compute_next_run_at(
@@ -494,6 +577,7 @@ class TopicRadarStore:
         topic_key: str,
         *,
         error: str,
+        not_submitted: bool = False,
         now: float | None = None,
     ) -> tuple[TopicSubscription | None, bool]:
         """Record failure with exponential backoff; auto-pause at 5 consecutive failures."""
@@ -505,7 +589,8 @@ class TopicRadarStore:
         sub.last_run_at = ts
         sub.updated_at = ts
         sub.last_status = "failed"
-        sub.last_error = compact_text(error, 120)
+        sub.last_error = history_excerpt(error, 120)
+        sub.not_submitted = not_submitted
         sub.consecutive_failures += 1
 
         auto_paused = False
@@ -537,7 +622,7 @@ class TopicRadarStore:
             out.append(
                 {
                     "key": sub.topic_key,
-                    "title": compact_text(sub.title, 28),
+                    "title": "[已隐去]" if sub.sensitive_reason() else compact_text(sub.title, 28),
                     "enabled": sub.enabled,
                     "schedule": (
                         f"every {sub.interval_minutes}m"
@@ -548,7 +633,13 @@ class TopicRadarStore:
                             else f"weekly d{sub.weekday} {sub.run_time}"
                         )
                     ),
-                    "last_status": sub.last_status,
+                    "last_status": (
+                        "unconfirmed"
+                        if hands_failure_flags(sub.last_error, not_submitted=sub.not_submitted).get(
+                            "result_unconfirmed"
+                        )
+                        else sub.last_status
+                    ),
                 }
             )
         return out

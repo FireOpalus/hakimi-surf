@@ -11,12 +11,17 @@ Session tiers:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from hakimi_plugin_sdk.hands_privacy import detect_sensitive_goal
+from hakimi_plugin_sdk.hands_results import hands_failure_flags
 
 HandsMode = Literal["task", "oneshot", "topic"]
 ModelTier = Literal["fast", "standard", "deep", "max"]
@@ -35,37 +40,14 @@ DEFAULT_MAX_ACTIVE_TASKS = 5
 DEFAULT_MAX_TURNS_PER_SESSION = 15
 DEFAULT_MAX_RECENT_COMPLETED = 10
 DEFAULT_MAX_TOPICS = 20
+LEGACY_KV_BYTES = 16 * 1024
+HANDS_KV_BYTES = 64 * 1024
 
 WORKSPACE_ROOT = "/opt/data/workspace"
 
 _TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}\Z")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,39}\Z")
 _REPLY_SCOPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,20}:-?[A-Za-z0-9_.:-]{1,80}\Z")
-
-_SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")),
-    ("openai_like_key", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
-    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{20,}\b", re.IGNORECASE)),
-    (
-        "cookie_or_env_secret",
-        re.compile(
-            r"\b(?:SESSDATA|BILI_JCT|API_SERVER_KEY|ADMIN_TOKEN|HAKIMI_PLUGIN_[A-Z0-9_]+_TOKEN)\s*=",
-            re.IGNORECASE,
-        ),
-    ),
-)
-
-
-def detect_sensitive_goal(text: str) -> str | None:
-    """Return a short reason code if `text` appears to contain raw credentials/secrets."""
-    if not text:
-        return None
-    for code, pat in _SENSITIVE_PATTERNS:
-        if pat.search(text):
-            return code
-    return None
 
 
 def validate_topic_key(raw: str) -> str:
@@ -93,11 +75,53 @@ def is_group_reply_scope(scope: str) -> bool:
     return bool(scope) and not scope.startswith(("owner:", "boundowner:", "private:"))
 
 
+def topic_workspace(topic_key: str, reply_scope: str, *, planner_owned: bool = False) -> str:
+    """Keep planner and chat topics separate from legacy unscoped state files."""
+    if not reply_scope:
+        if planner_owned:
+            return f"{WORKSPACE_ROOT}/topics/_planner/{topic_key}"
+        return f"{WORKSPACE_ROOT}/topics/{topic_key}"
+    audience = hashlib.sha256(reply_scope.encode()).hexdigest()[:24]
+    return f"{WORKSPACE_ROOT}/topics/{audience}/{topic_key}"
+
+
 def compact_text(text: str, limit: int) -> str:
     cleaned = " ".join(str(text or "").split()).strip()
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def history_excerpt(text: str, limit: int) -> str:
+    """Check before truncation, even when an older plugin wrote the record."""
+    return "[已隐去]" if detect_sensitive_goal(text) else compact_text(text, limit)
+
+
+def kv_bytes(value: Any) -> int:
+    """Match the host's state.set check, including JSON escaping and separator spaces."""
+    return len(json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+
+def trim_kv_text(
+    payload: dict[str, Any],
+    budget: int,
+    *groups: tuple[list[dict[str, Any]], str, int],
+) -> bool:
+    """Shorten lower-priority text in a snapshot, leaving live records untouched."""
+    over = kv_bytes(payload) - budget
+    for rows, key, limit in groups:
+        for row in reversed(rows):
+            if over <= 0:
+                return True
+            original = row[key]
+            if len(original) <= limit:
+                continue
+            shorter = compact_text(original, limit) if limit else ""
+            saved = kv_bytes(original) - kv_bytes(shorter)
+            if saved > 0:
+                row[key] = shorter
+                over -= saved
+    return over <= 0
 
 
 def derive_title(title: str, goal: str, *, topic_key: str = "") -> str:
@@ -174,7 +198,7 @@ def build_topic_turn_message(
     if outbox_dir:
         header.append(f"[本轮交付产物目录] {outbox_dir}")
     if prior_summary:
-        header.append(f"[上轮简报] {compact_text(prior_summary, 280)}")
+        header.append(f"[上轮简报] {history_excerpt(prior_summary, 280)}")
     if scheduled_radar:
         header.append(
             "请先读取上述状态文件（若存在），检索并对比是否有实质性新变化。"
@@ -228,7 +252,7 @@ def build_handoff_resume_message(goal: str, handoff_summary: str, workspace_dir:
         f"交接文件：{handoff_path}（如需要完整细节请先读取该文件）",
     ]
     if handoff_summary:
-        parts.append(f"前序进展摘要：{compact_text(handoff_summary, 500)}")
+        parts.append(f"前序进展摘要：{history_excerpt(handoff_summary, 500)}")
     parts.append("")
     parts.append(f"[本轮追问/续办目标]\n{goal}")
     return "\n".join(parts)
@@ -254,6 +278,9 @@ class TaskRecord:
     handoff_count: int = 0
     forked_from: str = ""
     reply_scope: str = ""
+    scope_verified: bool = True
+    planner_owned: bool = False
+    not_submitted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -273,6 +300,9 @@ class TaskRecord:
             "handoff_count": self.handoff_count,
             "forked_from": self.forked_from,
             "reply_scope": self.reply_scope,
+            "scope_verified": self.scope_verified,
+            **({"not_submitted": True} if self.not_submitted else {}),
+            **({"planner_owned": True} if self.planner_owned else {}),
         }
 
     @classmethod
@@ -290,7 +320,7 @@ class TaskRecord:
         status: TaskStatus = "failed" if status_raw == "failed" else "idle"
         return cls(
             task_id=tid,
-            title=compact_text(str(raw.get("title") or tid), 60),
+            title=history_excerpt(str(raw.get("title") or tid), 60),
             hermes_session_id=sid,
             model_tier=tier,
             model=str(raw.get("model") or DEFAULT_MODEL_TIERS[tier]),
@@ -299,12 +329,16 @@ class TaskRecord:
             created_at=float(raw.get("created_at") or 0.0),
             last_active_at=float(raw.get("last_active_at") or 0.0),
             expires_at=float(raw.get("expires_at") or 0.0),
-            last_summary=compact_text(str(raw.get("last_summary") or ""), 280),
-            last_error=compact_text(str(raw.get("last_error") or ""), 120),
+            last_summary=history_excerpt(str(raw.get("last_summary") or ""), 280),
+            last_error=history_excerpt(str(raw.get("last_error") or ""), 120),
             workspace_dir=str(raw.get("workspace_dir") or f"{WORKSPACE_ROOT}/tasks/{tid}"),
             handoff_count=max(0, int(raw.get("handoff_count") or 0)),
             forked_from=str(raw.get("forked_from") or ""),
             reply_scope=sanitize_reply_scope(raw.get("reply_scope")),
+            # Old clients could overwrite the destination of a private session.
+            scope_verified=raw.get("scope_verified") is True,
+            not_submitted=raw.get("not_submitted") is True,
+            planner_owned=raw.get("planner_owned") is True and not raw.get("reply_scope"),
         )
 
 
@@ -340,11 +374,11 @@ class TopicRecord:
             return None
         return cls(
             topic_key=key,
-            title=compact_text(str(raw.get("title") or f"专题:{key}"), 60),
+            title=history_excerpt(str(raw.get("title") or f"专题:{key}"), 60),
             state_path=str(raw.get("state_path") or f"{WORKSPACE_ROOT}/topics/{key}/state.md"),
             run_count=max(0, int(raw.get("run_count") or 0)),
             last_run_at=float(raw.get("last_run_at") or 0.0),
-            last_summary=compact_text(str(raw.get("last_summary") or ""), 280),
+            last_summary=history_excerpt(str(raw.get("last_summary") or ""), 280),
             last_model=str(raw.get("last_model") or ""),
         )
 
@@ -362,6 +396,7 @@ class CompletedRecord:
     error: str = ""
     model: str = ""
     artifact_count: int = 0
+    not_submitted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -374,6 +409,7 @@ class CompletedRecord:
             "error": self.error,
             "model": self.model,
             "artifact_count": self.artifact_count,
+            **({"not_submitted": True} if self.not_submitted else {}),
         }
 
     @classmethod
@@ -387,12 +423,13 @@ class CompletedRecord:
         mode: HandsMode = mode_raw if mode_raw in {"task", "oneshot", "topic"} else "task"  # type: ignore[assignment]
         return cls(
             task_id=tid,
-            title=compact_text(str(raw.get("title") or tid), 60),
+            title=history_excerpt(str(raw.get("title") or tid), 60),
             mode=mode,
             ok=bool(raw.get("ok", True)),
             finished_at=float(raw.get("finished_at") or 0.0),
-            summary=compact_text(str(raw.get("summary") or ""), 280),
-            error=compact_text(str(raw.get("error") or ""), 120),
+            summary=history_excerpt(str(raw.get("summary") or ""), 280),
+            error=history_excerpt(str(raw.get("error") or ""), 120),
+            not_submitted=raw.get("not_submitted") is True,
             model=str(raw.get("model") or ""),
             artifact_count=max(0, int(raw.get("artifact_count") or 0)),
         )
@@ -453,15 +490,38 @@ class HandsSessionStore:
             pass
 
     def export_dict(self) -> dict[str, Any]:
-        return {
+        # Stay compatible with older hosts whenever the recovery metadata fits.
+        # At maximum capacity, identities and routes alone can exceed 16 KiB.
+        for budget in (LEGACY_KV_BYTES, HANDS_KV_BYTES):
+            if (snapshot := self._snapshot_with_budget(budget)) is not None:
+                return snapshot
+        raise ValueError("Hands recovery metadata exceeds KV storage budget")
+
+    def _snapshot_with_budget(self, budget: int) -> dict[str, Any] | None:
+        tasks = [rec.to_dict() for rec in self.ordered_active_tasks()]
+        topics = [rec.to_dict() for rec in self.ordered_topics()]
+        history = [rec.to_dict() for rec in self.recent_completed[: self.max_recent_completed]]
+        payload = {
             "version": 1,
             "run_seq": self.run_seq,
-            "active_tasks": [rec.to_dict() for rec in self.ordered_active_tasks()],
-            "topics": [rec.to_dict() for rec in self.ordered_topics()],
-            "recent_completed": [
-                rec.to_dict() for rec in self.recent_completed[: self.max_recent_completed]
-            ],
+            "active_tasks": tasks,
+            "topics": topics,
+            "recent_completed": history,
         }
+        # Trim old result excerpts before touching the live handoff summaries.
+        if trim_kv_text(
+            payload,
+            budget,
+            (history, "summary", 64),
+            (topics, "last_summary", 80),
+            (tasks, "last_summary", 80),
+        ):
+            return payload
+        while history and kv_bytes(payload) > budget:
+            history.pop()
+        if trim_kv_text(payload, budget, (topics, "last_summary", 0), (tasks, "last_summary", 0)):
+            return payload
+        return None
 
     def ordered_active_tasks(self) -> list[TaskRecord]:
         return sorted(
@@ -484,6 +544,7 @@ class HandsSessionStore:
         now: float,
         forked_from: str = "",
         reply_scope: str = "",
+        planner_owned: bool = False,
         status: TaskStatus = "running",
     ) -> TaskRecord:
         rec = TaskRecord(
@@ -500,6 +561,7 @@ class HandsSessionStore:
             workspace_dir=f"{WORKSPACE_ROOT}/tasks/{task_id}",
             forked_from=forked_from,
             reply_scope=sanitize_reply_scope(reply_scope),
+            planner_owned=planner_owned,
         )
         self.active_tasks[task_id] = rec
         return rec
@@ -528,17 +590,21 @@ class HandsSessionStore:
             rec.model = model
         rec.status = "idle"
         rec.last_error = ""
+        rec.not_submitted = False
         rec.last_active_at = now
         rec.expires_at = now + self.task_ttl_seconds
-        rec.last_summary = compact_text(summary, 280)
+        rec.last_summary = history_excerpt(summary, 280)
         return rec
 
-    def touch_task_failed(self, task_id: str, *, error: str, now: float) -> TaskRecord | None:
+    def touch_task_failed(
+        self, task_id: str, *, error: str, now: float, not_submitted: bool = False
+    ) -> TaskRecord | None:
         rec = self.active_tasks.get(task_id)
         if rec is None:
             return None
         rec.status = "failed"
-        rec.last_error = compact_text(error, 120)
+        rec.last_error = history_excerpt(error, 120)
+        rec.not_submitted = not_submitted
         rec.last_active_at = now
         rec.expires_at = now + self.task_ttl_seconds
         return rec
@@ -551,10 +617,14 @@ class HandsSessionStore:
         summary: str,
         model: str,
         now: float,
+        reply_scope: str = "",
+        planner_owned: bool = False,
     ) -> TopicRecord:
         existing = self.topics.get(topic_key)
-        state_path = f"{WORKSPACE_ROOT}/topics/{topic_key}/state.md"
-        if existing is None:
+        state_path = (
+            f"{topic_workspace(topic_key, reply_scope, planner_owned=planner_owned)}/state.md"
+        )
+        if existing is None or existing.state_path != state_path:
             existing = TopicRecord(
                 topic_key=topic_key,
                 title=title,
@@ -564,7 +634,7 @@ class HandsSessionStore:
         existing.title = title or existing.title
         existing.run_count += 1
         existing.last_run_at = now
-        existing.last_summary = compact_text(summary, 280)
+        existing.last_summary = history_excerpt(summary, 280)
         existing.last_model = model
         if len(self.topics) > self.max_topics:
             oldest = sorted(self.topics.values(), key=lambda r: r.last_run_at)[
@@ -587,17 +657,19 @@ class HandsSessionStore:
         error: str = "",
         model: str = "",
         artifact_count: int = 0,
+        not_submitted: bool = False,
     ) -> None:
         entry = CompletedRecord(
             task_id=task_id,
-            title=compact_text(title, 60),
+            title=history_excerpt(title, 60),
             mode=mode,
             ok=ok,
             finished_at=now,
-            summary=compact_text(summary, 280),
-            error=compact_text(error, 120),
+            summary=history_excerpt(summary, 280),
+            error=history_excerpt(error, 120),
             model=model,
             artifact_count=max(0, int(artifact_count)),
+            not_submitted=not_submitted,
         )
         self.recent_completed.insert(0, entry)
         del self.recent_completed[self.max_recent_completed :]
@@ -649,7 +721,7 @@ class HandsSessionStore:
         )
 
     def active_context_payload(self, *, now: float | None = None, limit: int = 5) -> dict[str, Any]:
-        """Compact context summary for LifeBlockPlanner and verified Owner private chat."""
+        """Compact task history for verified Owner private chat."""
         cap = max(1, min(int(limit), self.max_active_tasks))
         cur = time.time() if now is None else float(now)
         tasks_out: list[dict[str, Any]] = []
@@ -663,7 +735,13 @@ class HandsSessionStore:
                 "turns": rec.turns,
                 "tier": rec.model_tier,
             }
-            if rec.last_summary:
+            if rec.status == "failed":
+                flags = hands_failure_flags(rec.last_error, not_submitted=rec.not_submitted)
+                if flags.get("result_unconfirmed"):
+                    item["status"] = "unconfirmed"
+                elif rec.not_submitted:
+                    item["not_submitted"] = True
+            elif rec.last_summary:
                 item["summary"] = compact_text(rec.last_summary, 56)
             tasks_out.append(item)
 
@@ -674,7 +752,9 @@ class HandsSessionStore:
                 "title": compact_text(crec.title, 28),
                 "ok": crec.ok,
             }
-            if crec.summary:
+            if not crec.ok:
+                entry.update(hands_failure_flags(crec.error, not_submitted=crec.not_submitted))
+            if crec.ok and crec.summary:
                 entry["summary"] = compact_text(crec.summary, 64)
             elif crec.error:
                 entry["error"] = compact_text(crec.error, 48)

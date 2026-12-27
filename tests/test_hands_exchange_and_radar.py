@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import stat
 from datetime import datetime
 from pathlib import Path
@@ -526,6 +527,252 @@ def test_radar_schedule_computation_and_no_update_parser() -> None:
     assert is_no_update_response("今天有重要更新，虽然昨天是 [NO_UPDATE]") is False
 
 
+def _topic_delivery_directory(outbox, prompt):
+    match = re.search(r"/outbox/([a-zA-Z0-9_-]+)/r([0-9]+)", prompt)
+    assert match
+    return outbox / match[1] / f"r{match[2]}"
+
+
+@pytest.mark.parametrize("radar", [True, False])
+async def test_topic_outbox_never_reuses_attachments_after_restart(tmp_path, radar):
+    paths = []
+    for scope in ("owner:20000", "onebot:40000"):
+        plugin, hermes, _, events, outbox, _ = _make_plugin(tmp_path)
+
+        def write_once(_sid, prompt, *, outbox=outbox):
+            directory = _topic_delivery_directory(outbox, prompt)
+            if not paths:
+                directory.mkdir(parents=True)
+                (directory / "private.pdf").write_bytes(_PDF_BYTES)
+            paths.append(directory)
+
+        hermes.on_chat = write_once
+        params = {"topic_key": "science", "goal": "今日进展"}
+        if radar:
+            await plugin._rpc_topics_upsert(
+                {**params, "reply_scope": scope, "run_immediately": True}
+            )
+        else:
+            await plugin._handle_dispatch_action(
+                {"reply_scope": scope, "arguments": {**params, "mode": "topic"}}
+            )
+        await _wait_bg(plugin)
+        assert len(events) == 1
+        assert bool(events[0]["payload"].get("artifacts")) == (scope == "owner:20000")
+    assert paths[0] != paths[1]
+    assert (paths[0] / "private.pdf").is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["旧私聊进展", "[NO_UPDATE]", HermesClientError("busy", "busy")])
+async def test_moving_radar_during_run_discards_old_result(tmp_path, monkeypatch, reply):
+    plugin, hermes, kv, emitted, *_ = _make_plugin(tmp_path)
+    started, finish = asyncio.Event(), asyncio.Event()
+    original = hermes.chat
+
+    async def delayed(*args, **kwargs):
+        started.set()
+        await finish.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(hermes, "chat", delayed)
+    hermes.reply_queue.append(reply)
+    key = "science"
+    await plugin._rpc_topics_upsert(
+        {"topic_key": key, "goal": "跟踪私聊话题", "reply_scope": "owner:20000"}
+    )
+    try:
+        await plugin._rpc_topics_run_now({"topic_key": key})
+        await asyncio.wait_for(started.wait(), 2)
+        moved = await plugin._rpc_topics_upsert(
+            {"topic_key": key, "goal": "跟踪公开话题", "reply_scope": "onebot:40000"}
+        )
+        assert moved["topic"]["previous_run_active"] and not moved["topic"]["running"]
+        assert "跟踪私聊话题" not in str(moved)
+        pending = await plugin._rpc_topics_run_now({"topic_key": key})
+        assert pending["reason"] == "previous_run_active" and not pending["queued"]
+    finally:
+        finish.set()
+        await _wait_bg(plugin)
+    sub = plugin.radar.topics[key]
+    assert sub.last_status == "never" and sub.run_count == 0
+    assert not (await plugin._rpc_tasks_list({}))["radar_topics"][0].get("previous_run_active")
+    assert not sub.last_summary and not sub.last_error
+    assert "旧私聊进展" not in str(kv[STATE_RADAR_KV_KEY])
+    assert not emitted
+
+    hermes.reply_queue.append("新群聊进展")
+    await plugin._rpc_topics_run_now({"topic_key": key})
+    await _wait_bg(plugin)
+    assert sub.last_summary == "新群聊进展"
+    assert [row["payload"]["reply_scope"] for row in emitted] == ["onebot:40000"]
+
+
+@pytest.mark.parametrize("field", ["title", "goal"])
+async def test_radar_guards_credentials_on_write_restore_and_manual_run(tmp_path, field):
+    plugin, hermes, kv, events, *_ = _make_plugin(tmp_path)
+    secret = "SYNTHETIC-TOKEN-000"
+    topic = {"topic_key": "papers", "goal": "跟踪公开论文", field: "密钥：" + secret}
+    with pytest.raises(PluginRpcError, match="sensitive_goal_blocked"):
+        await plugin._rpc_topics_upsert(topic)
+    rejected = await plugin._handle_subscribe_topic_action(topic)
+    assert rejected["reason"] == "sensitive_goal_blocked"
+    rejected = await plugin._handle_dispatch_action({"goal": "对比论文", field: "密码：" + secret})
+    assert rejected["reason"] == "sensitive_goal_blocked"
+    assert not plugin.radar.topics
+
+    await plugin._rpc_topics_upsert({"topic_key": "papers", "goal": "跟踪公开论文"})
+    restored = kv[STATE_RADAR_KV_KEY]
+    restored["topics"][0].update({field: topic[field], "next_run_at": 1.0})
+    plugin.radar.load_from_dict(restored)
+    saved = plugin.radar.topics["papers"]
+    assert not saved.enabled and not plugin.radar.due_topics(1_770_000_000)
+    assert secret not in str(plugin.radar.context_items())
+    assert secret not in str(await plugin._rpc_topics_list({}))
+    assert (await plugin._handle_run_topic_action({"topic_key": "papers"}))[
+        "reason"
+    ] == "sensitive_goal_blocked"
+    resumed = await plugin._handle_unsubscribe_topic_action(
+        {"topic_key": "papers", "action": "resume"}
+    )
+    assert resumed["reason"] == "sensitive_goal_blocked"
+    assert not plugin.radar.topics["papers"].enabled
+    assert not hermes.created and not events
+    # Explicit replacement with a clean goal must not inherit the previous title.
+    updated = await plugin._rpc_topics_upsert({"topic_key": "papers", "goal": "更新论文清单"})
+    assert secret not in str(updated) and secret not in str(kv)
+    assert plugin.radar.topics["papers"].enabled
+
+
+@pytest.mark.parametrize("during", ["sdk_switch", "callback", "saving", "paused", "replaced"])
+async def test_radar_initial_run_only_starts_for_the_saved_enabled_subscription(tmp_path, during):
+    plugin, hermes, kv, events, *_ = _make_plugin(tmp_path)
+    key = "science"
+    if during == "sdk_switch":
+        # The notification callback is still waiting behind on_connect.
+        plugin.client.module_enabled = False
+    elif during == "callback":
+        await plugin._on_switch(False)
+    elif during in ("saving", "replaced"):
+
+        async def save(k, value):
+            kv[k] = value
+            if during == "saving":
+                await plugin._on_switch(False)
+            else:
+                plugin.radar.toggle(key, enabled=False)
+
+        plugin.client.state_set.side_effect = save
+
+    result = await plugin._rpc_topics_upsert(
+        {
+            "topic_key": key,
+            "goal": "跟踪公开论文",
+            "enabled": during != "paused",
+            "run_immediately": True,
+        }
+    )
+    assert result["ok"] and not result["queued"]
+    assert result["reason"] == {
+        "paused": "topic_paused",
+        "replaced": "topic_changed",
+    }.get(during, "plugin_disabled")
+    assert kv[STATE_RADAR_KV_KEY]["topics"][0]["goal"] == "跟踪公开论文"
+    assert not hermes.created and not events
+
+
+@pytest.mark.parametrize("old_scope", ["", "owner:20000"])
+async def test_admin_stale_run_never_delivers_to_a_new_group(tmp_path, old_scope):
+    plugin, hermes, _, events, *_ = _make_plugin(tmp_path)
+    topic = {"topic_key": "science", "goal": "核实本周新论文"}
+    await plugin._rpc_topics_upsert({**topic, "reply_scope": "onebot:40000"})
+    stale = {
+        "topic_key": "science",
+        "force": True,
+        "expected_planner_owned": not old_scope,
+        "expected_reply_scope": old_scope,
+    }
+    result = await plugin._rpc_topics_run_now(stale)
+    await _wait_bg(plugin)
+    assert not result["queued"] and result["reason"] == "topic_changed"
+    assert not events and not hermes.created
+    stale.update(expected_planner_owned=False, expected_reply_scope="onebot:40000")
+    hermes.reply_queue.append("已核实的新进展")
+    assert (await plugin._rpc_topics_run_now(stale))["queued"]
+    await _wait_bg(plugin)
+    assert len(events) == 1 and events[0]["payload"]["reply_scope"] == "onebot:40000"
+
+
+@pytest.mark.parametrize(
+    "reply", ["管理台临时结果", "[NO_UPDATE]", HermesClientError("busy", "busy")]
+)
+async def test_admin_preview_does_not_change_planner_radar_or_its_context(tmp_path, reply):
+    now = [1_770_000_000.0]
+    plugin, hermes, kv, events, *_ = _make_plugin(tmp_path, clock_box=now)
+    key = "science"
+    hermes.reply_queue.append("规划器旧简报")
+    await plugin._handle_subscribe_topic_action(
+        {
+            "origin": "planner",
+            "arguments": {"topic_key": key, "goal": "研究新进展", "run_immediately": True},
+        }
+    )
+    await _wait_bg(plugin)
+    sub = plugin.radar.topics[key]
+    (listed,) = (await plugin._rpc_topics_list({}))["radar_topics"]
+    assert listed["planner_owned"] is True and not listed["reply_scope"]
+    # A failed admin preview must not tip an existing failure streak into auto-pause.
+    for _ in range(4):
+        plugin.radar.record_failure(key, error="busy", now=now[0])
+    await plugin._persist_radar_state()
+    before = sub.to_kv_dict()
+    topic = plugin.store.topics[key].to_dict()
+    hermes.reply_queue.append(reply)
+    events.clear()
+    result = await plugin._rpc_topics_run_now({"topic_key": key, "force": True})
+    assert result["queued"]
+    await _wait_bg(plugin)
+    assert "/oneshot/" in hermes.created[-1]["system_prompt"]
+    assert "规划器旧简报" not in hermes.chats[-1][1]
+    assert all("planner_owned" not in e["payload"] for e in events)
+    assert sub.to_kv_dict() == before == kv[STATE_RADAR_KV_KEY]["topics"][0]
+    assert plugin.store.topics[key].to_dict() == topic
+
+    # Even an identical next result belongs to the planner's first delivery.
+    events.clear()
+    now[0] = sub.next_run_at + 1
+    hermes.reply_queue.append("管理台临时结果")
+    assert await plugin._tick_radar() == key
+    await _wait_bg(plugin)
+    assert "管理台临时结果" not in hermes.chats[-1][1]
+    assert "规划器旧简报" in hermes.chats[-1][1]
+    assert len(events) == 1 and events[0]["payload"]["planner_owned"] is True
+    assert sub.last_summary == "管理台临时结果"
+
+
+async def test_admin_preview_does_not_start_or_extend_planner_cooldown(tmp_path):
+    now = [1_770_000_000.0]
+    plugin, hermes, *_ = _make_plugin(tmp_path, clock_box=now)
+    key = "science"
+    await plugin._handle_subscribe_topic_action(
+        {"origin": "planner", "arguments": {"topic_key": key, "goal": "核实本周新论文"}}
+    )
+    request = {"origin": "planner", "arguments": {"topic_key": key}}
+    for i in range(2):
+        if i:
+            now[0] += 60
+        hermes.reply_queue.append("管理台预览")
+        assert (await plugin._rpc_topics_run_now({"topic_key": key}))["queued"]
+        await _wait_bg(plugin)
+        now[0] += 30
+        if i:
+            assert (await plugin._handle_run_topic_action(request))["reason"] == "topic_cooldown"
+            now[0] += 31
+        hermes.reply_queue.append("本轮报告")
+        assert (await plugin._handle_run_topic_action(request))["status"] == "done"
+        await _wait_bg(plugin)
+
+
 @pytest.mark.asyncio
 async def test_phase2_radar_lifecycle_silent_dedupe_auto_pause_fairness_and_admin_rpcs(
     tmp_path: Path,
@@ -584,7 +831,7 @@ async def test_phase2_radar_lifecycle_silent_dedupe_auto_pause_fairness_and_admi
     hermes.reply_queue.append("【结论摘要】今日 ArXiv 新增 2 篇关键 3D 相机求解论文。")
 
     def _write_topic_art(_sid: str, _msg: str) -> None:
-        d = outbox / "topic_arxiv-3d" / f"r{plugin.store.run_seq}"
+        d = _topic_delivery_directory(outbox, _msg)
         d.mkdir(parents=True, exist_ok=True)
         (d / "digest.pdf").write_bytes(_PDF_BYTES)
 
@@ -714,6 +961,87 @@ def test_compose_plugins_hands_hardening() -> None:
     assert "HANDS_OUTBOX_DIR" in section
     assert "HANDS_INBOX_DIR" in section
     assert "/volume2/docker/hermes" not in section
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing", "partial", "truncated", "modified", "expired", "count", "destination"]
+)
+async def test_incomplete_attachment_batch_rolls_back_before_dispatch(tmp_path, failure):
+    now = [1_770_000_000.0]
+    plugin, hermes, kv, events, _, inbox = _make_plugin(tmp_path, clock_box=now)
+    context = {"origin": "owner_chat", "reply_scope": "owner:20000"}
+
+    async def stage(batch, index, name, data):
+        item = await plugin._rpc_attachments_stage(
+            {"batch_id": batch, "index": index, "filename": name, "kind": "file", "blob": data}
+        )
+        assert item["ok"]
+        return {k: item[k] for k in ("filename", "kind", "mime_type", "byte_size")}
+
+    original = await stage("original", 0, "data.csv", b"first")
+    first = await plugin._handle_dispatch_action(
+        {
+            **context,
+            "arguments": {"goal": "读取原始数据", "mode": "task"},
+            "staged_attachments": {"batch_id": "original", "items": [original]},
+        }
+    )
+    await _wait_bg(plugin)
+    tid = first["details"]["task_id"]
+    before = plugin.store.export_dict()
+    batch = "batch_new"
+    items = [await stage(batch, 0, "data.csv", b"second")]
+    args = {"goal": "对比新数据", "mode": "task", "model_tier": "deep"}
+    if failure == "destination":
+        # A fresh task whose inbox cannot be created must not survive in either registry.
+        plugin.store.next_task_id = lambda **_: "h_blocked"
+        (inbox / "h_blocked").write_bytes(b"unavailable")
+    else:
+        args["resume_task_id"] = tid
+    if failure in {"partial", "modified"}:
+        # The first file is already bound under a different name when the second fails.
+        items.append(await stage(batch, 1, "extra.csv", b"extra"))
+        extra = inbox / "_staging" / batch / "extra.csv"
+        if failure == "modified":
+            extra.write_bytes(b"other")  # Same length, different bytes.
+        else:
+            extra.unlink()
+    elif failure == "missing":
+        (inbox / "_staging" / batch / "data.csv").unlink()
+    elif failure == "truncated":
+        (inbox / "_staging" / batch / "data.csv").write_bytes(b"s")
+    elif failure == "expired":
+        now[0] += plugin.exchange.staging_ttl_seconds + 1
+    elif failure == "count":
+        items.append(original)
+
+    with pytest.raises(PluginRpcError, match="attachment_bind_failed"):
+        await plugin._handle_dispatch_action(
+            {
+                **context,
+                "arguments": args,
+                "staged_attachments": {"batch_id": batch, "items": items},
+            }
+        )
+    await _wait_bg(plugin)
+    assert not plugin._pending_dispatches and not plugin._bg_tasks
+    assert len(hermes.chats) == len(events) == 1
+    assert kv[STATE_KV_KEY] == plugin.store.export_dict() == {**before, "run_seq": 2}
+    assert not (inbox / "_staging" / batch).exists()
+    assert {p.name: p.read_bytes() for p in (inbox / tid).iterdir()} == {"data.csv": b"first"}
+
+    # A new batch can still resume the original session.
+    await stage("retry", 0, "data.csv", b"third")
+    retry = await plugin._handle_dispatch_action(
+        {
+            **context,
+            "arguments": {"goal": "重新对比", "resume_task_id": tid},
+            "staged_attachments": {"batch_id": "retry"},
+        }
+    )
+    await _wait_bg(plugin)
+    assert retry["details"]["attached_count"] == 1 and len(hermes.chats) == 2
+    assert sorted(p.read_bytes() for p in (inbox / tid).iterdir()) == [b"first", b"third"]
 
 
 @pytest.mark.asyncio
@@ -879,3 +1207,114 @@ async def test_bind_staging_cleans_up_on_symlinked_dst_and_topic_limit_rpc_code(
             }
         )
     assert exc_cap.value.code == "topic_limit_reached"
+
+
+@pytest.mark.asyncio
+async def test_scan_outbox_bounds_reads_and_skips_oversized_without_buffering_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from plugins.hands import exchange as ex_mod
+
+    outbox = tmp_path / "outbox"
+    run_dir = outbox / "h_many" / "r1"
+    run_dir.mkdir(parents=True)
+    for i in range(30):
+        p = run_dir / f"report_{i:02d}.md"
+        p.write_text(f"# item {i}\n", encoding="utf-8")
+        os.utime(p, (1_770_000_000 + i, 1_770_000_000 + i))
+
+    read_calls = 0
+    orig_read = ex_mod._read_regular_file_fd
+
+    def counting_read(*args: Any, **kwargs: Any) -> Any:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read(*args, **kwargs)
+
+    monkeypatch.setattr(ex_mod, "_read_regular_file_fd", counting_read)
+    ex = HandsExchange(outbox_dir=str(outbox), max_outbox_files=4)
+    arts = ex.scan_outbox("h_many", 1, now=1_770_000_100.0)
+    assert len(arts) == 4
+    assert read_calls == 4
+
+
+@pytest.mark.asyncio
+async def test_hands_multi_unconfirmed_reconnect_and_topic_rpc_revisions(tmp_path: Path) -> None:
+    from collections import deque
+
+    plugin, _hermes, kv, _events, *_ = _make_plugin(tmp_path)
+    res = await plugin._rpc_topics_upsert(
+        {
+            "topic_key": "ai-news",
+            "goal": "追踪公开 AI 进展",
+            "schedule_kind": "interval",
+            "interval_minutes": 120,
+        }
+    )
+    rev1 = res["topic"]["edit_revision"]
+    assert rev1
+
+    listed = await plugin._rpc_topics_list({})
+    assert listed["radar_topics"][0]["edit_revision"] == rev1
+
+    toggled = await plugin._rpc_topics_toggle(
+        {"topic_key": "ai-news", "enabled": False, "expected_revision": rev1}
+    )
+    rev2 = toggled["topic"]["edit_revision"]
+    assert rev2 and rev2 != rev1
+
+    # Simulate two unconfirmed writes where the first reached the host (lost ACK)
+    # and the second failed before reconnect: reconnect must not wipe local state.
+    s1 = plugin.store.export_dict()
+    plugin.store.record_completed(
+        task_id="h_local",
+        title="本地已完成",
+        mode="oneshot",
+        ok=True,
+        now=1_770_000_010.0,
+        summary="不应被重连清空",
+        model="m",
+    )
+    s2 = plugin.store.export_dict()
+    kv[STATE_KV_KEY] = s1
+    plugin._saved[STATE_KV_KEY] = {"version": 1}
+    plugin._unconfirmed[STATE_KV_KEY] = deque([s1, s2], maxlen=8)
+    plugin._dirty.add(STATE_KV_KEY)
+    plugin._loaded_welcome = None
+    plugin.client.welcome_payload = {"session": "new"}
+
+    await plugin._ensure_state_loaded()
+    assert any(r.task_id == "h_local" for r in plugin.store.recent_completed)
+    assert kv[STATE_KV_KEY]["recent_completed"][0]["task_id"] == "h_local"
+
+
+@pytest.mark.asyncio
+async def test_admin_unscoped_radar_does_not_mark_notified_after_reconnect(tmp_path: Path) -> None:
+    plugin, hermes, _kv, events, *_ = _make_plugin(tmp_path)
+    hermes.chat_reply = "有重要更新：新模型发布"
+    await plugin._rpc_topics_upsert(
+        {
+            "topic_key": "admin-radar",
+            "goal": "追踪模型发布",
+            "schedule_kind": "interval",
+            "interval_minutes": 120,
+            "reply_scope": "",
+        }
+    )
+    sub = plugin.radar.topics["admin-radar"]
+    assert sub.planner_owned is False and sub.reply_scope == ""
+
+    # Change welcome mid-run so _can_emit_live_result(welcome) is False when done.
+    orig_chat = hermes.chat
+
+    async def chat_with_reconnect(*args: Any, **kwargs: Any) -> Any:
+        plugin._loaded_welcome = {"session": "reconnected"}
+        return await orig_chat(*args, **kwargs)
+
+    hermes.chat = chat_with_reconnect  # type: ignore[method-assign]
+    run_res = await plugin._rpc_topics_run_now({"topic_key": "admin-radar", "force": True})
+    assert run_res["queued"] is True
+    await _wait_bg(plugin)
+    assert not events
+    assert sub.last_notified_at == 0.0
+    assert sub.last_content_hash == ""

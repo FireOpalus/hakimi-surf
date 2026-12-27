@@ -12,7 +12,7 @@ Security invariants:
 
 from __future__ import annotations
 
-import errno
+import contextlib
 import hashlib
 import logging
 import os
@@ -448,35 +448,6 @@ def _write_regular_file_exclusive(
     os.close(fd)
 
 
-def _move_file_between_dir_fds(
-    src_fd: int,
-    src_name: str,
-    dst_fd: int,
-    dst_name: str,
-    *,
-    max_bytes: int,
-    file_mode: int = _FILE_MODE,
-) -> None:
-    """Move a regular file between two verified `dir_fd`s without following symlinks."""
-    if os.rename in os.supports_dir_fd:
-        try:
-            # Verify destination does not already exist (no-clobber check).
-            os.stat(dst_name, dir_fd=dst_fd, follow_symlinks=False)
-            raise FileExistsError(dst_name)
-        except FileNotFoundError:
-            pass
-        try:
-            os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
-            return
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise
-
-    raw, _ = _read_regular_file_fd(src_fd, src_name, max_bytes=max_bytes)
-    _write_regular_file_exclusive(dst_fd, dst_name, raw, file_mode=file_mode)
-    os.unlink(src_name, dir_fd=src_fd)
-
-
 def _safe_rmtree_fd(parent_fd: int, name: str, *, depth: int = 0) -> bool:
     """Recursively remove a subdirectory via `dir_fd` without following symlinks."""
     if depth > 4:
@@ -654,9 +625,11 @@ class HandsExchange:
         except OSError:
             return []
 
-        candidates: list[tuple[float, str, Literal["image", "document"], str, bytes]] = []
+        candidates: list[tuple[float, str, str, int]] = []
+        registered: list[OutboxArtifact] = []
+        total_bytes = 0
         try:
-            entries = sorted(os.listdir(dir_fd))
+            entries = sorted(os.listdir(dir_fd))[:64]
             for entry in entries:
                 validated = validate_outbox_filename(entry)
                 if validated is None:
@@ -670,7 +643,40 @@ class HandsExchange:
                     self.max_image_bytes if ext in ALLOWED_IMAGE_EXTS else self.max_doc_bytes
                 )
                 try:
-                    raw, st = _read_regular_file_fd(dir_fd, fname, max_bytes=per_file_cap)
+                    st = os.lstat(fname, dir_fd=dir_fd)
+                except OSError as exc:
+                    log.info(
+                        "event=hands_outbox_skip task_id=%s reason=io_%s",
+                        safe_tid,
+                        exc.errno or "err",
+                    )
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    log.info(
+                        "event=hands_outbox_skip task_id=%s reason=non_regular_file",
+                        safe_tid,
+                    )
+                    continue
+                if st.st_size <= 0:
+                    log.info(
+                        "event=hands_outbox_skip task_id=%s reason=empty_file",
+                        safe_tid,
+                    )
+                    continue
+                if st.st_size > per_file_cap:
+                    log.info(
+                        "event=hands_outbox_skip task_id=%s reason=file_too_large",
+                        safe_tid,
+                    )
+                    continue
+                candidates.append((float(st.st_mtime), fname, ext, per_file_cap))
+
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            for _mtime, fname, ext, per_file_cap in candidates:
+                if len(registered) >= self.max_outbox_files:
+                    break
+                try:
+                    raw, _st = _read_regular_file_fd(dir_fd, fname, max_bytes=per_file_cap)
                     kind, mime = validate_file_magic_and_safety(ext, raw, allow_inbox_text=False)
                 except ExchangeError as exc:
                     log.info(
@@ -686,35 +692,27 @@ class HandsExchange:
                         exc.errno or "err",
                     )
                     continue
-                candidates.append((float(st.st_mtime), fname, kind, mime, raw))
+                if total_bytes + len(raw) > self.max_run_total_bytes:
+                    log.info("event=hands_outbox_skip task_id=%s reason=run_total_cap", safe_tid)
+                    continue
+                aid = uuid.uuid4().hex
+                digest = hashlib.sha256(raw).hexdigest()
+                art = OutboxArtifact(
+                    artifact_id=aid,
+                    task_id=safe_tid,
+                    run_seq=max(1, int(run_seq)),
+                    filename=fname,
+                    mime_type=mime,
+                    byte_size=len(raw),
+                    kind=kind,
+                    sha256=digest,
+                    created_at=ts,
+                )
+                self._artifacts[aid] = art
+                registered.append(art)
+                total_bytes += len(raw)
         finally:
             os.close(dir_fd)
-
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        registered: list[OutboxArtifact] = []
-        total_bytes = 0
-        for _mtime, fname, kind, mime, raw in candidates:
-            if len(registered) >= self.max_outbox_files:
-                break
-            if total_bytes + len(raw) > self.max_run_total_bytes:
-                log.info("event=hands_outbox_skip task_id=%s reason=run_total_cap", safe_tid)
-                continue
-            aid = uuid.uuid4().hex
-            digest = hashlib.sha256(raw).hexdigest()
-            art = OutboxArtifact(
-                artifact_id=aid,
-                task_id=safe_tid,
-                run_seq=max(1, int(run_seq)),
-                filename=fname,
-                mime_type=mime,
-                byte_size=len(raw),
-                kind=kind,
-                sha256=digest,
-                created_at=ts,
-            )
-            self._artifacts[aid] = art
-            registered.append(art)
-            total_bytes += len(raw)
 
         self._evict_expired_artifacts(ts)
         return registered
@@ -860,9 +858,10 @@ class HandsExchange:
         batch_id: str,
         task_id: str,
         *,
+        expected_count: int | None = None,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
-        """Bind a staged attachment batch into `<inbox_root>/<task_id>/` for Hermes."""
+        """Bind the entire batch or return no files, preserving prior turns' attachments."""
         ts = time.time() if now is None else float(now)
         self._prune_expired_staging(ts)
         if not self.inbox_enabled or self._inbox_root is None:
@@ -885,52 +884,30 @@ class HandsExchange:
         dst_fd: int | None = None
         bound: list[dict[str, Any]] = []
         try:
-            try:
-                dst_fd = _open_dir_chain(
-                    self._inbox_root, (safe_tid,), create=True, dir_mode=_DIR_MODE
-                )
-            except (OSError, ExchangeError) as exc:
-                log.warning(
-                    "event=hands_inbox_bind_dst_failed task_id=%s reason=%s",
-                    safe_tid,
-                    type(exc).__name__,
-                )
+            if expected_count is not None and len(batch.items) != expected_count:
                 return []
+            dst_fd = _open_dir_chain(self._inbox_root, (safe_tid,), create=True, dir_mode=_DIR_MODE)
             for item in batch.items:
-                dst_name = item.filename
                 per_cap = (
                     self.max_inbox_image_bytes
                     if item.kind == "image"
                     else self.max_inbox_file_bytes
                 )
+                # Bind the verified bytes themselves. A rename would resolve the staging
+                # name again and could replace a previous turn's file at the destination.
+                raw, _ = _read_regular_file_fd(
+                    src_fd, item.filename, max_bytes=min(per_cap, item.byte_size)
+                )
+                if len(raw) != item.byte_size or hashlib.sha256(raw).hexdigest() != item.sha256:
+                    raise ExchangeError("invalid_attachment_payload")
+                dst_name = item.filename
                 try:
-                    _move_file_between_dir_fds(
-                        src_fd,
-                        item.filename,
-                        dst_fd,
-                        dst_name,
-                        max_bytes=per_cap,
-                        file_mode=_FILE_MODE,
-                    )
+                    _write_regular_file_exclusive(dst_fd, dst_name, raw)
                 except FileExistsError:
                     stem = PurePosixPath(item.filename).stem[:80]
                     ext = PurePosixPath(item.filename).suffix
                     dst_name = f"{uuid.uuid4().hex[:6]}_{stem}{ext}"
-                    _move_file_between_dir_fds(
-                        src_fd,
-                        item.filename,
-                        dst_fd,
-                        dst_name,
-                        max_bytes=per_cap,
-                        file_mode=_FILE_MODE,
-                    )
-                except (OSError, ExchangeError) as exc:
-                    log.warning(
-                        "event=hands_inbox_bind_skip task_id=%s reason=%s",
-                        safe_tid,
-                        type(exc).__name__,
-                    )
-                    continue
+                    _write_regular_file_exclusive(dst_fd, dst_name, raw)
                 bound.append(
                     {
                         "filename": dst_name,
@@ -940,6 +917,16 @@ class HandsExchange:
                         "byte_size": item.byte_size,
                     }
                 )
+        except (OSError, ExchangeError) as exc:
+            log.warning(
+                "event=hands_inbox_bind_failed task_id=%s reason=%s", safe_tid, type(exc).__name__
+            )
+            if dst_fd is not None:
+                # Use the actual collision-resolved names, never the original filenames.
+                for entry in bound:
+                    with contextlib.suppress(OSError):
+                        os.unlink(entry["filename"], dir_fd=dst_fd)
+            return []
         finally:
             os.close(src_fd)
             if dst_fd is not None:
