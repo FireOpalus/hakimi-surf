@@ -84,8 +84,9 @@ class AttentionRouter:
                 "DELETE FROM sent_bot_receipts WHERE created<?", (now - RETENTION_SECONDS,)
             )
             await self.store.db.execute(
-                "DELETE FROM sent_bot_receipts WHERE id NOT IN "
-                "(SELECT id FROM sent_bot_receipts ORDER BY created DESC LIMIT 10000)"
+                "DELETE FROM sent_bot_receipts WHERE rowid IN "
+                "(SELECT rowid FROM sent_bot_receipts "
+                "ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET 10000)"
             )
         return True
 

@@ -612,48 +612,43 @@ class BudgetLedgerStore:
             await self._sync_gcp_balance_unlocked(gcp, manual_set_micro)
             if self._gcp_hard_stop_exhausted(gcp, manual_set_micro):
                 return "gcp_credit_exhausted"
+        daily_row = await store.one(
+            "SELECT charged_amount FROM usage_aggregates WHERE period=?", ("day:" + day,)
+        )
+        global_total = (daily_row[0] if daily_row else 0) + await self._calendar_carry("day:" + day)
+        if store.s.daily_usd <= 0 or global_total + amount > microdollars(store.s.daily_usd):
+            return "daily"
         month = await store.one(
             "SELECT charged_amount FROM usage_aggregates WHERE period=?", ("month:" + day[:7],)
         )
         monthly_total = (month[0] if month else 0) + await self._calendar_carry("month:" + day[:7])
         monthly_limit = microdollars(getattr(store.s, "monthly_usd", Decimal("40")))
-        daily_row = await store.one(
-            "SELECT charged_amount FROM usage_aggregates WHERE period=?", ("day:" + day,)
-        )
-        global_total = (daily_row[0] if daily_row else 0) + await self._calendar_carry("day:" + day)
+        if monthly_limit <= 0 or monthly_total + amount > monthly_limit:
+            return "monthly"
         personal = (
             await store.one(
                 "SELECT COALESCE(SUM(amount),0) FROM budget_commitments WHERE day=? AND subject=?",
                 (day, subject),
             )
         )[0]
-        patrol = (
-            await store.one(
-                "SELECT COALESCE(SUM(amount),0) FROM ledger WHERE day=? AND lane='patrol'",
-                (day,),
-            )
-        )[0]
+        user_mult = self._user_budget_multiplier(subject)
+        if personal + amount > microdollars(store.s.user_daily_usd * user_mult):
+            return "user_daily"
+        extra_limit = {
+            "patrol": store.s.patrol_daily_usd,
+            "memory": store.s.memory_daily_usd,
+            "admin": store.s.admin_daily_usd,
+            "proactive": store.s.proactive_daily_usd,
+        }.get(lane)
+        if extra_limit is None:
+            return ""
         lane_total = (
             await store.one(
                 "SELECT COALESCE(SUM(amount),0) FROM budget_commitments WHERE day=? AND lane=?",
                 (day, lane),
             )
         )[0]
-        extra_limit = {
-            "memory": store.s.memory_daily_usd,
-            "admin": store.s.admin_daily_usd,
-            "proactive": store.s.proactive_daily_usd,
-        }.get(lane)
-        if store.s.daily_usd <= 0 or global_total + amount > microdollars(store.s.daily_usd):
-            return "daily"
-        if monthly_limit <= 0 or monthly_total + amount > monthly_limit:
-            return "monthly"
-        user_mult = self._user_budget_multiplier(subject)
-        if personal + amount > microdollars(store.s.user_daily_usd * user_mult):
-            return "user_daily"
-        if lane == "patrol" and patrol + amount > microdollars(store.s.patrol_daily_usd):
-            return "patrol_daily"
-        if extra_limit is not None and lane_total + amount > microdollars(extra_limit):
+        if lane_total + amount > microdollars(extra_limit):
             return f"{lane}_daily"
         return ""
 

@@ -843,7 +843,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 self.hot.observe(message)
                 self.counters["admission_resting"] += 1
                 return "resting"
-            if not authorize(message, self.s) or (
+            continuation_only = not authorize(message, self.s) or (
                 message.kind == "group"
                 and not message.addressed
                 and self.world_state is not None
@@ -851,7 +851,8 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                     self.world_state.proactive_suspended()
                     or await self.world_state.experience.battery(message, time.time()) < SOCIAL_LOW
                 )
-            ):
+            )
+            if continuation_only:
                 await self.store.groups.observe(message)
                 result = await self.store.admit(message, continuation_only=True)
             else:
@@ -870,7 +871,8 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                     self.enrich(message)
                 )
             if message.kind == "group" and result in {"accepted", "ignored"}:
-                await self.store.groups.observe(message)
+                if not continuation_only:
+                    await self.store.groups.observe(message)
                 if (
                     result == "accepted"
                     or (eligible_context and not self.bot_guard.known_bot(message))
