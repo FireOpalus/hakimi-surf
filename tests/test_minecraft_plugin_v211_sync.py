@@ -339,6 +339,23 @@ async def test_peaceful_solo_recap_progression_milestones_and_patrol_summary_e2e
             assert "M1haiier" not in str(recent.payload)
             assert recent.payload["summary"] == coop_recap["patrol_summary"]
             assert recent.payload["milestone_count"] == coop_recap["milestone_count"]
+        assert plugin.brain.record_waypoint(
+            "orchard", [10, 64, -20], dimension="overworld", entry_pos=[11, 61, -16]
+        )
+        contents = ["oak_log:32", "iron_pickaxe:1"]
+        chest, _ = plugin.brain.record_chest_waypoint(
+            [14, 65, 22], dimension="overworld", items=contents
+        )
+        await plugin.brain._save_waypoints_safe()
+        export = await svc.automation_bridge.build_export_payload(now=now_box[0])
+        assert "SECRET_CHAT_99" not in json.dumps(export, ensure_ascii=False)
+        assert "M1haiier" not in json.dumps(export["minecraft"], ensure_ascii=False)
+        assert export["minecraft"]["recent_session_recaps"]
+        kv = export["minecraft"]["kv_metadata"]
+        waypoints = kv["mc_waypoints"]["value"]
+        orchard = next(w for w in waypoints if w["name"] == "orchard")
+        assert orchard["pos"] == [10, 64, -20] and orchard["entry_pos"] == [11, 61, -16]
+        assert kv["mc_camp_memory"]["value"]["chest_contents"][chest] == contents
         # Re-connecting with iron gear (<= highest_stage 'nether') does NOT re-emit milestone.
         assert len(await _events_of("mc_progression_milestone")) == 2
 

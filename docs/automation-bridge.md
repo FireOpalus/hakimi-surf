@@ -155,6 +155,10 @@ Returned identically by `GET /admin/api/automation-bridge/export` (Local Mode) a
 }
 ```
 
+使用远端账本时，`expiring_commitments_summary` 会标记 `source="remote"` 和
+`complete=false`。`by_visibility.public` 取公开接口返回的待办数。未提供的数字、
+私有数量、总数和到期分布为 `null`，请视为未知。导出不会为统计而读取私聊正文。
+
 ### 4.2 `automation-inbox-v1.json` / `POST /ingest` (Automations -> Bot, `extra="forbid"`, `<= 256 KiB`)
 
 Top-level envelope:
@@ -193,6 +197,20 @@ Dispatches to `PatrolDiary.apply_external_summary(day, summary)` -> commits publ
 ```
 
 #### Item Kind 2: `mc_strategy`
+The export and Minecraft plugin validate the same stored strategy. Missing, unreadable,
+inactive or expired strategies produce `minecraft.active_strategy_plan = null`, as do
+strategies with no usable instructions or materials. Historical ledger entries do not
+reactivate them. The export preserves up to 24 waypoints.
+
+An `applied` receipt with detail `mc_strategy:YYYY-MM-DD:ledger_unconfirmed` means
+the plugin can already load the plan, but the history write was not confirmed. The
+inbox still deduplicates that item ID.
+
+`recent_session_recaps` contains up to five public world events, newest first. Private
+events do not count toward the five. If no public world events remain, the export uses
+public ledger history. The remote ledger returns at most 50 matching entries per read
+and has no cursor, so this fallback can only order the entries in that response.
+
 Posts a `visibility="public"` `event_ledger` item (`source_module="automation_bridge"`, `target_module="minecraft"`, `event_type="mc_strategy_plan"`, `dedupe_key="automation:mc_strategy:{day}"`), stores Vault-sealed KV metadata (`minecraft:automation_strategy_v1`), and injects a bounded, sanitized `macro_strategy` block into `plugins/minecraft` `mc.play` prompts (runtime `mc.play` injection caps at **`<= 6` steps**, **`<= 8` materials**, and **`<= 450` compact JSON chars**, instructing `mc.play` to prefer progressing the checklist and 0-Token `mc.acquire` unless survival/player chat takes priority).
 
 | Field | Required | Constraints |

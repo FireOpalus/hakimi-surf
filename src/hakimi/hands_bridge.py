@@ -785,6 +785,9 @@ async def _hands_on_world_event(
         elif not unconfirmed:
             intent_note += "请简短如实告知并询问是否重试。"
 
+    source_current = _hands_source_check(bus, session, raw_payload, check_destination=True)
+    if source_current is not None and not source_current():
+        return
     coro = _deliver_hands_direct_reply(
         service,
         event_type=event_type,
@@ -795,7 +798,7 @@ async def _hands_on_world_event(
         clock_fn=getattr(bus, "clock", None),
         bus=bus,
         artifacts=artifacts,
-        source_current=_hands_source_check(bus, session, raw_payload, check_destination=True),
+        source_current=source_current,
     )
     bg_fn = getattr(service, "background", None)
     if callable(bg_fn):

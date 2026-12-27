@@ -22,8 +22,12 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from hakimi_plugin_sdk.mc_common import resolve_mc_strategy
+
 from .bili_drafts import MAX_DRAFT_TEXT_CHARS, MAX_PENDING_DRAFTS, MAX_SOURCE_REF_CHARS
+from .life_agenda import PUBLIC_PLAN_MOODS
 from .memory_compressor import check_memory_text
+from .minecraft_bridge import public_mc_recap
 from .modules.base import sanitize_sensor_text
 from .plugin_bus.protocol import _VAULT_KV_PREFIX, ensure_plugin_kv_state_table
 from .reply_style import trim_complete_text
@@ -53,7 +57,17 @@ _MC_SAFE_KV_KEYS = (
     "mc_camp_memory",
     MC_STRATEGY_KV_KEY,
 )
-
+_MC_PROGRESS_FIELDS = (
+    "progression_stage",
+    "highest_stage",
+    "gear_summary",
+    "last_session_summary",
+    "last_session_at",
+    "pending_build_ideas",
+    "visited_dimensions",
+    "survival_task",
+    "stationary_session",
+)
 VALID_INBOX_KINDS = frozenset(
     {
         "diary_summary",
@@ -671,30 +685,53 @@ class AutomationBridge:
         return text
 
     def _scrub_export_value(
-        self, value: Any, *, depth: int = 0, max_str: int = 600, max_items: int = 24
+        self,
+        value: Any,
+        *,
+        remaining_depth: int = 6,
+        max_str: int = 600,
+        max_items: int = 24,
+        _secrets: list[str] | None = None,
     ) -> Any:
-        if depth > 6:
-            return ""
+        # A terminal value below a depth-six list can be a waypoint coordinate,
+        # chest item or milestone. Bound recursion only for further containers.
         if value is None or isinstance(value, bool | int | float):
             if isinstance(value, float) and not math.isfinite(value):
                 return 0.0
             return value
         if isinstance(value, str):
             return self._scrub_text(value, limit=max_str)
+        if remaining_depth < 0:
+            return ""
+        secrets = self._all_secrets() if _secrets is None else _secrets
         if isinstance(value, dict):
             out: dict[str, Any] = {}
             for raw_k, raw_v in list(value.items())[:max_items]:
-                k = str(raw_k)[:64]
-                if not k or _SENSITIVE_KEY_RE.search(k):
+                key = str(raw_k)
+                if (
+                    not key
+                    or _SENSITIVE_KEY_RE.search(key)
+                    or CREDENTIAL_RE.search(key)
+                    or _INLINE_CRED_RE.search(key)
+                    or any(s in key for s in secrets)
+                ):
                     continue
-                out[k] = self._scrub_export_value(
-                    raw_v, depth=depth + 1, max_str=max_str, max_items=max_items
+                out[key[:64]] = self._scrub_export_value(
+                    raw_v,
+                    remaining_depth=remaining_depth - 1,
+                    max_str=max_str,
+                    max_items=max_items,
+                    _secrets=secrets,
                 )
             return out
         if isinstance(value, list | tuple):
             return [
                 self._scrub_export_value(
-                    item, depth=depth + 1, max_str=max_str, max_items=max_items
+                    item,
+                    remaining_depth=remaining_depth - 1,
+                    max_str=max_str,
+                    max_items=max_items,
+                    _secrets=secrets,
                 )
                 for item in list(value)[:max_items]
             ]
@@ -889,7 +926,7 @@ class AutomationBridge:
             if has_sum:
                 if has_pub:
                     rows = await self.store.all(
-                        "SELECT s.day, s.status, s.created, s.payload, "
+                        "SELECT s.day, s.status, s.created, s.payload, s.source_digest, "
                         "CASE WHEN p.day IS NOT NULL THEN 1 ELSE 0 END AS is_public "
                         "FROM roaming_summaries s "
                         "LEFT JOIN roaming_public_summaries p ON p.day = s.day "
@@ -898,16 +935,29 @@ class AutomationBridge:
                     )
                 else:
                     rows = await self.store.all(
-                        "SELECT day, status, created, payload, 0 AS is_public "
+                        "SELECT day, status, created, payload, source_digest, 0 AS is_public "
                         "FROM roaming_summaries WHERE day >= ? ORDER BY day DESC LIMIT 7",
                         (since_day,),
                     )
             else:
                 rows = []
+            # A pre-upgrade daily summary can repeat an old directed milestone.
+            # Preserve clean summaries generated from filtered inputs or public exports.
+            is_clean_fn = getattr(diary, "summary_is_clean_tx", None)
+            withheld = getattr(diary, "withheld_milestone_keys_tx", None)
+            restricted_days: set[str] = set()
+            for row in rows:
+                if not row["is_public"]:
+                    continue
+                if callable(is_clean_fn):
+                    if not await is_clean_fn(row["day"], row):
+                        restricted_days.add(row["day"])
+                elif callable(withheld) and await withheld(row["day"]):
+                    restricted_days.add(row["day"])
         for row in rows:
             day_val = str(row["day"])
             status_val = str(row["status"])
-            is_public = bool(row["is_public"])
+            is_public = bool(row["is_public"]) and day_val not in restricted_days
             entry: dict[str, Any] = {
                 "day": day_val,
                 "status": status_val,
@@ -938,31 +988,6 @@ class AutomationBridge:
 
         if ledger is not None and hasattr(ledger, "read"):
             try:
-                strat_items = await ledger.read(
-                    target_module="minecraft",
-                    event_type="mc_strategy_plan",
-                    include_owner_private=False,
-                    include_settled=False,
-                    limit=3,
-                    now=now,
-                )
-                if strat_items:
-                    first = strat_items[0]
-                    active_strategy_plan = self._scrub_export_value(
-                        {
-                            "id": first.id,
-                            "dedupe_key": first.dedupe_key,
-                            "summary": first.summary,
-                            "payload": first.payload,
-                            "created_at": first.created_at,
-                            "expires_at": first.expires_at,
-                        },
-                        max_str=300,
-                        max_items=16,
-                    )
-            except Exception:
-                pass
-            try:
                 build_items = await ledger.read(
                     event_type="mc_build_plan",
                     include_owner_private=False,
@@ -987,30 +1012,6 @@ class AutomationBridge:
                     )
             except Exception:
                 pass
-            try:
-                recap_items = await ledger.read(
-                    event_type="mc_session_recap",
-                    include_owner_private=False,
-                    include_settled=True,
-                    limit=5,
-                    now=now,
-                )
-                for ev in recap_items:
-                    recent_session_recaps.append(
-                        self._scrub_export_value(
-                            {
-                                "id": ev.id,
-                                "status": ev.status,
-                                "summary": ev.summary,
-                                "payload": ev.payload,
-                                "created_at": ev.created_at,
-                            },
-                            max_str=280,
-                            max_items=12,
-                        )
-                    )
-            except Exception:
-                pass
 
         kv_metadata: dict[str, Any] = {}
         async with self.store.lock:
@@ -1024,16 +1025,24 @@ class AutomationBridge:
                 if has_kv
                 else []
             )
-            has_ge = await self._table_exists("global_events")
-            ge_recap_rows = (
-                await self.store.all(
+            public_recaps = []
+            if await self._table_exists("global_events"):
+                # Stream the indexed history until five *public* pulses are
+                # collected. Hidden entries must not push public ones out.
+                async with self.store.db.execute(
                     "SELECT id, created_at, payload_json FROM global_events "
                     "WHERE source_module='minecraft' AND event_type='mc_session_recap' "
-                    "ORDER BY created_at DESC LIMIT 5"
-                )
-                if has_ge and not recent_session_recaps
-                else []
-            )
+                    "ORDER BY created_at DESC, rowid DESC LIMIT 200"
+                ) as cursor:
+                    async for row in cursor:
+                        try:
+                            parsed = json.loads(row["payload_json"])
+                        except (TypeError, ValueError, RecursionError):
+                            continue
+                        if isinstance(parsed, dict) and (public := public_mc_recap(parsed)):
+                            public_recaps.append((row["id"], row["created_at"], public))
+                            if len(public_recaps) == 5:
+                                break
 
         for row in kv_rows:
             skey = str(row["state_key"])
@@ -1042,38 +1051,77 @@ class AutomationBridge:
                 opened = self.store.vault.open(aad, row["payload"])
             except Exception:
                 continue
-            cleaned_val = self._scrub_export_value(opened, max_str=200, max_items=16)
+            if skey == "mc_progression_state":
+                if not isinstance(opened, dict):
+                    continue
+                daily = opened.get("daily_recap")
+                opened = {k: opened[k] for k in _MC_PROGRESS_FIELDS if k in opened}
+                if isinstance(daily, dict) and (public := public_mc_recap(daily)):
+                    opened["daily_recap"] = public
+            cleaned_val = self._scrub_export_value(
+                opened, max_str=200, max_items=24 if skey == "mc_waypoints" else 16
+            )
             kv_metadata[skey] = {
                 "updated": float(row["updated"]),
                 "value": cleaned_val,
             }
-            if skey == MC_STRATEGY_KV_KEY and active_strategy_plan is None:
-                if isinstance(cleaned_val, dict):
-                    exp = cleaned_val.get("expires_at")
-                    if not isinstance(exp, int | float) or float(exp) > now:
-                        active_strategy_plan = cleaned_val
+            if skey == MC_STRATEGY_KV_KEY:
+                # The installed SDK reads this KV document. Ledger entries are
+                # historical evidence, not a second active strategy source.
+                strategy = resolve_mc_strategy(opened, now=now)
+                if strategy is not None:
+                    document, _ = strategy
+                    active_strategy_plan = self._scrub_export_value(
+                        document, max_str=200, max_items=16
+                    )
 
-        for row in ge_recap_rows:
-            try:
-                parsed = json.loads(row["payload_json"])
-            except Exception:
-                continue
-            if not isinstance(parsed, dict):
-                continue
-            if parsed.get("private_first") or parsed.get("owner_private") or parsed.get("audience"):
-                continue
+        for event_id, created_at, public in public_recaps:
             recent_session_recaps.append(
                 self._scrub_export_value(
                     {
-                        "id": str(row["id"]),
-                        "created_at": float(row["created_at"]),
-                        "summary": parsed.get("summary") or parsed.get("patrol_summary") or "",
-                        "title": parsed.get("title") or "",
+                        "id": str(event_id),
+                        "created_at": float(created_at),
+                        "summary": public.get("patrol_summary", ""),
+                        "title": public.get("stage_label", ""),
+                        "payload": public,
                     },
                     max_str=280,
-                    max_items=8,
+                    max_items=16,
                 )
             )
+
+        # Live session recaps are transient world events. Only use the legacy
+        # commitment history if no public pulse is available.
+        if not recent_session_recaps and ledger is not None and hasattr(ledger, "read"):
+            try:
+                recap_items = await ledger.read(
+                    source_module="minecraft",
+                    event_type="mc_session_recap",
+                    include_owner_private=False,
+                    include_settled=True,
+                    newest_first=True,
+                    limit=5,
+                    now=now,
+                )
+                for ev in recap_items:
+                    public = public_mc_recap(ev.payload)
+                    if not public:
+                        continue
+                    recent_session_recaps.append(
+                        self._scrub_export_value(
+                            {
+                                "id": ev.id,
+                                "status": ev.status,
+                                "summary": public.get("patrol_summary", ""),
+                                "payload": public,
+                                "created_at": ev.created_at,
+                            },
+                            max_str=280,
+                            max_items=12,
+                        )
+                    )
+            except Exception:
+                pass
 
         return {
             "active_strategy_plan": active_strategy_plan,
@@ -1084,27 +1132,33 @@ class AutomationBridge:
 
     async def _export_bilibili(self, now: float) -> dict[str, Any]:
         secrets = self._all_secrets()
+        snapshot = getattr(getattr(self.svc, "bili_watcher", None), "public_patrol_snapshot", None)
+        watched, runs = await snapshot(now=now) if callable(snapshot) else (None, None)
         async with self.store.lock:
-            has_watched = await self._table_exists("bili_watched_history")
-            has_runs = await self._table_exists("bili_patrol_runs")
+            has_watched = watched is None and await self._table_exists("bili_watched_history")
+            has_runs = runs is None and await self._table_exists("bili_patrol_runs")
             has_drafts = await self._table_exists("bili_dynamic_drafts")
-            watched_rows = (
-                await self.store.all(
-                    "SELECT bvid, created, summary FROM bili_watched_history "
-                    "WHERE status='done' AND summary IS NOT NULL "
-                    "ORDER BY created DESC LIMIT 15"
+            watched_rows = watched or []
+            if has_watched:
+                has_priority = await self._table_exists("bili_private_share_priority")
+                public_only = (
+                    "AND NOT EXISTS (SELECT 1 FROM bili_private_share_priority p "
+                    "WHERE p.bvid=h.bvid AND p.expires_at>?) "
+                    if has_priority
+                    else ""
                 )
-                if has_watched
-                else []
-            )
-            run_rows = (
-                await self.store.all(
+                watched_rows = await self.store.all(
+                    "SELECT bvid, created, summary FROM bili_watched_history h "
+                    "WHERE status='done' AND summary IS NOT NULL "
+                    f"{public_only}ORDER BY created DESC LIMIT 15",
+                    (now,) if has_priority else (),
+                )
+            run_rows = runs or []
+            if has_runs:
+                run_rows = await self.store.all(
                     "SELECT id, day, slot, status, created, reason "
                     "FROM bili_patrol_runs ORDER BY created DESC LIMIT 10"
                 )
-                if has_runs
-                else []
-            )
             pending_drafts = 0
             created_today = 0
             created_today_automation = 0
@@ -1134,7 +1188,11 @@ class AutomationBridge:
         for row in watched_rows:
             bvid = str(row["bvid"])
             try:
-                raw_sum = str(self.store.vault.open("bili-learn:" + bvid, row["summary"]))
+                raw_sum = (
+                    str(self.store.vault.open("bili-learn:" + bvid, row["summary"]))
+                    if has_watched
+                    else row["summary"]
+                )
                 scrubbed = safe_output(clean_text(raw_sum), secrets, limit=400)
                 public_sum = redact_public_summary(scrubbed)[:400]
             except Exception:
@@ -1172,6 +1230,8 @@ class AutomationBridge:
 
     async def _export_world_state(self, now: float) -> dict[str, Any]:
         recent_runs: list[dict[str, Any]] = []
+        ledger = self._event_ledger()
+        remote = getattr(ledger, "is_remote", False) is True
         expiring_summary: dict[str, Any] = {
             "total_pending": 0,
             "expiring_24h_total": 0,
@@ -1214,12 +1274,14 @@ class AutomationBridge:
                         "avoided": int(row["avoided"] or 0),
                     }
                     for oc in opt_cols:
+                        if oc == "plan_mood" and row[oc] not in PUBLIC_PLAN_MOODS:
+                            continue
                         if row[oc]:
                             item[oc] = self._scrub_text(row[oc], limit=80)
                     recent_runs.append(item)
 
             # Strictly COUNT-ONLY on event_ledger metadata: NEVER read or decrypt body_blob here.
-            if await self._table_exists("event_ledger"):
+            if not remote and await self._table_exists("event_ledger"):
                 horizon = now + 86400.0
                 vis_rows = await self.store.all(
                     "SELECT visibility, COUNT(*) AS cnt, "
@@ -1248,18 +1310,39 @@ class AutomationBridge:
                 }
 
         active_public_events: list[dict[str, Any]] = []
-        ledger = self._event_ledger()
+        if remote:
+            # The remote world endpoint cannot count private commitments or
+            # expirations without fetching their contents. Never query an old
+            # local ledger, or ask the owner endpoint for bodies to count.
+            expiring_summary = {
+                "source": "remote",
+                "complete": False,
+                "total_pending": None,
+                "expiring_24h_total": None,
+                "by_visibility": {"public": None, "owner_private": None},
+                "expiring_24h_by_type": None,
+            }
         if ledger is not None and hasattr(ledger, "read"):
             try:
-                events = await ledger.read(
-                    include_owner_private=False,
-                    include_settled=False,
-                    limit=20,
-                    now=now,
-                )
+                if remote:
+                    events, public_count = await ledger.remote_public_pending(now=now, limit=20)
+                    expiring_summary["by_visibility"]["public"] = public_count
+                else:
+                    events = await ledger.read(
+                        include_owner_private=False,
+                        include_settled=False,
+                        limit=20,
+                        now=now,
+                    )
                 for ev in events:
                     if ev.visibility != "public":
                         continue
+                    summary, payload = ev.summary, ev.payload
+                    if ev.event_type == "mc_session_recap":
+                        public = public_mc_recap(payload)
+                        if not public:
+                            continue
+                        summary, payload = public.get("patrol_summary", ""), public
                     active_public_events.append(
                         self._scrub_export_value(
                             {
@@ -1270,8 +1353,8 @@ class AutomationBridge:
                                 "event_type": ev.event_type,
                                 "due_at": ev.due_at,
                                 "expires_at": ev.expires_at,
-                                "summary": ev.summary,
-                                "payload": ev.payload,
+                                "summary": summary,
+                                "payload": payload,
                             },
                             max_str=220,
                             max_items=12,
@@ -1456,7 +1539,9 @@ class AutomationBridge:
             "ops_telemetry": await self._export_ops_telemetry(ts, today_date),
             "inbox_ack": await self._export_inbox_ack(state),
         }
-        scrubbed = self._scrub_export_value(payload, max_str=600, max_items=24)
+        # The envelope adds two levels above module data. Keep nested cave exits
+        # and stalled objective positions through this final pass.
+        scrubbed = self._scrub_export_value(payload, remaining_depth=8)
         bounded, _ = self._bound_and_verify_export(scrubbed)
         return bounded
 
@@ -1528,14 +1613,18 @@ class AutomationBridge:
             return cur.rowcount == 1
 
     async def _update_receipt(self, item_id: str, *, status: str, detail: str, now: float) -> None:
+        async with self.store.transaction():
+            await self._write_receipt(item_id, status=status, detail=detail, now=now)
+
+    async def _write_receipt(self, item_id: str, *, status: str, detail: str, now: float) -> None:
+        """Update an existing claim in the caller's transaction."""
         if status not in VALID_RECEIPT_STATUSES:
             status = "failed"
-        async with self.store.transaction():
-            await self.store.db.execute(
-                "UPDATE automation_inbox_receipts SET status=?, processed_at=?, detail=? "
-                "WHERE item_id=?",
-                (status, now, _safe_detail(detail), item_id),
-            )
+        await self.store.db.execute(
+            "UPDATE automation_inbox_receipts SET status=?, processed_at=?, detail=? "
+            "WHERE item_id=?",
+            (status, now, _safe_detail(detail), item_id),
+        )
 
     def _check_item_secrets(self, item_dict: dict[str, Any]) -> None:
         serialized = json.dumps(item_dict, ensure_ascii=False, separators=(",", ":"))
@@ -1543,8 +1632,15 @@ class AutomationBridge:
         if CREDENTIAL_RE.search(serialized):
             raise Rejected("credential_in_memory")
         for secret in self._all_secrets():
-            if len(secret) >= 8 and secret in serialized:
+            # Compare the same wire representation for quotes, backslashes and controls.
+            if json.dumps(secret, ensure_ascii=False)[1:-1] in serialized:
                 raise Rejected("credential_in_memory")
+
+    def _receipt_id(self, raw: str) -> str:
+        # A rejected ID is also a plaintext primary key and is returned to API clients.
+        if self._scrub_text(raw, limit=80) != raw:
+            return "blocked-" + self.store.vault.digest("automation-blocked-id", raw)[:32]
+        return raw
 
     async def _dispatch_diary_summary(self, item: DiarySummaryItem, now: float) -> tuple[str, str]:
         secrets = self._all_secrets()
@@ -1576,13 +1672,16 @@ class AutomationBridge:
                 await exec_ddl_statements(self.store.db, ROAMING_SCHEMA)
 
         key = self.store.vault.digest("daily-summary", self.s.namespace, item.day)
-        source_digest = self.store.vault.digest("diary-external", item.id, cleaned)
+        source_digest = "ext:" + self.store.vault.digest("diary-external", item.id, cleaned)
         sealed = self.store.vault.seal(key, cleaned)
         async with self.store.transaction():
             existing = await self.store.one(
                 "SELECT status FROM roaming_summaries WHERE day=?", (item.day,)
             )
             if existing is not None and existing["status"] == "done":
+                await self._write_receipt(
+                    item.id, status="skipped", detail="diary_already_done", now=now
+                )
                 return "skipped", "diary_already_done"
             await self.store.db.execute(
                 "INSERT INTO roaming_summaries(day, source_digest, payload, status, created) "
@@ -1598,6 +1697,9 @@ class AutomationBridge:
             await self.store.db.execute(
                 "INSERT OR IGNORE INTO roaming_days(day) VALUES (?)",
                 (item.day,),
+            )
+            await self._write_receipt(
+                item.id, status="applied", detail=f"diary:{item.day}", now=now
             )
         if diary is not None and hasattr(diary, "_mark_day_dirty"):
             diary._mark_day_dirty(item.day)
@@ -1659,6 +1761,8 @@ class AutomationBridge:
         # plugin can read it directly via `state.get("automation_strategy_v1")`.
         aad = f"{_VAULT_KV_PREFIX}{MC_STRATEGY_KV_PLUGIN_ID}:{MC_STRATEGY_KV_KEY}"
         sealed_kv = self.store.vault.seal(aad, strategy_doc)
+        detail = f"mc_strategy:{item.day}"
+        unconfirmed = f"{detail}:ledger_unconfirmed"
         async with self.store.transaction():
             await ensure_plugin_kv_state_table(self.store.db)
             await self.store.db.execute(
@@ -1668,9 +1772,14 @@ class AutomationBridge:
                 "payload=excluded.payload, updated=excluded.updated",
                 (MC_STRATEGY_KV_PLUGIN_ID, MC_STRATEGY_KV_KEY, sealed_kv, now),
             )
+            # The plugin can use this plan as soon as the KV transaction commits.
+            # Keep its receipt truthful even if a remote ledger write is interrupted.
+            await self._write_receipt(item.id, status="applied", detail=unconfirmed, now=now)
 
         ledger = self._event_ledger()
-        if ledger is not None and hasattr(ledger, "post"):
+        if ledger is None or not hasattr(ledger, "post"):
+            return "applied", unconfirmed
+        try:
             ledger_payload = _compact_ledger_payload(
                 {
                     "day": item.day,
@@ -1694,7 +1803,10 @@ class AutomationBridge:
                 wake_planner=False,
                 now=now,
             )
-        return "applied", f"mc_strategy:{item.day}"
+        except Exception as exc:
+            log.warning("event=mc_strategy_ledger_unconfirmed reason=%s", type(exc).__name__)
+            return "applied", unconfirmed
+        return "applied", detail
 
     async def _dispatch_bili_draft(self, item: BiliDraftItem) -> tuple[str, str]:
         drafts = self._bili_drafts()
@@ -1805,21 +1917,31 @@ class AutomationBridge:
         )
 
         # Best-effort public `world_news` registration when WorldExperience table is initialized.
-        async with self.store.transaction():
-            if await self._table_exists("world_news"):
-                await self.store.db.execute(
-                    "INSERT OR IGNORE INTO world_news "
-                    "(event_id, at, expires, audience, source, ref, title) "
-                    "VALUES (?, ?, ?, '', 'bilibili_surf', ?, ?)",
-                    (
-                        f"automation:bili_study:{item.bvid}",
-                        now,
-                        now + 24 * 3600.0,
-                        item.bvid,
-                        clean_title[:100],
-                    ),
-                )
-        return "applied", f"bili_study:{item.bvid}"
+        detail = f"bili_study:{item.bvid}"
+        try:
+            async with self.store.transaction():
+                if await self._table_exists("world_news"):
+                    await self.store.db.execute(
+                        "INSERT OR IGNORE INTO world_news "
+                        "(event_id, at, expires, audience, source, ref, title) "
+                        "VALUES (?, ?, ?, '', 'bilibili_surf', ?, ?)",
+                        (
+                            f"automation:bili_study:{item.bvid}",
+                            now,
+                            now + 24 * 3600.0,
+                            item.bvid,
+                            clean_title[:100],
+                        ),
+                    )
+                await self._write_receipt(item.id, status="applied", detail=detail, now=now)
+        except Exception as exc:
+            log.warning(
+                "event=automation_bili_study_world_news_failed bvid=%s error=%s",
+                item.bvid,
+                type(exc).__name__,
+            )
+            await self._update_receipt(item.id, status="applied", detail=detail, now=now)
+        return "applied", detail
 
     async def ingest_payload(
         self,
@@ -1864,6 +1986,7 @@ class AutomationBridge:
 
             for item in payload.items:
                 item_dict = item.model_dump(mode="json")
+                receipt_id = self._receipt_id(item.id)
                 item_sha = hashlib.sha256(
                     json.dumps(item_dict, sort_keys=True, ensure_ascii=False).encode("utf-8")
                 ).hexdigest()
@@ -1872,13 +1995,13 @@ class AutomationBridge:
                 async with self.store.lock:
                     existing = await self.store.one(
                         "SELECT status FROM automation_inbox_receipts WHERE item_id=?",
-                        (item.id,),
+                        (receipt_id,),
                     )
                 if existing is not None:
                     counts["skipped"] += 1
                     results.append(
                         {
-                            "item_id": item.id,
+                            "item_id": receipt_id,
                             "kind": item.kind,
                             "status": "skipped",
                             "detail": "duplicate_item_id",
@@ -1888,16 +2011,18 @@ class AutomationBridge:
 
                 # 2. Local secret/credential scrubbing BEFORE any paid call.
                 try:
+                    if receipt_id != item.id:
+                        raise Rejected("credential_in_memory")
                     self._check_item_secrets(item_dict)
                 except Rejected as exc:
                     code = _safe_detail(str(exc), default="credential_in_memory")
                     await self._claim_receipt(
-                        item.id, item.kind, item_sha, ts, status="rejected", detail=code
+                        receipt_id, item.kind, item_sha, ts, status="rejected", detail=code
                     )
                     counts["rejected"] += 1
                     results.append(
                         {
-                            "item_id": item.id,
+                            "item_id": receipt_id,
                             "kind": item.kind,
                             "status": "rejected",
                             "detail": code,
@@ -2019,9 +2144,6 @@ class AutomationBridge:
                         "detail": detail,
                     }
                 )
-
-            if clean_source != "drive_inbox":
-                await self._save_state(last_inbox_poll_at=ts, last_inbox_error="")
 
             return {
                 "status": "processed",
@@ -2155,7 +2277,7 @@ class AutomationBridge:
         return {
             "items": [
                 {
-                    "item_id": str(r["item_id"]),
+                    "item_id": self._receipt_id(str(r["item_id"])),
                     "kind": str(r["kind"]),
                     "status": str(r["status"]),
                     "sha256": str(r["sha256"]),

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -22,14 +25,21 @@ from hakimi.automation_bridge import (
     MC_STRATEGY_KV_PLUGIN_ID,
     AutomationBridge,
 )
+from hakimi.bili_bridge import ensure_bili_private_tables
 from hakimi.config import Settings
 from hakimi.drive_client import API, MAX_AUTOMATION_JSON_BYTES, UPLOAD
+from hakimi.event_ledger import EventLedger
+from hakimi.memory_client import MemoryServiceClient, MemoryServiceError
 from hakimi.plugin_bus.protocol import _VAULT_KV_PREFIX, ensure_plugin_kv_state_table
 from hakimi.security import Rejected
 from hakimi.service import Service
+from hakimi_plugin_sdk.mc_common import build_plan_dedupe_key
 from tests.fakes import FakeBili, FakeGateway, FakeSender
+from tests.helpers.mc_play_brain import NOW, connect_mc_plugin_on_bus, make_mc_node_transport
+from tests.helpers.mc_play_brain import brain_bus_env as brain_bus_env
 from tests.test_admin import admin_api as admin_api
 from tests.test_drive_client import FILE, FOLDER, drive_for, folder_info
+from tests.test_unified_memory_client import _RecordingMemoryServer, _unified_settings
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -292,6 +302,660 @@ async def test_drive_automation_rejects_out_of_scope_and_conflicts(settings, mod
 # ── 2. 0-LLM Export Sanitization, Privacy Isolation & Size Bound ─────────────
 
 
+@pytest.mark.parametrize(
+    "event_type, scope",
+    [
+        ("hands_task_completed", "owner:20000"),
+        ("hands_task_failed", "boundowner:unavailable"),
+        ("hands_topic_updated", "private:20000"),
+        ("hands_task_completed", ""),
+    ],
+)
+async def test_hands_direct_results_do_not_enter_public_channels(
+    admin_api, monkeypatch, event_type, scope
+):
+    from hakimi import hands_bridge
+
+    app, client, _ = admin_api
+    svc = app.state.service
+    bus = svc.plugin_bus
+    delivery = AsyncMock()
+    monkeypatch.setattr(hands_bridge, "_deliver_hands_direct_reply", delivery)
+    recap = AsyncMock()
+    monkeypatch.setattr(svc.memory_hub, "record_experience", recap)
+    tasks = []
+    monkeypatch.setattr(svc, "background", tasks.append)
+    session = SimpleNamespace(plugin_id="hands", scopes={"sensors"})
+    frame = {
+        "event_type": event_type,
+        "business_key": "hands:topic:PRIVATE_TOPIC:1",
+        "payload": {"title": "PRIVATE_TITLE", "reply_scope": scope, "error": "PRIVATE_ERROR"},
+        "summary": "PRIVATE_SUMMARY",
+        "report_text": "PRIVATE_REPORT",
+        "write_ledger": True,
+        "owner_recap": True,
+    }
+    await bus._handle_world_event(session, frame)
+    for task in tasks:
+        await task
+    if not scope or scope == "boundowner:unavailable":
+        delivery.assert_not_awaited()
+    else:
+        delivery.assert_awaited_once()
+        assert delivery.await_args.kwargs["reply_scope"] == scope
+        if event_type != "hands_task_failed":
+            assert delivery.await_args.kwargs["evidence_payload"]["report"] == "PRIVATE_REPORT"
+    recap.assert_awaited_once()
+    assert recap.await_args.kwargs["visibility"] == "owner_private"
+    assert await svc.world_state.latest_event("hands", event_type) is None
+    assert not await svc.event_ledger.read(source_module="hands", include_owner_private=False)
+
+    # A legacy compact ledger entry may have lost its reply_scope.
+    await svc.event_ledger.post("hands", event_type, "PRIVATE_LEGACY", payload={"title": "旧记录"})
+    group = {
+        **frame,
+        "owner_recap": False,
+        "business_key": "hands:done:group:2",
+        "summary": "公开任务完成",
+        "report_text": "公开内容",
+        "payload": {
+            "title": "公开任务",
+            "reply_scope": "onebot:40000",
+            "result_excerpt": "a" * 600,
+            "artifacts": [{"filename": f"{i}.pdf", "description": "b" * 180} for i in range(4)],
+        },
+    }
+    tasks.clear()
+    await bus._handle_world_event(session, group)
+    for task in tasks:
+        await task
+    assert (await svc.world_state.latest_event("hands", event_type)).payload["title"] == "公开任务"
+    resp = await client.get("/admin/api/automation-bridge/export")
+    assert resp.status_code == 200
+    assert "PRIVATE_" not in resp.text
+    assert "公开任务完成" in resp.text
+
+
+async def test_public_diary_withholds_pre_upgrade_direct_results_and_their_summary(admin_api):
+    app, _, _ = admin_api
+    svc = app.state.service
+    store, diary = svc.store, svc.diary
+    now = datetime(2026, 12, 22, 18, 0, tzinfo=SHANGHAI).timestamp()
+    day = "2026-12-22"
+    kind = "hands_task_completed"
+    for scope, marker in (("owner:20000", "旧私聊标题"), ("onebot:40000", "保留群标题")):
+        event = await svc.world_state.publish_event(
+            "hands", kind, {"title": marker, "reply_scope": scope}, "high", now=now
+        )
+        # The earlier host had already materialized both rows as public world events.
+        await diary.world_event("milestone:" + event.id, "hands", kind, marker, now=now)
+    await diary.world_event("other-event", "minecraft", "discovery", "普通动态", now=now)
+    async with store.transaction():
+        key = store.vault.digest("daily-summary", svc.s.namespace, day)
+        await store.db.execute(
+            "INSERT INTO roaming_summaries VALUES (?,?,?,?,?)",
+            (day, "legacy", store.vault.seal(key, "旧私聊摘要"), "done", now),
+        )
+        await store.db.execute("INSERT INTO roaming_public_summaries VALUES (?)", (day,))
+    await svc.life_engine.rules.catch_up(now)
+    public = await svc.automation_bridge.build_export_payload(now=now)
+    for rendered in (str(public["patrol_diary"]), await diary.render(day)):
+        assert "旧私聊" not in rendered
+        assert "保留群标题" in rendered and "普通动态" in rendered
+    assert (await store.one("SELECT COUNT(*) FROM roaming_events WHERE day=?", (day,)))[0] >= 3
+
+
+@pytest.mark.parametrize("remote", [False, True])
+async def test_public_export_respects_bili_priority_and_actual_history_backend(
+    settings, store, remote
+):
+    settings.external_plugins = {"bilibili_surf"} if remote else set()
+    gw = FakeGateway()
+    svc = Service(settings, store, gw, FakeBili(), FakeSender())
+    now = datetime(2026, 12, 22, 18, 0, tzinfo=SHANGHAI).timestamp()
+    public, blocked, index_only, doc_only, expired, legacy = [
+        f"BV1xx411c7m{suffix}" for suffix in "ABCDEF"
+    ]
+    async with store.transaction():
+        await ensure_bili_private_tables(store.db)
+        await ensure_plugin_kv_state_table(store.db)
+        await store.db.execute(
+            "CREATE TABLE IF NOT EXISTS bili_watched_history (bvid TEXT PRIMARY KEY, "
+            "run_id TEXT, status TEXT, created REAL, summary BLOB)"
+        )
+        for bv in (blocked, expired, legacy):
+            await store.db.execute(
+                "INSERT INTO bili_watched_history VALUES (?,'r','done',?,?)",
+                (bv, now, store.vault.seal("bili-learn:" + bv, "本地" + bv)),
+            )
+        for bv, expiry in ((blocked, now + 60), (expired, now)):
+            await store.db.execute(
+                "INSERT INTO bili_private_share_priority VALUES (?,?,?)", (bv, "private", expiry)
+            )
+        index = {}
+        docs = {}
+        for n, bv in enumerate((public, blocked, index_only, doc_only, expired)):
+            index[bv] = {"created": now - n, "status": "done", "has_summary": True}
+            docs["watched." + bv] = {"bvid": bv, "summary": "远程" + bv, "created": now - n}
+        priority = {"private_scope": "private", "private_expires_at": now + 60}
+        index[index_only].update(priority)
+        docs["watched." + doc_only].update(priority)
+        docs["watched." + expired].update(priority, private_expires_at=now)
+        docs["watched_index"] = {"items": index}
+        docs["recent_runs"] = [
+            {
+                "id": "new-patrol",
+                "created": now,
+                "status": "done",
+                "slot": "noon",
+                "day": "2026-12-22",
+                "extra": "OMIT_THIS",
+            }
+        ]
+        for key, value in docs.items():
+            await store.db.execute(
+                "INSERT INTO plugin_kv_state VALUES ('bilibili_surf',?,?,?)",
+                (key, store.vault.seal(f"{_VAULT_KV_PREFIX}bilibili_surf:{key}", value), now),
+            )
+
+    export = await svc.automation_bridge.build_export_payload(now=now)
+    bili = export["bilibili"]
+    assert all(bv not in str(export) for bv in (blocked, index_only, doc_only))
+    assert "OMIT_THIS" not in str(export)
+    if remote:
+        assert [r["bvid"] for r in bili["watched_history"]] == [public, expired]
+        assert bili["watched_history"][0]["summary"] == "远程" + public
+        assert [r["id"] for r in bili["patrol_runs"]] == ["new-patrol"]
+        await svc.bili_watcher._kv_set("watched_index", {"items": {}})
+        empty = await svc.automation_bridge.build_export_payload(now=now)
+        assert empty["bilibili"]["watched_history"] == []
+        await svc.bili_watcher._kv_set(
+            "recent_runs",
+            [
+                {"id": "zero", "created": 0},
+                {"id": "invalid", "created": 10**500},
+                {"id": "latest", "created": now},
+            ],
+        )
+        async with store.transaction():
+            await store.db.execute(
+                "UPDATE plugin_kv_state SET payload=? WHERE plugin_id='bilibili_surf' "
+                "AND state_key='watched_index'",
+                (b"unreadable",),
+            )
+        recovered = (await svc.automation_bridge.build_export_payload(now=now))["bilibili"]
+        assert recovered["watched_history"] == []
+        assert [r["id"] for r in recovered["patrol_runs"]] == ["latest", "zero"]
+    else:
+        assert {r["bvid"] for r in bili["watched_history"]} == {expired, legacy}
+        assert not bili["patrol_runs"]
+    assert not gw.calls
+
+
+async def test_public_patrol_snapshot_skips_bad_documents_across_pages(settings, store):
+    settings.external_plugins = {"bilibili_surf"}
+    svc = Service(settings, store, FakeGateway(), FakeBili(), FakeSender())
+    watcher = svc.bili_watcher
+    now = 1_796_630_100.0
+    assert await watcher.public_patrol_snapshot(now=now) == (None, None)
+    bvids = [f"BV1xx411c7m{suffix}" for suffix in "ABCDEFGHJKLMNPQRSTUVWX"]
+    index = {
+        bv: {"status": "done", "created": now - i, "has_summary": True}
+        for i, bv in enumerate(bvids)
+    }
+    index[bvids[4]].update(private_scope="legacy", private_expires_at="bad")
+    await watcher._kv_set("watched_index", {"items": index})
+    async with store.transaction():
+        for i, bv in enumerate(bvids[1:], 1):
+            key = f"watched.{bv}"
+            doc = {"bvid": bv, "summary": f"笔记{i}"}
+            if i == 2:
+                doc.pop("summary")
+            elif i == 3:
+                doc["bvid"] = bvids[0]
+            elif i == 5:
+                doc.update(private_scope="private", private_expires_at=now + 1)
+            blob = store.vault.seal(f"{_VAULT_KV_PREFIX}bilibili_surf:{key}", doc)
+            await store.db.execute(
+                "INSERT INTO plugin_kv_state VALUES ('bilibili_surf',?,?,?)",
+                (key, b"bad" if i == 1 else blob, now - i),
+            )
+    history, _ = await watcher.public_patrol_snapshot(now=now)
+    assert [item["bvid"] for item in history] == bvids[6:21]
+
+
+@pytest.mark.parametrize("flag", [{"private_first": True}, {"visibility": "owner_private"}])
+async def test_private_mc_recap_never_uses_its_summary_as_public_fallback(admin_api, flag):
+    app, _, _ = admin_api
+    svc = app.state.service
+    now = svc.automation_bridge.clock()
+    marker = "内部聊天内容"
+    body = {"summary": marker, "patrol_summary": marker, **flag}
+    topic = ("minecraft", "mc_session_recap")
+    # Simulate a previous release which had already written the public ledger row.
+    old = EventLedger(svc.s, svc.store)
+    await old.post(*topic, marker, payload=body, now=now)
+    await svc.world_state.publish_event(*topic, body, now=now)
+    assert all(marker not in str(e.payload) for e in await svc.world_state.unconsumed_events())
+    with pytest.raises(ValueError, match="private_event"):
+        await svc.event_ledger.post(*topic, marker, payload=body, now=now)
+    owner = await svc.event_ledger.post(
+        *topic, marker, payload=body, visibility="owner_private", now=now
+    )
+    assert await svc.event_ledger.read(now=now) == []
+    private = await svc.event_ledger.read(now=now, include_owner_private=True)
+    assert [e.id for e in private] == [owner.id]
+    assert marker not in str(await svc.automation_bridge.build_export_payload(now=now))
+
+
+async def test_export_remote_counts_use_world_only_and_ignore_stale_sqlite(settings, store):
+    now = 1_796_630_100.0
+    stale = EventLedger(settings, store)
+    await stale.post("stale", "old", "旧库", now=now)
+    cfg = _unified_settings(settings)
+    server = _RecordingMemoryServer()
+    client = MemoryServiceClient(cfg, transport=httpx.MockTransport(server.handler))
+    try:
+        ledger = EventLedger(cfg, store, memory_client=client)
+        await ledger.post("farm", "harvest", "秋收", now=now)
+        await ledger.post("farm", "seed", "播种", now=now, ttl_seconds=3600)
+        await ledger.post("owner_chat", "old", "私人提醒", visibility="owner_private", now=now)
+        server.calls.clear()
+        bridge = AutomationBridge(SimpleNamespace(s=cfg, store=store), event_ledger=ledger)
+        world = await bridge._export_world_state(now)
+        assert len(world["active_public_events"]) == 2
+        counts = world["expiring_commitments_summary"]
+        assert counts["complete"] is False
+        assert counts["by_visibility"] == {"public": 2, "owner_private": None}
+        assert counts["total_pending"] is None and counts["expiring_24h_total"] is None
+        assert counts["expiring_24h_by_type"] is None
+        assert "私人提醒" not in str(world) and "旧库" not in str(world)
+        assert [(c["method"], c["zone"]) for c in server.calls] == [("GET", "world")]
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    "seed",
+    [
+        "active",
+        "expired",
+        "missing",
+        "unreadable",
+        "inactive",
+        "legacy",
+        "bad_date",
+        "empty_after_scrub",
+        "invalid_title",
+        "overflow",
+        "invalid_materials",
+    ],
+)
+async def test_minecraft_export_matches_connected_plugin_strategy(brain_bus_env, seed):
+    _, svc, bus, _ = brain_bus_env
+    svc.node_transport = make_mc_node_transport()
+    bridge = AutomationBridge(svc, event_ledger=svc.event_ledger, clock=lambda: NOW)
+    await bridge.initialize()
+    await svc.event_ledger.post(
+        "automation_bridge",
+        "mc_strategy_plan",
+        "昨日计划",
+        target_module="minecraft",
+        payload={"title": "昨日计划", "expires_at": NOW + 3600},
+        now=NOW,
+    )
+    if seed != "missing":
+        plan = {"title": "今日建设", "expires_at": NOW + (-1 if seed == "expired" else 60)}
+        if seed == "inactive":
+            plan["status"] = "done"
+        if seed == "bad_date":
+            plan["expires_at"] = "invalid"
+        if seed == "empty_after_scrub":
+            plan["title"] = "///"
+        if seed == "invalid_title":
+            plan["title"] = 1234
+        if seed == "overflow":
+            plan["expires_at"] = 10**500
+        if seed == "invalid_materials":
+            plan = {"materials": {"oak_log": "²"}, "expires_at": NOW + 60}
+        if seed == "legacy":
+            plan = {
+                "event_type": "mc_strategy_plan",
+                "payload": {"title": "今日建设"},
+                "created_at": NOW - 30,
+                "ttl_seconds": 90,
+            }
+        blob = svc.store.vault.seal(f"{_VAULT_KV_PREFIX}minecraft:{MC_STRATEGY_KV_KEY}", plan)
+        async with svc.store.transaction():
+            await svc.store.db.execute(
+                "INSERT INTO plugin_kv_state VALUES ('minecraft',?,?,?)",
+                (MC_STRATEGY_KV_KEY, b"bad" if seed == "unreadable" else blob, NOW),
+            )
+    read = svc.event_ledger.read
+
+    async def recorded(**kwargs):
+        assert not svc.store.lock.locked()
+        return await read(**kwargs)
+
+    svc.event_ledger.read = AsyncMock(side_effect=recorded)
+    async with connect_mc_plugin_on_bus(bus, clock=lambda: NOW) as (plugin, _):
+        actual = await plugin.brain.load_macro_strategy(force=True)
+        strategy = (await bridge._export_minecraft(NOW))["active_strategy_plan"]
+        assert not any(
+            c.kwargs.get("event_type") == "mc_strategy_plan"
+            for c in svc.event_ledger.read.await_args_list
+        )
+        if seed in {"active", "legacy"}:
+            assert strategy["title"] == actual["title"] == "今日建设"
+        else:
+            assert strategy is actual is None
+
+
+async def test_evicted_build_plan_retries_remote_outage_but_not_unknown_keys(brain_bus_env):
+    _, svc, bus, _ = brain_bus_env
+    svc.node_transport = make_mc_node_transport()
+    await svc.automation_bridge.initialize()
+    server = _RecordingMemoryServer()
+    attempts = []
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/consume") and "missing-sync" not in path:
+            attempts.append(path)
+            if len(attempts) == 1:
+                return httpx.Response(503, json={"error": {"code": "store_busy"}})
+            # The recording server matches exact keys only. Real ledgers
+            # also try the consumer's namespace for an unqualified key.
+            body = json.loads(request.content)
+            assert body["consumer"] == "minecraft" and body["allowed_sources"] == ["minecraft"]
+            prefix, ref, suffix = path.rsplit("/", 2)
+            request.url = request.url.copy_with(path=f"{prefix}/minecraft:{ref}/{suffix}")
+        return server.handler(request)
+
+    client = MemoryServiceClient(_unified_settings(svc.s), transport=httpx.MockTransport(handler))
+    svc.event_ledger._memory_client = client
+    try:
+        async with connect_mc_plugin_on_bus(bus, clock=lambda: NOW) as (plugin, _):
+            for i in range(7):
+                await plugin.dispatch_goal({"action_type": "build_plan", "topic": f"房子{i}"})
+                # Wait for the preceding world event on the same domain stream.
+                assert not await plugin.client.ledger_consume("missing-sync")
+            await plugin.brain.flush_pending_ledger_consumes()
+            exported = await svc.automation_bridge._export_minecraft(NOW)
+            topics = [v["payload"]["topic"] for v in exported["pending_build_plans"]]
+            saved = exported["kv_metadata"]["mc_progression_state"]["value"]
+            assert topics == saved["pending_build_ideas"] == [f"房子{i}" for i in range(2, 7)]
+            assert len(attempts) == 3 and attempts.count(attempts[0]) == 2
+            plugin.brain._enqueue_ledger_consume("missing-sync")
+            assert await plugin.brain.flush_pending_ledger_consumes() == 0
+            assert not plugin.brain._pending_ledger_consumes
+    finally:
+        await client.close()
+
+
+async def test_old_consume_retry_cannot_settle_a_reintroduced_build_plan(
+    brain_bus_env, monkeypatch
+):
+    _, svc, bus, _ = brain_bus_env
+    svc.node_transport = make_mc_node_transport()
+    await svc.automation_bridge.initialize()
+    # Use the SQLite ledger: posting the same key refreshes the existing row.
+    consume = svc.event_ledger.consume
+    attempts = 0
+
+    async def interrupted(ref, **kwargs):
+        nonlocal attempts
+        if ref == build_plan_dedupe_key("房子0"):
+            attempts += 1
+            if attempts <= 2:
+                raise MemoryServiceError("store_busy", status_code=503, transient=True)
+        return await consume(ref, **kwargs)
+
+    monkeypatch.setattr(svc.event_ledger, "consume", interrupted)
+    async with connect_mc_plugin_on_bus(bus, clock=lambda: NOW) as (plugin, _):
+        for i in (0, 1, 2, 3, 4, 5, 0, 6):
+            await plugin.dispatch_goal({"action_type": "build_plan", "topic": f"房子{i}"})
+            assert not await plugin.client.ledger_consume("missing-sync")
+        exported = await svc.automation_bridge._export_minecraft(bus.clock())
+        topics = [v["payload"]["topic"] for v in exported["pending_build_plans"]]
+        saved = exported["kv_metadata"]["mc_progression_state"]["value"]
+        assert topics == saved["pending_build_ideas"] == [f"房子{i}" for i in (3, 4, 5, 0, 6)]
+        assert attempts == 1 and not plugin.brain._pending_ledger_consumes
+
+
+async def test_inflight_consume_failure_does_not_requeue_restored_ideas(brain_bus_env, monkeypatch):
+    _, svc, bus, _ = brain_bus_env
+    svc.node_transport = make_mc_node_transport()
+    async with connect_mc_plugin_on_bus(bus, clock=lambda: NOW) as (plugin, _):
+        brain = plugin.brain
+        for name in ("旧塔", "农场"):
+            brain._enqueue_ledger_consume(build_plan_dedupe_key(name))
+
+        async def restore_during_consume(key):
+            assert key == build_plan_dedupe_key("旧塔")
+            brain.record_build_idea("旧塔")
+            brain.record_build_idea("农场")
+            raise TimeoutError
+
+        consume = AsyncMock(side_effect=restore_during_consume)
+        monkeypatch.setattr(plugin.client, "ledger_consume", consume)
+        assert await brain.flush_pending_ledger_consumes() == 0
+        consume.assert_awaited_once_with(build_plan_dedupe_key("旧塔"))
+        assert not brain._pending_ledger_consumes
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "cancelled"])
+async def test_mc_strategy_receipt_tracks_effective_plan_when_history_is_unconfirmed(
+    brain_bus_env, failure
+):
+    _, svc, bus, _ = brain_bus_env
+    svc.node_transport = make_mc_node_transport()
+    bridge = svc.automation_bridge
+    await bridge.initialize()
+    server = _RecordingMemoryServer()
+    client = MemoryServiceClient(
+        _unified_settings(svc.s), transport=httpx.MockTransport(server.handler)
+    )
+    svc.event_ledger._memory_client = client
+
+    def payload(index):
+        return {
+            "schema_version": 1,
+            "items": [
+                {
+                    "id": f"plan-{index}",
+                    "kind": "mc_strategy",
+                    "day": "2026-11-21",
+                    "title": f"建造计划{index}",
+                    "objective": "修建城墙",
+                    "steps": ["准备石料", "搭架子"],
+                }
+            ],
+        }
+
+    try:
+        async with connect_mc_plugin_on_bus(bus, clock=lambda: NOW) as (plugin, _):
+            before = await bridge.ingest_payload(payload(1), now=NOW - 30)
+            assert before["applied"] == 1
+            assert (await plugin.brain.load_macro_strategy(force=True))["title"] == "建造计划1"
+            if failure == "unavailable":
+                server.fail_next = 1
+                result = await bridge.ingest_payload(payload(2), now=NOW)
+                assert result["applied"] == 1 and not result["failed"]
+                assert result["results"][0]["detail"].endswith(":ledger_unconfirmed")
+            else:
+                svc.event_ledger.post = AsyncMock(side_effect=asyncio.CancelledError)
+                with pytest.raises(asyncio.CancelledError):
+                    await bridge.ingest_payload(payload(2), now=NOW)
+            row = await svc.store.one(
+                "SELECT status,detail FROM automation_inbox_receipts WHERE item_id='plan-2'"
+            )
+            assert tuple(row) == ("applied", "mc_strategy:2026-11-21:ledger_unconfirmed")
+            assert (await plugin.brain.load_macro_strategy(force=True))["title"] == "建造计划2"
+            current = (await bridge._export_minecraft(NOW))["active_strategy_plan"]
+            assert current["title"] == "建造计划2"
+            assert [v["payload"]["title"] for v in server.ledger_items.values()] == ["建造计划1"]
+            replay = await bridge.ingest_payload(payload(2), now=NOW + 10)
+            assert replay["skipped"] == 1
+    finally:
+        await client.close()
+
+
+async def test_mc_recap_export_orders_history_and_counts_only_public_pulses(brain_bus_env):
+    _, svc, _, _ = brain_bus_env
+    bridge = AutomationBridge(svc, event_ledger=svc.event_ledger)
+    await bridge.initialize()
+    ledger = svc.event_ledger
+    for i in range(8):
+        entry = await ledger.post(
+            "minecraft",
+            "mc_session_recap",
+            "旧内文",
+            payload={"patrol_summary": f"旧公开 {i}"},
+            now=NOW - 3000 + i,
+        )
+        assert await ledger.consume(entry.id, consumer="minecraft", now=NOW - 2000)
+    history = (await bridge._export_minecraft(NOW))["recent_session_recaps"]
+    assert [v["summary"] for v in history] == [f"旧公开 {i}" for i in range(7, 2, -1)]
+
+    for i in range(12):
+        await svc.world_state.publish_event(
+            "minecraft",
+            "mc_session_recap",
+            {"patrol_summary": f"小结 {i}", "private_first": i > 5},
+            now=NOW - 10,
+        )
+    recent = (await bridge._export_minecraft(NOW))["recent_session_recaps"]
+    assert [v["summary"] for v in recent] == [f"小结 {i}" for i in range(5, 0, -1)]
+
+
+async def test_recent_mc_pulse_precedes_settled_recap_history(brain_bus_env):
+    _, svc, bus, _ = brain_bus_env
+    svc.node_transport = make_mc_node_transport()
+    bridge = AutomationBridge(svc, event_ledger=svc.event_ledger)
+    await bridge.initialize()
+    legacy = EventLedger(svc.s, svc.store)
+    old = await legacy.post(
+        "minecraft",
+        "mc_session_recap",
+        "昨日内文",
+        payload={"duration_minutes": 42, "patrol_summary": "昨日巡逻"},
+        now=NOW - 86400,
+    )
+    assert await legacy.consume(old.id, consumer="minecraft", now=NOW - 80000)
+    assert (await bridge._export_minecraft(NOW))["recent_session_recaps"][0][
+        "summary"
+    ] == "昨日巡逻"
+    async with connect_mc_plugin_on_bus(bus, clock=lambda: NOW) as (plugin, _):
+        await plugin._emit_world_event_safe(
+            "mc_session_recap",
+            {"duration_minutes": 35, "summary": "今日内文", "patrol_summary": "今日巡逻"},
+            importance="normal",
+            business_key="mc-recap:test",
+            summary="今日内文",
+            owner_recap=False,
+        )
+        await plugin.client.state_get(MC_STRATEGY_KV_KEY)
+        recaps = (await bridge._export_minecraft(NOW))["recent_session_recaps"]
+        assert recaps[0]["summary"] == "今日巡逻" and "内文" not in str(recaps)
+
+
+async def test_mc_export_preserves_last_waypoint_and_complete_public_recap(brain_bus_env):
+    _, svc, bus, _ = brain_bus_env
+    svc.node_transport = make_mc_node_transport()
+    await svc.automation_bridge.initialize()
+    async with connect_mc_plugin_on_bus(bus, clock=lambda: NOW) as (plugin, _):
+        brain = plugin.brain
+        for i in range(23):
+            assert brain.record_waypoint(f"poi_{i}", (i, 64, 0), updated_at=NOW - 24 + i)
+        assert brain.record_waypoint("home", (123, 64, -4), updated_at=NOW)
+        await brain._save_waypoints_safe()
+        saved = await plugin.client.state_get("mc_waypoints")
+        assert len(saved) == 24 and saved[-1]["name"] == "home"
+        brain.note_session_connected(NOW - 65 * 60)
+        brain._session_milestones = ["发现钻石"]
+        payload = brain.build_session_recap(now=NOW)["payload"]
+        await svc.world_state.publish_event("minecraft", "mc_session_recap", payload, now=NOW)
+        exported = await svc.automation_bridge.build_export_payload(now=NOW)
+        mc = exported["minecraft"]
+        assert mc["kv_metadata"]["mc_waypoints"]["value"] == saved
+        recap = mc["recent_session_recaps"][0]["payload"]
+        assert recap["daily_total_minutes"] == 65
+        assert recap["patrol_summary"] == mc["recent_session_recaps"][0]["summary"]
+        assert "players" not in recap and "summary" not in recap
+
+
+async def test_minecraft_export_uses_public_recap_and_strategy_actually_loaded(admin_api):
+    from plugins.minecraft.play_brain_objectives import Blockage, CaveExit, SurvivalObjective
+
+    app, _, _ = admin_api
+    svc = app.state.service
+    store = svc.store
+    now = svc.automation_bridge.clock()
+    recap = {
+        "summary": "RAW_CHAT_SUBJECT",
+        "players": ["RAW_PLAYER_NAME"],
+        "chat_count": 1,
+        "patrol_summary": "开采铁矿",
+        "chat_highlights": ["RAW_CHAT_HIGHLIGHT"],
+        "milestone_count": 1,
+    }
+    await svc.event_ledger.post(
+        "minecraft", "mc_session_recap", "RAW_CHAT_SUBJECT", payload=recap, now=now
+    )
+    for i in range(2):
+        result = await svc.automation_bridge.ingest_payload(
+            {
+                "schema_version": 1,
+                "items": [
+                    {
+                        "kind": "mc_strategy",
+                        "id": f"strategy-{i}",
+                        "day": f"2026-12-2{i}",
+                        "title": f"建造计划第{i}天",
+                        "objective": "修缮营地",
+                        "steps": ["收集木材", "建造营地"],
+                        "materials": {"oak_log": 5},
+                        "target_pos": {"x": 12, "y": 64, "z": 3},
+                        "ttl_hours": 48,
+                    }
+                ],
+            },
+            now=now + i,
+        )
+        assert result["applied"] == 1
+    task = SurvivalObjective(
+        cave=CaveExit(entry=(8, 66, 24), pos=(5, 36, 9)),
+        stalled=[Blockage(key="food", dimension="overworld", pos=(1, 62, 6), updated=now)],
+    ).model_dump(mode="json")
+    prog = {
+        "survival_task": task,
+        "highest_stage": "iron",
+        "daily_recap": {
+            "date": "2026-12-21",
+            "session_count": 2,
+            "peer_chats": ["RAW_PEER_CHAT"],
+            "self_monologues": ["RAW_MONOLOGUE"],
+            "chat_highlights": ["RAW_CHAT_HIGHLIGHT"],
+            "players": ["RAW_PLAYER_NAME"],
+        },
+    }
+    async with store.transaction():
+        await store.db.execute(
+            "INSERT INTO plugin_kv_state VALUES ('minecraft','mc_progression_state',?,?)",
+            (store.vault.seal(f"{_VAULT_KV_PREFIX}minecraft:mc_progression_state", prog), now),
+        )
+    exported = await svc.automation_bridge.build_export_payload(now=now + 2)
+    assert "RAW_" not in str(exported)
+    mc = exported["minecraft"]
+    assert mc["recent_session_recaps"][0]["summary"] == "开采铁矿"
+    assert mc["kv_metadata"]["mc_progression_state"]["value"]["daily_recap"]["session_count"] == 2
+    assert mc["kv_metadata"]["mc_progression_state"]["value"]["survival_task"] == task
+    assert "建造计划第1天" in str(mc["active_strategy_plan"])
+    assert "建造计划第0天" not in str(mc["active_strategy_plan"])
+    assert "收集木材" in str(mc["active_strategy_plan"])
+
+
 async def test_export_zero_llm_zero_private_leak_and_zero_secrets(settings, store, message):
     secret_tok = settings.gemini_api_key.get_secret_value()
     drive = InMemoryAutomationDrive()
@@ -520,6 +1184,29 @@ async def test_inbox_seed_and_unchanged_sha_skip_zero_llm(settings, store):
     second = await bridge.poll_inbox()
     assert second["status"] == "unchanged"
     assert gw.calls == []
+
+
+async def test_local_ingest_does_not_delay_drive_poll_or_clear_its_error(settings, store):
+    settings.automation_bridge_enabled = True
+    svc = Service(
+        settings, store, FakeGateway(), FakeBili(), FakeSender(), drive=InMemoryAutomationDrive()
+    )
+    await svc.modules.systems["drive_sync"].initialize()
+    bridge = svc.automation_bridge
+    await bridge.initialize()
+    now = bridge.clock()
+    last = now - bridge.inbox_interval_seconds - 5
+    await bridge._save_state(
+        last_export_at=now, last_inbox_poll_at=last, last_inbox_error="offline"
+    )
+    result = await bridge.ingest_payload(
+        {"schema_version": 1, "items": []}, source="local_api", now=now
+    )
+    assert result["status"] == "processed"
+    state = await bridge._load_state()
+    assert state["last_inbox_poll_at"] == last and state["last_inbox_error"] == "offline"
+    assert (await bridge.tick(now=now))["inbox"]["status"] == "seeded"
+    assert not (await bridge._load_state())["last_inbox_error"]
 
 
 @pytest.mark.parametrize(
@@ -751,6 +1438,34 @@ async def test_diary_summary_uses_apply_external_summary_hook_when_present(setti
     )
     assert res["applied"] == 1
     assert called == [("2026-12-22", "外部手账摘要内容", "automation_bridge")]
+
+
+async def test_automation_credentials_are_rejected_before_screening_or_plaintext_receipts(
+    settings, store
+):
+    gw = FakeGateway()
+    svc = Service(settings, store, gw, FakeBili(), FakeSender())
+    bridge = svc.automation_bridge
+    unsafe_id = settings.gemini_api_key.get_secret_value()
+    escaped = 'test"fake\\credential'
+    svc.secrets.append(escaped)
+    base = {"kind": "world_morning_seed", "day": "2026-12-22", "theme": "测试"}
+    payload = {
+        "schema_version": 1,
+        "items": [
+            {**base, "id": unsafe_id, "narrative_seed": "公开研究"},
+            {**base, "id": "seed-two", "narrative_seed": "误粘贴 " + escaped},
+        ],
+    }
+    first = await bridge.ingest_payload(payload)
+    assert first["rejected"] == 2 and not gw.calls
+    assert (await bridge.ingest_payload(payload))["skipped"] == 2
+    assert not gw.calls
+    stored_ids = [r[0] for r in await store.all("SELECT item_id FROM automation_inbox_receipts")]
+    assert len(stored_ids) == 2 and unsafe_id not in str(stored_ids)
+    assert unsafe_id not in str(first)
+    assert unsafe_id not in str(await bridge.list_receipts())
+    assert escaped not in bridge._scrub_export_value({escaped: "value"})
 
 
 async def test_inbox_blocks_secrets_and_decision2_rejections_without_dispatch(settings, store):
