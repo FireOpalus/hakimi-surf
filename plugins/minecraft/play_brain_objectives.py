@@ -119,13 +119,17 @@ class SurvivalObjective(BaseModel):
             if dim == s.dimension and math.dist(s.pos, snap.pos) < _RETRY_RADIUS
         ]
 
-    def blocked(self, key: str, snap: Any, now: float) -> bool:
+    @staticmethod
+    def _is_waiting(blockage: Blockage, snap: Any, now: float) -> bool:
         # The client rotates away from a failed bank. Give it one short
         # cooldown, never the five-minute ordinary exploration blackout.
-        if key == "explore:shore":
-            return any(s.key == key and now - s.updated < 6 for s in self.local(snap, now))
+        if blockage.key == "explore:shore":
+            return 0 <= now - blockage.updated < 6
+        return blockage.should_wait(snap)
+
+    def blocked(self, key: str, snap: Any, now: float) -> bool:
         return bool(key) and any(
-            s.key == key and s.should_wait(snap) for s in self.local(snap, now)
+            s.key == key and self._is_waiting(s, snap, now) for s in self.local(snap, now)
         )
 
     def record(self, key: str, snap: Any, now: float, outcome: Outcome) -> None:
@@ -182,7 +186,9 @@ class SurvivalObjective(BaseModel):
             data["leaving_cave"] = True
         if not self.food_walks:
             data.pop("food_walks", None)
-        data["avoid_here"] = [s.key for s in self.local(snap, now) if s.should_wait(snap)][-5:]
+        data["avoid_here"] = [
+            s.key for s in self.local(snap, now) if self._is_waiting(s, snap, now)
+        ][-5:]
         return data
 
 

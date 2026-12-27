@@ -758,6 +758,7 @@ class _PlayBrainTasksMixin:
                 "node_not_dispatched",
                 "mc_paused",
                 "mc_goal_busy",
+                "drop_junk_busy",
             )
         ):
             if cave_exit and task.cave and not interrupted:

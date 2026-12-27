@@ -327,14 +327,144 @@ async def test_shore_search_recovers_after_repeated_failures_and_verifies_landin
             await p.brain.step_once("cruise")
             assert p.brain._objective.target == "explore:shore"
             assert p.brain._objective.outcome == "blocked"
+            assert "explore:shore" in p.brain._objective.summary(p.snapshot, now[0])["avoid_here"]
             now[0] += 3
             await p.brain.step_once("cruise")
             assert len(calls) == i + 1
             now[0] += 4
+            assert (
+                "explore:shore" not in p.brain._objective.summary(p.snapshot, now[0])["avoid_here"]
+            )
         await p.brain.step_once("cruise")
         assert p.brain._objective.outcome == "completed"
         assert not p.snapshot.in_water
         assert calls == [{"action_type": "explore", "walk_only": True, "timeout_ms": 12000}] * 3
         assert not p.brain._objective.blocked("explore", p.snapshot, now[0])
+    finally:
+        await p.close()
+
+
+@pytest.mark.parametrize(
+    "excluded_override",
+    [
+        {"paused": True},
+        {"in_shelter": True},
+        {"is_sleeping": True},
+    ],
+)
+async def test_excluded_spawn_empty_bag_within_grace_preserves_stall_history(excluded_override):
+    kv = {}
+    now = [500.0]
+
+    async def emit(_kind, _payload, **kwargs):
+        pass
+
+    async def push_status(_status, **kwargs):
+        pass
+
+    # Build a persisted 2-session stalled streak first.
+    for _ in range(2):
+        p = make_unit_mc_plugin(
+            clock=lambda: now[0],
+            kv_store=kv,
+            emit_world_event=emit,
+            push_status=push_status,
+        )
+        try:
+            await p.brain.load_waypoints()
+            await p.update_snapshot(stranded())
+            now[0] += 1200
+            await p.update_snapshot(stranded())
+            await p.update_snapshot({"connected": False})
+            assert await p.brain.save_progression_state()
+        finally:
+            await p.close()
+        now[0] += 30
+
+    # Reconnect in an excluded state with a pre-slot-sync empty inventory frame.
+    p = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        kv_store=kv,
+        emit_world_event=emit,
+        push_status=push_status,
+    )
+    try:
+        await p.brain.load_waypoints()
+        assert p.brain.watch.history is not None and p.brain.watch.history.count == 2
+        await p.update_snapshot(stranded(inventory_counts={}, **excluded_override))
+        assert p.brain.watch.history is not None
+        assert p.brain.watch.delay(now[0]) > 0
+        # Slot sync arrives with the same inventory -> streak preserved.
+        now[0] += 2
+        await p.update_snapshot(stranded(**excluded_override))
+        assert p.brain.watch.history is not None and p.brain.watch.history.count == 2
+        # Real inventory change still clears the streak immediately.
+        now[0] += 2
+        await p.update_snapshot(stranded(inventory_counts={"torch": 4}, **excluded_override))
+        assert p.brain.watch.history is None
+    finally:
+        await p.close()
+
+
+async def test_excluded_spawn_truly_empty_bag_clears_after_grace():
+    kv = {}
+    now = [500.0]
+
+    async def emit(_kind, _payload, **kwargs):
+        pass
+
+    async def push_status(_status, **kwargs):
+        pass
+
+    p = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        kv_store=kv,
+        emit_world_event=emit,
+        push_status=push_status,
+    )
+    try:
+        await p.update_snapshot(stranded())
+        now[0] += 1200
+        await p.update_snapshot(stranded())
+        await p.update_snapshot({"connected": False})
+        assert await p.brain.save_progression_state()
+    finally:
+        await p.close()
+
+    now[0] += 30
+    p = make_unit_mc_plugin(
+        clock=lambda: now[0],
+        kv_store=kv,
+        emit_world_event=emit,
+        push_status=push_status,
+    )
+    try:
+        await p.brain.load_waypoints()
+        await p.update_snapshot(stranded(inventory_counts={}, paused=True))
+        assert p.brain.watch.history is not None
+        now[0] += 20
+        await p.update_snapshot(stranded(inventory_counts={}, paused=True))
+        assert p.brain.watch.history is None
+    finally:
+        await p.close()
+
+
+async def test_drop_junk_busy_is_treated_as_transient_and_not_recorded_as_blockage():
+    now = [500.0]
+
+    async def bridge(_verb, _params, **kwargs):
+        return {"ok": False, "reason": "drop_junk_busy"}
+
+    p = make_unit_mc_plugin(node_call=bridge, clock=lambda: now[0])
+    try:
+        p.apply_snapshot(solo())
+        await p.brain._apply_decision(
+            McBrainDecision(action="drop_junk", reason="clean_bag"),
+            snap=p.snapshot,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="",
+        )
+        assert not p.brain._objective.stalled
     finally:
         await p.close()

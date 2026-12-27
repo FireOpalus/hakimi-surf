@@ -67,20 +67,21 @@ class ProgressWatch:
         if not complete or not isinstance(snap.pos, tuple) or snap.inventory_counts is None:
             return False
         bag = _inventory_digest(snap.inventory_counts)
+        if self.start is None:
+            self.start = (snap.pos, bag, now)
+        pos, initial, since = self.start
+        # Spawn can precede the first inventory packet. Do not erase a saved
+        # streak or mistake the subsequent slot sync for a gain, even when the
+        # current session is excluded (e.g. manual connect, paused or sheltered).
+        if math.dist(pos, snap.pos) >= 1:
+            self.excluded = True
+        elif initial == _EMPTY_BAG and 0 <= now - since < _SPAWN_GRACE:
+            if not snap.inventory_counts:
+                return False
+            self.start = (snap.pos, bag, now)
+        elif not self.excluded and initial != bag:
+            self.excluded = True
         if not self.excluded:
-            if self.start is None:
-                self.start = (snap.pos, bag, now)
-            pos, initial, since = self.start
-            # Spawn can precede the first inventory packet. Do not erase a
-            # saved streak or mistake the subsequent slot sync for a gain.
-            if math.dist(pos, snap.pos) >= 1:
-                self.excluded = True
-            elif initial == _EMPTY_BAG and 0 <= now - since < _SPAWN_GRACE:
-                if not snap.inventory_counts:
-                    return False
-                self.start = (snap.pos, bag, now)
-            elif initial != bag:
-                self.excluded = True
             self.observed = now
         cleared = self.history is not None and (
             not self.history.same(snap.pos, bag) or not 0 <= now - self.history.ended < _MAX_GAP
