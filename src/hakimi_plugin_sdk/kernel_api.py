@@ -396,16 +396,20 @@ class _KernelApiMixin:
         sender_nickname: str = "",
         group_name: str = "",
         command_text: str | None = None,
+        forwarded: bool = False,
+        contains_forward: bool = False,
+        context_status: Sequence[Literal["reply_unavailable", "forward_unavailable", "truncated"]]
+        | None = None,
         reply_ids: Sequence[str] | None = None,
         attention_reason: str = "",
         images: Sequence[dict[str, Any]] | None = None,
         files: Sequence[dict[str, Any]] | None = None,
         audios: Sequence[dict[str, Any]] | None = None,
-    ) -> None:
-        """Emit an authenticated ``chat.inbound`` message frame (``chat`` scope)."""
+        wait_for_ack: bool = False,
+    ) -> str | None:
+        """Emit chat input. Optionally wait up to rpc_timeout for its admission status."""
         frame: dict[str, Any] = {
             "type": "chat.inbound",
-            "id": uuid.uuid4().hex,
             "platform": platform,
             "kind": kind,
             "user_id": user_id,
@@ -425,6 +429,12 @@ class _KernelApiMixin:
             frame["group_name"] = group_name
         if command_text is not None:
             frame["command_text"] = command_text
+        if forwarded:
+            frame["forwarded"] = True
+        if contains_forward:
+            frame["contains_forward"] = True
+        if context_status:
+            frame["context_status"] = list(context_status)
         if reply_ids:
             frame["reply_ids"] = list(reply_ids)
         if attention_reason:
@@ -435,7 +445,11 @@ class _KernelApiMixin:
             frame["files"] = [dict(item) for item in files]
         if audios:
             frame["audios"] = [dict(item) for item in audios]
+        if wait_for_ack:
+            return await self._kernel_request(frame)
+        frame["id"] = uuid.uuid4().hex
         await self._send_live_frame(frame)
+        return None
 
     async def enqueue_reaction(
         self,

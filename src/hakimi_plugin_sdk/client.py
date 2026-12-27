@@ -59,7 +59,6 @@ _ACK_FRAME_TYPES = frozenset(
         "world.event.ack",
         "world.activity.ack",
         "world.reaction.ack",
-        "chat.inbound.ack",
         "owner.notify.ack",
     }
 )
@@ -122,12 +121,15 @@ class HakimiPluginClient(_KernelApiMixin):
         self._ws: Any = None
         self._connecting_ws: Any = None
         self._connected: bool = False
+        self.module_enabled: bool = True
+        self.module_disable_seq: int = 0
         self._connected_event = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._runner_task: asyncio.Task[None] | None = None
         self._rpc_tasks: set[asyncio.Task[None]] = set()
         self._pending_kernel_rpcs: dict[str, asyncio.Future[Any]] = {}
+        self._pending_chat_acks: dict[str, asyncio.Future[str]] = {}
         self._inbound_blobs: dict[str, _InboundBlobTransfer] = self._blobs.inbound
         self._outbound_blobs: dict[str, _OutboundBlobEntry] = self._blobs.outbound
         self.welcome_payload: dict[str, Any] | None = None
@@ -409,7 +411,13 @@ class HakimiPluginClient(_KernelApiMixin):
         effective_timeout = float(self.config.rpc_timeout if timeout is None else timeout)
         loop = asyncio.get_running_loop()
         future: asyncio.Future[Any] = loop.create_future()
-        self._pending_kernel_rpcs[req_id] = future
+        # Chat admission uses its own reply type, independent of kernel.result / ai.result.
+        pending = (
+            self._pending_chat_acks
+            if frame.get("type") == "chat.inbound"
+            else self._pending_kernel_rpcs
+        )
+        pending[req_id] = future
         try:
             async with asyncio.timeout(effective_timeout):
                 await self._send_live_frame(outbound)
@@ -419,17 +427,18 @@ class HakimiPluginClient(_KernelApiMixin):
                 "plugin_rpc_timeout", f"timed out waiting for {frame.get('type')}"
             ) from None
         finally:
-            self._pending_kernel_rpcs.pop(req_id, None)
+            pending.pop(req_id, None)
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
                 future.exception()
 
     def _fail_pending_kernel_rpcs(self, code: str = "plugin_disconnected") -> None:
-        for future in list(self._pending_kernel_rpcs.values()):
-            if not future.done():
-                future.set_exception(PluginRpcError(code))
-        self._pending_kernel_rpcs.clear()
+        for pending in (self._pending_kernel_rpcs, self._pending_chat_acks):
+            for future in list(pending.values()):
+                if not future.done():
+                    future.set_exception(PluginRpcError(code))
+            pending.clear()
 
     def _resolve_pending_rpc(
         self,
@@ -654,6 +663,13 @@ class HakimiPluginClient(_KernelApiMixin):
                     return frame
                 raise PluginRpcError("plugin_invalid_handshake")
 
+    def _observe_module_switch(self, frame: dict[str, Any]) -> None:
+        # An on_connect handler can still be awaiting a slow network call.
+        # A quick off/on pair must invalidate older work before callbacks drain.
+        self.module_enabled = bool(frame.get("enabled", True))
+        if not self.module_enabled:
+            self.module_disable_seq += 1
+
     async def _dispatch_session_frame(
         self, ws: Any, frame: dict[str, Any], notif_queue: Any
     ) -> None:
@@ -662,6 +678,16 @@ class HakimiPluginClient(_KernelApiMixin):
             await self._send_pong(ws, frame)
             return
         if ftype == "pong" or ftype in _ACK_FRAME_TYPES:
+            return
+        if ftype == "chat.inbound.ack":
+            req_id = frame.get("id")
+            future = self._pending_chat_acks.get(req_id) if isinstance(req_id, str) else None
+            if future is not None and not future.done():
+                status = frame.get("status")
+                if isinstance(status, str) and status:
+                    future.set_result(status)
+                else:
+                    future.set_exception(PluginRpcError("plugin_invalid_chat_ack"))
             return
         if ftype in {"rpc.call", "rpc.request"}:
             task = asyncio.create_task(self._handle_rpc_call(ws, frame))
@@ -692,7 +718,8 @@ class HakimiPluginClient(_KernelApiMixin):
             notif_queue.put_nowait(("world_event", ev))
             return
         if ftype == "module.switch":
-            notif_queue.put_nowait(("switch", bool(frame.get("enabled", True))))
+            self._observe_module_switch(frame)
+            notif_queue.put_nowait(("switch", self.module_enabled))
             return
         if ftype == "node.event":
             raw_inner = frame.get("frame")
@@ -719,19 +746,40 @@ class HakimiPluginClient(_KernelApiMixin):
 
         self.welcome_payload = welcome_frame
         self._ws = ws
-        self._connected = True
-        self._connected_event.set()
         last_rx = loop.time()
 
         notif_queue: Any = _BoundedNotifQueue(
             max_size=_MAX_NOTIF_QUEUE_SIZE, plugin_id=self.config.plugin_id
         )
-        notif_queue.put_nowait(("on_connect", welcome_frame))
+
+        def activate(*, observe_welcome: bool = True) -> None:
+            if observe_welcome:
+                self._observe_module_switch(welcome_frame)
+            self._connected = True
+            notif_queue.put_nowait(("on_connect", welcome_frame))
+            self._connected_event.set()
+
+        # Opt-in chat clients handle config.update before resuming any existing
+        # long poll. Older hosts and non-chat plugins still activate on welcome.
+        waiting_for_config = (
+            "chat_config_sync" in self.config.capabilities
+            and welcome_frame.get("chat_config_sync") is True
+        )
+        sync_deadline = last_rx + self.handshake_timeout
+        if not waiting_for_config:
+            activate()
 
         async def _reader() -> None:
-            nonlocal last_rx
+            nonlocal last_rx, waiting_for_config
+            synced_enabled: bool | None = None
+            status_probe: str | None = None
             while not self._stop_event.is_set():
-                remaining = max(0.01, self.idle_timeout - (loop.time() - last_rx))
+                now = loop.time()
+                remaining = max(0.01, self.idle_timeout - (now - last_rx))
+                if waiting_for_config:
+                    if now >= sync_deadline:
+                        raise PluginRpcError("plugin_handshake_timeout")
+                    remaining = min(remaining, sync_deadline - now)
                 try:
                     async with asyncio.timeout(remaining):
                         raw = await self._ws_recv(ws)
@@ -742,6 +790,32 @@ class HakimiPluginClient(_KernelApiMixin):
 
                 last_rx = loop.time()
                 frame = decode_ws_json_frame(raw, self.max_frame_bytes)
+                if waiting_for_config and frame.get("type") == "module.switch":
+                    if not isinstance(frame.get("enabled"), bool):
+                        raise PluginRpcError("plugin_invalid_handshake")
+                    synced_enabled = frame["enabled"]
+                    self._observe_module_switch(frame)
+                    continue
+                if waiting_for_config and frame.get("type") == "chat.ready":
+                    if synced_enabled is None or status_probe is not None:
+                        raise PluginRpcError("plugin_invalid_handshake")
+                    # A status frame with no fields changes nothing. The kernel
+                    # acknowledges it only after all admission-time saves settle.
+                    status_probe = uuid.uuid4().hex
+                    await self._ws_send(ws, {"type": "plugin.status", "id": status_probe})
+                    continue
+                if (
+                    waiting_for_config
+                    and status_probe is not None
+                    and frame.get("type") == "plugin.status.ack"
+                    and frame.get("id") == status_probe
+                ):
+                    if frame.get("ok") is not True:
+                        raise PluginRpcError("plugin_invalid_handshake")
+                    welcome_frame["enabled"] = synced_enabled
+                    waiting_for_config = False
+                    activate(observe_welcome=False)
+                    continue
                 await self._dispatch_session_frame(ws, frame, notif_queue)
 
         async def _heartbeat() -> None:

@@ -617,6 +617,34 @@ async def test_kernel_state_node_call_and_one_way_frames():
         await client.stop()
 
 
+async def test_disable_seen_before_pending_notifications_and_after_reenable():
+    sock = _FakeSocket()
+    client = HakimiPluginClient(_make_config(), connect_factory=lambda *_: sock)
+    release = asyncio.Event()
+    seen = []
+
+    @client.on_connect
+    async def on_connect(_payload):
+        await release.wait()
+
+    @client.on_switch
+    def on_switch(enabled):
+        seen.append(enabled)
+
+    async with client:
+        await sock.wait_sent(lambda m: m.get("type") == "plugin.hello")
+        await sock.push({"type": "plugin.welcome", "enabled": False})
+        assert await client.wait_connected(timeout=2)
+        assert not client.module_enabled and client.module_disable_seq == 1
+        for enabled in (True, False, True):
+            await sock.push({"type": "module.switch", "enabled": enabled})
+        await sock.push({"type": "ping"})
+        await sock.wait_sent(lambda m: m.get("type") == "pong")
+        assert client.module_enabled and client.module_disable_seq == 2
+        assert seen == []
+        release.set()
+
+
 async def test_inbound_notifications_and_graceful_stop():
     sock = _FakeSocket()
     client = HakimiPluginClient(_make_config(), connect_factory=lambda *_: sock)
@@ -1776,5 +1804,57 @@ async def test_sdk_ledger_consume_rpc_roundtrip():
             }
         )
         assert await t is True
+    finally:
+        await client.stop()
+
+
+def test_hands_privacy_avoids_prose_false_positives_while_blocking_real_secrets():
+    from hakimi_plugin_sdk.hands_privacy import detect_sensitive_goal
+
+    for safe in (
+        "调研 Gemini API 价格，1M token: $0.5",
+        "分析 transformer 配置 max_token=4096 和 eos_token=<|end|>",
+        "分页游标 pageToken=abcdef1234567890",
+        "当前目录 pwd: /opt/data/workspace",
+        "检查配置 password: None 或 secret: false",
+        "He is the bearer of bad news and the torchbearer walked away",
+        "Authorization: Bearer <your_token>",
+        "这份公开报告里有一段 [REDACTED] 示例",
+    ):
+        assert detect_sensitive_goal(safe) is None, safe
+
+    assert detect_sensitive_goal("password=super_secret_123") == "credential"
+    assert detect_sensitive_goal("密钥：SYNTHETIC-TOKEN-000") == "credential"
+    assert detect_sensitive_goal("Bearer abcdefghijklmnop123456") == "bearer_token"
+    assert detect_sensitive_goal("SESSDATA=abc123456") == "cookie_or_env_secret"
+    assert detect_sensitive_goal("[已隐去]") == "masked_secret"
+    assert detect_sensitive_goal("[REDACTED]") == "masked_secret"
+
+
+async def test_chat_config_sync_counts_disable_toggle_during_handshake():
+    sock = _FakeSocket()
+    cfg = _make_config(capabilities=("chat_config_sync",))
+    client = HakimiPluginClient(
+        cfg,
+        connect_factory=lambda *args, **kwargs: _connect_fake(sock),
+    )
+
+    async def _connect_fake(s):
+        return s
+
+    await client.start()
+    try:
+        await sock.wait_sent(lambda m: m.get("type") == "plugin.hello")
+        await sock.push(
+            {"type": "plugin.ready", "plugin_id": cfg.plugin_id, "chat_config_sync": True}
+        )
+        await sock.push({"type": "module.switch", "enabled": False})
+        await sock.push({"type": "module.switch", "enabled": True})
+        await sock.push({"type": "chat.ready"})
+        probe = await sock.wait_sent(lambda m: m.get("type") == "plugin.status")
+        await sock.push({"type": "plugin.status.ack", "id": probe["id"], "ok": True})
+        assert await client.wait_connected(timeout=2.0)
+        assert client.module_enabled is True
+        assert client.module_disable_seq == 1
     finally:
         await client.stop()
