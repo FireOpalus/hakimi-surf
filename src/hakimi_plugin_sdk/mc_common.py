@@ -12,12 +12,15 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import math
 import re
 import time
 import unicodedata
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -2073,7 +2076,219 @@ def mc_args_json_schema(args_cls: type[BaseModel]) -> dict[str, Any]:
     }
 
 
+_STRATEGY_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_STRATEGY_TZ = ZoneInfo("Asia/Shanghai")
+_STRATEGY_INACTIVE_STATUSES = frozenset(
+    {"completed", "done", "cancelled", "canceled", "expired", "dismissed"}
+)
+_MACRO_STRATEGY_MAX_STEPS = 6
+_MACRO_STRATEGY_MAX_MATERIALS = 8
+_MACRO_STRATEGY_DEFAULT_TTL_HOURS = 36.0
+_MACRO_STRATEGY_MAX_TTL_HOURS = 168.0
+
+
+def _sanitize_strategy_text(raw: Any, *, max_tokens: int, max_chars: int) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = sanitize_mc_text(raw, max_tokens=max_tokens)[:max_chars].strip()
+    cleaned = cleaned.lstrip("/").strip()
+    return cleaned
+
+
+def _parse_strategy_materials(raw: Any) -> dict[str, int]:
+    out: dict[str, int] = {}
+    if isinstance(raw, dict):
+        items: list[tuple[Any, Any]] = list(raw.items())
+    elif isinstance(raw, list):
+        items = []
+        for entry in raw:
+            if isinstance(entry, str) and entry.strip():
+                if ":" in entry:
+                    k, v = entry.split(":", 1)
+                    items.append((k, v))
+                else:
+                    items.append((entry, 1))
+    else:
+        return out
+    for raw_k, raw_v in items:
+        if len(out) >= _MACRO_STRATEGY_MAX_MATERIALS:
+            break
+        if not isinstance(raw_k, str):
+            continue
+        clean_k = sanitize_mc_text(raw_k, max_tokens=8).strip().lower()
+        norm_k = normalize_item_alias(clean_k)
+        if not norm_k or not ITEM_NAME_RE.fullmatch(norm_k):
+            continue
+        if isinstance(raw_v, bool):
+            continue
+        cnt: int | None = None
+        if isinstance(raw_v, int):
+            cnt = raw_v
+        elif isinstance(raw_v, float) and math.isfinite(raw_v):
+            cnt = int(round(raw_v))
+        elif isinstance(raw_v, str) and raw_v.strip().isdecimal():
+            try:
+                cnt = int(raw_v.strip())
+            except ValueError:
+                continue
+        if cnt is None or cnt <= 0:
+            continue
+        out[norm_k] = min(9999, cnt)
+    return out
+
+
+def _strategy_number(raw: Any) -> float | None:
+    if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+        return None
+    try:
+        number = float(raw)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _parse_strategy_timestamp(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = _strategy_number(raw)
+        return val if val is not None and val > 0.0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            num = math.nan
+        if math.isfinite(num) and num > 0.0:
+            return num
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_STRATEGY_TZ)
+        ts = dt.timestamp()
+        return ts if math.isfinite(ts) and ts > 0.0 else None
+    return None
+
+
+def resolve_mc_strategy(
+    raw: Any, *, now: float | None
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Return the active KV document and its usable prompt fields, or neither."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if len(raw) > 8192:
+            return None
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(raw, dict):
+        return None
+
+    data: dict[str, Any] = dict(raw)
+    if isinstance(raw.get("payload"), dict) and (
+        raw.get("event_type") == "mc_strategy_plan" or "title" not in raw
+    ):
+        merged = {
+            k: raw[k]
+            for k in (
+                "day",
+                "created_at",
+                "updated_at",
+                "expires_at",
+                "ttl_hours",
+                "ttl_seconds",
+                "status",
+            )
+            if k in raw
+        }
+        merged.update(raw["payload"])
+        data = merged
+
+    status = str(data.get("status") or "").strip().lower()
+    if status in _STRATEGY_INACTIVE_STATUSES:
+        return None
+
+    cur_now = _strategy_number(now)
+    raw_expires = data.get("expires_at")
+    if raw_expires is not None and raw_expires != "":
+        exp_ts = _parse_strategy_timestamp(raw_expires)
+        if exp_ts is None:
+            return None
+        if cur_now is not None and cur_now > exp_ts:
+            return None
+    else:
+        ttl_sec: float | None = None
+        raw_ttl_sec = _strategy_number(data.get("ttl_seconds"))
+        raw_ttl_hrs = _strategy_number(data.get("ttl_hours"))
+        if raw_ttl_sec is not None and raw_ttl_sec > 0:
+            ttl_sec = min(raw_ttl_sec, _MACRO_STRATEGY_MAX_TTL_HOURS * 3600.0)
+        elif raw_ttl_hrs is not None and raw_ttl_hrs > 0:
+            ttl_sec = min(raw_ttl_hrs, _MACRO_STRATEGY_MAX_TTL_HOURS) * 3600.0
+
+        base_ts: float | None = None
+        for ts_key in ("updated_at", "applied_at", "stored_at", "created_at"):
+            cand = _parse_strategy_timestamp(data.get(ts_key))
+            if cand is not None:
+                base_ts = cand
+                break
+        if base_ts is not None:
+            eff_ttl = ttl_sec if ttl_sec is not None else _MACRO_STRATEGY_DEFAULT_TTL_HOURS * 3600.0
+            if cur_now is not None and cur_now > base_ts + eff_ttl:
+                return None
+        else:
+            raw_day = str(data.get("day") or "").strip()
+            if raw_day and _STRATEGY_DATE_RE.fullmatch(raw_day):
+                try:
+                    day_start = (
+                        datetime.fromisoformat(raw_day).replace(tzinfo=_STRATEGY_TZ).timestamp()
+                    )
+                except ValueError:
+                    day_start = None
+                if day_start is not None:
+                    eff_ttl = (
+                        ttl_sec
+                        if ttl_sec is not None
+                        else _MACRO_STRATEGY_DEFAULT_TTL_HOURS * 3600.0
+                    )
+                    if cur_now is not None and cur_now > day_start + eff_ttl:
+                        return None
+
+    title = _sanitize_strategy_text(data.get("title"), max_tokens=20, max_chars=48)
+    objective = _sanitize_strategy_text(data.get("objective"), max_tokens=40, max_chars=100)
+    steps: list[str] = []
+    raw_steps = data.get("steps")
+    if isinstance(raw_steps, list):
+        for item in raw_steps:
+            if len(steps) >= _MACRO_STRATEGY_MAX_STEPS:
+                break
+            clean_step = _sanitize_strategy_text(item, max_tokens=24, max_chars=56)
+            if clean_step and clean_step not in steps:
+                steps.append(clean_step)
+    materials = _parse_strategy_materials(data.get("materials"))
+
+    if not (title or objective or steps or materials):
+        return None
+
+    block: dict[str, Any] = {}
+    if title:
+        block["title"] = title
+    if objective:
+        block["objective"] = objective
+    if steps:
+        block["steps"] = steps
+    if materials:
+        block["materials"] = materials
+    return data, block
+
+
 __all__ = [
+    "resolve_mc_strategy",
     "ADMIN_ONLY_VERBS",
     "ALL_DECISION_MODES",
     "ALL_GOAL_MODES",

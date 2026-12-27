@@ -7,10 +7,15 @@ from typing import Any
 import pytest
 
 from hakimi_plugin_sdk.mc_common import sanitize_goal_artifacts
-from plugins.minecraft.play_brain import McBrainDecision
+from plugins.minecraft.play_brain import McBrainConfig, McBrainDecision
 from plugins.minecraft.play_brain_objectives import SurvivalObjective
 from plugins.minecraft.play_brain_receipts import normalize_goal_receipt
-from tests.helpers.mc_play_brain import connected_snapshot, make_unit_mc_plugin
+from tests.helpers.mc_play_brain import (
+    connected_snapshot,
+    make_decision_json,
+    make_unit_mc_plugin,
+    pass_screen,
+)
 
 
 def solo(**kwargs: Any) -> dict[str, Any]:
@@ -132,7 +137,8 @@ async def test_activity_heartbeat_survives_reconnect_and_failed_send() -> None:
         await p.close()
 
 
-async def test_explicit_blaze_hunt_can_reacquire_once_after_a_safe_retreat() -> None:
+@pytest.mark.parametrize("motion", ["evade_active", "combat_retreat"])
+async def test_explicit_blaze_hunt_can_reacquire_once_after_a_safe_retreat(motion) -> None:
     now = [100.0]
     calls = []
 
@@ -171,10 +177,43 @@ async def test_explicit_blaze_hunt_can_reacquire_once_after_a_safe_retreat() -> 
     try:
         nether()
         assert await hunt() is None
-        retreat()
-        nether()
+        planned = p.snapshot
+        nether(
+            reflex_modes=[motion],
+            nearby_entities=["blaze(7m)"],
+            health=7 if motion == "combat_retreat" else 20,
+        )
+        # The retreat started while the model was deciding. A bounded attack
+        # RPC now would cancel the active path and push the target out of reach.
+        await p.brain._apply_decision(
+            McBrainDecision(action="attack", target_mob="blaze", count=1, reason="获取烈焰棒"),
+            snap=planned,
+            speaking_player="",
+            trigger="cruise",
+            input_summary="cruise",
+        )
+        assert len(calls) == 1
+        if motion == "combat_retreat":
+            # Evade can leave a historical flag behind after health returns.
+            nether(reflex_modes=["combat_retreat"])
+            assert await hunt() is None and len(calls) == 2
+            retreat()
+        nether(reflex_modes=["combat_retreat"] if motion == "combat_retreat" else [])
         assert await hunt() == 32
         assert await hunt() is None
+        retreat()
+        await p.brain._apply_decision(
+            McBrainDecision(action="attack", target_mob="blaze", count=1, reason="玩家请求"),
+            snap=p.snapshot,
+            speaking_player="friend",
+            trigger="player_chat",
+            input_summary="attack",
+        )
+        assert len(calls) == 4 + int(motion == "combat_retreat") and calls[-1] == {
+            "action_type": "attack",
+            "target_mob": "blaze",
+            "count": 1,
+        }
         for change in (
             {"health": 9},
             {"nearby_players": ["friend"]},
@@ -190,9 +229,165 @@ async def test_explicit_blaze_hunt_can_reacquire_once_after_a_safe_retreat() -> 
             nether()
             assert await hunt() is None
         retreat()
-        now[0] += 9
+        now[0] += 16
         nether()
         assert await hunt() is None
+        retreat()
+        nether(combat_mode="guard")
+        nether()
+        assert await hunt() is None
+    finally:
+        await p.close()
+
+
+@pytest.mark.parametrize("state", ["normal", "retreated", "moving", "threat", "guard", "fire"])
+async def test_low_health_can_restock_after_movement_stops_only_if_safe(state):
+    calls = []
+
+    async def bridge(_verb, params, **kw):
+        calls.append(params)
+        return {"ok": True}
+
+    plugin = make_unit_mc_plugin(bridge=bridge, brain_config=McBrainConfig(pure_virtual_clock=True))
+    modes = ["auto_eat"]
+    if state != "normal":
+        modes.append("combat_retreat")
+    if state == "moving":
+        modes.append("evade_active")
+    if state == "fire":
+        modes.append("hazard_fire")
+    try:
+        plugin.apply_snapshot(
+            solo(
+                health=7,
+                food=11,
+                inventory_counts={"wheat": 6, "crafting_table": 1},
+                reflex_modes=modes,
+                nearby_entities=["creeper(3m)"] if state == "threat" else [],
+                combat_mode="guard" if state == "guard" else "evade",
+            )
+        )
+        plugin.brain.on_snapshot(plugin.snapshot, already_observed=True)
+        await plugin.brain.step_once("cruise")
+        if state in {"normal", "retreated"}:
+            assert calls == [{"action_type": "acquire", "item_name": "bread", "count": 2}]
+        else:
+            assert calls == []
+    finally:
+        await plugin.close()
+
+
+async def test_combat_retreat_respects_guard_recovery_and_nearby_threats():
+    calls = []
+
+    async def bridge(_verb, params):
+        calls.append(params)
+        return {"ok": True, "attacked_count": 1}
+
+    p = make_unit_mc_plugin(bridge=bridge)
+    try:
+        for mode, hp, entities in [
+            ("guard", 7, []),
+            ("guard", 10, []),
+            ("evade", 20, ["creeper(4m)"]),
+            ("evade", 20, []),
+        ]:
+            p.apply_snapshot(
+                solo(
+                    dimension="the_nether",
+                    combat_mode=mode,
+                    health=hp,
+                    nearby_entities=entities,
+                    reflex_modes=["combat_retreat"],
+                )
+            )
+            await p.brain._apply_decision(
+                McBrainDecision(action="attack", target_mob="zombie", count=1, reason="清理僵尸"),
+                snap=p.snapshot,
+                speaking_player="",
+                trigger="cruise",
+                input_summary="cruise",
+            )
+            assert len(calls) == int(mode == "evade" and not entities)
+    finally:
+        await p.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["safe", "normal_snapshot", "inflight", "expired", "no_shield", "budget", "still_moving"],
+)
+async def test_deferred_blaze_decision_uses_normal_cadence_and_budget(case):
+    now = [100.0]
+    calls, generated = [], []
+
+    async def bridge(_verb, params):
+        calls.append(params)
+        return {"ok": False, "reason": "mob_not_found"}
+
+    def nether(*, retreat=False):
+        armor = {"off_hand": "shield", "chest": "iron_chestplate"}
+        if now[0] > 100 and case == "no_shield":
+            armor.pop("off_hand")
+        p.apply_snapshot(
+            solo(
+                dimension="the_nether",
+                wearing_gold_armor=True,
+                equipment=armor,
+                inventory_counts={"stone_sword": 1},
+                reflex_modes=["evade_active"] if retreat else [],
+                nearby_entities=["blaze(7m)"] if retreat else [],
+            )
+        )
+        p.brain.on_snapshot(p.snapshot, already_observed=True)
+
+    async def generate(*args, **kwargs):
+        generated.append(now[0])
+        if len(generated) == 1:
+            if case == "inflight":
+                now[0] += 5
+            nether(retreat=True)
+        elif case == "normal_snapshot":
+            now[0] += 2
+        return make_decision_json("attack", target_mob="blaze", count=1, reason="获取烈焰棒")
+
+    async def budget(_lane):
+        return {"available": case != "budget" or now[0] == 100}
+
+    p = make_unit_mc_plugin(
+        bridge=bridge,
+        clock=lambda: now[0],
+        generate=generate,
+        screen=pass_screen,
+        budget=budget,
+        brain_config=McBrainConfig(pure_virtual_clock=True),
+    )
+    try:
+        nether()
+        await p.brain.step_once("cruise")
+        assert not calls and generated == [100.0]
+        if case in {"normal_snapshot", "inflight"}:
+            for _ in range(9):
+                now[0] += 1
+                assert await p.brain.step_once() == "idle"
+            now[0] += 1
+        else:
+            now[0] += 16 if case == "expired" else 4
+        nether(retreat=case == "still_moving")
+        resume = now[0]
+        await p.brain.step_once()
+        if case in {"safe", "normal_snapshot", "inflight"}:
+            assert generated == [100.0, resume]
+            assert calls == [
+                {"action_type": "attack", "target_mob": "blaze", "count": 1, "max_distance": 32}
+            ]
+            now[0] += 2
+            assert await p.brain.step_once() == "idle"
+        elif case == "expired":
+            assert generated == [100.0, 116.0]
+            assert calls == [{"action_type": "attack", "target_mob": "blaze", "count": 1}]
+        else:
+            assert not calls and generated == [100.0]
     finally:
         await p.close()
 

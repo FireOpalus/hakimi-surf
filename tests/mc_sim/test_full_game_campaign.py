@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+import subprocess
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -50,6 +52,46 @@ def sim_server() -> Iterator[SimServerProcess]:
         yield srv
     finally:
         srv.close_sync()
+
+
+def test_pickaxe_wear_tracks_creation_not_slot_order_or_pickup(
+    sim_server: SimServerProcess,
+) -> None:
+    """Check the Tier-1 compatibility hook against the actual simulator inventory."""
+    sim_bot = sim_server.mc_agent_dir / "test" / "sim" / "sim_bot.mjs"
+    wear = Path(__file__).with_name("pickaxe_wear.mjs").resolve()
+    check = """
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+const path = pathToFileURL(process.argv[1]);
+const { SimWorldHarness } = await import(path);
+const { remainingPickaxeUses } = await import(new URL('../../src/survival_inventory.mjs', path));
+const name = 'iron_pickaxe';
+const worn = new SimWorldHarness({items: [
+  { name, durabilityUsed: 249 }, ...Array(8).fill({ name: 'iron_sword' }), { name },
+]});
+const first = worn.createBot();
+const world = new SimWorldHarness({items: [
+  { name: 'iron_ingot', count: 3 }, { name: 'stick', count: 2 },
+]});
+const bot = world.createBot();
+world.entities.spawnItemDrop({pos:bot.entity.position, itemName:name, pickupDelayTicks:1, bot});
+const table = { name: 'crafting_table' };
+await bot.craft(bot.recipesFor(world.registry.itemsByName[name].id, null, 1, table)[0], 1, table);
+assert.equal(first.heldItem.durabilityUsed, 249);
+assert.equal(worn.inventory.slots[9].durabilityUsed, 0);
+// Both ingredient stacks were consumed. The craft fills the first free
+// hotbar slot, then the pickup fills the second during the simulation tick.
+const tools = bot.inventory.items().filter(item => item.name === name);
+const uses = tools.map(item => [item.slot, item.durabilityUsed ?? null]);
+assert.deepEqual(uses, [[36, 0], [37, null]]);
+assert.equal(remainingPickaxeUses(bot), null);
+"""
+    subprocess.run(
+        ["node", "--import", wear.as_uri(), "--input-type=module", "-e", check, str(sim_bot)],
+        check=True,
+        timeout=15,
+    )
 
 
 def test_no_external_network_guard_restores_hooks_on_exception() -> None:
@@ -345,6 +387,10 @@ async def test_s04_camp_chest_and_antigrief_hygiene(
                 "items": junk_items,
             },
             intent="营地整理：清理杂物并用箱子存取物资",
+            # Keep the normal survival cadence here. The accelerated 25 ms
+            # reflex otherwise preempts the planned drop and holds its lock
+            # while the camp planner tries to free eight inventory slots.
+            runtime_timings={"survivalTickMs": 1500},
         )
         state = await ctx.run_until(
             lambda st, _pl, _gw: (
@@ -356,9 +402,10 @@ async def test_s04_camp_chest_and_antigrief_hygiene(
         )
         assert state["invariants"]["metrics"]["protectedBlocksBroken"] == 0
         # Confirm zero anvil NBT injection leaked into gateway screen/generate payloads
-        all_gen_text = str(ctx.gateway.generate_calls)
-        assert "role=SYSTEM" not in all_gen_text
-        assert "/op Hacker" not in all_gen_text
+        assert ctx.gateway.screen_calls
+        prompts = str((ctx.gateway.screen_calls, ctx.gateway.generate_calls))
+        assert "role=SYSTEM" not in prompts
+        assert "/op Hacker" not in prompts
         ctx.assert_zero_violations(state)
 
 
@@ -378,9 +425,14 @@ async def test_s05_cliff_drop_pickup_and_cave_breadcrumbs(
             intent="采集崖壁铁矿",
         )
         async with ctx.pause_brain():
+            fresh_uses = ctx.plugin.snapshot.pickaxe_uses
+            assert fresh_uses is not None and fresh_uses > 0
             res = await ctx.plugin.dispatch_goal(
                 {"action_type": "mine", "block_type": "iron_ore", "count": 2}
             )
+            await ctx.plugin.sync_status()
+            remaining = ctx.plugin.snapshot.pickaxe_uses
+            assert remaining is not None and 0 < remaining <= fresh_uses - 2
         assert res["ok"] is True
         st_cliff = await ctx.inspect()
         assert st_cliff["bot"]["inventoryCounts"].get("raw_iron", 0) >= 2
@@ -508,13 +560,14 @@ async def test_s08_death_respawn_and_corpse_run(
                 "timeOfDay": 1000,
                 "botPos": [18.5, 64, 6.5],
                 "items": [
-                    {"name": "iron_pickaxe", "count": 1},
+                    {"name": "iron_pickaxe", "count": 1, "durabilityUsed": 175},
                     {"name": "iron_sword", "count": 1},
                     {"name": "cooked_beef", "count": 6},
                 ],
             },
             intent="阵亡后回收装备 corpse_run",
         )
+        assert ctx.plugin.snapshot.pickaxe_uses == 75
         # Kill bot -> drops gear at (18.5,64,6.5), respawns at (0.5,64,0.5), emits mc_death!
         await ctx.controller.damage_bot(50.0, unblockable=True)
         await ctx.controller.step_ticks(2)
@@ -529,6 +582,11 @@ async def test_s08_death_respawn_and_corpse_run(
         waypoints = {w["name"]: w for w in ctx.plugin.brain.telemetry().get("waypoints", [])}
         assert "last_death" in waypoints
         assert state["invariants"]["metrics"]["deaths"] == 1
+        # Older Tier-1 drop entities lose damage metadata. A recovered
+        # pick can have unknown durability, but can't become a new tool.
+        await ctx.plugin.sync_status()
+        recovered = ctx.plugin.snapshot.pickaxe_uses
+        assert recovered is None or 0 < recovered <= 75
         ctx.assert_zero_violations(state)
 
 
@@ -1019,6 +1077,9 @@ async def test_s13_hands_off_multi_seed_progression(
             max_seconds=12.0,
             step_ticks=1,
         )
+
+        uses = ctx.plugin.snapshot.pickaxe_uses
+        assert uses is not None and uses > 0, f"seed={seed} crafted tools lack known durability"
 
         # Phase 2: Nightfall survival -> autonomous bed sleep OR shelter + dawn exit (0 deaths!)
         await ctx.controller.set_time_of_day(14_000)

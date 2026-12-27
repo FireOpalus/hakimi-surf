@@ -822,10 +822,10 @@ class _PlayBrainTasksMixin:
         if (
             snap.is_sleeping
             or snap.active_task
-            or any(
-                mode.startswith("hazard_") or mode in ("evade_active", "combat_retreat")
-                for mode in snap.reflex_modes
-            )
+            # A stranded bot cannot heal without food. With no active escape
+            # or immediate threat, a stale combat flag must not block supplies.
+            or self._retreat_in_progress(snap, urgent_supplies=urgent)
+            or any(mode.startswith("hazard_") for mode in snap.reflex_modes)
         ):
             self._last_decision_at = now
             return True

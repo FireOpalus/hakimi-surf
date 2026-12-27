@@ -302,6 +302,21 @@ class _PlayBrainDecisionMixin:
         ):
             return
         action = decision.action
+        live = self.plugin.snapshot
+        if action == "attack" and trigger != "player_chat" and self._retreat_in_progress(live):
+            # The node cancels background movement when it accepts an attack.
+            # A retreat can start while the model is deciding. Let it finish
+            # and reassess on the next snapshot without consuming a hunt retry.
+            self._last_reason = "attack_deferred_during_retreat"
+            self._chain_next_step = False
+            if (
+                _strip_mc_namespace(decision.target_mob.strip().lower()) == "blaze"
+                and decision.count <= 1
+                and self._recently_evaded_blaze()
+            ):
+                self._threat_interrupt_pending = True
+                self._last_threat_mob = "blaze"
+            return
         cur_dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
         ctx = _ActionContext(
             decision=decision,

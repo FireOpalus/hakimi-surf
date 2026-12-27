@@ -220,23 +220,34 @@ class _PlayBrainProgressionMixin:
         ledger_consume = getattr(self.plugin.client, "ledger_consume", None)
         if not callable(ledger_consume) or not getattr(self.plugin.client, "connected", False):
             return 0
+
+        def active(key: str) -> bool:
+            # A new idea with the same topic refreshes the same ledger row.
+            # Recheck after each await: another dispatch may have restored it.
+            return any(
+                build_plan_dedupe_key(topic) == key
+                for topic in self._progression.pending_build_ideas
+            )
+
         pending = list(self._pending_ledger_consumes)
         self._pending_ledger_consumes.clear()
         consumed = 0
         failed: list[str] = []
         for key in pending:
+            if active(key):
+                continue
             if not getattr(self.plugin.client, "connected", False):
                 failed.append(key)
                 continue
             try:
-                await ledger_consume(key)
-                consumed += 1
+                if await ledger_consume(key):
+                    consumed += 1
             except Exception as exc:
                 log.warning("event=mc_ledger_consume_failed key=%s err=%s", key, exc)
                 failed.append(key)
         if failed:
             existing = set(self._pending_ledger_consumes)
-            requeued = [k for k in failed if k not in existing]
+            requeued = [k for k in failed if k not in existing and not active(k)]
             self._pending_ledger_consumes = (requeued + self._pending_ledger_consumes)[-16:]
         return consumed
 

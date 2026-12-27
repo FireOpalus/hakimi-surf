@@ -269,6 +269,7 @@ class MinecraftPlugin(
         if (
             not sanitized.connected
             or sanitized.dimension != "the_nether"
+            or sanitized.combat_mode != "evade"
             or sanitized.nearby_players
             or self.paused
             or "manual_hold" in sanitized.reflex_modes

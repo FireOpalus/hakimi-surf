@@ -19,6 +19,20 @@ from .play_brain_objectives import goal_key
 class _PlayBrainFastPathsMixin:
     """Mixin providing cruise cadence, rate/budget checks, and 0-Token survival fast paths."""
 
+    def _retreat_in_progress(self, snap: Any, *, urgent_supplies: bool = False) -> bool:
+        modes = snap.reflex_modes
+        if "evade_active" in modes:
+            return True
+        if "combat_retreat" not in modes:
+            return False
+        # The guard controller clears this latch on recovery. In evade mode
+        # it can outlive the movement and the threat indefinitely.
+        return (
+            snap.combat_mode != "evade"
+            or ((snap.health or 0) < 12 and not urgent_supplies)
+            or self._has_immediate_hostile(snap)
+        )
+
     def _compute_cruise_interval(self, snap: Any, now: float) -> float:
         has_players = bool(snap.nearby_players)
         base_interval = (
@@ -59,6 +73,17 @@ class _PlayBrainFastPathsMixin:
         if (self._threat_interrupt_pending or self._shelter.urgent_shelter_retry_pending) and len(
             self._call_times
         ) < max(1, self.config.max_calls_per_10m - 1):
+            if (
+                self._threat_interrupt_pending
+                and self._last_threat_mob == "blaze"
+                and self._recently_evaded_blaze()
+            ):
+                # Do not spend the one recheck against the same fleeing
+                # snapshot while waiting for a fresh update from the node.
+                if self._retreat_in_progress(snap):
+                    return base_interval * max(1.0, float(self.config.evade_cruise_multiplier))
+                if self._can_reacquire_blaze(snap):
+                    return min(base_interval, 2.0)
             return min(
                 base_interval,
                 max(0.01, float(self.config.threat_interrupt_interval_seconds)),
@@ -170,9 +195,7 @@ class _PlayBrainFastPathsMixin:
         ):
             return False
         reflex = set(getattr(snap, "reflex_modes", ()) or ())
-        if reflex & {
-            "evade_active",
-            "combat_retreat",
+        if self._retreat_in_progress(snap) or reflex & {
             "hazard_fire",
             "hazard_water",
             "hazard_lava",
@@ -272,12 +295,10 @@ class _PlayBrainFastPathsMixin:
             return False
         if threat_recheck or self._has_creeper_or_critical_hp(snap):
             return False
-        reflex = set(getattr(snap, "reflex_modes", ()) or ())
         activity = str(getattr(snap, "activity", "") or "").strip()
         is_evade_active = (
             self._evade_backoff_active
-            or "evade_active" in reflex
-            or "combat_retreat" in reflex
+            or self._retreat_in_progress(snap)
             or activity in ("躲避怪物", "举盾躲避", "远离苦力怕", "远离威胁")
         )
         if is_evade_active:

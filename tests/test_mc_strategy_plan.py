@@ -183,6 +183,23 @@ def test_sanitize_macro_strategy_expiry_and_inactive_noop() -> None:
     assert sanitize_macro_strategy({**base, "day": "2026-11-18", "ttl_hours": 36}, now=NOW) is None
 
 
+def test_strategy_legacy_numeric_extremes_do_not_break_loading() -> None:
+    strategy = {
+        "title": "补给",
+        "created_at": NOW - 1,
+        "ttl_hours": 10**500,
+        "target_pos": [10**500, 64, 0],
+        "materials": {"oak_log": "²", "torch": "5"},
+    }
+    assert sanitize_macro_strategy(strategy, now=NOW) == {
+        "title": "补给",
+        "materials": {"torch": 5},
+    }
+    assert sanitize_macro_strategy({**strategy, "expires_at": 10**500}, now=NOW) is None
+    assert sanitize_macro_strategy({**strategy, "expires_at": str(NOW + 1)}, now=NOW)
+    assert sanitize_macro_strategy("[" * 1800 + "]" * 1800, now=NOW) is None
+
+
 async def test_load_macro_strategy_and_inject_into_mc_play_prompt() -> None:
     now_box = [NOW]
     generate_calls: list[dict[str, Any]] = []

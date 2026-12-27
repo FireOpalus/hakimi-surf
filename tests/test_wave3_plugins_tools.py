@@ -821,7 +821,10 @@ async def test_mc_play_brain_tracks_and_flushes_waypoint_save_tasks_on_stop() ->
 
     brain = McPlayBrain(_FakePlugin())  # type: ignore[arg-type]
     brain.on_milestone("mc_death", {"pos": [12, 64, -8], "dimension": "overworld"})
-    assert len(brain._waypoint_save_tasks) == 1
+    assert {task.get_name() for task in brain._waypoint_save_tasks} == {
+        "mc-save-waypoints",
+        "mc-save-progression",
+    }
     await asyncio.wait_for(save_started.wait(), timeout=1.0)
 
     async def _release_soon() -> None:
@@ -832,7 +835,19 @@ async def test_mc_play_brain_tracks_and_flushes_waypoint_save_tasks_on_stop() ->
     await brain.stop()
     await releaser
 
-    assert [key for key, _ in saved_calls] == ["mc_waypoints", "mc_camp_memory"]
+    # Death saves recovery immediately. The waypoint checkpoint can also
+    # persist progression, and neither write may restore the interrupted plan.
+    recovery = [
+        value["survival_task"] for key, value in saved_calls if key == "mc_progression_state"
+    ]
+    assert recovery and all(
+        task["recovering"] and task["outcome"] == "interrupted" for task in recovery
+    )
+    assert [key for key, _ in saved_calls if key != "mc_progression_state"] == [
+        "mc_waypoints",
+        "mc_camp_memory",
+    ]
+    assert dict(saved_calls)["mc_waypoints"][0]["name"] == "last_death"
     assert brain._waypoint_save_tasks == set()
 
 

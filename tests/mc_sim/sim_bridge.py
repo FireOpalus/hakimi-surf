@@ -134,8 +134,12 @@ class SimServerProcess:
         env["SIM_BRIDGE_PORT"] = "0"
         env["SIM_CONTROL_PORT"] = "0"
 
+        # Older Tier-1 builds omit item wear, yielding unknown pickaxe uses
+        # even on newly crafted tools. Model wear at the source, before the
+        # agent measures its inventory. Never fabricate a bridge snapshot.
+        wear = Path(__file__).with_name("pickaxe_wear.mjs").resolve()
         self._sync_proc = subprocess.Popen(
-            [node_bin, str(script)],
+            [node_bin, "--import", wear.as_uri(), str(script)],
             cwd=str(self.mc_agent_dir),
             env=env,
             stdout=subprocess.PIPE,

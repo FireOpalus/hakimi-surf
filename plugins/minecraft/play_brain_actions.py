@@ -331,6 +331,29 @@ class _PlayBrainActionsMixin(
             last_res=hunt_res,
         )
 
+    def _recently_evaded_blaze(self) -> bool:
+        # Sightings are timestamped by the plugin, not the relative cruise timer.
+        seen = self.plugin._evaded_blaze_at
+        # Allow one default node snapshot interval (10s) and a short
+        # decision round trip. A successful selection consumes the sighting.
+        return seen is not None and 0 <= self.plugin.clock() - seen <= 15
+
+    def _can_reacquire_blaze(self, snap: Any) -> bool:
+        return bool(
+            self._recently_evaded_blaze()
+            and snap.dimension == "the_nether"
+            and snap.combat_mode == "evade"
+            and "evade_active" not in snap.reflex_modes
+            and not self._has_immediate_hostile(snap)
+            and not snap.nearby_players
+            and (snap.health or 0) >= 16
+            and (snap.food or 0) >= 16
+            and snap.wearing_gold_armor
+            and snap.equipment.get("off_hand") == "shield"
+            and snap.equipment.get("chest")
+            and any(k.endswith("_sword") for k in snap.inventory_counts or {})
+        )
+
     async def _handle_action_attack(self, ctx: _ActionContext) -> _ActionExecutionResult:
         raw_mob = _strip_mc_namespace(ctx.decision.target_mob.strip().lower())
         if raw_mob and raw_mob not in _ATTACKABLE_HOSTILE_MOBS:
@@ -345,25 +368,12 @@ class _PlayBrainActionsMixin(
         # Ranged evasion can put a visible blaze 26 blocks away, outside the
         # default 16-block search. Reacquire once after a retreat, only for a
         # deliberate, equipped solo hunt. Never initiate combat here.
-        seen = self.plugin._evaded_blaze_at
-        snap = ctx.snap
         if (
             raw_mob == "blaze"
             and attack_params["count"] == 1
             and not ctx.player_command
             and ctx.cur_dim == "the_nether"
-            and seen is not None
-            and 0 <= self.plugin.clock() - seen <= 8
-            and snap.combat_mode == "evade"
-            and "evade_active" not in snap.reflex_modes
-            and not self._has_immediate_hostile(snap)
-            and not snap.nearby_players
-            and (snap.health or 0) >= 16
-            and (snap.food or 0) >= 16
-            and snap.wearing_gold_armor
-            and snap.equipment.get("off_hand") == "shield"
-            and snap.equipment.get("chest")
-            and any(k.endswith("_sword") for k in snap.inventory_counts or {})
+            and self._can_reacquire_blaze(self.plugin.snapshot)
         ):
             attack_params["max_distance"] = 32
             self.plugin._evaded_blaze_at = None
