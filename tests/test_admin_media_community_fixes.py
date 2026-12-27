@@ -1303,6 +1303,10 @@ def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
       if (path === 'bili-account/drafts' && method === 'POST') {{
         return {{ draft: {{ id: 'd_new', status: 'pending_approval', ...data }} }};
       }}
+      if (path === 'bili-account/drafts/d1' && method === 'PUT') {{
+        draftsItems = draftsItems.map(d => d.id === 'd1' ? {{ ...d, text: data.text }} : d);
+        return {{ draft: draftsItems[0] }};
+      }}
       if (path.startsWith('bili-account/drafts/') && path.endsWith('/approve')) {{
         return {{ draft: {{ id: 'd1', status: 'published', dyn_id_str: '112233' }} }};
       }}
@@ -1324,12 +1328,59 @@ def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
       return {{ blob: async () => ({{ size: 128, type: 'image/jpeg' }}) }};
     }};
 
+    $('bili-account').tagName = 'SECTION';
+    $('bili-account').className = 'tab';
+    $('bili-account').append($('bili-draft-compose'), $('bili-policy'), $('video-watch-policy'));
+    $('bili-draft-text').tagName = 'TEXTAREA';
+    $('bili-draft-topic').tagName = 'INPUT';
+    $('bili-draft-compose').append($('bili-draft-text'), $('bili-draft-topic'));
+    $('bili-allow-coin').tagName = $('bili-min-coin-reserve').tagName = 'INPUT';
+    $('bili-allow-coin').type = 'checkbox';
+    $('bili-policy').append($('bili-allow-coin'), $('bili-min-coin-reserve'));
+    $('video-watch-seconds').tagName = 'INPUT';
+    $('video-watch-limit').tagName = 'SELECT';
+    $('video-watch-policy').append($('video-watch-seconds'), $('video-watch-limit'));
+    const submits = {{}};
+    for (const id of ['bili-policy', 'video-watch-policy', 'bili-credentials']) {{
+      const submit = document.createElement('button');
+      submit.setAttribute('type', 'submit');
+      $(id).append(submit);
+      submits[id] = submit;
+    }}
+
     {bili_js}
 
     (async () => {{
+      const patrolControls = [submits['bili-policy'], $('bili-reset'), $('bili-min-coin-reserve')];
+      const watchControls = [submits['video-watch-policy'], $('video-watch-reset'),
+        $('video-watch-seconds'), $('video-watch-limit')];
+      const locked = controls => controls.every(c => c.disabled);
+      const ready = controls => controls.every(c => !c.disabled);
+      const healthyApi = App.core.api;
+      let failPath = 'bili-account';
+      App.core.api = (path, method='GET', ...rest) => path === failPath && method === 'GET'
+        ? Promise.reject(Error('HTTP 503')) : healthyApi(path, method, ...rest);
+      assert(locked(patrolControls) && locked(watchControls), 'initial policies must be locked');
+      $('bili-refresh').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(locked(patrolControls) && locked(watchControls) && !$('bili-refresh').disabled,
+        '503 must not allow saving default policies and retry must remain available');
+      failPath = 'bili-account/video-watch';
+      $('bili-refresh').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(ready(patrolControls) && locked(watchControls),
+        'a failed video read must not prevent patrol edits');
+      $('video-watch-policy').dispatch('submit');
+      $('video-watch-reset').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(apiCalls.every(c => c.method === 'GET'), 'locked policies cannot mutate settings');
+      App.core.api = healthyApi;
+      notices.length = 0;
+
       // 1. Initial load populates summary pills, policy fields, NAS badge, follows & drafts
       await App.views.biliAccount({{ forceConfig: true }});
       await flush(20);
+      assert(ready(watchControls), 'retry unlocks valid video settings');
       assert($('bili-coin-balance').textContent.includes('42.5 枚'), 'coin balance missing');
       assert(
         $('bili-summary-pills').textContent.includes('自主关注：1 / 25')
@@ -1388,6 +1439,8 @@ def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
       $('bili-owner-dm-reply').checked = true;
       $('bili-allow-coin').checked = true;
       $('bili-allow-draft').checked = true;
+      $('video-watch-seconds').value = '365';
+      $('video-watch-policy').dispatch('input', {{target: $('video-watch-seconds')}});
 
       apiCalls.length = 0;
       $('bili-policy').dispatch('submit');
@@ -1406,6 +1459,12 @@ def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
       }}
       assert(putPolicy.data.owner_bili_uid === '888888', 'owner_bili_uid mismatch');
       assert(putPolicy.data.allow_owner_dm_reply === true, 'allow_owner_dm_reply mismatch');
+      assert($('video-watch-seconds').value === '365' && App.core.isFormDirty('video-watch-policy'),
+        'saving patrol must preserve unsaved watch settings');
+      $('bili-reset').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert($('video-watch-seconds').value === '365' && App.core.isFormDirty('video-watch-policy'),
+        'resetting patrol must preserve unsaved watch settings');
 
       // 4. Video watch PUT sends NAS & long-audio fields + rejects invalid max_audio_seconds
       apiCalls.length = 0; notices.length = 0;
@@ -1450,9 +1509,24 @@ def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
       assert(confirms.length === 1 && confirms[0].opts.danger === true, 'unfollow danger confirm');
       assert(apiCalls.length === 0, 'cancelled unfollow must not DELETE');
 
+      function delayList(load) {{
+        const original = App.core.api;
+        let resume;
+        App.core.api = (...args) => {{
+          const snapshot = original(...args);
+          return new Promise(resolve => {{ resume = () => resolve(snapshot); }});
+        }};
+        const read = load();
+        App.core.api = original;
+        return async () => {{ resume(); await read; }};
+      }}
       nextConfirm = true;
+      const lateFollows = delayList(App.views.biliFollows);
       unfollowBtn.dispatch('click');
       await Promise.all(pending.splice(0));
+      await lateFollows();
+      assert(!$('bili-follows-table').textContent.includes('42001'),
+        'late refresh must not restore an unfollowed account');
       assert(
         apiCalls.some(c => c.path === 'bili-account/follows/42001' && c.method === 'DELETE'),
         'confirmed unfollow DELETE missing'
@@ -1466,8 +1540,12 @@ def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
       assert(Boolean(editor), 'pending draft editor missing');
       editor.value = '修改后的动态正文';
       apiCalls.length = 0;
+      const lateDrafts = delayList(App.views.biliDrafts);
       findDraftBtn('保存修改').dispatch('click');
       await Promise.all(pending.splice(0));
+      await lateDrafts();
+      assert(walk($('bili-drafts-list')).find(n => n.tagName === 'TEXTAREA').value === editor.value,
+        'late refresh must not revert a saved draft');
       assert(
         apiCalls.some(
           c => c.path === 'bili-account/drafts/d1' && c.method === 'PUT'
@@ -1525,6 +1603,58 @@ def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
         size: 1024,
         arrayBuffer: async () => new Uint8Array([72, 105, 48 + n]).buffer
       }});
+      $('bili-draft-images').files = [mkFile(1)];
+      $('bili-draft-images').dispatch('change');
+      $('bili-draft-compose').dispatch('change', {{target: $('bili-draft-images')}});
+      assert(App.core.isFormDirty('bili-draft-compose'), 'image-only draft must be dirty');
+      $('bili-draft-picked').querySelector('button').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(!App.core.isFormDirty('bili-draft-compose'), 'removing last image clears dirty');
+      $('bili-draft-text').value = 'discarded';
+      $('bili-draft-compose').dispatch('input', {{target: $('bili-draft-text')}});
+      $('bili-draft-images').dispatch('change');
+      $('bili-refresh').dispatch('click');
+      await Promise.all(pending.splice(0));
+      assert(!$('bili-draft-text').value && !$('bili-draft-picked').children.length
+        && !App.core.isFormDirty('bili-draft-compose'), 'discard clears body and image list');
+      $('bili-draft-text').value = 'fresh';
+      apiCalls.length = 0;
+      $('bili-draft-compose').dispatch('submit');
+      await Promise.all(pending.splice(0));
+      const fresh = apiCalls.find(c => c.path === 'bili-account/drafts' && c.method === 'POST');
+      assert(fresh && !fresh.data.images, 'discarded images must never enter a later POST');
+
+      // Editing an upcoming draft during the previous request must preserve the new input.
+      let finishPost;
+      const mockApi = App.core.api;
+      App.core.api = (path, method, ...args) => path === 'bili-account/drafts' && method === 'POST'
+        ? new Promise(resolve => {{ finishPost = resolve; }}) : mockApi(path, method, ...args);
+      $('bili-draft-text').value = 'first';
+      $('bili-draft-compose').dispatch('submit');
+      $('bili-draft-text').value = 'second';
+      $('bili-draft-compose').dispatch('input', {{target: $('bili-draft-text')}});
+      $('bili-draft-images').files = [mkFile(2)];
+      $('bili-draft-images').dispatch('change');
+      finishPost({{}});
+      await Promise.all(pending.splice(0));
+      assert($('bili-draft-text').value === 'second' && $('bili-draft-picked').children.length === 1
+        && App.core.isFormDirty('bili-draft-compose'), 'late response must keep new content');
+      App.core.api = mockApi;
+      $('bili-draft-clear').dispatch('click');
+
+      // Explicit discard during image conversion must invalidate the pending submission.
+      let finishImage;
+      $('bili-draft-images').files = [{{ ...mkFile(3), arrayBuffer: () =>
+        new Promise(resolve => {{ finishImage = resolve; }}) }}];
+      $('bili-draft-images').dispatch('change');
+      $('bili-draft-text').value = 'abandoned';
+      apiCalls.length = 0;
+      $('bili-draft-compose').dispatch('submit');
+      $('bili-draft-clear').dispatch('click');
+      finishImage(new Uint8Array([72]).buffer);
+      await Promise.all(pending.splice(0));
+      assert(!apiCalls.some(c => c.method === 'POST'), 'discard must stop image processing');
+
       $('bili-draft-images').files = [mkFile(1), mkFile(2), mkFile(3), mkFile(4), mkFile(5)];
       $('bili-draft-images').dispatch('change');
       assert(
@@ -1549,6 +1679,124 @@ def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
         'draft composer POST payload mismatch: ' + JSON.stringify(postDraft.data)
       );
 
+      // Hold a refresh across a save. The following unrelated edit must not undo that save.
+      const account = 'bili-account', watch = 'bili-account/video-watch';
+      const defaults = {{
+        [account]: {{ allow_coin: false, min_coin_balance_reserve: 15 }},
+        [watch]: {{ max_seconds: 210, daily_limit: 6 }}
+      }};
+      const state = {{
+        [account]: {{ allow_coin: true, min_coin_balance_reserve: 10 }},
+        [watch]: {{ max_seconds: 180, daily_limit: 3 }}
+      }};
+      let pausePath, resume, pauseMethod = 'GET', failedRead;
+      const mutations = [];
+      App.core.api = async (path, method='GET', data) => {{
+        if (!state[path]) return mockApi(path, method, data);
+        if (method === 'GET' && path === failedRead) throw Error('HTTP 503');
+        if (method !== 'GET') mutations.push(method);
+        if (method === 'PUT') state[path] = data;
+        if (method === 'DELETE') state[path] = defaults[path];
+        const snapshot = {{ config: {{...state[path]}} }};
+        if (method === pauseMethod && path === pausePath) {{
+          pausePath = null;
+          await new Promise(resolve => {{ resume = resolve; }});
+        }}
+        return snapshot;
+      }};
+      await App.views.biliAccount();
+      for (const [path, form, id, key, field, value, other, extra, reset, edit, expected] of [
+        [account, 'bili-policy', 'bili-allow-coin', 'allow_coin', 'checked', false,
+          'bili-min-coin-reserve', '35', 'bili-reset', '45', '15'],
+        [watch, 'video-watch-policy', 'video-watch-seconds', 'max_seconds', 'value', '390',
+          'video-watch-limit', '5', 'video-watch-reset', '7', '6']
+      ]) {{
+        pausePath = path;
+        $('bili-refresh').dispatch('click');
+        const refresh = pending.shift();
+        await flush(10);
+        assert(!pausePath, 'refresh must start a GET for ' + path);
+        $(id)[field] = value;
+        $(form).dispatch('input', {{target: $(id)}});
+        $(form).dispatch('submit');
+        await Promise.all(pending.splice(0));
+        resume();
+        await refresh;
+        assert($(id)[field] === value && !App.core.isFormDirty(form),
+          'stale refresh must not roll back ' + id);
+        $(other).value = extra;
+        $(form).dispatch('input', {{target: $(other)}});
+        $(form).dispatch('submit');
+        await Promise.all(pending.splice(0));
+        assert(String(state[path][key]) === String(value), 'later PUT must keep ' + key);
+
+        pausePath = path;
+        $(reset).dispatch('click');
+        await flush(10);
+        assert(!pausePath, 'reset must reload ' + path);
+        $(other).value = edit;
+        $(form).dispatch('input', {{target: $(other)}});
+        resume();
+        await Promise.all(pending.splice(0));
+        assert($(other).value === edit && App.core.isFormDirty(form),
+          'reset must retain later edits to ' + other);
+        assert(String($(id)[field]) === String(defaults[path][key]), 'reset untouched ' + key);
+        App.core.clearTabDirty('bili-account');
+        assert($(other).value === expected, 'discard must restore reset value for ' + other);
+
+        // An old draft must never replace a committed reset when its status refresh fails.
+        for (const method of ['PUT', 'DELETE']) {{
+          mutations.length = 0;
+          pauseMethod = method;
+          pausePath = failedRead = path;
+          $(other).value = extra;
+          $(form).dispatch('input', {{target: $(other)}});
+          if (method === 'PUT') $(form).dispatch('submit');
+          else $(reset).dispatch('click');
+          await flush(10);
+          assert(!pausePath && submits[form].disabled && $(reset).disabled && !$(other).disabled,
+            'pending ' + method + ' must lock conflicting actions but allow edits to ' + form);
+          $(other).value = edit;
+          $(form).dispatch('input', {{target: $(other)}});
+          $(form).dispatch('submit');
+          $(reset).dispatch('click');
+          resume();
+          await Promise.all(pending.splice(0));
+          assert(mutations.join() === method && !submits[form].disabled && !$(reset).disabled,
+            'only the intended mutation should run for ' + form);
+          assert($(other).value === edit && App.core.isFormDirty(form),
+            'failed refresh must keep edits during ' + method);
+          App.core.clearTabDirty('bili-account');
+          assert($(other).value === (method === 'PUT' ? extra : expected),
+            'discard must restore the committed ' + method + ' despite failed refresh');
+        }}
+        failedRead = null;
+        pauseMethod = 'GET';
+      }}
+      // Patrol's extra watch GET overtakes the reset GET. Only edits made after reset survive.
+      const watchForm = $('video-watch-policy');
+      $('video-watch-seconds').value = '300';
+      $('video-watch-limit').value = '5';
+      watchForm.dispatch('input', {{target: $('video-watch-limit')}});
+      pausePath = watch;
+      $('video-watch-reset').dispatch('click');
+      const pendingReset = pending.shift();
+      await flush(10);
+      assert(!pausePath, 'the watch reset must have reached its refresh');
+      $('video-watch-seconds').value = '315';
+      watchForm.dispatch('input', {{target: $('video-watch-seconds')}});
+      $('bili-policy').dispatch('submit');
+      await Promise.all(pending.splice(0));
+      resume();
+      await pendingReset;
+      assert($('video-watch-seconds').value === '315' && $('video-watch-limit').value === '6'
+        && App.core.isFormDirty(watchForm), 'the winning GET must finish the reset and keep edits');
+      watchForm.dispatch('submit');
+      await Promise.all(pending.splice(0));
+      assert(state[watch].daily_limit === 6 && state[watch].max_seconds === 315,
+        'saving seconds must not restore the pre-reset daily limit');
+      App.core.api = mockApi;
+
       // 9. Logout revokes draft blob URLs and clears new containers
       revokedUrls.length = 0;
       for (const fn of logoutHooks) fn();
@@ -1557,6 +1805,7 @@ def test_bili_full_suite_js_policy_video_follows_and_drafts_blob_lifecycle():
       assert($('bili-follows-table').children.length === 0, 'logout must clear follows table');
       assert($('bili-summary-pills').children.length === 0, 'logout must clear summary pills');
       assert($('video-watch-nas-badge').children.length === 0, 'logout must clear NAS badge');
+      assert(locked(patrolControls) && locked(watchControls), 'logout locks both policy forms');
 
       emitOk('BILI_FULL_SUITE_ADMIN_OK');
     }})().catch(err => {{ console.error(err); process.exit(1); }});

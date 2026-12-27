@@ -651,6 +651,7 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
     collector.feed(html)
 
     harness = f"""
+    'use strict';
     {load_admin_dom_harness(collector.ids)}
 
     {core_js}
@@ -984,7 +985,14 @@ def test_unified_cloud_resource_view_js_runtime_and_degradation():
     }}
 
     // 4. Logout clears all cloud view state
+    assert(App.views.gcpBillingState && App.views.accountBalanceState
+      && $('balance-status').textContent && $('gcp-sa-status').textContent,
+      'logout test must start with populated billing data');
     logout();
+    assert(!App.views.gcpBillingState && !App.views.accountBalanceState
+      && !$('balance-status').textContent && !$('gcp-sa-status').textContent
+      && $('save-balance').disabled && $('gcp-save-config').disabled,
+      'logout must clear billing data and lock stale controls in strict mode');
     assert(App.views.cloudTrendDays === 14, 'logout should reset trend days to 14');
     assert($('cloud-cu-chart').children.length === 0, 'logout should clear cloud-cu-chart');
     assert($('cloud-sync-bq').disabled === true, 'logout should disable cloud-sync-bq');
@@ -1664,12 +1672,41 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
     ledger_js = (ADMIN_DIR / "src" / "js" / "02-overview-ledger.js").read_text(encoding="utf-8")
 
     harness = f"""
+    'use strict';
     {load_admin_dom_harness(id_set)}
     // Wire gcp-bq-form inside a closed <details> ancestor to verify dirty auto-expand.
     const bqFold = byId.get('ledger-fold-bq-config');
     bqFold.tagName = 'DETAILS';
     bqFold.open = false;
     byId.get('gcp-bq-form').parentElement = bqFold;
+    const hardStop = byId.get('gcp-hard-stop');
+    hardStop.tagName = 'INPUT';
+    hardStop.type = 'checkbox';
+    const projectInput = byId.get('gcp-billing-project');
+    projectInput.tagName = 'INPUT';
+    byId.get('gcp-bq-form').append(hardStop, projectInput, byId.get('gcp-grants-list'));
+    const monInput = byId.get('gcp-mon-project');
+    monInput.tagName = 'INPUT';
+    byId.get('gcp-mon-form').append(monInput);
+    const ledgerTab = byId.get('ledger');
+    ledgerTab.tagName = 'SECTION';
+    ledgerTab.className = 'tab';
+    const budgetForm = byId.get('budget-policy');
+    ledgerTab.append(budgetForm, bqFold, byId.get('gcp-mon-form'));
+    const daily = byId.get('budget-daily'), monthly = byId.get('budget-monthly');
+    daily.tagName = monthly.tagName = 'INPUT';
+    daily.type = monthly.type = 'number';
+    const saveBudget = document.createElement('button');
+    saveBudget.setAttribute('type', 'submit');
+    budgetForm.append(daily, monthly, saveBudget);
+    const balance = byId.get('balance-input'), balanceForm = byId.get('balance-form');
+    balance.tagName = 'INPUT';
+    balance.type = 'number';
+    ledgerTab.append(balanceForm);
+    const saveBalance = byId.get('save-balance');
+    saveBalance.tagName = 'BUTTON';
+    saveBalance.setAttribute('type', 'submit');
+    balanceForm.append(balance, saveBalance);
 
     const scheduledTimers = domHarness.recordTimeouts();
 
@@ -1686,7 +1723,8 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
     }};
 
     const apiCalls = [];
-    let colabResolvers = [];
+    let colabResolvers = [], monthlyLimit = 50, billingProject = 'initial', monProject = 'first';
+    let hardStopEnabled = false, creditGrants = [];
     const sampleOverview = {{
       primary_model: 'hydrogen',
       uptime_seconds: 3720,
@@ -1736,10 +1774,12 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
         return Promise.resolve(sampleOverview);
       }}
       if (path === 'budget') {{
+        if (method === 'PUT') monthlyLimit = data.monthly_usd;
+        if (method === 'DELETE') monthlyLimit = '20';
         return Promise.resolve({{
           source: 'env',
           config: {{
-            daily_usd: 5, monthly_usd: 50, user_daily_usd: 1, patrol_daily_usd: 1,
+            daily_usd: 5, monthly_usd: monthlyLimit, user_daily_usd: 1, patrol_daily_usd: 1,
             memory_daily_usd: 1, proactive_daily_usd: 1, admin_daily_usd: 1
           }}
         }});
@@ -1747,13 +1787,27 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
       if (path === 'global/providers') {{
         return Promise.resolve({{ config: {{ vertex_enabled: true }}, credentials: {{}} }});
       }}
-      if (path === 'gcp-billing') {{
+      if (path === 'gcp-billing' || path === 'gcp-billing/credentials') {{
+        if (method === 'PUT') {{
+          billingProject = data.billing_project ?? billingProject;
+          monProject = data.monitoring_project ?? monProject;
+          hardStopEnabled = data.enforce_credit_hard_stop ?? hardStopEnabled;
+          creditGrants = data.credit_grants ?? creditGrants;
+        }} else if (method === 'DELETE') {{
+          billingProject = 'default-billing';
+          monProject = 'default-monitor';
+          hardStopEnabled = true;
+          creditGrants = [];
+        }}
         return Promise.resolve({{
           source: 'env',
           config: {{
-            bigquery_enabled: false, enforce_credit_hard_stop: false, initial_credits_usd: 0,
+            billing_project: billingProject,
+            monitoring_project: monProject,
+            bigquery_enabled: false, enforce_credit_hard_stop: hardStopEnabled,
+            initial_credits_usd: 0,
             bigquery_sync_interval_seconds: 1800, monitoring_enabled: false,
-            monitoring_sync_interval_seconds: 300, credit_grants: []
+            monitoring_sync_interval_seconds: 300, credit_grants: creditGrants
           }},
           credentials: {{}},
           bigquery: {{ synced: false }},
@@ -1818,7 +1872,27 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
 
       // 2. ledger() renders immediately WITHOUT waiting for api('colab')
       App.views.cachedColabOverview = null;
+      const workingApi = App.core.api;
+      App.core.api = (path, ...args) => path === 'gcp-billing'
+        ? Promise.reject(Error('HTTP 503')) : workingApi(path, ...args);
+      // After a failed load the user can start editing before the first successful read.
+      balance.value = '58.88';
+      balanceForm.dispatch('input', {{target: balance}});
       await ledger();
+      assert(balance.value === '58.88' && App.core.isFormDirty(balanceForm),
+        'the first successful ledger read must preserve an in-progress balance correction');
+      App.core.clearTabDirty('ledger');
+      const gcpControls = [projectInput, hardStop, monInput, $('gcp-add-grant'),
+        $('gcp-save-config'), $('gcp-save-mon'), $('gcp-reset-config')];
+      assert(gcpControls.every(c => c.disabled) && !$('refresh-gcp-billing').disabled
+        && $('gcp-bq-status').textContent.includes('刷新'),
+        'first billing failure must block incomplete edits and offer retry');
+      App.core.api = workingApi;
+      $('refresh-gcp-billing').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(gcpControls.every(c => !c.disabled)
+        && projectInput.value === billingProject && monInput.value === monProject,
+        'billing retry must populate and unlock both configuration forms');
       assert(colabResolvers.length === 1 && colabResolvers[0].path === 'colab',
         'ledger colab should be in-flight');
       assert($('token-ledger').textContent.includes('1000'),
@@ -1846,6 +1920,10 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
         'cache age hint mismatch');
 
       // 3. Manual cloud-refresh triggers POST colab/refresh (zero query params)
+      App.core.tab = 'ledger';
+      daily.value = '7.55';
+      budgetForm.dispatch('input', {{target: daily}});
+      assert(App.core.isFormDirty(budgetForm), 'daily change must trigger discard confirmation');
       $('cloud-refresh').dispatch('click');
       await flushMicrotasks();
       assert(
@@ -1867,11 +1945,335 @@ def test_overview_ledger_non_blocking_colab_and_panel_fold():
       await Promise.all(pendingTasks.splice(0));
       assert($('cloud-colab-kpis').textContent.includes('34.25 CU'),
         'manual refresh must render updated live balance');
+      assert(String(daily.value) === '5' && !App.core.isFormDirty(budgetForm),
+        'cloud-only refresh must restore a discarded budget');
+      monthly.value = '77';
+      budgetForm.dispatch('input', {{target: monthly}});
+      budgetForm.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      const put = apiCalls.find(c => c.path === 'budget' && c.method === 'PUT');
+      assert(String(put.data.daily_usd) === '5' && put.data.monthly_usd === '77',
+        'a later save must not resubmit the discarded daily budget');
+
+      // Editing again while PUT is pending must not be overwritten by the subsequent ledger GET.
+      monthly.value = '76';
+      budgetForm.dispatch('input', {{target: monthly}});
+      budgetForm.dispatch('submit');
+      monthly.value = '77';
+      budgetForm.dispatch('input', {{target: monthly}});
+      await Promise.all(pendingTasks.splice(0));
+      assert(monthly.value === '77' && App.core.isFormDirty(budgetForm),
+        'returning to the old value during PUT is a new edit relative to the saved amount');
+      App.core.clearTabDirty('ledger');
+      assert(monthly.value === '76' && !App.core.isFormDirty(budgetForm),
+        'discard uses the submitted budget instead of the subsequent edit');
+
+      // A failed worker probe resolves to null. Partial and full failures must both be visible.
+      const originalApi = App.core.api;
+      const failures = new Set(['colab/refresh']);
+      App.core.api = (path, ...args) => failures.has(path)
+        ? Promise.reject(Error('HTTP 503')) : originalApi(path, ...args);
+      $('cloud-refresh').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert($('notice').getAttribute('role') === 'alert'
+        && $('notice-text').textContent.includes('Colab')
+        && $('notice-text').textContent.includes('部分'), 'partial failure must identify Colab');
+      failures.add('gcp-billing');
+      failures.add('account-balance');
+      $('cloud-refresh').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert($('notice').getAttribute('role') === 'alert'
+        && $('notice-text').textContent.includes('失败')
+        && !$('notice-text').textContent.includes('部分'), 'three 503s must report failure');
+      failures.clear();
+
+      // A configured worker can fail its live probe and return a cached balance with HTTP 200.
+      $('cloud-refresh').dispatch('click');
+      await flushMicrotasks();
+      colabResolvers.shift().resolve({{
+        configured: true, config: {{ enabled: true }},
+        worker: {{ reachable: false, compute_units: 22.05, error: 'ReadTimeout' }}
+      }});
+      await Promise.all(pendingTasks.splice(0));
+      assert($('notice').getAttribute('role') === 'alert'
+        && $('notice-text').textContent.includes('部分云资源刷新失败：Colab')
+        && $('cloud-colab-kpis').textContent.includes('22.05 CU')
+        && $('cloud-colab-sync-note').textContent.includes('上次'), 'offline CU is stale');
+      $('cloud-refresh').dispatch('click');
+      await flushMicrotasks();
+      colabResolvers.shift().resolve({{
+        configured: false, worker: {{ reachable: false, error: 'colab_unconfigured' }}
+      }});
+      await Promise.all(pendingTasks.splice(0));
+      assert($('notice').getAttribute('role') === 'status'
+        && $('notice-text').textContent.includes('Colab 未配置')
+        && !$('cloud-colab-kpis').textContent.includes('离线'), 'unconfigured worker is skipped');
+
+      // Reset updates the current ledger without overwriting an outstanding budget edit.
+      sampleOverview.budget_circuit_open = true;
+      await ledger({{ refreshColab: false }});
+      assert(!$('reset-budget-circuit').hidden, 'circuit action should be visible');
+      monthly.value = '68';
+      budgetForm.dispatch('input', {{target: monthly}});
+      sampleOverview.budget_circuit_open = false;
+      $('reset-budget-circuit').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert($('reset-budget-circuit').hidden && $('budget-source').textContent.includes('允许'),
+        'reset must refresh the current ledger status');
+      assert(monthly.value === '68' && App.core.isFormDirty(budgetForm),
+        'reset must preserve unsaved budget values');
+
+      // Delay an actual GET snapshot, then save through the normal form before delivering it.
+      App.core.api = originalApi;
+      function pauseResponse(endpoint, verb='GET') {{
+        let release;
+        const started = new Promise(ready => {{
+          App.core.api = (path, method='GET', data) => {{
+            const response = originalApi(path, method, data);
+            if (path !== endpoint || method !== verb) return response;
+            App.core.api = originalApi;
+            return new Promise(resolve => {{
+              release = () => resolve(response);
+              ready();
+            }});
+          }};
+        }});
+        return {{ started, resume: () => release() }};
+      }}
+      App.core.clearTabDirty('ledger');
+      for (const [path, limit] of [['budget', '72'], ['account-balance', '63']]) {{
+        const paused = pauseResponse(path);
+        $('reset-budget-circuit').dispatch('click');
+        const reset = pendingTasks.shift();
+        await paused.started;
+        monthly.value = limit;
+        budgetForm.dispatch('input', {{target: monthly}});
+        budgetForm.dispatch('submit');
+        await Promise.all(pendingTasks.splice(0));
+        paused.resume();
+        await reset;
+        assert(monthly.value === limit && !App.core.isFormDirty(budgetForm),
+          'late circuit reset read must not overwrite saved budget at ' + path);
+        daily.value = '6';
+        budgetForm.dispatch('input', {{target: daily}});
+        budgetForm.dispatch('submit');
+        await Promise.all(pendingTasks.splice(0));
+        assert(monthlyLimit === limit, 'saving daily budget must not revert the monthly limit');
+      }}
+
+      // A newer circuit refresh can supersede the GET following a successful budget reset.
+      daily.value = '88';
+      budgetForm.dispatch('input', {{target: daily}});
+      const budgetRead = pauseResponse('budget');
+      $('reset-budget').dispatch('click');
+      const resetting = Promise.all(pendingTasks.splice(0));
+      await budgetRead.started;
+      $('reset-budget-circuit').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      budgetRead.resume();
+      await resetting;
+      assert(String(daily.value) === '5' && monthly.value === '20'
+        && !App.core.isFormDirty(budgetForm),
+        'a newer ledger refresh must not keep the discarded budget');
+
+      // A reset discards the old draft, while edits made during DELETE belong to the next save.
+      for (const [path, button, form, input, edit, baseline] of [
+        ['budget', 'reset-budget', budgetForm, monthly, '43', '20'],
+        ['account-balance', 'clear-balance', balanceForm, balance, '42', '']
+      ]) {{
+        input.value = '87';
+        form.dispatch('input', {{target: input}});
+        const paused = pauseResponse(path, 'DELETE');
+        $(button).dispatch('click');
+        await paused.started;
+        assert((path === 'budget' ? saveBudget : saveBalance).disabled,
+          'cannot save a stale form while resetting ' + path);
+        input.value = edit;
+        form.dispatch('input', {{target: input}});
+        paused.resume();
+        await Promise.all(pendingTasks.splice(0));
+        assert(input.value === edit && App.core.isFormDirty(form),
+          'keep edits during ' + path + ' reset');
+        App.core.clearTabDirty('ledger');
+        assert(input.value === baseline, 'use reset baseline on discard at ' + path);
+      }}
+      for (const path of ['gcp-billing', 'account-balance']) {{
+        const paused = pauseResponse(path);
+        $('refresh-gcp-billing').dispatch('click');
+        const refresh = pendingTasks.shift();
+        await paused.started;
+        $('gcp-billing-project').value = 'project-' + path;
+        $('gcp-bq-form').dispatch('submit');
+        await Promise.all(pendingTasks.splice(0));
+        paused.resume();
+        await refresh;
+        assert(billingProject === 'project-' + path
+          && $('gcp-billing-project').value === billingProject
+          && App.views.gcpBillingState.config.billing_project === billingProject,
+          'late billing refresh must not overwrite the saved project at ' + path);
+      }}
+
+      // The earlier PUT finishes last and carries a stale copy of the other form.
+      for (const [first, second, button] of [
+        ['gcp-mon-form', 'gcp-bq-form', 'gcp-save-mon'],
+        ['gcp-bq-form', 'gcp-mon-form', 'gcp-save-config']
+      ]) {{
+        const paused = pauseResponse('gcp-billing', 'PUT');
+        const bq = 'billing-' + first, mon = 'monitor-' + first;
+        $('gcp-billing-project').value = bq;
+        $('gcp-mon-project').value = mon;
+        $(first).dispatch('submit');
+        const original = pendingTasks.shift();
+        await paused.started;
+        $(second).dispatch('submit');
+        await Promise.all(pendingTasks.splice(0));
+        assert($(button).disabled && $('gcp-reset-config').disabled,
+          'another save must not unlock reset or pending ' + first);
+        paused.resume();
+        await original;
+        assert(!$('gcp-reset-config').disabled, 'reset should unlock after the last save');
+        const config = App.views.gcpBillingState.config;
+        assert($('gcp-billing-project').value === bq && $('gcp-mon-project').value === mon
+          && config.billing_project === bq && config.monitoring_project === mon,
+          'late PUT must preserve the saved project in both forms and cache');
+        $('gcp-bq-location').value = 'EU';
+        $('gcp-mon-interval').value = '600';
+        $(second).dispatch('submit');
+        await Promise.all(pendingTasks.splice(0));
+        assert(billingProject === bq && monProject === mon, 'next PUT must not roll back projects');
+      }}
+
+      // Changing credentials while reset waits for a balance must not leave stale, clean inputs.
+      const balanceRead = pauseResponse('account-balance');
+      $('gcp-reset-config').dispatch('click');
+      const resetConfig = pendingTasks.shift();
+      await balanceRead.started;
+      $('gcp-sa-json').value = '{{"test":true}}';
+      $('gcp-sa-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      balanceRead.resume();
+      await resetConfig;
+      assert($('gcp-billing-project').value === 'default-billing'
+        && $('gcp-mon-project').value === 'default-monitor' && hardStop.checked
+        && App.views.gcpBillingState.config.enforce_credit_hard_stop,
+        'credential refresh must display the reset configuration and its hard stop');
+      $('gcp-bq-location').value = 'US';
+      $('gcp-bq-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(billingProject === 'default-billing' && hardStopEnabled,
+        'changing the location alone must not turn off the reset hard stop');
 
       // 4. Dirty form inside collapsed <details> automatically opens enclosing <details>
+      creditGrants = [{{name_match: 'expired', initial_usd: '85.00'}}];
+      await ledger({{refreshColab: false}});
       assert(bqFold.open === false, 'bqFold should start collapsed');
       markDirty('gcp-bq-form');
       assert(bqFold.open === true, 'marking dirty form must auto-open enclosing <details>');
+
+      // During reset, new edits and dynamic grant rows survive. Earlier edits are discarded.
+      hardStop.checked = false;
+      const deleting = pauseResponse('gcp-billing', 'DELETE');
+      $('gcp-reset-config').dispatch('click');
+      await deleting.started;
+      assert($('gcp-save-config').disabled && $('gcp-save-mon').disabled
+        && !projectInput.disabled && !monInput.disabled,
+        'cannot save the old billing configuration during reset, but new edits are allowed');
+      projectInput.value = 'edit-in-flight';
+      $('gcp-bq-form').dispatch('input', {{target: projectInput}});
+      $('gcp-add-grant').dispatch('click');
+      const [name, amount] = [...$('gcp-grants-list').querySelectorAll('input')].slice(-2);
+      name.value = 'trial';
+      amount.value = '32';
+      deleting.resume();
+      await Promise.all(pendingTasks.splice(0));
+      assert(!$('gcp-save-config').disabled && !$('gcp-save-mon').disabled,
+        'reset must unlock both independent saves');
+      assert(hardStop.checked && projectInput.value === 'edit-in-flight'
+        && App.core.isFormDirty('gcp-bq-form'), 'reset must reapply only new edits');
+      $('gcp-bq-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      const lastPut = apiCalls.filter(c => c.path === 'gcp-billing' && c.method === 'PUT').pop();
+      assert(lastPut.data.credit_grants.length === 1
+        && lastPut.data.credit_grants[0]?.name_match === 'trial'
+        && lastPut.data.credit_grants[0]?.initial_usd === '32.00',
+        'reset must keep only newly added grants, without restoring the expired credit');
+
+      // The credential response carries the pre-reset grant list. The reconciliation GET fails.
+      const uploading = pauseResponse('gcp-billing/credentials', 'POST');
+      $('gcp-sa-json').value = '{{"test":true}}';
+      $('gcp-sa-form').dispatch('submit');
+      const upload = pendingTasks.shift();
+      await uploading.started;
+      assert($('gcp-save-sa').disabled && $('gcp-clear-sa').disabled
+        && !$('gcp-reset-config').disabled, 'only credential changes should be mutually exclusive');
+      hardStop.checked = false;
+      monInput.value = 'discarded-monitor';
+      $('gcp-bq-form').dispatch('input', {{target: hardStop}});
+      $('gcp-mon-form').dispatch('input', {{target: monInput}});
+      const overlappingReset = pauseResponse('gcp-billing', 'DELETE');
+      $('gcp-reset-config').dispatch('click');
+      await overlappingReset.started;
+      projectInput.value = 'after-reset';
+      $('gcp-bq-form').dispatch('input', {{target: projectInput}});
+      uploading.resume();
+      await upload;
+      App.core.api = (path, ...args) => path === 'gcp-billing'
+        ? Promise.reject(Error('HTTP 503')) : originalApi(path, ...args);
+      overlappingReset.resume();
+      await Promise.all(pendingTasks.splice(0));
+      assert(hardStop.checked && monInput.value === 'default-monitor'
+        && projectInput.value === 'after-reset' && App.core.isFormDirty('gcp-bq-form')
+        && !App.core.isFormDirty('gcp-mon-form'), 'failed reread retains the committed reset');
+      App.core.clearTabDirty('ledger');
+      assert(projectInput.value === 'default-billing'
+        && !$('gcp-grants-list').querySelector('input'), 'discard must not restore stale grants');
+      App.core.api = originalApi;
+      $('gcp-bq-location').value = 'US';
+      $('gcp-bq-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(hardStopEnabled && creditGrants.length === 0 && billingProject === 'default-billing',
+        'the next save must not undo the reset');
+
+      // Clearing a credential in parallel with a config save must update
+      // the badge independently of the subsequent billing refresh.
+      let finishClear;
+      App.core.api = async (path, method='GET', data) => {{
+        if (path === 'gcp-billing' && method === 'GET') throw Error('HTTP 503');
+        const result = await originalApi(path, method, data);
+        if (path === 'gcp-billing/credentials' && data.clear) {{
+          return new Promise(resolve => {{finishClear = () => resolve({{
+            ...result, credentials:{{service_account_configured:false}}
+          }});}});
+        }}
+        if (path === 'gcp-billing') result.credentials = {{service_account_configured:true}};
+        return result;
+      }};
+      $('gcp-clear-sa').dispatch('click');
+      const clearing = pendingTasks.shift();
+      await flushMicrotasks();
+      projectInput.value = 'saved-while-clearing';
+      $('gcp-bq-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      finishClear();
+      await clearing;
+      assert(projectInput.value === 'saved-while-clearing'
+        && App.views.gcpBillingState.credentials.service_account_configured === false
+        && $('gcp-sa-status').textContent.includes('尚未配置')
+        && $('notice-text').textContent.includes('凭据')
+        && $('notice-text').textContent.includes('刷新'),
+        'failed refresh must not restore a stale GCP credential');
+      App.core.api = originalApi;
+
+      let finishSave;
+      const oldSave = App.core.busy(saveBalance, () => new Promise(resolve => {{
+        finishSave = resolve;
+      }}));
+      App.core.logout();
+      finishSave();
+      await oldSave;
+      assert(saveBalance.disabled && !saveBalance.hasAttribute('aria-busy'),
+        'old request cleanup must not unlock a logged-out control');
+      assert(gcpControls.every(c => c.disabled), 'logout must restore initial billing locks');
 
       if (typeof print === 'function') print('NON_BLOCKING_COLAB_FOLD_OK');
       else console.log('NON_BLOCKING_COLAB_FOLD_OK');
@@ -2156,6 +2558,16 @@ def test_views_polish_js_runtime_behaviors():
     domHarness.setClosestFallback(
       (node, sel) => sel === 'section.tab' ? {{ id: node._tabId || 'bili-account' }} : null
     );
+    const biliSave = document.createElement('button');
+    biliSave.setAttribute('type','submit');
+    const credentials = byId.get('bili-credentials');
+    for (const id of ['bili-sessdata','bili-jct']) {{
+      const field = byId.get(id);
+      field.tagName = 'INPUT';
+      field.type = 'password';
+      credentials.append(field);
+    }}
+    credentials.append(biliSave,byId.get('bili-clear'));
     const revealedTargets = [];
 
     {core_js}
@@ -2427,18 +2839,23 @@ def test_views_polish_js_runtime_behaviors():
       // 5. #bili-credentials dirty tracking marks dirty and clears on save & clear
       const biliCredForm = $('bili-credentials');
       assert(dirtyRegistry.has(biliCredForm), 'bili-credentials must be tracked by trackDirty');
+      $('bili-sessdata').value = 'synthetic-session';
       biliCredForm.dispatch('input', {{ target: $('bili-sessdata') }});
       assert(
         dirtyRegistry.get(biliCredForm).dirty === true,
         'input must mark bili-credentials dirty'
       );
       biliCredForm.dispatch('submit', {{ submitter: null }});
+      assert(biliSave.disabled && $('bili-clear').disabled, 'writes must exclude each other');
       await Promise.all(pendingTasks.splice(0));
+      assert(!biliSave.disabled && !$('bili-clear').disabled, 'credential actions must recover');
+      assert($('bili-sessdata').value === '', 'saved write-only field must be cleared');
       assert(
         dirtyRegistry.get(biliCredForm).dirty === false,
         'save must clear bili-credentials dirty'
       );
 
+      $('bili-jct').value = 'synthetic-cookie';
       biliCredForm.dispatch('input', {{ target: $('bili-jct') }});
       assert(dirtyRegistry.get(biliCredForm).dirty === true, 're-edit must mark dirty');
       $('bili-clear').dispatch('click');

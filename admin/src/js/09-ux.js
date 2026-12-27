@@ -1,6 +1,6 @@
 // ==================== 09 · 体验增强：页内分区导航、吸底保存条、字段提示与说明折叠 ====================
 ((App)=>{
-const {$,text,el,dirtyRegistry,onDirtyChange,openEnclosingDetails,runDiscardHandlers,onLogout}=App.core;
+const {$,text,el,dirtyRegistry,onDirtyChange,openEnclosingDetails,onLogout}=App.core;
 const busy=(...a)=>App.core.busy(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
 
 const prefersReducedMotion=()=>Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
@@ -124,13 +124,10 @@ function renderSaveBar(){
     if(discard.disabled)return;
     discard.disabled=true;
     const activeTab=App.core.tab;
-    const forms=entries.map(entry=>entry.form);
     let ok=false;
     try{ok=await confirmDiscardTabChanges(activeTab,'重新载入本页');}
     finally{if(!ok)discard.disabled=false;}
     if(!ok)return;
-    for(const form of forms)if(typeof form.reset==='function')form.reset();
-    runDiscardHandlers(forms);
     await busy(null,()=>App.actions.refreshTab(activeTab));
   });
   const saves=entries.map(entry=>{

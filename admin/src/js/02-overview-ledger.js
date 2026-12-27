@@ -13,14 +13,11 @@ let lastOverviewDash=null;
 let lastLedgerDash=null;
 let cloudTrendDays=14;
 let colabFetchGen=0;
+let ledgerFetchGen=0,billingFetchGen=0;
 let colabAutoRefreshTimer=null;
 let colabLoading=false;
 let overviewLightweightTicks=0;
 let overviewCloudFoldInitialized=false;
-let gcpBqFormHydrated=false;
-let gcpMonFormHydrated=false;
-let balanceFormHydrated=false;
-let budgetFormHydrated=false;
 
 function formIsDirty(formId){
   if(typeof App.core.isFormDirty==='function')return Boolean(App.core.isFormDirty(formId));
@@ -35,8 +32,9 @@ function isColabWorkerRefreshing(colab){
   return Boolean(colab&&(colab.worker_refreshing||colab.worker?.refreshing));
 }
 function colabSyncNoteText(colab){
-  if(!colab)return '';
+  if(!colab||colab.configured===false)return '';
   if(isColabWorkerRefreshing(colab))return '正在后台同步最新 CU 余额…';
+  if(colab.worker?.reachable===false)return colab.worker.compute_units==null?'Worker 离线，无法查询余额':'Worker 离线，显示上次获取的 CU 余额';
   if(colab.worker_cached&&colab.worker_cache_age_seconds!=null&&Number.isFinite(Number(colab.worker_cache_age_seconds))){
     const age=Math.max(0,Math.round(Number(colab.worker_cache_age_seconds)));
     return age<=1?'刚刚同步 · 缓存命中':'缓存快照（约 '+age+' 秒前）· 点击刷新可现查最新 CU 余额';
@@ -563,8 +561,7 @@ function renderUnifiedCloudGcp(gcp,bal,dashUsage){
   if(bq.last_error)metaParts.push('BigQuery 错误：'+bq.last_error);
   if(mon.last_error)metaParts.push('Monitoring 错误：'+mon.last_error);
   text('cloud-gcp-sync-meta',metaParts.join(' · '));
-  $('cloud-sync-bq').disabled=false;
-  $('cloud-sync-mon').disabled=false;
+  for(const id of ['cloud-sync-bq','cloud-sync-mon'])if(!$(id).hasAttribute('aria-busy'))$(id).disabled=false;
 }
 function renderUnifiedCloudColab(colab,unavailReason=''){
   syncTrendButtons();
@@ -616,11 +613,11 @@ function renderUnifiedCloudColab(colab,unavailReason=''){
     refreshing?pill('正在后台同步最新 CU 余额…','warn'):null,
     warm.length>0?pill('热机保活中 · '+warm.length+' 会话（'+String(warmHead.gpu||'L4')+' 剩余 '+formatTtlCompact(warmHead.remaining_ttl_seconds)+'）','ok'):(accel?.warm_pool_enabled?pill('热保活待命（'+((accel.warm_allowed_gpus||['L4','T4']).join('/'))+'）','muted'):pill('热保活未启用','muted'))
   ].filter(Boolean));
-  const cuNote=refreshing
+  const cuNote=colab.configured===false?'尚未配置 Colab Worker':refreshing
     ?(cuAvail!=null?'正在后台同步最新 CU 余额…（当前为缓存值）':'正在后台同步最新 CU 余额…')
     :(w.reachable?'账号实时 Compute Units 余额':(w.error?('Worker 离线：'+(App.views.colabErrorLabels?.[w.error]||w.error)):'Worker 离线时暂不可查询'));
   kpiBox.replaceChildren(
-    kpiCard('Colab CU 余额',cuAvail!=null?cuAvail.toFixed(2)+' CU':(refreshing?'同步中…':'未知'),cuNote,cuAvail!=null?(cuAvail<2?'warn':'ok'):''),
+    kpiCard('Colab CU 余额',cuAvail!=null?cuAvail.toFixed(2)+' CU':(refreshing?'同步中…':'未知'),cuNote,cuAvail!=null?(!w.reachable||cuAvail<2?'warn':'ok'):''),
     kpiCard('今日作业',jobsCount+' 次','累计 '+Number(sum.total_jobs??0)+' 次 · 成功率 '+(sum.success_rate!=null?pctText(sum.success_rate):'—')+(sum.derived_legacy?'（近 30 条估算）':''),''),
     kpiCard('近 '+cloudTrendDays+' 天 CU 消耗',windowCu!=null?Number(windowCu).toFixed(3)+' CU':todayCu.toFixed(2)+' CU（今日）',windowCu!=null?('近 '+cloudTrendDays+' 天 '+Number(windowJobs??0)+' 次作业 · 累计 '+Number(sum.total_cu_used??0).toFixed(3)+' CU'):'旧版引擎暂未返回周期聚合','accent'),
     kpiCard('热会话保活',warm.length>0?(warm.length+' 活跃 · '+String(warmHead.gpu||'L4')):'0 活跃',warm.length>0?('剩余 TTL '+formatTtlCompact(warmHead.remaining_ttl_seconds)+' · 复用 '+Number(warmHead.reuse_count||0)+' 次'):(accel?.warm_pool_enabled?'L4/T4 完工后短时保活':'H100/A100/G4 不保活'),warm.length>0?'ok':'')
@@ -1073,12 +1070,26 @@ function renderGrantRows(grants){
   $('gcp-grants-list').replaceChildren();
   (grants||[]).forEach(g=>appendGrantRow(g));
 }
+function readGrantRows(){
+  return [...$('gcp-grants-list').querySelectorAll('.grant-row')].map(row=>{
+    const [name,amount]=row.querySelectorAll('input');
+    return {name_match:name.value,initial_usd:amount.value};
+  });
+}
+// 重置会移除自定义赠金。仅追加请求期间新增或修改的行，按内容逐个抵消未改动的旧行。
+function restoreGrantEdits(rows,before){
+  const unchanged=before.slice();
+  for(const row of rows){
+    const i=unchanged.findIndex(old=>old.name_match===row.name_match&&old.initial_usd===row.initial_usd);
+    if(i<0)appendGrantRow(row);
+    else unchanged.splice(i,1);
+  }
+}
 function collectGrantRows(){
   const grants=[];
-  for(const row of $('gcp-grants-list').querySelectorAll('.grant-row')){
-    const [nameIn,usdIn]=row.querySelectorAll('input');
-    const name_match=nameIn.value.trim();
-    const initial_usd=usdIn.value.trim();
+  for(const row of readGrantRows()){
+    const name_match=row.name_match.trim();
+    const initial_usd=row.initial_usd.trim();
     if(!name_match&&!initial_usd)continue;
     if(!name_match)throw Error('请填写赠金规则的 name_match');
     const val=Number(initial_usd);
@@ -1091,8 +1102,8 @@ function buildBqSqlPreview(tbl){
   const safe=(tbl||'project.dataset.gcp_billing_export_v1_XXXXXX').replace(/`/g,'');
   return 'SELECT\n  COALESCE(NULLIF(c.full_name, \'\'), c.name, c.id) AS credit_name,\n  ROUND(ABS(SUM(c.amount)), 4) AS used_usd\nFROM\n  `'+safe+'`,\n  UNNEST(credits) AS c\nGROUP BY\n  credit_name\nORDER BY\n  used_usd DESC;\n\nSELECT\n  ROUND(COALESCE(SUM(cost), 0), 4) AS gross_cost_usd,\n  ROUND(COALESCE(SUM(cost) + SUM((SELECT COALESCE(SUM(c.amount), 0) FROM UNNEST(credits) AS c)), 0), 4) AS net_cost_usd,\n  UNIX_SECONDS(MAX(usage_end_time)) AS latest_usage_end_ts,\n  ANY_VALUE(currency) AS currency\nFROM\n  `'+safe+'`;';
 }
-function fillGcpBqForm(c){
-  if(!c)return;
+let grantBaseline=[];
+const fillGcpBqForm=App.core.createConfigLoader('gcp-bq-form',['gcp-add-grant','gcp-save-config','gcp-reset-config'],c=>{
   $('gcp-bq-enabled').checked=Boolean(c.bigquery_enabled);
   $('gcp-hard-stop').checked=Boolean(c.enforce_credit_hard_stop);
   $('gcp-billing-project').value=c.billing_project||'';
@@ -1100,18 +1111,14 @@ function fillGcpBqForm(c){
   $('gcp-bq-location').value=c.bigquery_location||'US';
   $('gcp-initial-credits').value=c.initial_credits_usd??0;
   $('gcp-bq-interval').value=c.bigquery_sync_interval_seconds??1800;
-  renderGrantRows(c.credit_grants||[]);
-  clearDirty('gcp-bq-form');
-  gcpBqFormHydrated=true;
-}
-function fillGcpMonForm(c){
-  if(!c)return;
+  grantBaseline=c.credit_grants||[];
+  renderGrantRows(grantBaseline);
+});
+const fillGcpMonForm=App.core.createConfigLoader('gcp-mon-form',['gcp-save-mon'],c=>{
   $('gcp-mon-enabled').checked=Boolean(c.monitoring_enabled);
   $('gcp-mon-project').value=c.monitoring_project||'';
   $('gcp-mon-interval').value=c.monitoring_sync_interval_seconds??300;
-  clearDirty('gcp-mon-form');
-  gcpMonFormHydrated=true;
-}
+});
 function renderGcpBillingStatus(d){
   if(!d||!d.config)return;
   gcpBillingState=d;
@@ -1161,14 +1168,16 @@ function renderGcpBillingStatus(d){
   table('gcp-mon-compare-table',['数据源 / 口径','Input Tokens','Output Tokens','Thought Tokens','Cached Tokens','Total Tokens'],cmpRows);
   const monModels=official.by_model||mon.by_model||[];
   table('gcp-mon-models-table',['模型 (model_user_id)','Input','Output','Thought','Cached','Total'],monModels.map(m=>[m.model||m.model_user_id||'unknown',m.input_tokens??0,m.output_tokens??0,m.thought_tokens??0,m.cached_tokens??0,m.total_tokens??0]));
-  for(const id of ['gcp-sync-bq','gcp-sync-monitoring','gcp-save-config','gcp-reset-config','gcp-save-mon','gcp-save-sa','gcp-clear-sa'])$(id).disabled=false;
+  for(const id of ['gcp-sync-bq','gcp-sync-monitoring','gcp-save-sa','gcp-clear-sa']){
+    if(!$(id).hasAttribute('aria-busy'))$(id).disabled=false;
+  }
   renderUnifiedCloudGcp(d,accountBalanceState,lastLedgerDash?.usage);
 }
 function renderGcpBilling(d,{forceBqForm=false,forceMonForm=false}={}){
   if(!d||!d.config)return;
   renderGcpBillingStatus(d);
-  if(forceBqForm||!gcpBqFormHydrated||!formIsDirty('gcp-bq-form'))fillGcpBqForm(d.config);
-  if(forceMonForm||!gcpMonFormHydrated||!formIsDirty('gcp-mon-form'))fillGcpMonForm(d.config);
+  fillGcpBqForm(d.config,forceBqForm);
+  fillGcpMonForm(d.config,forceMonForm);
 }
 function collectGcpBqPayload(){
   const initial=Number($('gcp-initial-credits').value);
@@ -1222,89 +1231,145 @@ function renderUnifiedBalance(bal,gcp,gSummary,{forceBalanceForm=false}={}){
     none:'当前未配置手动余额且未同步 GCP BigQuery 账单；可通过下方表单设置余额或配置 BigQuery 导出表。'
   };
   text('unified-balance-note',noteMap[u.mode]||noteMap.none);
-  const canFillBal=forceBalanceForm||!balanceFormHydrated||!formIsDirty('balance-form');
   if(u.manualCfg){
     text('balance-status',u.mode==='merged'?('手动补充余额：'+usd(u.setUsd,2)+'（于 '+dateTime(u.updatedAt)+' 设定）· 合并后当前统一可用余额：'+usd(u.unifiedRem,4)+'（不重复扣除本地增量）'):('预估当前剩余余额：'+usd(u.manualRem,4)+'（上次于 '+dateTime(u.updatedAt)+' 校准为 '+usd(u.setUsd,2)+' · 校准后已消耗 '+money(u.spentMicro)+'）'));
-    if(canFillBal&&document.activeElement!==$('balance-input')){
-      const inputNum=u.mode==='merged'?(u.setUsd??u.manualRem):(u.manualRem??u.unifiedRem);
-      if(inputNum!=null)$('balance-input').value=Number(inputNum).toFixed(2);
-    }
   }else{
     text('balance-status',u.gcpSynced?'尚未设定手动校准 / 补充余额（当前由 GCP 赠金实时余额驱动）':'尚未设定当前账户余额');
   }
-  for(const id of ['save-balance','clear-balance'])$(id).disabled=false;
-  if(canFillBal){
-    clearDirty('balance-form');
-    balanceFormHydrated=true;
-  }
+  for(const id of ['save-balance','clear-balance'])if(!$(id).hasAttribute('aria-busy'))$(id).disabled=false;
+  if(bal)App.core.fillTrackedForm('balance-form',()=>{
+    const input=$('balance-input');
+    if(!u.manualCfg)input.value='';
+    else if(document.activeElement!==input){
+      const inputNum=u.mode==='merged'?(u.setUsd??u.manualRem):(u.manualRem??u.unifiedRem);
+      if(inputNum!=null)input.value=Number(inputNum).toFixed(2);
+    }
+  },forceBalanceForm);
 }
 
 $('gcp-add-grant').addEventListener('click',()=>{appendGrantRow({name_match:'',initial_usd:''});markDirty('gcp-bq-form');});
-async function refreshUnifiedAfterGcp(g,{forceBqForm=false,forceMonForm=false,forceBalanceForm=false}={}){
-  gcpBillingState=g;
-  const bal=await api('account-balance').catch(()=>accountBalanceState);
-  if(bal)accountBalanceState=bal;
-  renderGcpBilling(g,{forceBqForm,forceMonForm});
-  renderUnifiedBalance(accountBalanceState,g,null,{forceBalanceForm});
+// 账本、云资源、对账页共用同一套余额与 GCP 表单。新请求只替代旧的账单读取，不影响预算刷新。
+function beginBillingRead(){
+  const gen=++billingFetchGen,signal=App.core.tabRequests.signal;
+  return ()=>Boolean(App.core.token)&&!signal.aborted&&gen===billingFetchGen;
 }
-$('cloud-sync-bq').addEventListener('click',e=>busy(e.target,async()=>{
-  const g=await api('gcp-billing/sync-bigquery','POST');
-  await refreshUnifiedAfterGcp(g);
+async function refreshUnifiedAfterGcp(g,isCurrent){
+  if(!isCurrent())return;
+  // 配置和状态来自同一份快照。余额请求可能慢于另一次保存，不能让它阻挡表单更新。
+  renderGcpBilling(g);
+  const bal=await api('account-balance').catch(()=>accountBalanceState);
+  if(!isCurrent())return;
+  if(bal?.mode!==accountBalanceState?.mode||bal?.exhausted!==accountBalanceState?.exhausted){
+    renderUnifiedCloudGcp(g,bal,lastLedgerDash?.usage);
+  }
+  if(bal)accountBalanceState=bal;
+  renderUnifiedBalance(accountBalanceState,g,null);
+}
+// 分表单写入返回整套账单快照。若请求期间另有读写，重读合并后的配置和对账结果，不能按回包顺序覆盖。
+async function writeGcp(path,method,payload,saved){
+  const started=billingFetchGen;
+  const response=await api(path,method,payload);
+  saved?.();
+  const overlap=started!==billingFetchGen;
+  const isCurrent=beginBillingRead();
+  if(!overlap)return refreshUnifiedAfterGcp(response,isCurrent);
+  // 先保留已提交的部分，避免重读失败时用旧的整页快照撤销另一份表单或凭据状态。
+  const credentials=path==='gcp-billing/credentials';
+  const current=gcpBillingState||response;
+  if(credentials){
+    renderGcpBillingStatus({...current,credentials:response.credentials});
+  }else if(method==='DELETE'){
+    renderGcpBilling({...current,config:response.config,source:response.source});
+  }else if(method==='PUT'){
+    const config={...current.config};
+    for(const key of Object.keys(payload))if(key in response.config)config[key]=response.config[key];
+    renderGcpBilling({...current,config,source:response.source});
+  }
+  let g;
+  try{g=await api('gcp-billing');}
+  catch(err){
+    if(err?.name==='AbortError'||!isCurrent())throw err;
+    const action=credentials?'独立凭据已更新':method==='DELETE'?'账单配置已恢复默认':
+      method==='PUT'?'账单配置已保存':'同步请求已完成';
+    throw Error(action+'，刷新完整账单状态失败。请稍后刷新核对。');
+  }
+  await refreshUnifiedAfterGcp(g,isCurrent);
+}
+for(const id of ['cloud-sync-bq','gcp-sync-bq'])$(id).addEventListener('click',e=>busy(e.target,async()=>{
+  await writeGcp('gcp-billing/sync-bigquery','POST');
   notice('BigQuery 账单同步完成');
 }));
-$('cloud-sync-mon').addEventListener('click',e=>busy(e.target,async()=>{
-  const g=await api('gcp-billing/sync-monitoring','POST');
-  await refreshUnifiedAfterGcp(g);
+for(const id of ['cloud-sync-mon','gcp-sync-monitoring'])$(id).addEventListener('click',e=>busy(e.target,async()=>{
+  await writeGcp('gcp-billing/sync-monitoring','POST');
   notice('Cloud Monitoring 对账完成');
 }));
 $('cloud-refresh').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('ledger','刷新统一云资源')))return;
-  const [gcpRes,balRes]=await Promise.allSettled([
+  const isCurrent=beginBillingRead();
+  const [gcpRes,balRes,colabRes]=await Promise.allSettled([
     api('gcp-billing'),
     api('account-balance'),
     refreshColabAsync({force:true,allowAutoRetry:false})
   ]);
-  if(!App.core.token)return;
-  if(balRes.status==='fulfilled')accountBalanceState=balRes.value;
-  if(gcpRes.status==='fulfilled'){
-    gcpBillingState=gcpRes.value;
-    renderGcpBilling(gcpRes.value,{forceBqForm:true,forceMonForm:true});
-    renderUnifiedBalance(accountBalanceState,gcpRes.value,null,{forceBalanceForm:true});
-  }else{
+  if(!isCurrent())return;
+  const failed=[];
+  if(balRes.value)accountBalanceState=balRes.value;
+  else failed.push('账户余额');
+  if(gcpRes.value)renderGcpBilling(gcpRes.value);
+  else{
+    failed.push('GCP 账单');
     renderUnifiedCloudGcp(gcpBillingState,accountBalanceState,lastLedgerDash?.usage);
   }
-  notice('已刷新统一云资源总览（含 Colab 实时余额）');
+  if(balRes.value||gcpRes.value)renderUnifiedBalance(accountBalanceState,gcpBillingState,null);
+  // 接口异常返回 null；探测失败也可能以 HTTP 200 返回上次的 CU 余额。
+  const colab=colabRes.value,skipped=colab?.configured===false;
+  const syncing=isColabWorkerRefreshing(colab);
+  if(!colab||(!skipped&&!syncing&&colab.worker?.reachable===false))failed.push('Colab');
+  const note=skipped?'（Colab 未配置，已跳过）':syncing?'（Colab 仍在同步）':'';
+  if(failed.length){
+    notice((failed.length===(skipped?2:3)?'云资源刷新失败':'部分云资源刷新失败')+'：'+failed.join('、')+note+'。请稍后重试。',true);
+  }else notice('已刷新统一云资源总览'+note);
 }));
 $('refresh-gcp-billing').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('ledger','刷新账单状态')))return;
+  const isCurrent=beginBillingRead();
   const g=await api('gcp-billing');
-  await refreshUnifiedAfterGcp(g,{forceBqForm:true,forceMonForm:true,forceBalanceForm:true});
-  notice('已刷新统一余额与 GCP 账单状态');
+  await refreshUnifiedAfterGcp(g,isCurrent);
+  if(isCurrent())notice('已刷新统一余额与 GCP 账单状态');
 }));
-$('gcp-sync-bq').addEventListener('click',e=>busy(e.target,async()=>{const g=await api('gcp-billing/sync-bigquery','POST');await refreshUnifiedAfterGcp(g);notice('BigQuery 账单同步完成');}));
-$('gcp-sync-monitoring').addEventListener('click',e=>busy(e.target,async()=>{const g=await api('gcp-billing/sync-monitoring','POST');await refreshUnifiedAfterGcp(g);notice('Cloud Monitoring 对账完成');}));
-bindFormSubmit('gcp-bq-form','gcp-save-config',async()=>{const g=await api('gcp-billing','PUT',collectGcpBqPayload());await refreshUnifiedAfterGcp(g,{forceBqForm:true});notice('BigQuery 配置已保存');});
-bindFormSubmit('gcp-mon-form','gcp-save-mon',async()=>{const g=await api('gcp-billing','PUT',collectGcpMonPayload());await refreshUnifiedAfterGcp(g,{forceMonForm:true});notice('Cloud Monitoring 配置已保存');});
-$('gcp-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
+async function saveGcpConfig(formId,payload,label){
+  const saved=App.core.captureFormSave(formId);
+  await writeGcp('gcp-billing','PUT',payload,()=>{
+    saved();
+    if(payload.credit_grants)grantBaseline=payload.credit_grants;
+  });
+  notice(label+' 配置已保存'+(formIsDirty(formId)?'，新修改尚未保存':''));
+}
+const saveBq=$('gcp-save-config'),saveMon=$('gcp-save-mon'),resetGcp=$('gcp-reset-config');
+bindFormSubmit('gcp-bq-form',[saveBq,resetGcp],()=>saveGcpConfig('gcp-bq-form',collectGcpBqPayload(),'BigQuery'));
+bindFormSubmit('gcp-mon-form',[saveMon,resetGcp],()=>saveGcpConfig('gcp-mon-form',collectGcpMonPayload(),'Cloud Monitoring'));
+resetGcp.addEventListener('click',()=>busy([resetGcp,saveBq,saveMon],async()=>{
   if(!(await confirmDialog('移除后台覆盖值，恢复 .env 默认 GCP Billing 与对账配置？',{danger:true,confirmLabel:'恢复默认'})))return;
-  const g=await api('gcp-billing','DELETE');
-  await refreshUnifiedAfterGcp(g,{forceBqForm:true,forceMonForm:true});
+  const resetBq=App.core.captureFormReset('gcp-bq-form',{read:readGrantRows,restore:restoreGrantEdits});
+  const resetMon=App.core.captureFormReset('gcp-mon-form');
+  await writeGcp('gcp-billing','DELETE',undefined,()=>{resetBq();resetMon();});
   notice('已恢复 .env 默认 GCP 账单配置');
 }));
-$('gcp-sa-file').addEventListener('change',e=>busy($('gcp-save-sa'),()=>loadJsonFileInto(e.target,$('gcp-sa-json'))));
-bindFormSubmit('gcp-sa-form','gcp-save-sa',async()=>{
+const saveSa=$('gcp-save-sa'),clearSa=$('gcp-clear-sa');
+$('gcp-sa-file').addEventListener('change',e=>busy(saveSa,()=>loadJsonFileInto(e.target,$('gcp-sa-json'))));
+bindFormSubmit('gcp-sa-form',[saveSa,clearSa],async()=>{
   const raw=$('gcp-sa-json').value.trim();
   if(!raw)throw Error('请先粘贴或导入 Service Account JSON');
   try{const parsed=JSON.parse(raw);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw 0;}catch{throw Error('Service Account JSON 格式无效，请检查内容');}
-  const g=await api('gcp-billing/credentials','POST',{gcp_service_account_json:raw,clear:false});
-  $('gcp-sa-json').value='';$('gcp-sa-file').value='';clearDirty('gcp-sa-form');
-  renderGcpBilling(g);notice('独立 Service Account JSON 已加密保存');
+  const saved=App.core.captureFormSave('gcp-sa-form',{writeOnly:true});
+  await writeGcp('gcp-billing/credentials','POST',{gcp_service_account_json:raw,clear:false},saved);
+  notice('独立 Service Account JSON 已加密保存');
 });
-$('gcp-clear-sa').addEventListener('click',e=>busy(e.target,async()=>{
+clearSa.addEventListener('click',()=>busy([clearSa,saveSa],async()=>{
   if(!(await confirmDialog('清除独立覆盖的 Service Account JSON，回退共享「全局模型通道」凭据？',{danger:true,confirmLabel:'清除覆盖'})))return;
-  const g=await api('gcp-billing/credentials','POST',{gcp_service_account_json:'',clear:true});
-  $('gcp-sa-json').value='';$('gcp-sa-file').value='';clearDirty('gcp-sa-form');
-  renderGcpBilling(g);notice('已清除独立 Service Account 覆盖');
+  const saved=App.core.captureFormSave('gcp-sa-form',{writeOnly:true});
+  await writeGcp('gcp-billing/credentials','POST',{gcp_service_account_json:'',clear:true},saved);
+  notice('已清除独立 Service Account 覆盖');
 }));
 
 function elapsedPeriodFractions(tz,nowDate=new Date()){
@@ -1348,24 +1413,37 @@ function formatBudgetPeriodPace(usedMicro,limitMicro,kind,fracs){
   return pctStr;
 }
 
-async function ledger({forceColabRefresh=false,refreshColab=true,forceForms=false,forceBudgetForm=false,forceBalanceForm=false}={}){
+function fillBudgetForm(config,force=false){
+  App.core.fillTrackedForm('budget-policy',()=>{
+    for(const [k,id] of [['daily_usd','budget-daily'],['monthly_usd','budget-monthly'],['user_daily_usd','budget-user'],['patrol_daily_usd','budget-patrol'],['memory_daily_usd','budget-memory'],['proactive_daily_usd','budget-proactive'],['admin_daily_usd','budget-admin']])$(id).value=config[k];
+  },force);
+}
+async function ledger({forceColabRefresh=false,refreshColab=true,forceForms=false}={}){
+  // 解除熔断、手动刷新及保存后的重读可能交错。已保存的表单不再标脏，不能仅靠 dirty 防止旧快照回写。
+  const gen=++ledgerFetchGen,signal=App.core.tabRequests.signal;
+  const isCurrent=()=>App.core.token&&!signal.aborted&&gen===ledgerFetchGen;
+  const billingCurrent=beginBillingRead();
   // Colab 算力与余额独立并发拉取，主账本返回后立刻完成整页渲染。
   if(refreshColab)refreshColabAsync({force:forceColabRefresh,allowAutoRetry:!forceColabRefresh});
   const [dashRes,polRes,gcpRes]=await Promise.allSettled([api('global/dashboard'),api('budget'),api('gcp-billing')]);
+  if(!isCurrent())return;
+  if(billingCurrent()&&!gcpBillingState?.config&&(!gcpRes.value?.config||dashRes.status==='rejected'||polRes.status==='rejected')){
+    for(const id of ['gcp-bq-status','gcp-mon-status'])text(id,'账单配置尚未载入，请点击「刷新账单状态」重试。');
+  }
   if(dashRes.status!=='fulfilled')throw dashRes.reason;
   if(polRes.status!=='fulfilled')throw polRes.reason;
   const d=dashRes.value,policy=polRes.value;
-  if(!App.core.token)return;
-  lastLedgerDash=d;
-  const gcpVal=gcpRes.status==='fulfilled'?gcpRes.value:null;
+  let gcpVal=gcpRes.status==='fulfilled'?gcpRes.value:null;
   let balVal=d.budget_status?.account_balance??null;
-  if(!balVal){
+  if(!balVal&&billingCurrent()){
     balVal=await api('account-balance').catch(err=>{
       if(err?.name==='AbortError')throw err;
       return accountBalanceState;
     });
-    if(!App.core.token)return;
+    if(!isCurrent())return;
   }
+  lastLedgerDash=d;
+  if(!billingCurrent()){gcpVal=gcpBillingState;balVal=accountBalanceState;}
   if(gcpVal)gcpBillingState=gcpVal;
   if(balVal)accountBalanceState=balVal;
   const tz=usageZoneFromDash(d);
@@ -1389,11 +1467,7 @@ async function ledger({forceColabRefresh=false,refreshColab=true,forceForms=fals
   if(cacheHealth.prefix_busts_today&&$('ledger-fold-work-cache'))$('ledger-fold-work-cache').open=true;
   const h=usage.history||{};
   text('ledger-coverage','观测记录起点 '+(h.since_utc||'尚无记录')+(h.lifetime_call_count_complete===false?' · 旧累计调用明细不完整':'')+(h.legacy_unattributed_microdollars?' · 旧累计中 '+money(h.legacy_unattributed_microdollars)+' 无可追溯用量明细':''));
-  if(forceForms||forceBudgetForm||!budgetFormHydrated||!formIsDirty('budget-policy')){
-    for(const [k,id] of [['daily_usd','budget-daily'],['monthly_usd','budget-monthly'],['user_daily_usd','budget-user'],['patrol_daily_usd','budget-patrol'],['memory_daily_usd','budget-memory'],['proactive_daily_usd','budget-proactive'],['admin_daily_usd','budget-admin']])$(id).value=policy.config[k];
-    clearDirty('budget-policy');
-    budgetFormHydrated=true;
-  }
+  fillBudgetForm(policy.config,forceForms);
   const b=d.budget_status||{},sb=b.sub_budgets||{};
   const balResolved=resolveUnifiedBalance(balVal,gcpVal,b.gcp_billing);
   const stopReasons=resolveBudgetStopReasons(d,b,balResolved);
@@ -1403,7 +1477,7 @@ async function ledger({forceColabRefresh=false,refreshColab=true,forceForms=fals
   text('budget-source','配置来自 '+policy.source+' · '+stopDesc+((b.daily_calendar_carry||b.monthly_calendar_carry)?' · 历史时区迁移保守占用（日/月）：'+money(b.daily_calendar_carry||0)+' / '+money(b.monthly_calendar_carry||0)+'，不代表新增真实花销':''));
   const resetCircuitBtn=$('reset-budget-circuit');
   if(resetCircuitBtn)resetCircuitBtn.hidden=!Boolean(d.budget_circuit_open||b.circuit);
-  renderUnifiedBalance(balVal,gcpVal,b.gcp_billing,{forceBalanceForm:forceForms||forceBalanceForm});
+  if(billingCurrent())renderUnifiedBalance(balVal,gcpVal,b.gcp_billing,{forceBalanceForm:forceForms});
   const fracs=elapsedPeriodFractions(tz);
   table('budget-periods',['范围','账单扣账额','上限','占比 / 预计'],[
     ['今日 '+(b.day_local||b.day||b.day_utc||''),money(b.daily),money(b.daily_limit),formatBudgetPeriodPace(b.daily,b.daily_limit,'day',fracs)],
@@ -1414,56 +1488,75 @@ async function ledger({forceColabRefresh=false,refreshColab=true,forceForms=fals
     ['世界引擎与主动生成今日',money(sb.proactive?.used||0),money(sb.proactive?.limit??0),formatBudgetPeriodPace(sb.proactive?.used||0,sb.proactive?.limit??0,'day',fracs)],
     ['管理沙盒今日',money(sb.admin?.used||0),money(sb.admin?.limit??0),formatBudgetPeriodPace(sb.admin?.used||0,sb.admin?.limit??0,'day',fracs)]
   ]);
-  if(gcpVal)renderGcpBilling(gcpVal,{forceBqForm:forceForms,forceMonForm:forceForms});
-  else renderUnifiedCloudGcp(null,balVal,usage);
+  if(billingCurrent()){
+    if(gcpVal)renderGcpBilling(gcpVal,{forceBqForm:forceForms,forceMonForm:forceForms});
+    else renderUnifiedCloudGcp(null,balVal,usage);
+  }
   renderUnifiedCloudColab(cachedColabOverview,colabUnavailableReason);
 }
 function usageZoneFromDash(d){
   return d?.usage?.timezone||d?.usage?.budget_timezone||d?.budget_status?.timezone||'Asia/Shanghai';
 }
-bindFormSubmit('budget-policy',async()=>{await api('budget','PUT',{daily_usd:$('budget-daily').value,monthly_usd:$('budget-monthly').value,user_daily_usd:$('budget-user').value,patrol_daily_usd:$('budget-patrol').value,memory_daily_usd:$('budget-memory').value,proactive_daily_usd:$('budget-proactive').value,admin_daily_usd:$('budget-admin').value});notice('全局与分项预算已保存并立即生效');await ledger({refreshColab:false,forceBudgetForm:true});});
-$('reset-budget').addEventListener('click',e=>busy(e.target,async()=>{
+// 保存与重置互斥，仍可编辑字段。重置直接采用 DELETE 回包，后续账本刷新可能被解除熔断等操作替代。
+App.core.bindFormActions('budget-policy','reset-budget',async()=>{
+  const saved=App.core.captureFormSave('budget-policy');
+  await api('budget','PUT',{daily_usd:$('budget-daily').value,monthly_usd:$('budget-monthly').value,user_daily_usd:$('budget-user').value,patrol_daily_usd:$('budget-patrol').value,memory_daily_usd:$('budget-memory').value,proactive_daily_usd:$('budget-proactive').value,admin_daily_usd:$('budget-admin').value});
+  saved();
+  notice('全局与分项预算已保存并立即生效'+(formIsDirty('budget-policy')?'，新修改尚未保存':''));
+  await ledger({refreshColab:false});
+},async()=>{
   if(!(await confirmDialog('移除后台覆盖值，恢复 .env 中的全局与分项预算？',{danger:true,confirmLabel:'恢复 .env 预算'})))return;
-  await api('budget','DELETE');
-  notice('已恢复 .env 全局与分项预算');
-  await ledger({refreshColab:false,forceBudgetForm:true});
-}));
+  const reset=App.core.captureFormReset('budget-policy');
+  const policy=await api('budget','DELETE');
+  reset();
+  fillBudgetForm(policy.config);
+  notice('已恢复 .env 全局与分项预算'+(formIsDirty('budget-policy')?'，新修改尚未保存':''));
+  await ledger({refreshColab:false});
+});
 async function resetBudgetCircuitAction(btn){
   await busy(btn,async()=>{
     if(!(await confirmDialog('确认解除当前单笔预扣超支触发的预算熔断锁？解除后将立即恢复付费调用（日/月及账户余额上限仍正常生效）。',{danger:true,confirmLabel:'解除预算熔断'})))return;
     const res=await api('budget/circuit','DELETE');
-    notice(res?.cleared?'已解除预算熔断锁，付费调用已恢复':'当前未处于预算熔断状态');
-    await dashboard(undefined,{lightweight:true});
-    if(App.core.activeTab==='ledger')await ledger({refreshColab:false});
+    notice(res?.cleared?'已解除预算熔断锁，日/月预算与账户余额限制仍生效':'当前未处于预算熔断状态');
+    await Promise.all([
+      dashboard(undefined,{lightweight:true}),
+      App.core.tab==='ledger'?ledger({refreshColab:false}):null
+    ]);
   });
 }
 if($('reset-budget-circuit'))$('reset-budget-circuit').addEventListener('click',e=>resetBudgetCircuitAction(e.target));
 if($('overview-reset-budget-circuit'))$('overview-reset-budget-circuit').addEventListener('click',e=>resetBudgetCircuitAction(e.target));
-bindFormSubmit('balance-form','save-balance',async()=>{
+App.core.bindFormActions('balance-form','clear-balance',async()=>{
   const val=Number($('balance-input').value);
   if(!Number.isFinite(val)||val<0||val>100000)throw Error('请输入 0–100000 之间的余额数字');
+  const saved=App.core.captureFormSave('balance-form');
   const res=await api('account-balance','PUT',{balance_usd:$('balance-input').value});
   accountBalanceState=res;
+  saved();
   const inputVal=res.mode==='merged'?(res.set_usd??res.manual_remaining_usd??res.remaining_usd):(res.manual_remaining_usd??res.remaining_usd);
-  if(inputVal!=null)$('balance-input').value=Number(inputVal).toFixed(2);
-  clearDirty('balance-form');
+  if(inputVal!=null&&!formIsDirty('balance-form')){
+    $('balance-input').value=Number(inputVal).toFixed(2);
+    clearDirty('balance-form');
+  }
   notice(res.mode==='merged'?('手动补充余额已设为 '+usd(res.set_usd??val,2)+' · 当前统一可用余额 '+usd(res.remaining_usd,4)):('账户余额已校准为 '+usd(res.remaining_usd,4)));
-  await ledger({refreshColab:false,forceBalanceForm:true});
-});
-$('clear-balance').addEventListener('click',e=>busy(e.target,async()=>{
+  await ledger({refreshColab:false});
+},async()=>{
   if(!(await confirmDialog('清除当前手动账户余额记录？',{danger:true,confirmLabel:'清除记录'})))return;
+  const reset=App.core.captureFormReset('balance-form');
   const res=await api('account-balance','DELETE');
-  accountBalanceState=res;$('balance-input').value='';clearDirty('balance-form');
-  notice('已清除手动账户余额记录'+(res.gcp_synced?'，当前由 GCP 赠金实时余额独立驱动':''));
-  await ledger({refreshColab:false,forceBalanceForm:true});
-}));
+  reset();
+  renderUnifiedBalance(res,gcpBillingState,null);
+  notice('已清除手动账户余额记录'+(res.gcp_synced?'，当前由 GCP 赠金实时余额独立驱动':'')+(formIsDirty('balance-form')?'，新修改尚未保存':''));
+  await ledger({refreshColab:false});
+});
 $('refresh-ledger').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('ledger','刷新账本')))return;
-  await ledger({forceColabRefresh:true,forceForms:true});
+  await ledger({forceColabRefresh:true});
 }));
 
 trackDirty('balance-form','手动余额校准');
 trackDirty('gcp-bq-form','BigQuery 账单配置');
+App.core.registerDiscardHandler('gcp-bq-form',()=>renderGrantRows(grantBaseline));
 trackDirty('gcp-mon-form','Cloud Monitoring 配置');
 trackDirty('gcp-sa-form','独立 Service Account');
 trackDirty('budget-policy','全局与分项预算');
@@ -1474,10 +1567,7 @@ onLogout(()=>{
   colabLoading=false;
   overviewLightweightTicks=0;
   overviewCloudFoldInitialized=false;
-  gcpBqFormHydrated=false;
-  gcpMonFormHydrated=false;
-  balanceFormHydrated=false;
-  budgetFormHydrated=false;
+  grantBaseline=[];
   gcpBillingState=null;
   accountBalanceState=null;
   cachedProvidersOverview=null;
@@ -1507,7 +1597,7 @@ onLogout(()=>{
   text('gcp-bq-sql','配置 billing_table 后可预览查询 SQL。');
   renderLanes([],0);
   for(const id of ['overview-health-strip','overview-routing-pills','overview-gcp-strip','unified-balance-pills','unified-balance-strip','gcp-bq-pills','gcp-kpi-strip','gcp-mon-pills','gcp-grants-list','token-ledger','work-ledger','provider-ledger','cost-ledger','budget-periods','model-ledger','thinking-ledger','effective-cache','gcp-credits-table','gcp-mon-compare-table','gcp-mon-models-table','cloud-gcp-pills','cloud-gcp-kpis','cloud-colab-pills','cloud-colab-kpis','cloud-warm-sessions','cloud-cu-chart','cloud-gpu-breakdown','cloud-accel-stats','colab-warm-sessions','colab-cu-chart','colab-gpu-breakdown','colab-accel-stats'])$(id).replaceChildren();
-  for(const id of ['save-balance','clear-balance','gcp-sync-bq','gcp-sync-monitoring','gcp-save-config','gcp-reset-config','gcp-save-mon','gcp-save-sa','gcp-clear-sa','cloud-sync-bq','cloud-sync-mon'])$(id).disabled=true;
+  for(const id of ['save-balance','clear-balance','gcp-sync-bq','gcp-sync-monitoring','gcp-save-sa','gcp-clear-sa','cloud-sync-bq','cloud-sync-mon'])$(id).disabled=true;
 });
 
 Object.defineProperties(App.views,{

@@ -149,6 +149,7 @@ function closeModalWith(result){
   const resolve=modalResolver;
   modalResolver=null;
   modalLocked=false;
+  modalConfirmBtn.disabled=false;
   if(modalEl.open)modalEl.close();
   modalInput.type='text';
   modalInput.value='';
@@ -158,7 +159,8 @@ function closeModalWith(result){
 
 modalForm.addEventListener('submit',e=>{
   e.preventDefault();
-  if(!modalResolver)return;
+  if(!modalResolver||modalConfirmBtn.disabled)return;
+  if(modalLocked){submitUnlock();return;}
   if(modalMode==='prompt'){
     closeModalWith(modalMultiline?modalTextarea.value:modalInput.value);
   }else{
@@ -166,24 +168,30 @@ modalForm.addEventListener('submit',e=>{
   }
 });
 modalCancelBtn.addEventListener('click',()=>closeModalWith(modalMode==='prompt'?null:false));
-$('modal-close').addEventListener('click',()=>closeModalWith(modalMode==='prompt'?null:false));
+function dismissModal(){
+  if(!modalLocked)closeModalWith(modalMode==='prompt'?null:false);
+}
+$('modal-close').addEventListener('click',dismissModal);
 modalEl.addEventListener('cancel',e=>{
   e.preventDefault();
-  closeModalWith(modalMode==='prompt'?null:false);
+  dismissModal();
 });
 modalEl.addEventListener('click',e=>{
-  if(e.target===modalEl&&!modalLocked)closeModalWith(modalMode==='prompt'?null:false);
+  if(e.target===modalEl)dismissModal();
 });
 
 function openModalDialog(mode,opts={}){
+  if(modalLocked)return Promise.resolve(mode==='prompt'?null:false);
   if(modalResolver)closeModalWith(modalMode==='prompt'?null:false);
   modalMode=mode;
   modalMultiline=Boolean(opts.multiline);
   modalLocked=Boolean(opts.locked);
+  $('modal-close').hidden=modalLocked;
   text('modal-title',opts.title||(mode==='prompt'?'请输入':'确认操作'));
   text('modal-message',opts.message||'');
   $('modal-message').hidden=!opts.message;
   text('modal-hint',opts.hint||'');
+  $('modal-hint').setAttribute('aria-live',modalLocked?'polite':'off');
   $('modal-hint').hidden=!opts.hint;
   modalCancelBtn.textContent=opts.cancelLabel||'取消';
   modalConfirmBtn.textContent=opts.confirmLabel||(mode==='prompt'?'确定':'确认');
@@ -242,6 +250,7 @@ function promptDialog(title,opts={}){
 const dirtyRegistry=new Map();
 const dirtyListeners=[];
 const discardHandlers=new WeakMap();
+const fieldEdits=new WeakMap();
 function onDirtyChange(fn){dirtyListeners.push(fn);}
 function registerDiscardHandler(formOrId,fn){
   const form=typeof formOrId==='string'?$(formOrId):formOrId;
@@ -290,20 +299,21 @@ function ensureFormDirtyBadge(form){
 function controlType(ctrl){
   return String(ctrl?.type||ctrl?.getAttribute?.('type')||'').toLowerCase();
 }
-function snapshotForm(form){
+function snapshotForm(form,consumedCheckbox=null){
   if(!form||typeof form.querySelectorAll!=='function')return null;
   const controls=form.querySelectorAll('input,select,textarea');
   const parts=[];
   for(let i=0;i<controls.length;i++){
     const c=controls[i];
+    if(c.dataset?.saveImmediately)continue;
     const t=controlType(c);
     if(c.tagName==='INPUT'&&(t==='search'||t==='button'||t==='submit'||t==='reset'||t==='image'))continue;
     let v;
     if(t==='checkbox'||t==='radio'){
-      v=Boolean(c.checked);
+      v=c!==consumedCheckbox&&Boolean(c.checked);
     }else if(c.tagName==='SELECT'&&c.multiple){
       const sel=c.selectedOptions?.length?[...c.selectedOptions]:[...(c.options||[])].filter(o=>o.selected);
-      v=sel.map(o=>String(o.value??'')).join('\u001f');
+      v=sel.map(o=>String(o.value??''));
     }else if(t==='file'){
       v=[...(c.files||[])].map(f=>`${f?.name||''}:${f?.size||0}:${f?.lastModified||0}`).join('\u001f');
     }else{
@@ -312,6 +322,31 @@ function snapshotForm(form){
     parts.push([i,c.id||'',c.name||'',t,v]);
   }
   return parts.length?JSON.stringify(parts):null;
+}
+// 局部刷新可能不重载本页其余表单，即使请求失败也要立即撤回用户已放弃的输入。
+function restoreFormSnapshot({form,baseline}){
+  if(!baseline)return;
+  const controls=[...form.querySelectorAll('input,select,textarea')];
+  for(const [index,id,name,type,value] of JSON.parse(baseline)){
+    const c=id&&controls[index]?.id!==id?controls.find(node=>node.id===id):controls[index];
+    if(!c||(c.id||'')!==id||(c.name||'')!==name||controlType(c)!==type)continue;
+    if(type==='checkbox'||type==='radio')c.checked=value;
+    else if(type==='file')c.value='';
+    else if(c.tagName==='SELECT'&&c.multiple){
+      for(const option of c.options)option.selected=value.includes(option.value);
+    }else c.value=value;
+  }
+}
+function syncFormDirty(formOrId,manualDirty){
+  const form=typeof formOrId==='string'?$(formOrId):formOrId;
+  const entry=dirtyRegistry.get(form);
+  if(!entry||!token)return;
+  if(manualDirty!==undefined)entry.manualDirty=manualDirty;
+  const snap=snapshotForm(form);
+  entry.dirty=entry.manualDirty||snap===null||entry.baseline===null||snap!==entry.baseline;
+  entry.badge.hidden=!entry.dirty;
+  if(entry.dirty)openEnclosingDetails(form);
+  updatePageDirtyBadge();
 }
 function trackDirty(formOrId,label){
   const form=typeof formOrId==='string'?$(formOrId):formOrId;
@@ -324,18 +359,14 @@ function trackDirty(formOrId,label){
     badge:ensureFormDirtyBadge(form),
     dirty:false,
     manualDirty:false,
+    discardVersion:0,
     baseline:snapshotForm(form)
   };
   dirtyRegistry.set(form,entry);
   const handleEdit=e=>{
-    if(!token)return;
     if(e.target&&controlType(e.target)==='search')return;
-    const snap=snapshotForm(entry.form);
-    const isDirty=entry.manualDirty||(snap===null||entry.baseline===null?true:snap!==entry.baseline);
-    entry.dirty=isDirty;
-    entry.badge.hidden=!isDirty;
-    if(isDirty)openEnclosingDetails(entry.form);
-    updatePageDirtyBadge();
+    if(e.target)fieldEdits.set(e.target,(fieldEdits.get(e.target)||0)+1);
+    syncFormDirty(form);
   };
   form.addEventListener('input',handleEdit);
   form.addEventListener('change',handleEdit);
@@ -361,12 +392,84 @@ function clearDirty(formOrId){
   entry.badge.hidden=true;
   updatePageDirtyBadge();
 }
+// 提交成功后按发出时的值重建基线，保留等待回包时的输入。仅写凭据只记录字段编辑次数。
+function captureFormSave(formId,{writeOnly=false,consumeCheckbox=null}={}){
+  const form=$(formId),entry=dirtyRegistry.get(form);
+  const signal=sessionRequests.signal,discard=entry.discardVersion;
+  const baseline=writeOnly?null:snapshotForm(form,consumeCheckbox);
+  const submittedEdit=consumeCheckbox?fieldEdits.get(consumeCheckbox):null;
+  const fields=writeOnly?[...form.querySelectorAll('input,textarea')].map(c=>[c,fieldEdits.get(c)]):[];
+  return ()=>{
+    if(signal.aborted||entry.discardVersion!==discard)return;
+    entry.pendingReset=null;
+    // A one-shot action is not saved configuration. A new selection, even
+    // if toggled back to the submitted value, belongs to the next draft.
+    if(consumeCheckbox&&fieldEdits.get(consumeCheckbox)===submittedEdit)consumeCheckbox.checked=false;
+    if(writeOnly){
+      for(const [c,revision] of fields){
+        if(fieldEdits.get(c)!==revision)continue;
+        if(controlType(c)==='checkbox')c.checked=false;
+        else c.value='';
+      }
+    }else entry.baseline=baseline;
+    if(entry.baseline===null)clearDirty(form);
+    else syncFormDirty(form,false);
+  };
+}
+// 重置属于表单，不能绑定某一次 GET。下一份有效快照负责更新基线，再重放确认重置以来的新输入。
+function captureFormReset(id,{read,restore,sync}={}){
+  const form=$(id),entry=dirtyRegistry.get(form),discard=entry.discardVersion,signal=sessionRequests.signal;
+  const fields=[...form.querySelectorAll('input,select')].filter(c=>c.id).map(c=>
+    c.type==='checkbox'?[c,'checked',c.checked]:[c,'value',c.value]);
+  const before=read?.();
+  return ()=>{
+    if(signal.aborted||entry.discardVersion!==discard)return;
+    entry.pendingReset={fields,before,read,restore,sync};
+  };
+}
+function fillTrackedForm(id,fill,force=false){
+  const entry=dirtyRegistry.get($(id)),reset=entry.pendingReset;
+  if(entry.dirty&&!force&&!reset)return;
+  const edits=reset?.fields.filter(([c,key,v])=>c[key]!==v).map(([c,key])=>[c,key,c[key]]);
+  const rows=reset?.read?.();
+  entry.pendingReset=null;
+  fill();
+  clearDirty(id);
+  if(!reset)return;
+  const rowsChanged=reset.read&&JSON.stringify(rows)!==JSON.stringify(reset.before);
+  if(!edits.length&&!rowsChanged)return;
+  for(const [c,key,v] of edits)c[key]=v;
+  if(rowsChanged)reset.restore(rows,reset.before);
+  reset.sync?.();
+  syncFormDirty(entry.form);
+}
+// 全量提交的策略必须先取得本次会话的配置。后续刷新失败时仍保留已加载的表单和草稿。
+function createConfigLoader(id,actionIds,fill){
+  const form=$(id);
+  const setReady=ready=>{
+    for(const c of [...form.querySelectorAll('input,select,button[type=submit]'),...actionIds.map($)]){
+      setButtonDisabled(c,!ready);
+    }
+  };
+  setReady(false);
+  onLogout(()=>setReady(false));
+  return (config,force=false)=>{
+    if(!config||typeof config!=='object'||Array.isArray(config)||!Object.keys(config).length){
+      throw Error('尚未取得有效配置，请刷新后重试。');
+    }
+    fillTrackedForm(id,()=>{setReady(true);fill(config);},force);
+  };
+}
 function clearTabDirty(tabId){
   for(const entry of dirtyRegistry.values()){
-    if(entry.tabId===tabId){
+    if(entry.tabId===tabId&&entry.dirty){
+      entry.discardVersion++;
+      entry.pendingReset=null;
+      restoreFormSnapshot(entry);
+      runDiscardHandlers(entry.form);
+      entry.baseline=snapshotForm(entry.form);
       entry.manualDirty=false;
       entry.dirty=false;
-      entry.baseline=snapshotForm(entry.form);
       entry.badge.hidden=true;
     }
   }
@@ -374,6 +477,7 @@ function clearTabDirty(tabId){
 }
 function clearAllDirty(){
   for(const entry of dirtyRegistry.values()){
+    entry.pendingReset=null;
     entry.manualDirty=false;
     entry.dirty=false;
     entry.baseline=snapshotForm(entry.form);
@@ -497,66 +601,60 @@ async function verifyCandidateToken(candidate){
     verifyReq.cleanup();
   }
 }
+async function submitUnlock(){
+  // 验证期间保持原生模态锁，只禁用输入与提交，仍允许用户退出。
+  const resolve=modalResolver,candidate=modalInput.value;
+  modalInput.value='';
+  $('modal-hint').hidden=false;
+  if(!candidate.trim()){
+    text('modal-hint','请输入管理口令。');
+    modalInput.focus();
+    return;
+  }
+  modalInput.disabled=modalConfirmBtn.disabled=true;
+  text('modal-hint','正在验证管理口令…');
+  const check=await verifyCandidateToken(candidate);
+  if(modalResolver!==resolve)return; // 已退出，旧响应不得解锁下一次会话。
+  if(check.ok){closeModalWith(candidate);return;}
+  if(check.aborted||(check.status===403&&check.detail==='admin_disabled')){
+    closeModalWith(null);
+    return;
+  }
+  let hint='验证失败，请重试或点击退出登录。';
+  if(check.status===401)hint='管理口令无效，请重新输入。';
+  else if(check.status===429||check.detail==='login_rate_limited')hint='登录尝试过于频繁，请稍后再试。';
+  else if([502,503,504].includes(check.status))hint='引擎正在重启或不可用，请稍后重试。';
+  else if(check.detail==='timeout')hint='验证超时，请稍后重试。';
+  text('modal-hint',hint);
+  modalInput.disabled=modalConfirmBtn.disabled=false;
+  modalInput.focus();
+}
 function reauthenticate(failedToken){
   if(token&&failedToken&&token!==failedToken)return Promise.resolve(true);
   if(reauthPromise)return reauthPromise;
-  let current=null;
-  current=(async()=>{
-    try{
-      let hint='';
-      while(true){
-        const entered=await App.core.promptDialog('会话已锁定',{
-          message:'管理口令已失效，请重新输入口令以继续。当前页面未保存的表单内容已保留。',
-          hint,
-          placeholder:'ADMIN_TOKEN',
-          inputType:'password',
-          confirmLabel:'解锁继续',
-          cancelLabel:'退出登录',
-          locked:true
-        });
-        if(entered===null){
-          if(token)App.core.logout();
-          return false;
-        }
-        const candidate=String(entered);
-        if(!candidate.trim()){
-          hint='请输入管理口令。';
-          continue;
-        }
-        const check=await verifyCandidateToken(candidate);
-        if(check.ok){
-          token=candidate;
-          return true;
-        }
-        if(check.aborted)return false;
-        if(check.status===403&&check.detail==='admin_disabled'){
-          if(token)App.core.logout();
-          return false;
-        }
-        if(check.status===401){
-          hint='管理口令无效，请重新输入。';
-          continue;
-        }
-        if(check.status===429||check.detail==='login_rate_limited'){
-          hint='登录尝试过于频繁，请稍后再试。';
-          continue;
-        }
-        if(check.status===502||check.status===503||check.status===504){
-          hint='引擎正在重启或不可用，请稍后重试。';
-          continue;
-        }
-        hint=check.detail==='timeout'?'验证超时，请稍后重试。':'验证失败，请重试或点击退出登录。';
-      }
-    }finally{
-      if(reauthPromise===current)reauthPromise=null;
-    }
-  })();
+  const signal=sessionRequests.signal;
+  const current=App.core.promptDialog('会话已锁定',{
+    message:'管理口令已失效，请重新输入口令以继续。当前页面未保存的表单内容已保留，退出登录将清空这些内容。',
+    placeholder:'ADMIN_TOKEN',
+    inputType:'password',
+    confirmLabel:'解锁继续',
+    cancelLabel:'退出登录',
+    locked:true
+  }).then(candidate=>{
+    if(signal.aborted)return false;
+    if(candidate===null){App.core.logout();return false;}
+    token=candidate;
+    return true;
+  }).finally(()=>{
+    if(reauthPromise===current)reauthPromise=null;
+  });
   reauthPromise=current;
   return current;
 }
 
 const hints={
   invalid_admin_input:'输入参数无效，请检查填写内容。',
+  engine_unavailable:'引擎暂不可用，请稍后重试。',
   module_disabled:'模块已关闭，可在模块详情中开启。',
   weather_location_missing:'请先保存观测地点。',
   weather_unavailable:'天气服务暂时不可用，请稍后再查。',
@@ -675,10 +773,41 @@ async function apiRaw(path,method='GET',body,opts={}){
   }
 }
 
+// 按钮组的第一项是本次操作，其余为冲突操作。独立保存可同时锁住同一重置按钮。
+const busyCounts=new Map();
+// A status refresh may change availability in the middle of a request.
+const disabledWhenIdle=new WeakSet();
+function setButtonDisabled(b,disabled){
+  if(disabled)disabledWhenIdle.add(b);
+  else disabledWhenIdle.delete(b);
+  b.disabled=disabled||busyCounts.has(b);
+}
+function releaseBusyButton(b){
+  busyCounts.delete(b);
+  b.disabled=disabledWhenIdle.has(b);
+  b.removeAttribute('aria-busy');
+}
 async function busy(btn,fn){
-  if(btn){btn.disabled=true;btn.setAttribute('aria-busy','true');}
+  const buttons=Array.isArray(btn)?btn:btn?[btn]:[];
+  if(Array.isArray(btn)&&buttons[0]?.disabled)return;
+  const signal=sessionRequests.signal;
+  for(const b of buttons){
+    if(!busyCounts.has(b)){
+      if(b.disabled)disabledWhenIdle.add(b);
+      else disabledWhenIdle.delete(b);
+    }
+    busyCounts.set(b,(busyCounts.get(b)||0)+1);
+    b.disabled=true;
+    b.setAttribute('aria-busy','true');
+  }
   try{await fn();}catch(e){if(e.name!=='AbortError')App.core.notice(e.message,true);}
-  finally{if(btn){btn.disabled=false;btn.removeAttribute('aria-busy');}}
+  finally{
+    if(!signal.aborted)for(const b of buttons){
+      const remaining=busyCounts.get(b)-1;
+      if(remaining)busyCounts.set(b,remaining);
+      else releaseBusyButton(b);
+    }
+  }
 }
 
 function bindFormSubmit(formOrId,btnOrHandler,maybeHandler){
@@ -695,6 +824,12 @@ function bindFormSubmit(formOrId,btnOrHandler,maybeHandler){
   };
   form.addEventListener('submit',listener);
   return listener;
+}
+// 写入期间允许继续编辑，只互斥同一表单的保存和恢复默认。
+function bindFormActions(formId,resetId,save,reset){
+  const form=$(formId),submit=form.querySelector('button[type=submit]'),clear=$(resetId);
+  bindFormSubmit(form,[submit,clear],save);
+  clear.addEventListener('click',()=>App.core.busy([clear,submit],reset));
 }
 
 function button(label,fn,cls='secondary'){
@@ -735,6 +870,7 @@ async function loadJsonFileInto(fileInput,textarea){
   if(!file)return;
   if(file.size>65536){fileInput.value='';throw Error('Service Account JSON 文件超过 64 KiB 上限');}
   const raw=await file.text();
+  if(fileInput.files?.[0]!==file)return;
   JSON.parse(raw);
   textarea.value=raw;
   textarea.dispatchEvent(new Event('input',{bubbles:true}));
@@ -746,6 +882,8 @@ function logout(){
   authenticating=false;
   sessionRequests.abort();
   sessionRequests=new AbortController();
+  // 先释放上个会话的操作，再由各页登出钩子禁用控件。旧请求的 finally 不得重新启用。
+  for(const b of busyCounts.keys())releaseBusyButton(b);
   abortTabRequests();
   if(timer){clearInterval(timer);timer=null;}
   session=null;
@@ -809,9 +947,9 @@ Object.assign(App.core,{
   usd,money,dateTime,lifeFmt,debounceFn,
   hideNotice,clearNoticeStack,notice,confirmDialog,promptDialog,
   dirtyRegistry,dirtyListeners,onDirtyChange,registerDiscardHandler,runDiscardHandlers,
-  openEnclosingDetails,updatePageDirtyBadge,trackDirty,markDirty,clearDirty,
+  openEnclosingDetails,updatePageDirtyBadge,trackDirty,markDirty,syncFormDirty,clearDirty,captureFormSave,captureFormReset,fillTrackedForm,
   clearTabDirty,clearAllDirty,dirtyFormsForTab,isTabDirty,isFormDirty,hasAnyDirtyForm,confirmDiscardTabChanges,
-  logoutHooks,onLogout,api,apiRaw,busy,bindFormSubmit,button,table,kpiCard,
+  logoutHooks,onLogout,api,apiRaw,busy,setButtonDisabled,bindFormSubmit,bindFormActions,createConfigLoader,button,table,kpiCard,
   loadJsonFileInto,logout
 });
 })(App);

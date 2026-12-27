@@ -168,6 +168,13 @@
   background: currentColor;
   box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 22%, transparent);
 }
+#page-dirty-badge {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-radius: 12px;
+}
 
 /* 分组面板、快捷工具栏、子卡片 */
 fieldset.panel-group {
@@ -684,6 +691,7 @@ dialog::backdrop {
   background: radial-gradient(900px 500px at 50% 0%, #7c58e238, transparent 70%), #0e0a1a99;
   backdrop-filter: blur(6px);
 }
+#modal-dialog:has(#modal-close[hidden])::backdrop { background: var(--bg); }
 dialog h2 { font-size: var(--fs-xl); margin-top: 0; }
 dialog h3 { font-size: var(--fs-base); }
 

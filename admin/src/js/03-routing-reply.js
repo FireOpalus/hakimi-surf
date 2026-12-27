@@ -38,11 +38,26 @@ function privacyBadge(level){
   if(level==='low')return pill('low · 低隐私','free');
   return pill(level||'—','muted');
 }
+let providerReadGen=0;
+const fillProviderPolicy=App.core.createConfigLoader('prov-policy-form',['prov-save-policy','prov-reset-policy'],c=>{
+  $('prov-decision-tokens').value=c.decision_context_tokens??2500;
+  $('prov-free-fallback').checked=c.free_tier_fallback_to_paid!==false;
+  $('prov-vertex-enabled').checked=Boolean(c.vertex_enabled);
+  $('prov-vertex-auth-mode').value=c.vertex_auth_mode||'api_key';
+  $('prov-vertex-project').value=c.vertex_project||'';
+  $('prov-vertex-location').value=c.vertex_location||'global';
+  $('prov-vertex-protocol').value=c.vertex_protocol||'auto';
+  $('prov-vertex-fallback').checked=c.vertex_fallback_to_gemini!==false;
+});
+function renderProviderPolicy(d,force=false){
+  fillProviderPolicy(d.config,force);
+  text('prov-policy-source','当前策略来源：'+(d.source==='admin'||d.source==='sqlite'?'后台 SQLite（重启保留）':'.env 初始值')+' · Vertex '+(d.config.vertex_enabled?'开启':'关闭'));
+}
 function renderProviders(d,opts={}){
   if(!d||!d.config)return;
+  providerReadGen++;
   App.views.cachedProvidersOverview=d;
-  const c=d.config,creds=d.credentials||{};
-  const preservePolicy=Boolean(opts.preservePolicy);
+  const creds=d.credentials||{};
   $('prov-cred-pills').replaceChildren(
     creds.gemini_paid_configured?pill('Paid Gemini · 已配置 (.env)','paid'):pill('Paid Gemini · 未配置','err'),
     creds.gemini_free_configured?pill('Free Tier Gemini · 已配置 ('+(creds.gemini_free_source||'ok')+')','free'):pill('Free Tier Gemini · 未配置','muted'),
@@ -50,19 +65,8 @@ function renderProviders(d,opts={}){
     creds.gcp_service_account_configured?pill('GCP SA JSON · 已配置 ('+(creds.gcp_service_account_email||'已加密')+(creds.gcp_service_account_project?' · '+creds.gcp_service_account_project:'')+')','ok'):pill('GCP Service Account JSON · 未配置','muted')
   );
   text('prov-cred-status','凭据来源汇总：Free Key '+(creds.gemini_free_source||'none')+' · Vertex Key '+(creds.vertex_api_key_source||'none')+(creds.gcp_service_account_configured?' · SA 邮箱 '+(creds.gcp_service_account_email||'已隐藏')+'（项目 '+(creds.gcp_service_account_project||'未指定')+'）':' · 尚未上传 Service Account JSON'));
-  if(!preservePolicy){
-    $('prov-decision-tokens').value=c.decision_context_tokens??2500;
-    $('prov-free-fallback').checked=c.free_tier_fallback_to_paid!==false;
-    $('prov-vertex-enabled').checked=Boolean(c.vertex_enabled);
-    $('prov-vertex-auth-mode').value=c.vertex_auth_mode||'api_key';
-    $('prov-vertex-project').value=c.vertex_project||'';
-    $('prov-vertex-location').value=c.vertex_location||'global';
-    $('prov-vertex-protocol').value=c.vertex_protocol||'auto';
-    $('prov-vertex-fallback').checked=c.vertex_fallback_to_gemini!==false;
-    clearDirty('prov-policy-form');
-  }
-  text('prov-policy-source','当前策略来源：'+(d.source==='admin'||d.source==='sqlite'?'后台 SQLite（重启保留）':'.env 初始值')+' · Vertex '+(c.vertex_enabled?'开启':'关闭'));
-  for(const id of ['prov-save-creds','prov-save-policy','prov-reset-policy'])$(id).disabled=false;
+  renderProviderPolicy(d,opts.force);
+  if(!$('prov-save-creds').hasAttribute('aria-busy'))$('prov-save-creds').disabled=false;
 }
 function renderQqPrivacy(data){
   if(!App.core.token)return;
@@ -95,13 +99,29 @@ bindFormSubmit('qq-privacy-defaults','qq-privacy-default-save',async()=>{
   notice('QQ 默认隐私等级已保存');
 });
 async function providers(opts={}){
+  const gen=++providerReadGen;
   const d=await api('global/providers');
-  if(!App.core.token)return;
-  renderProviders(d,{preservePolicy:!opts.force&&isFormDirty('prov-policy-form')});
+  if(!App.core.token||gen!==providerReadGen)return;
+  renderProviders(d,opts);
+}
+// 交错写入时，较晚返回的整页快照可能漏掉另一笔提交。先展示本次确认的部分，再核对整页。
+async function writeProviders(path,method,payload,saved){
+  const started=providerReadGen;
+  const d=await api(path,method,payload);
+  saved();
+  if(started===providerReadGen)return renderProviders(d);
+  const current=App.views.cachedProvidersOverview||d;
+  renderProviders(method==='POST'?{...current,credentials:d.credentials}:{...d,credentials:current.credentials});
+  try{await providers();}
+  catch(err){
+    if(err?.name==='AbortError'||!App.core.token)throw err;
+    const action=method==='POST'?'凭据已更新':method==='DELETE'?'路由策略已恢复默认':'路由策略已保存';
+    throw Error(action+'，刷新完整状态失败。请稍后刷新核对。');
+  }
 }
 $('refresh-providers').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('api-routing','刷新路由与凭据')))return;
-  await providers({force:true});
+  await providers();
 }));
 $('prov-sa-file').addEventListener('change',e=>busy($('prov-save-creds'),()=>loadJsonFileInto(e.target,$('prov-sa-json'))));
 function syncCredentialClearState(){
@@ -132,15 +152,12 @@ bindFormSubmit('prov-cred-form','prov-save-creds',async()=>{
   if(payload.gcp_service_account_json){
     try{const parsed=JSON.parse(payload.gcp_service_account_json);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw 0;}catch{throw Error('Service Account JSON 格式无效，请检查内容');}
   }
-  const next=await api('global/providers/credentials','POST',payload);
-  $('prov-free-key').value='';$('prov-vertex-key').value='';$('prov-sa-json').value='';$('prov-sa-file').value='';
-  $('prov-clear-free').checked=false;$('prov-clear-vertex').checked=false;$('prov-clear-sa').checked=false;
-  syncCredentialClearState();
-  clearDirty('prov-cred-form');
-  renderProviders(next,{preservePolicy:isFormDirty('prov-policy-form')});
-  notice('API 凭据与服务账号已加密更新');
+  const saved=App.core.captureFormSave('prov-cred-form',{writeOnly:true});
+  await writeProviders('global/providers/credentials','POST',payload,()=>{saved();syncCredentialClearState();});
+  notice('API 凭据与服务账号已加密更新'+(isFormDirty('prov-cred-form')?'，新修改尚未保存':''));
 });
-bindFormSubmit('prov-policy-form','prov-save-policy',async()=>{
+const savePolicy=$('prov-save-policy'),resetPolicy=$('prov-reset-policy');
+bindFormSubmit('prov-policy-form',[savePolicy,resetPolicy],async()=>{
   const tokens=Number($('prov-decision-tokens').value);
   if(!Number.isInteger(tokens)||tokens<600||tokens>4200)throw Error('Decisions 上下文 Token 上限须为 600～4200 的整数');
   const payload={
@@ -153,14 +170,13 @@ bindFormSubmit('prov-policy-form','prov-save-policy',async()=>{
     vertex_protocol:$('prov-vertex-protocol').value,
     vertex_fallback_to_gemini:$('prov-vertex-fallback').checked
   };
-  const next=await api('global/providers','PUT',payload);
-  renderProviders(next);
+  const saved=App.core.captureFormSave('prov-policy-form');
+  await writeProviders('global/providers','PUT',payload,saved);
   notice('全局模型通道已保存并立即生效');
 });
-$('prov-reset-policy').addEventListener('click',e=>busy(e.target,async()=>{
+resetPolicy.addEventListener('click',()=>busy([resetPolicy,savePolicy],async()=>{
   if(!(await confirmDialog('恢复 .env 中的全局模型通道设置？',{danger:true,confirmLabel:'恢复默认'})))return;
-  const next=await api('global/providers','DELETE');
-  renderProviders(next);
+  await writeProviders('global/providers','DELETE',undefined,App.core.captureFormReset('prov-policy-form'));
   notice('已恢复 .env 默认路由策略');
 }));
 bindFormSubmit('prov-custom-session-form','prov-add-session-policy',async()=>{
@@ -221,7 +237,6 @@ $('primary-model').addEventListener('change',()=>{renderSceneGroups();thinkingCh
 $('thinking-fields').addEventListener('change',e=>{sceneEdits.set(e.target.dataset.scene,e.target.value);thinkingChanged();});
 $('refresh-thinking').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('thinking','刷新模型与思考设置')))return;
-  resetThinkingDraft();
   await Promise.all([thinking(),generationCaps()]);
 }));
 $('apply-thinking-all').addEventListener('click',()=>{
@@ -256,7 +271,6 @@ async function generationCaps(){
 }
 $('refresh-gen-caps').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('thinking','刷新输出上限')))return;
-  resetThinkingDraft();
   await Promise.all([thinking(),generationCaps()]);
 }));
 bindFormSubmit('gen-caps-form','save-gen-caps',async()=>{const payload={};for(const key of Object.keys(genCapFields))payload[key]=Number($('gen-cap-'+key).value);await api('generation-caps','PUT',payload);notice('输出上限已保存并立即生效');await generationCaps();});
@@ -717,6 +731,7 @@ $('simulate').addEventListener('click',e=>busy(e.target,async()=>{
 }));
 
 trackDirty('prov-cred-form','API 凭据');
+registerDiscardHandler('prov-cred-form',syncCredentialClearState);
 trackDirty('prov-policy-form','全局模型通道');
 trackDirty('qq-privacy-defaults','QQ 默认隐私等级');
 trackDirty('thinking-policy','模型与思考设置');
@@ -731,6 +746,7 @@ trackDirty('deepseek-form','DeepSeek 配置');
 trackDirty('filter-policy','Decisions 阈值');
 
 onLogout(()=>{
+  syncCredentialClearState();
   thinkingReady=false;thinkingDirty=false;scenePolicy=null;sceneEdits.clear();genCapFields={};
   auditExpandedKeys.clear();auditRevealedExcerpts.clear();
   clearDoodlePreview();

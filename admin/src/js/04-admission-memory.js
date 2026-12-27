@@ -1,5 +1,6 @@
 ((App)=>{
-const {$,text,el,pill,dateTime,table,button,trackDirty,markDirty,clearDirty,registerDiscardHandler,onLogout,bindFormSubmit,formatPlatformBadge,parseBotThreshold}=App.core;
+const {$,text,el,pill,dateTime,table,button,trackDirty,syncFormDirty,clearDirty,registerDiscardHandler,onLogout,bindFormSubmit,formatPlatformBadge,parseBotThreshold}=App.core;
+const setButtonDisabled=(b,disabled)=>{if(App.core.setButtonDisabled)App.core.setButtonDisabled(b,disabled);else if(b)b.disabled=Boolean(disabled);};
 const isFormDirty=formId=>Boolean(App.core.isFormDirty&&App.core.isFormDirty(formId));
 const admMemErrorLabels={
   session_changed:'会话已被新消息或后台任务更新，请刷新后重试',
@@ -20,16 +21,25 @@ const busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),conf
 
 let lastGroupsItems=[];
 let lastFilterData=null;
+let groupReadGen=0,groupWriteGen=0;
+const groupKey=g=>(g.platform||'onebot')+':'+g.group_id;
 async function groups(){
+  const read=++groupReadGen,written=groupWriteGen;
   const [items,filterData]=await Promise.all([api('groups'),api('filter')]);
-  if(!App.core.token)return;
+  if(!App.core.token||read!==groupReadGen)return;
+  // 两个 GET 期间若已保存群策略，重新获取整组数据，避免旧快照覆盖下拉框并保留其他群的更新。
+  if(written!==groupWriteGen)return groups();
   lastGroupsItems=Array.isArray(items)?items:[];
   lastFilterData=filterData||null;
   const qqItems=lastGroupsItems.filter(g=>['onebot','qq'].includes(String(g.platform||'onebot').toLowerCase()));
+  // GET 先于保存回执返回时，保留对应平台、群和字段的控件及其回滚处理。
+  const pendingPolicies=new Map([...$('groups').querySelectorAll('select[aria-busy]')].map(s=>[s.dataset.qqPolicyKey,s]));
   table('groups',['平台 / 群号','触发策略','自由插话活跃度'],qqItems.map(g=>{
+    const actKey=groupKey(g);
     const cell=el('div',undefined,'platform-cell');
     cell.append(formatPlatformBadge(g.platform),el('code',g.group_id,'code-mono'));
     const select=el('select',undefined,'table-select');
+    select.dataset.qqPolicyKey=actKey+':mode';
     select.setAttribute('aria-label',g.group_id+' 触发策略');
     for(const [value,label] of Object.entries({at_only:'点名 / 回复 / 视频',smart_reply:'智能插话',muted:'静默'})){const o=el('option',label);o.value=value;select.append(o);}
     select.value=g.mode;
@@ -37,25 +47,36 @@ async function groups(){
       const prev=g.mode;
       try{
         await api('groups','PUT',{platform:g.platform,group_id:g.group_id,mode:select.value});
+        groupWriteGen++;
         g.mode=select.value;
+        const item=lastGroupsItems.find(row=>groupKey(row)===actKey);
+        if(item)item.mode=select.value;
+        if(g.platform==='onebot'){
+          const option=[...$('sim-group').children].find(o=>String(o.value)===String(g.group_id));
+          if(option)option.textContent=g.group_id+' · '+g.mode;
+        }
         notice('群策略已保存');
-      }catch(error){select.value=prev;throw error;}
+      }catch(error){select.value=lastGroupsItems.find(row=>groupKey(row)===actKey)?.mode||prev;throw error;}
     }));
     const activity=el('select',undefined,'table-select');
+    activity.dataset.qqPolicyKey=actKey+':activity';
     activity.setAttribute('aria-label',g.group_id+' 自由插话活跃度');
     for(const [value,label] of Object.entries({'':'跟随全局 '+filterData.config.reply_threshold,quiet:'安静 '+filterData.presets.quiet,natural:'自然 '+filterData.presets.natural,active:'活跃 '+filterData.presets.active})){const o=el('option',label);o.value=value;activity.append(o);}
-    const actKey=g.platform+':'+g.group_id;
     activity.value=filterData.config.group_activity[actKey]||'';
     activity.addEventListener('change',()=>busy(activity,async()=>{
       const prev=filterData.config.group_activity[actKey]||'';
       try{
         await api('filter/group-activity','POST',{platform:g.platform,group_id:g.group_id,preset:activity.value||null});
-        if(activity.value)filterData.config.group_activity[actKey]=activity.value;
-        else delete filterData.config.group_activity[actKey];
+        groupWriteGen++;
+        const saved=lastFilterData?.config?.group_activity;
+        if(saved){
+          if(activity.value)saved[actKey]=activity.value;
+          else delete saved[actKey];
+        }
         notice('群活跃度已保存并立即生效');
-      }catch(error){activity.value=prev;throw error;}
+      }catch(error){activity.value=lastFilterData?(lastFilterData.config.group_activity[actKey]||''):prev;throw error;}
     }));
-    return[cell,select,activity];
+    return[cell,pendingPolicies.get(select.dataset.qqPolicyKey)||select,pendingPolicies.get(activity.dataset.qqPolicyKey)||activity];
   }),'暂无 QQ 白名单群，请先前往「准入与防互刷」添加 QQ 白名单群。');
   $('sim-group').replaceChildren(el('option','默认群策略'));
   $('sim-group').firstChild.value='';
@@ -69,6 +90,8 @@ $('refresh-group-policy').addEventListener('click',e=>busy(e.target,async()=>{
 
 let tgSocialState=null;
 let tgSocialDraft=null;
+let tgReadBase=null;
+let tgReadGeneration=0,tgDiscardGeneration=0,tgWriting=false;
 const TG_ID_RE=/^-?[0-9]{1,24}$/;
 const TG_USER_ID_RE=/^[1-9][0-9]{0,23}$/;
 const TG_CAP_LABELS={
@@ -101,9 +124,30 @@ function normalizeTgDraft(raw){
 }
 function updateTgPrivateModeHint(){
   const mode=$('tg-private-mode').value;
-  text('tg-private-mode-hint',mode==='owner_and_allowlist'
-    ?'Owner 与下方白名单用户均可私聊（普通白名单用户仅使用公开人设与独立会话）。'
-    :'仅已绑定的 Owner 可私聊；下方白名单用户列表会保留，但暂不生效。');
+  if(tgSocialState?.owner_configured===false||tgSocialState?.owner_bot_matches===false){
+    const reason=tgSocialState.owner_configured?'当前 Bot 与 Owner 绑定不符。':'内核未绑定 Owner。';
+    const scope=mode==='owner_and_allowlist'
+      ?'保存后仅允许下方白名单用户以普通身份私聊。'
+      :'保存此模式后将关闭全部私聊。保留普通联系人需选择“Owner + 白名单用户”并添加其 ID。';
+    text('tg-private-mode-hint',reason+scope);
+    return;
+  }
+  if(mode==='owner_and_allowlist'){
+    text('tg-private-mode-hint','Owner 的 ID 需与插件的 TG_OWNER_USER_ID 一致，或列入下方白名单。普通白名单用户使用独立会话。');
+    return;
+  }
+  const missing=tgSocialState?.online&&tgSocialState.plugin_contact_configured===false;
+  text('tg-private-mode-hint',missing
+    ?'插件未设置 TG_OWNER_USER_ID，保存此模式后将关闭全部私聊。请在插件中配置同一 Owner ID，或切换到白名单模式。'
+    :'仅当插件的 TG_OWNER_USER_ID 与内核绑定的 Owner ID 一致时，Owner 才能私聊。此模式下白名单暂不生效。');
+}
+function syncTgListsDirty(){
+  // 名单里的 ID 存在草稿中，不能只按输入框值判断是否有修改。
+  const saved=normalizeTgDraft(tgSocialState?.config);
+  const changed=['allowed_users','allowed_groups','proactive_groups'].some(key=>
+    saved[key].length!==tgSocialDraft[key].length||saved[key].some(id=>!tgSocialDraft[key].includes(id))
+  );
+  syncFormDirty('tg-config-form',changed);
 }
 function renderTelegramSocialLists(){
   const draft=tgSocialDraft||normalizeTgDraft(null);
@@ -112,6 +156,8 @@ function renderTelegramSocialLists(){
     groupsBox.replaceChildren(el('p','暂未授权 Telegram 群号，可在上方输入群 ID（如 -1001234567890）添加。','empty-state'));
   }else{
     const proactiveSet=new Set(draft.proactive_groups);
+    // 名单编辑会重建行。保留正在保存的下拉框，让回执仍能更新原控件，并避免重复提交。
+    const pendingPolicies=new Map([...groupsBox.querySelectorAll('select[aria-busy]')].map(s=>[s.dataset.tgPolicyKey,s]));
     const savedGroups=new Set(Array.isArray(tgSocialState?.config?.allowed_groups)?tgSocialState.config.allowed_groups.map(v=>String(v)):[]);
     const tgGroupMap=new Map(
       lastGroupsItems
@@ -131,15 +177,16 @@ function renderTelegramSocialLists(){
         const nextSet=new Set(tgSocialDraft.proactive_groups);
         if(proCb.checked)nextSet.add(gid);else nextSet.delete(gid);
         tgSocialDraft.proactive_groups=[...nextSet].filter(id=>tgSocialDraft.allowed_groups.includes(id));
-        markDirty('tg-config-form');
+        syncTgListsDirty();
       });
       proLabel.append(proCb,'允许主动冒泡');
       controls.append(proLabel);
-      let savedItem=tgGroupMap.get(gid);
+      const savedItem=tgGroupMap.get(gid);
       if(savedGroups.has(gid)||savedItem){
         let currentMode=savedItem?.mode||'at_only';
         const modeSel=el('select',undefined,'table-select');
         modeSel.dataset.tgPolicy='mode';
+        modeSel.dataset.saveImmediately='1';
         modeSel.setAttribute('aria-label','Telegram 群 '+gid+' 触发策略');
         for(const [value,label] of Object.entries({at_only:'点名 / 回复 / 视频',smart_reply:'智能插话',muted:'静默'})){
           const o=el('option',label);o.value=value;modeSel.append(o);
@@ -152,9 +199,11 @@ function renderTelegramSocialLists(){
           busy(modeSel,async()=>{
             try{
               await api('groups','PUT',{platform:'telegram',group_id:gid,mode:modeSel.value});
+              groupWriteGen++;
               currentMode=modeSel.value;
-              if(savedItem)savedItem.mode=currentMode;
-              else{savedItem={platform:'telegram',group_id:gid,mode:currentMode};lastGroupsItems.push(savedItem);}
+              const item=lastGroupsItems.find(g=>String(g.platform).toLowerCase()==='telegram'&&String(g.group_id)===gid);
+              if(item)item.mode=currentMode;
+              else lastGroupsItems.push({platform:'telegram',group_id:gid,mode:currentMode});
               notice('Telegram 群 '+gid+' 触发策略已保存');
             }catch(error){modeSel.value=prev;throw error;}
           });
@@ -166,6 +215,7 @@ function renderTelegramSocialLists(){
         let currentAct=(lastFilterData?.config?.group_activity||{})[actKey]||'';
         const actSel=el('select',undefined,'table-select');
         actSel.dataset.tgPolicy='activity';
+        actSel.dataset.saveImmediately='1';
         actSel.setAttribute('aria-label','Telegram 群 '+gid+' 自由插话活跃度');
         for(const [value,label] of Object.entries({
           '':'跟随全局'+(replyTh!=null?' '+replyTh:''),
@@ -183,6 +233,7 @@ function renderTelegramSocialLists(){
           busy(actSel,async()=>{
             try{
               await api('filter/group-activity','POST',{platform:'telegram',group_id:gid,preset:actSel.value||null});
+              groupWriteGen++;
               currentAct=actSel.value;
               if(lastFilterData?.config?.group_activity){
                 if(currentAct)lastFilterData.config.group_activity[actKey]=currentAct;
@@ -192,7 +243,10 @@ function renderTelegramSocialLists(){
             }catch(error){actSel.value=prev;throw error;}
           });
         });
-        controls.append(modeSel,actSel);
+        for(const select of [modeSel,actSel]){
+          select.dataset.tgPolicyKey=gid+':'+select.dataset.tgPolicy;
+          controls.append(pendingPolicies.get(select.dataset.tgPolicyKey)||select);
+        }
       }else{
         controls.append(el('small','保存后可调触发策略与活跃度','muted'));
       }
@@ -203,7 +257,7 @@ function renderTelegramSocialLists(){
         tgSocialDraft.allowed_groups=tgSocialDraft.allowed_groups.filter(id=>id!==gid);
         tgSocialDraft.proactive_groups=tgSocialDraft.proactive_groups.filter(id=>id!==gid);
         renderTelegramSocialLists();
-        markDirty('tg-config-form');
+        syncTgListsDirty();
       });
       row.append(main,rmBtn);
       return row;
@@ -223,7 +277,7 @@ function renderTelegramSocialLists(){
       rmBtn.addEventListener('click',()=>{
         tgSocialDraft.allowed_users=tgSocialDraft.allowed_users.filter(id=>id!==uid);
         renderTelegramSocialLists();
-        markDirty('tg-config-form');
+        syncTgListsDirty();
       });
       row.append(main,rmBtn);
       return row;
@@ -231,31 +285,60 @@ function renderTelegramSocialLists(){
   }
   updateTgPrivateModeHint();
 }
-function resetTgDraft(){
-  tgSocialDraft=normalizeTgDraft(tgSocialState?.config);
-  $('tg-group-input').value='';
-  $('tg-user-input').value='';
+function showTgDraft(draft,groupInput='',userInput=''){
+  tgSocialDraft=normalizeTgDraft(draft);
+  $('tg-group-input').value=groupInput;
+  $('tg-user-input').value=userInput;
   $('tg-private-mode').value=tgSocialDraft.private_mode;
   $('tg-memory-mirror').checked=tgSocialDraft.memory_mirror_enabled;
   renderTelegramSocialLists();
 }
-function renderTelegramSocialConfig(d){
+function resetTgDraft(){
+  tgDiscardGeneration++;
+  tgReadBase=null;
+  showTgDraft(tgSocialState?.config);
+}
+function readTgDraft(){
+  return normalizeTgDraft({
+    ...tgSocialDraft,
+    private_mode:$('tg-private-mode').value,
+    memory_mirror_enabled:$('tg-memory-mirror').checked
+  });
+}
+function captureTgEdit(){
+  return {draft:readTgDraft(),discard:tgDiscardGeneration,group:$('tg-group-input').value,user:$('tg-user-input').value};
+}
+function tgPushWarning(reset){
+  return '在线插件尚未确认生效，请'+(reset?'再次恢复默认':'重新保存')+'或让插件重连';
+}
+function renderTelegramSocialConfig(d,started){
   if(!d||typeof d!=='object')return;
+  // 只把请求发出后用户实际改动的部分叠到服务端结果上，不能用旧名单覆盖远端新增或删除的授权。
+  const current=captureTgEdit();
+  const sameDraft=started?.discard===current.discard;
+  const before=sameDraft?started.draft:normalizeTgDraft(tgSocialState?.config);
+  const groupInput=sameDraft&&current.group===started.group?'':current.group;
+  const userInput=sameDraft&&current.user===started.user?'':current.user;
   tgSocialState=d;
-  tgSocialDraft=normalizeTgDraft(d.config);
+  showTgDraft(d.config);
   const botHandle=d.bot_username?('@'+String(d.bot_username).replace(/^@+/,'')):(d.bot_id?('Bot '+d.bot_id):'Bot 未上报');
   const isAdminSource=d.source==='admin';
   $('tg-status-pills').replaceChildren(
     d.online?pill('在线','ok'):pill('离线','warn'),
     pill(botHandle,'tg'),
-    d.owner_configured?pill('Owner 已绑定','ok'):pill('Owner 未绑定','warn'),
+    d.owner_configured===false?pill('Owner 未绑定','warn'):
+      d.owner_bot_matches===true?pill('内核 Owner 已绑定','ok'):
+      d.owner_bot_matches===false?pill('绑定 Bot 不匹配','warn'):pill('Owner 绑定待核对','warn'),
     pill(isAdminSource?'控制台覆盖':'环境变量',isAdminSource?'paid':'muted')
   );
   const metaParts=[
     '插件：'+(d.plugin_id||'telegram'),
     d.bot_id?('Bot ID：'+d.bot_id):'',
+    d.plugin_contact_configured&&!d.owner_configured?'插件已配置本地联系人，仅有普通会话权限':'',
+    d.owner_bot_matches&&d.plugin_contact_configured===false?'插件未配置本地联系人':'',
     '授权群 '+tgSocialDraft.allowed_groups.length+' 个（主动冒泡 '+tgSocialDraft.proactive_groups.length+' 个）',
-    d.online?'保存后将实时热推送至在线插件':'插件当前离线，保存后将于下次重连自动下发'
+    d.online&&d.pushed===false?tgPushWarning(!isAdminSource):
+      d.online?'保存后将实时热推送至在线插件':'插件当前离线，保存后将于下次重连自动下发'
   ].filter(Boolean);
   text('tg-status-meta',metaParts.join(' · '));
 
@@ -269,28 +352,81 @@ function renderTelegramSocialConfig(d){
     $('tg-capabilities-row').replaceChildren(el('small','已启用能力：暂未上报（插件连线后自动刷新）','muted'));
   }
 
-  $('tg-private-mode').value=tgSocialDraft.private_mode;
-  $('tg-memory-mirror').checked=tgSocialDraft.memory_mirror_enabled;
   text('tg-env-defaults',JSON.stringify(d.environment||{},null,2));
-  renderTelegramSocialLists();
-  $('tg-save-config').disabled=false;
-  $('tg-reset-config').disabled=false;
+  setButtonDisabled($('tg-save-config'),tgWriting);
+  setButtonDisabled($('tg-reset-config'),tgWriting);
   clearDirty('tg-config-form');
+  if(!started||(!groupInput&&!userInput&&JSON.stringify(current.draft)===JSON.stringify(before)))return;
+  const next={...tgSocialDraft};
+  for(const key of ['allowed_groups','allowed_users','proactive_groups']){
+    const retained=next[key].filter(id=>!before[key].includes(id)||current.draft[key].includes(id));
+    next[key]=retained.concat(current.draft[key].filter(id=>!before[key].includes(id)));
+  }
+  for(const key of ['private_mode','memory_mirror_enabled']){
+    if(current.draft[key]!==before[key])next[key]=current.draft[key];
+  }
+  showTgDraft(next,groupInput,userInput);
+  syncTgListsDirty();
 }
 async function telegramSocialConfig(){
+  if(tgWriting)return;
+  // 连续读取失败时，始终以第一次读取前的草稿为基准，合并这期间的新修改。
+  const generation=++tgReadGeneration,started=tgReadBase??captureTgEdit();
+  tgReadBase=started;
+  setButtonDisabled($('tg-save-config'),true);
+  setButtonDisabled($('tg-reset-config'),true);
   try{
     const d=await api('social-chat/telegram/config');
-    if(!App.core.token)return;
-    renderTelegramSocialConfig(d);
+    if(!App.core.token||generation!==tgReadGeneration)return;
+    renderTelegramSocialConfig(d,started);
+    tgReadBase=null;
   }catch(err){
-    if(err?.name==='AbortError'||!App.core.token)return;
-    tgSocialState=null;
-    tgSocialDraft=normalizeTgDraft(null);
+    if(err?.name==='AbortError'||!App.core.token){
+      if(generation===tgReadGeneration)tgReadBase=null;
+      throw err;
+    }
+    if(generation!==tgReadGeneration)return;
     $('tg-status-pills').replaceChildren(pill('暂不可用','muted'));
-    text('tg-status-meta','无法读取 Telegram 热配置：'+(err?.message||'后端暂未启用接口'));
+    const message='无法读取 Telegram 热配置。'+(err?.message||'后端暂未启用接口')+
+      '。请点击「刷新状态」重试，当前草稿会保留。';
+    text('tg-status-meta',message);
     $('tg-capabilities-row').replaceChildren();
-    $('tg-save-config').disabled=true;
-    $('tg-reset-config').disabled=true;
+    throw Error(message);
+  }
+}
+function tgPendingNote(){
+  return isFormDirty('tg-config-form')?'。请求期间的新修改仍未保存。':'';
+}
+async function writeTgConfig(method){
+  const started=captureTgEdit();
+  tgWriting=true;
+  tgReadGeneration++;
+  setButtonDisabled($('tg-refresh'),true);
+  setButtonDisabled($('tg-save-config'),true);
+  setButtonDisabled($('tg-reset-config'),true);
+  try{
+    const res=await api('social-chat/telegram/config',method,method==='PUT'?started.draft:undefined);
+    renderTelegramSocialConfig(res,started);
+    tgReadBase=null;
+    const reset=method==='DELETE';
+    const saved=reset?'后台已恢复 Telegram .env 默认配置':'Telegram 配置已保存至后台';
+    const pending=res?.online===true&&!res.pushed;
+    const pushed=res?.pushed?'，已实时热推送至在线插件':
+      pending?'，'+tgPushWarning(reset):
+      '，插件离线，将在重连时同步';
+    try{
+      await groups();
+    }catch(err){
+      if(err?.name==='AbortError'||!App.core.token)throw err;
+      notice(saved+pushed+'。群策略列表刷新失败，请刷新状态'+tgPendingNote(),true);
+      return;
+    }
+    notice(saved+pushed+tgPendingNote(),pending);
+  }finally{
+    tgWriting=false;
+    setButtonDisabled($('tg-refresh'),false);
+    setButtonDisabled($('tg-save-config'),!tgSocialState);
+    setButtonDisabled($('tg-reset-config'),!tgSocialState);
   }
 }
 function addTgGroupFromInput(){
@@ -302,7 +438,7 @@ function addTgGroupFromInput(){
   tgSocialDraft.allowed_groups=[...tgSocialDraft.allowed_groups,gid];
   $('tg-group-input').value='';
   renderTelegramSocialLists();
-  markDirty('tg-config-form');
+  syncTgListsDirty();
 }
 function addTgUserFromInput(){
   if(!tgSocialDraft)tgSocialDraft=normalizeTgDraft(null);
@@ -313,7 +449,7 @@ function addTgUserFromInput(){
   tgSocialDraft.allowed_users=[...tgSocialDraft.allowed_users,uid];
   $('tg-user-input').value='';
   renderTelegramSocialLists();
-  markDirty('tg-config-form');
+  syncTgListsDirty();
 }
 $('tg-add-group').addEventListener('click',()=>{try{addTgGroupFromInput();}catch(err){notice(err.message,true);}});
 $('tg-add-user').addEventListener('click',()=>{try{addTgUserFromInput();}catch(err){notice(err.message,true);}});
@@ -333,35 +469,28 @@ $('tg-memory-mirror').addEventListener('change',()=>{
   tgSocialDraft.memory_mirror_enabled=$('tg-memory-mirror').checked;
 });
 $('tg-refresh').addEventListener('click',e=>busy(e.target,async()=>{
-  if(!(await confirmDiscardTabChanges('telegram','刷新 Telegram 配置')))return;
-  resetTgDraft();
-  if(typeof App.views.telegramTab==='function')await App.views.telegramTab();
-  else await Promise.all([telegramSocialConfig(),groups()]);
-  notice('已刷新 Telegram 渠道状态与群策略');
+  if(tgReadBase){
+    await Promise.all([telegramSocialConfig(),groups()]);
+  }else{
+    if(!(await confirmDiscardTabChanges('telegram','刷新 Telegram 配置')))return;
+    if(typeof App.views.telegramTab==='function')await App.views.telegramTab();
+    else await Promise.all([telegramSocialConfig(),groups()]);
+  }
+  const pending=tgSocialState?.online===true&&tgSocialState.pushed===false;
+  notice((pending?tgPushWarning(tgSocialState.source!=='admin'):'已刷新 Telegram 渠道状态与群策略')+tgPendingNote(),pending);
 }));
 bindFormSubmit('tg-config-form','tg-save-config',async()=>{
-  const draft=normalizeTgDraft({
-    ...(tgSocialDraft||{}),
-    private_mode:$('tg-private-mode').value,
-    memory_mirror_enabled:$('tg-memory-mirror').checked
-  });
-  const res=await api('social-chat/telegram/config','PUT',draft);
-  renderTelegramSocialConfig(res);
-  await groups();
-  notice(res?.pushed
-    ?'Telegram 配置已保存并实时热推送至在线插件，群策略列表已更新'
-    :(res?.online===false
-      ?'Telegram 配置已保存至后台（插件离线，重连后自动下发），群策略列表已更新'
-      :'Telegram 配置已保存，群策略列表已更新'));
+  for(const [id,label] of [['tg-group-input','添加群号'],['tg-user-input','添加用户']]){
+    if($(id).value.trim()){
+      $(id).focus();
+      throw Error('输入的 ID 尚未加入名单，请先点击「'+label+'」或清空输入框再保存。');
+    }
+  }
+  await writeTgConfig('PUT');
 });
 $('tg-reset-config').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDialog('移除后台保存的 Telegram 渠道覆盖配置，恢复为环境变量（.env）默认值？',{danger:true,confirmLabel:'恢复 .env 默认'})))return;
-  const res=await api('social-chat/telegram/config','DELETE');
-  renderTelegramSocialConfig(res);
-  await groups();
-  notice(res?.pushed
-    ?'已恢复 Telegram .env 默认配置并实时热推送至在线插件'
-    :'已恢复 Telegram .env 默认配置（插件重连后自动同步）');
+  await writeTgConfig('DELETE');
 }));
 
 function botThresholdLabel(custom,effective){const val=Number(effective??0.85);return (val>=1?'1.00（完全屏蔽）':val.toFixed(2))+(custom!=null?' · 专属覆盖':' · 跟随全局');}
@@ -842,6 +971,9 @@ trackDirty('compression-form','滚动压缩参数');
 trackDirty('patrol-limits-form','订阅配额与轮询间隔');
 
 onLogout(()=>{
+  groupReadGen++;
+  tgReadGeneration++;
+  tgReadBase=null;
   admissionState=null;memoryView=null;tgSocialState=null;tgSocialDraft=null;lastGroupsItems=[];lastFilterData=null;
   notebookPinnedPreview='';notebookPinnedRevealed=false;
   $('notebook-text').hidden=false;

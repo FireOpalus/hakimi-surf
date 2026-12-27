@@ -787,7 +787,10 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       return {{ id: 'group-policy' }};
     }});
     // Nest tg-groups-list inside tg-config-form to verify bubbling isolation of inline selects.
-    byId.get('tg-config-form').append(byId.get('tg-groups-list'));
+    byId.get('tg-memory-mirror').tagName = byId.get('tg-user-input').tagName = 'INPUT';
+    byId.get('tg-memory-mirror').type = 'checkbox';
+    byId.get('tg-config-form').append(byId.get('tg-groups-list'), byId.get('tg-users-list'),
+      byId.get('tg-user-input'), byId.get('tg-memory-mirror'));
 
     {core_js}
     const {{ $, dirtyRegistry }} = App.core;
@@ -821,6 +824,8 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       bot_id: '9101002957',
       bot_username: 'gemini_nyan_bot',
       owner_configured: true,
+      owner_bot_matches: true,
+      plugin_contact_configured: true,
       source: 'admin',
       capabilities: [
         'voice', 'sticker', 'emoji_like', 'reply_anchor', 'rich_card', 'proactive_speak'
@@ -952,7 +957,7 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       assert(
         pillsTxt.includes('在线')
           && pillsTxt.includes('@gemini_nyan_bot')
-          && pillsTxt.includes('Owner 已绑定')
+          && pillsTxt.includes('内核 Owner 已绑定')
           && pillsTxt.includes('控制台覆盖'),
         'tg-status-pills mismatch: ' + pillsTxt
       );
@@ -1017,6 +1022,100 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
         dirtyRegistry.get($('tg-config-form')).dirty === false,
         'immediate inline selects must NOT mark tg-config-form dirty'
       );
+
+      // Editing the allowlist rebuilds the rows while the inline saves are awaiting a reply.
+      modeSelects[0].value = 'at_only';
+      modeSelects[0].dispatch('change');
+      actSelects[0].value = 'quiet';
+      actSelects[0].dispatch('change');
+      $('tg-user-input').value = '777999';
+      $('tg-add-user').dispatch('click');
+      const inline = kind => $('tg-groups-list').querySelector('[data-tg-policy="' + kind + '"]');
+      assert(inline('mode').disabled && inline('activity').disabled,
+        'rebuilding the list must not allow duplicate inline saves');
+      await Promise.all(pendingTasks.splice(0));
+      assert(inline('mode').value === 'at_only' && inline('activity').value === 'quiet'
+        && !inline('mode').disabled && !inline('activity').disabled,
+        'display the acknowledged policies after the rows have been rebuilt');
+      assert(App.core.isFormDirty('tg-config-form')
+        && App.views.tgSocialDraft.allowed_users.join(',') === '777999',
+        'inline saves must preserve the new allowlist draft');
+      App.core.clearTabDirty('telegram');
+      assert(inline('mode').value === 'at_only' && inline('activity').value === 'quiet'
+        && !App.views.tgSocialDraft.allowed_users.length,
+        'discard only undoes the allowlist draft');
+
+      // Delay either half of the paired GET. A completed immediate write must survive refresh.
+      const groupApi = App.core.api;
+      for (const slow of ['groups', 'filter']) {{
+        let release;
+        App.core.api = (path, method='GET', data) => {{
+          if (method !== 'GET') return groupApi(path, method, data);
+          const value = path === 'groups' ? currentGroups : currentFilter;
+          const copy = JSON.parse(JSON.stringify(value));
+          if (path !== slow || release) return Promise.resolve(copy);
+          return new Promise(resolve => {{ release = () => resolve(copy); }});
+        }};
+        const loading = groups();
+        const mode = slow === 'groups' ? 'muted' : 'at_only';
+        const activity = slow === 'groups' ? 'active' : 'quiet';
+        inline('mode').value = mode;
+        inline('mode').dispatch('change');
+        inline('activity').value = activity;
+        inline('activity').dispatch('change');
+        await Promise.all(pendingTasks.splice(0));
+        currentGroups[1].mode = mode;
+        currentFilter.config.group_activity['telegram:-1001234567890'] = activity;
+        release();
+        await loading;
+        assert(inline('mode').value === mode && inline('activity').value === activity
+          && !App.core.isFormDirty('tg-config-form'), 'late ' + slow + ' reverted inline saves');
+      }}
+      App.core.api = groupApi;
+
+      // QQ refresh may finish before either in-flight policy write. Keep
+      // rows distinct even when both QQ transports use the same group id.
+      currentGroups.push({{ platform:'qq',group_id:'40000',mode:'smart_reply' }});
+      currentFilter.config.group_activity['onebot:40000']='quiet';
+      const qqSelects=()=>$('groups').querySelectorAll('select');
+      for(const fail of [false,true]) {{
+        const writes=[];
+        App.core.api=(path,method='GET',data)=>{{
+          if(method==='GET'){{
+            const data=path==='groups'?currentGroups:currentFilter;
+            return Promise.resolve(JSON.parse(JSON.stringify(data)));
+          }}
+          return new Promise((resolve,reject)=>writes.push(()=>{{
+            if(fail)return reject(new Error('保存失败'));
+            if(method==='PUT')currentGroups[0].mode=data.mode;
+            else currentFilter.config.group_activity['onebot:40000']=data.preset;
+            resolve({{}});
+          }}));
+        }};
+        await groups();
+        const [mode,activity]=qqSelects();
+        mode.value=fail?'at_only':'muted';
+        activity.value=fail?'quiet':'active';
+        mode.dispatch('change');activity.dispatch('change');
+        await groups();
+        const [shownMode,shownActivity,otherMode,otherActivity]=qqSelects();
+        assert(shownMode.disabled&&shownActivity.disabled&&shownMode.value===mode.value
+          &&shownActivity.value===activity.value,'refresh lost pending QQ policies');
+        assert(!otherMode.disabled&&!otherActivity.disabled&&otherMode.value==='smart_reply',
+          'QQ transport mix-up while saving');
+        assert(writes.length===2,'expected two independent writes');
+        writes.reverse().forEach(done=>done());
+        await Promise.all(pendingTasks.splice(0));
+        assert(!shownMode.disabled&&!shownActivity.disabled&&shownMode.value==='muted'
+          &&shownActivity.value==='active','QQ controls out of sync after save or rollback');
+        assert($('sim-group').children[1].textContent==='40000 · muted',
+          'simulation menu lost the current group mode');
+        assert(App.views.lastGroupsItems[0].mode==='muted'
+          &&App.views.lastFilterData.config.group_activity['onebot:40000']==='active',
+          'QQ receipts must update the current snapshot after refresh');
+      }}
+      currentGroups.pop();
+      App.core.api=groupApi;
 
       // 3. Reject invalid group ID without mutating draft
       $('tg-group-input').value = 'not-a-number';
@@ -1089,6 +1188,116 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       assert(savedModeSelects.length === 2, 'both saved TG groups must now expose inline selects');
       assert($('notice-text').textContent.includes('实时热推送'), 'pushed notice mismatch');
 
+      // Removing a user is a draft change even if all form fields later return to their baseline.
+      $('tg-memory-mirror').checked = false;
+      $('tg-memory-mirror').dispatch('change');
+      $('tg-users-list').querySelector('button').dispatch('click');
+      $('tg-memory-mirror').checked = true;
+      $('tg-memory-mirror').dispatch('change');
+      assert(App.core.isFormDirty('tg-config-form')
+        && !App.views.tgSocialDraft.allowed_users.length,
+        'mirror revert must not hide the pending allowlist deletion');
+      App.core.clearTabDirty('telegram');
+      assert(!App.core.isFormDirty('tg-config-form')
+        && App.views.tgSocialDraft.allowed_users.includes('555666777'), 'discard restores user');
+
+      // A response only acknowledges the version sent. Keep list edits, a reverted checkbox,
+      // and a partially typed ID made after submission. Discard must then undo just those edits.
+      const originalTgApi = App.core.api;
+      let finishTg;
+      App.core.api = async (path, ...args) => {{
+        const result = await originalTgApi(path, ...args);
+        if (path === 'social-chat/telegram/config') {{
+          await new Promise(resolve => {{ finishTg = resolve; }});
+        }}
+        return result;
+      }};
+      $('tg-memory-mirror').checked = false;
+      $('tg-memory-mirror').dispatch('change');
+      $('tg-config-form').dispatch('submit');
+      await Promise.resolve();
+      $('tg-users-list').querySelector('button').dispatch('click');
+      $('tg-user-input').value = '777888';
+      $('tg-add-user').dispatch('click');
+      $('tg-user-input').value = '333444';
+      $('tg-user-input').dispatch('input');
+      $('tg-memory-mirror').checked = true;
+      $('tg-memory-mirror').dispatch('change');
+      finishTg();
+      await Promise.all(pendingTasks.splice(0));
+      assert(App.views.tgSocialDraft.allowed_users.join(',') === '777888'
+        && $('tg-user-input').value === '333444' && $('tg-memory-mirror').checked
+        && App.core.isFormDirty('tg-config-form')
+        && $('notice-text').textContent.includes('仍未保存'),
+        'late PUT must preserve the new draft and indicate it is not saved');
+      App.core.clearTabDirty('telegram');
+      assert(App.views.tgSocialDraft.allowed_users.join(',') === '555666777'
+        && !$('tg-user-input').value && !$('tg-memory-mirror').checked
+        && !App.core.isFormDirty('tg-config-form'), 'discard restores the acknowledged PUT');
+
+      // Refresh can report a concurrent revocation. A local addition must not resurrect it.
+      currentTgCfg = {{
+        ...currentTgCfg, config: {{ ...currentTgCfg.config, allowed_users: ['99'] }}
+      }};
+      const pendingRead = telegramSocialConfig();
+      await Promise.resolve();
+      $('tg-user-input').value = '222555';
+      $('tg-add-user').dispatch('click');
+      finishTg();
+      await pendingRead;
+      assert(App.views.tgSocialDraft.allowed_users.join(',') === '99,222555'
+        && App.core.isFormDirty('tg-config-form'), 'merge a new local ID into the refreshed list');
+      App.core.clearTabDirty('telegram');
+      assert(App.views.tgSocialDraft.allowed_users.join(',') === '99',
+        'discard keeps refreshed data');
+      App.core.api = originalTgApi;
+
+      // An interrupted refresh must leave the draft recoverable. The server
+      // may revoke an ID before the retry, so do not just restore a stale PUT.
+      let rejectRead;
+      App.core.api = (path,...args) => path === 'social-chat/telegram/config'
+        ? new Promise((_,reject)=>{{rejectRead=reject;}}) : originalTgApi(path,...args);
+      const interruptedRead=telegramSocialConfig().catch(e=>e.message);
+      $('tg-user-input').value='123456';
+      $('tg-add-user').dispatch('click');
+      $('tg-memory-mirror').checked=true;
+      $('tg-memory-mirror').dispatch('change');
+      rejectRead(Error('HTTP 503'));
+      assert((await interruptedRead).includes('503') && $('tg-save-config').disabled
+        && App.core.isFormDirty('tg-config-form'), 'hold edits until a fresh base is available');
+      $('tg-user-input').value='234567';
+      $('tg-add-user').dispatch('click');
+      currentTgCfg={{...currentTgCfg,config:{{...currentTgCfg.config,allowed_users:['77']}}}};
+      App.core.api=originalTgApi;
+      nextConfirm=false;
+      $('tg-refresh').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(App.views.tgSocialDraft.allowed_users.join(',')==='77,123456,234567'
+        && $('tg-memory-mirror').checked && !$('tg-save-config').disabled
+        && App.core.isFormDirty('tg-config-form'), 'failed refresh must allow retry with edits');
+      App.core.clearTabDirty('telegram');
+      assert(App.views.tgSocialDraft.allowed_users.join(',')==='77'
+        && !$('tg-memory-mirror').checked,'discard must restore the newly loaded server state');
+      nextConfirm=true;
+
+      $('tg-user-input').value = '456';
+      $('tg-user-input').dispatch('input');
+      calls.length = 0;
+      $('tg-config-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(!calls.some(c => c.method === 'PUT')
+        && $('notice-text').textContent.includes('添加用户')
+        && App.core.isFormDirty('tg-config-form'), 'unadded user must not be silently omitted');
+      const apiForRefresh = App.core.api;
+      App.core.api = (path, ...args) => path === 'social-chat/telegram/config'
+        ? Promise.reject(Error('HTTP 503')) : apiForRefresh(path, ...args);
+      $('tg-refresh').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert($('notice').getAttribute('role') === 'alert'
+        && $('notice-text').textContent.includes('503'),
+        'failed hot config refresh must not report success');
+      App.core.api = apiForRefresh;
+
       // 5. admission() merges bot cooldown column into #admission-bots
       await admission();
       const admBotsTxt = $('admission-bots').textContent;
@@ -1135,6 +1344,53 @@ def test_admin_telegram_social_hot_config_ui_and_platform_badges() -> None:
       );
       assert($('tg-status-pills').textContent.includes('环境变量'), 'source must switch to env');
       assert($('tg-memory-mirror').checked === false, 'reset must turn mirror off');
+
+      // A plugin contact can lose ordinary DM access when owner_only becomes an override.
+      renderTelegramSocialConfig({{...currentTgCfg, owner_configured:false,
+        owner_bot_matches:null, plugin_contact_configured:true}});
+      assert($('tg-status-pills').textContent.includes('Owner 未绑定'), 'false owner status');
+      assert($('tg-status-meta').textContent.includes('本地联系人'), 'missing contact hint');
+      assert($('tg-private-mode-hint').textContent.includes('关闭全部私聊'), 'lockout warning');
+      $('tg-private-mode').value='owner_and_allowlist';
+      $('tg-private-mode').dispatch('change');
+      assert($('tg-private-mode-hint').textContent.includes('仅允许下方白名单'), 'wrong scope');
+      renderTelegramSocialConfig({{...currentTgCfg, owner_bot_matches:false}});
+      assert($('tg-status-pills').textContent.includes('绑定 Bot 不匹配'), 'wrong Bot');
+      renderTelegramSocialConfig({{...currentTgCfg, online:false, owner_bot_matches:null}});
+      assert($('tg-status-pills').textContent.includes('绑定待核对'), 'unverified offline Bot');
+      renderTelegramSocialConfig({{...currentTgCfg, plugin_contact_configured:false}});
+      assert($('tg-status-meta').textContent.includes('未配置本地联系人'), 'contact missing');
+      assert($('tg-private-mode-hint').textContent.includes('关闭全部私聊'), 'lockout');
+      renderTelegramSocialConfig(currentTgCfg);
+      assert($('tg-private-mode-hint').textContent.includes('TG_OWNER_USER_ID'), 'match IDs');
+      // A successful HTTP write can still lack confirmation from the live plugin.
+      let failGroupRead = false;
+      App.core.api = async (path, ...args) => {{
+        if (path==='groups' && failGroupRead) throw Error('HTTP 503');
+        const d = await originalTgApi(path,...args);
+        return path==='social-chat/telegram/config' ? {{...d,pushed:false}} : d;
+      }};
+      for (const reset of [false,true]) {{
+        if (reset) $('tg-reset-config').dispatch('click');
+        else $('tg-config-form').dispatch('submit');
+        await Promise.all(pendingTasks.splice(0));
+        assert($('notice').getAttribute('role') === 'alert'
+          && $('notice-text').textContent.includes('在线插件尚未确认')
+          && $('notice-text').textContent.includes(reset?'再次恢复':'重新保存')
+          && $('tg-status-meta').textContent.includes('尚未确认'), 'unconfirmed push');
+        $('tg-refresh').dispatch('click');
+        await Promise.all(pendingTasks.splice(0));
+        assert($('notice').getAttribute('role') === 'alert'
+          && $('notice-text').textContent.includes(reset?'再次恢复':'重新保存')
+          && $('tg-status-meta').textContent.includes('尚未确认'), 'refresh lost push status');
+      }}
+      failGroupRead = true;
+      $('tg-config-form').dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert($('notice-text').textContent.includes('已保存')
+        && $('notice-text').textContent.includes('尚未确认')
+        && $('notice-text').textContent.includes('刷新失败'), 'refresh after write');
+      App.core.api = originalTgApi;
 
       // 8. Saved TG group absent from lastGroupsItems does not duplicate on consecutive mode edits
       App.views.lastGroupsItems = [{{ platform: 'onebot', group_id: '40000', mode: 'at_only' }}];

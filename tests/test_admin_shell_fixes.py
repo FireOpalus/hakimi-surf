@@ -219,6 +219,22 @@ def test_core_dirty_snapshot_is_form_dirty_beforeunload_and_toast_a11y_js_runtim
     form.dispatch('input', {{ target: area }});
     assert(isFormDirty('snap-form') === false, 'reverting to new baseline clears dirty');
 
+    // Discard restores values from the last save, including write-only inputs and checkboxes.
+    let discarded = 0;
+    App.core.registerDiscardHandler(form, () => {{ discarded++; }});
+    txt.value = 'unsaved';
+    chk.checked = false;
+    sel.value = 'high';
+    area.value = 'discarded';
+    form.dispatch('input', {{ target: area }});
+    App.core.clearTabDirty('overview');
+    assert(txt.value === 'alpha' && chk.checked && sel.value === 'low' && area.value === 'edited',
+      'discard must restore the saved baseline without waiting for a reload');
+    assert(discarded === 1 && !isFormDirty(form), 'single discard hook and clean form');
+    txt.value = 'unsaved';
+    form.dispatch('input', {{ target: txt }});
+    assert(isFormDirty(form), 'a discarded value must never become the new baseline');
+
     // Logged out -> beforeunload never blocks even if dirty somehow.
     area.value = 'dirty-again';
     form.dispatch('input', {{ target: area }});
@@ -352,6 +368,7 @@ def test_core_api_status_first_timeout_and_401_session_lock_js_runtime():
       $('modal-dialog').showModal = () => {{ modalOpenCount++; origShowModal(); }};
 
       fetchLog.length = 0;
+      let finishVerification;
       fetchHandler = async (url, init) => {{
         const auth = init.headers.Authorization;
         const unauth = {{
@@ -362,6 +379,7 @@ def test_core_api_status_first_timeout_and_401_session_lock_js_runtime():
           if (auth === 'Bearer tok-new') {{
             return {{ ok: true, status: 200, json: async () => ({{ ok: true }}) }};
           }}
+          await new Promise(resolve => {{ finishVerification = resolve; }});
           return unauth;
         }}
         if (auth === 'Bearer tok-new') {{
@@ -382,12 +400,28 @@ def test_core_api_status_first_timeout_and_401_session_lock_js_runtime():
       assert($('modal-input').type === 'password', 'lock modal must use password mode');
       assert(input.value === 'unsaved-important-edit', '401 lock must NOT wipe form input');
       assert(isFormDirty('draft-form') === true, '401 lock must NOT clear dirty flag');
+      $('modal-dialog').dispatch('cancel');
+      $('modal-close').dispatch('click');
+      await flush();
+      assert($('modal-dialog').open && $('modal-close').hidden && App.core.reauthPending,
+        'Escape and close must keep the lock open until explicit logout or unlock');
+      assert(App.core.token && isFormDirty('draft-form'), 'Escape must preserve the draft');
 
       // Typing a wrong password in the lock modal keeps the form intact and re-prompts with hint!
       $('modal-input').value = 'tok-wrong';
       $('modal-form').dispatch('submit');
       await flush();
-      assert(modalOpenCount === 2, 'invalid lock password re-prompts');
+      assert($('modal-dialog').open && $('modal-confirm').disabled && $('modal-input').disabled
+        && !$('modal-input').value && !$('modal-cancel').disabled, 'verification stays locked');
+      $('modal-dialog').dispatch('cancel');
+      $('modal-form').dispatch('submit');
+      assert($('modal-dialog').open
+        && fetchLog.filter(c => c.url.endsWith('overview')).length === 1,
+        'Escape or a second submit cannot release the lock or repeat verification');
+      finishVerification();
+      await flush();
+      assert(modalOpenCount === 1 && $('modal-dialog').open && !$('modal-input').disabled
+        && !$('modal-confirm').disabled, 'invalid password must allow retry in the same modal');
       assert($('modal-hint').textContent.includes('口令无效'), 'invalid lock password shows hint');
       assert(input.value === 'unsaved-important-edit', 'wrong reauth still preserves form');
       assert(isFormDirty('draft-form') === true, 'wrong reauth still preserves dirty state');
@@ -404,19 +438,34 @@ def test_core_api_status_first_timeout_and_401_session_lock_js_runtime():
       assert(isFormDirty('draft-form') === true, 'dirty flag preserved after replay');
 
       // 4. Canceling the 401 lock modal performs logout.
-      fetchHandler = async () => ({{
-        ok: false, status: 401, json: async () => ({{ detail: 'authentication_required' }})
-      }});
+      fetchHandler = async url => {{
+        if (url.endsWith('overview')) {{
+          await new Promise(resolve => {{ finishVerification = resolve; }});
+          return {{ ok: true, status: 200 }};
+        }}
+        return {{ ok: false, status: 401, json: async () => ({{}}) }};
+      }};
       const pCancel = api('budget');
       await flush();
       assert($('modal-dialog').open === true, 'lock modal reopened on new 401');
+      $('modal-input').value = 'candidate';
+      $('modal-form').dispatch('submit');
+      await flush();
       $('modal-cancel').dispatch('click');
       let cancelErrName = '';
       try {{ await pCancel; }} catch (e) {{ cancelErrName = e.name; }}
       assert(cancelErrName === 'AbortError', 'cancel lock rejects cleanly with AbortError');
-      assert(App.core.token === '', 'cancel lock logs out');
+      assert(App.core.token === '' && !$('modal-dialog').open && !App.core.reauthPending,
+        'cancel during verification logs out without waiting for the response');
+      finishVerification();
+      await flush();
+      assert(App.core.token === '' && !$('modal-dialog').open,
+        'late verification success must not restore a logged-out session');
 
       // 5. Unauthenticated login screen 401 does NOT clear location.hash (#songs).
+      fetchHandler = async () => ({{
+        ok: false, status: 401, json: async () => ({{ detail: 'authentication_required' }})
+      }});
       location.hash = '#songs';
       let replaceCalls = 0;
       history.replaceState = () => {{ replaceCalls++; }};
@@ -663,6 +712,7 @@ def test_shell_navigation_data_action_polling_finder_and_save_bar_js_runtime():
       assert(confirmCalls.length === 1, 'same-tab reload when dirty must prompt');
       assert(dashCalls === dashBeforeHeading, 'canceled same-tab reload must NOT refresh');
       assert(isFormDirty('ov-form') === true, 'canceled same-tab reload keeps dirty state');
+      assert(ovInput.value === 'modified', 'cancel must keep edits');
 
       // 3. popstate/fromHash cancel uses pushState (NOT replaceState) so history is preserved!
       historyOps.length = 0;
@@ -684,6 +734,7 @@ def test_shell_navigation_data_action_polling_finder_and_save_bar_js_runtime():
       await App.actions.navigate('ledger');
       assert(App.core.tab === 'ledger', 'switched to ledger');
       assert(isFormDirty('ov-form') === false, 'confirmed switch cleared ov-form dirty');
+      assert(ovInput.value !== 'modified', 'confirmed switch must restore the previous tab');
 
       // 4. 09-ux.js save bar reveals hidden grouped section before submitting!
       assert(cardB.classList.contains('section-off') === true, 'budget group initially hidden');

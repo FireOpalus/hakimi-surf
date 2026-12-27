@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -257,6 +259,277 @@ async def test_hands_admin_disabled_when_unconfigured(settings, method, path, pa
             assert r_dis.json()["detail"] == "admin_disabled"
 
 
+async def test_editing_schedule_preserves_full_topic_goal_on_real_rpc(hands_admin_api):
+    from tests.test_hands_plugin import _connected_hands, _FakeHermesClient
+
+    app, client, _ = hands_admin_api
+    svc = app.state.service
+    token, _ = await svc.plugin_bus.create_plugin("hands", "Hands", ["actions", "sensors"])
+    bridge = SimpleNamespace(service=svc, clock=time.time)
+    async with _connected_hands(bridge, token, _FakeHermesClient()) as plugin:
+        goal = "对照 A & B 的公开资料，按日期倒序整理。\n" * 25 + "仅报告 0 < 变化率 < 1% 的内容。"
+        topic = {"topic_key": "science", "title": "A & B", "goal": goal, "run_time": "08:00"}
+        assert (await client.post("/admin/api/hands/topics", json=topic)).status_code == 200
+        result = (await client.get("/admin/api/hands/status")).json()
+        (row,) = result["radar_topics"]
+        assert row["goal"] == goal and row["title"] == topic["title"]
+        res = await client.post(
+            "/admin/api/hands/topics",
+            json={
+                **topic,
+                "title": row["title"],
+                "goal": row["goal"],
+                "run_time": "09:00",
+            },
+        )
+        assert res.status_code == 200
+        saved = plugin.radar.topics["science"]
+        assert saved.goal == goal and saved.run_time == "09:00"
+        # Even a legacy plugin snapshot must not re-expose credentials through editable fields.
+        saved.goal = "Bearer synthetic-credential-abcdef"
+        saved.title = TOKEN
+        res = await client.get("/admin/api/hands/status")
+        assert res.status_code == 200 and TOKEN not in res.text
+        assert "synthetic-credential" not in res.text
+        masked = res.json()["radar_topics"][0]
+        assert masked["editable"] is False
+        # A hidden title still permits safe pause/delete, never an unconditional write.
+        headers = {"If-Match": '"' + masked["edit_revision"] + '"'}
+        assert (await client.post("/admin/api/hands/topics", json=topic)).status_code == 200
+        stale = await client.delete("/admin/api/hands/topics/science", headers=headers)
+        assert stale.status_code == 409 and "science" in plugin.radar.topics
+
+
+async def test_topic_credentials_never_echo_or_launch_on_real_rpc(hands_admin_api):
+    from tests.test_hands_plugin import _connected_hands, _FakeHermesClient, _wait_bg
+
+    app, client, _ = hands_admin_api
+    svc = app.state.service
+    token, _ = await svc.plugin_bus.create_plugin("hands", "Hands", ["actions", "sensors"])
+    bridge = SimpleNamespace(service=svc, clock=time.time)
+    hermes = _FakeHermesClient()
+    base = "/admin/api/hands/topics"
+    topic = {"topic_key": "science", "goal": "公开研究进展", "run_time": "08:00"}
+    secret = "SYNTHETIC-000-ABC"
+    async with _connected_hands(bridge, token, hermes) as plugin:
+        for change in (
+            {"goal": "调查 密码：" + secret},
+            {"title": TOKEN},
+            {"title": "password=" + secret},
+        ):
+            denied = await client.post(base, json={**topic, **change, "run_immediately": True})
+            assert denied.status_code == 400 and denied.json()["detail"] == "sensitive_goal_blocked"
+            assert secret not in denied.text and TOKEN not in denied.text
+            assert not plugin.radar.topics
+
+        assert (await client.post(base, json=topic)).status_code == 200
+        # A row from an older release can still be paused and removed.
+        plugin.radar.topics["science"].goal = "调查 密码：" + secret
+
+        async def status():
+            res = await client.get("/admin/api/hands/status")
+            assert secret not in res.text
+            (row,) = res.json()["radar_topics"]
+            assert not row["editable"]
+            return row["edit_revision"]
+
+        paused = await client.post(
+            base + "/science/toggle", json={"enabled": False, "expected_revision": await status()}
+        )
+        assert paused.status_code == 200 and secret not in paused.text
+        version = await status()
+        stale_page = await client.post(
+            base, json={**topic, "goal": "[已隐去]", "title": "[已隐去]"}
+        )
+        assert stale_page.status_code == 400 and await status() == version
+        for action, params in (("run", {}), ("toggle", {"enabled": True})):
+            response = await client.post(
+                base + "/science/" + action, json={"expected_revision": version, **params}
+            )
+            assert secret not in response.text
+            assert (
+                response.status_code == 400
+                and response.json()["detail"] == "sensitive_goal_blocked"
+            )
+        await _wait_bg(plugin)
+        assert not hermes.chats
+        deleted = await client.delete(base + "/science", headers={"If-Match": f'"{version}"'})
+        assert deleted.status_code == 200 and not plugin.radar.topics
+
+
+async def test_legacy_hands_secrets_are_filtered_before_plugin_restore(hands_admin_api):
+    from plugins.hands.plugin_main import STATE_KV_KEY, STATE_RADAR_KV_KEY
+    from tests.test_hands_plugin import _connected_hands, _FakeHermesClient
+
+    app, client, _ = hands_admin_api
+    svc = app.state.service
+    token, _ = await svc.plugin_bus.create_plugin("hands", "Hands", ["actions", "sensors"])
+    bridge = SimpleNamespace(service=svc, clock=time.time)
+    hermes = _FakeHermesClient()
+    base = "/admin/api/hands/topics"
+    args = {"topic_key": "papers", "goal": "论文进展", "run_time": "10:00"}
+    async with _connected_hands(bridge, token, hermes) as prior:
+        assert (await client.post(base, json=args)).status_code == 200
+        radar = prior.radar.export_dict()
+        radar["topics"][0].update(title=TOKEN, next_run_at=1.0)
+        await prior.client.state_set(STATE_RADAR_KV_KEY, radar)
+        history = {
+            "task_id": "radar_papers_1",
+            "title": "密码：SYNTHETIC-ABC-000",
+            "summary": TOKEN,
+            "error": "密钥：SYNTHETIC-XYZ-000",
+            "mode": "topic",
+        }
+        await prior.client.state_set(STATE_KV_KEY, {"recent_completed": [history]})
+
+    async with _connected_hands(bridge, token, hermes) as plugin:
+        sub = plugin.radar.topics["papers"]
+        assert not sub.enabled and TOKEN not in sub.title
+        assert await plugin._tick_radar() is None
+        ctx = await plugin._rpc_context_read({"audience": "owner_private"})
+        status = (await client.get("/admin/api/hands/status")).json()
+        assert status["radar_topics"][0]["editable"] is False
+        assert status["recent_completed"][0]["task_id"] == history["task_id"]
+        for view in (ctx, status, plugin.store.export_dict()):
+            assert TOKEN not in str(view) and "SYNTHETIC" not in str(view)
+        updated = await client.post(base, json={**args, "goal": "换成公开简报"})
+        assert updated.status_code == 200 and TOKEN not in plugin.radar.topics["papers"].title
+        assert not hermes.chats
+
+
+async def test_hands_status_preserves_submission_stage_across_restart(hands_admin_api):
+    from tests.test_hands_plugin import _connected_hands, _FakeHermesClient
+
+    app, client, _ = hands_admin_api
+    svc = app.state.service
+    token, _ = await svc.plugin_bus.create_plugin("hands", "Hands", ["actions", "sensors"])
+    bridge = SimpleNamespace(service=svc, clock=time.time)
+    hermes = _FakeHermesClient()
+    async with _connected_hands(bridge, token, hermes) as plugin:
+        now = time.time()
+        for key, before in (("before", True), ("after", False)):
+            plugin.store.register_task(
+                task_id=key,
+                title=key,
+                hermes_session_id=key,
+                model_tier="standard",
+                model="demo",
+                now=now,
+            )
+            plugin.radar.upsert(topic_key=key, goal="查阅进展", now=now)
+            failure = {"error": "hermes_timeout", "not_submitted": before, "now": now}
+            plugin.store.touch_task_failed(key, **failure)
+            plugin.store.record_completed(task_id=key, title=key, mode="task", ok=False, **failure)
+            plugin.radar.record_failure(key, **failure)
+        await plugin._persist_state()
+        await plugin._persist_radar_state()
+
+    async with _connected_hands(bridge, token, hermes):
+        view = (await client.get("/admin/api/hands/status")).json()
+        for field in ("active_tasks", "recent_completed", "radar_topics"):
+            rows = {r.get("task_id") or r.get("topic_key"): r for r in view[field]}
+            assert rows["before"]["not_submitted"] and not rows["before"].get("result_unconfirmed")
+            assert not rows["after"].get("not_submitted") and rows["after"]["result_unconfirmed"]
+
+
+async def test_unavailable_topic_target_blocks_manual_runs_and_resume_only(hands_admin_api):
+    app, client, proxy = hands_admin_api
+    _attach_hands(app, proxy)
+    row = proxy.responses["hands.tasks.list"]["radar_topics"][0]
+    row["reply_scope"] = "onebot:40001"  # muted after creation
+    base = "/admin/api/hands/topics/" + row["topic_key"]
+    for action, params in (("run", {}), ("toggle", {"enabled": True})):
+        denied = await client.post(base + "/" + action, json=params)
+        assert denied.status_code == 400 and denied.json()["detail"] == "invalid_reply_scope"
+    assert all(method == "hands.tasks.list" for method, *_ in proxy.calls)
+    assert (await client.post(base + "/toggle", json={"enabled": False})).status_code == 200
+    assert (await client.delete(base)).status_code == 200
+
+
+async def test_mask_legacy_topic_in_write_results_before_returning_to_admin(hands_admin_api):
+    app, client, proxy = hands_admin_api
+    _attach_hands(app, proxy)
+    secret = "SYNTHETIC-000-ABC"
+    proxy.responses["hands.topics.toggle"] = {
+        "ok": True,
+        "topic": {"goal": "密钥：" + secret, "title": TOKEN},
+    }
+    response = await client.post("/admin/api/hands/topics/science/toggle", json={"enabled": False})
+    assert (
+        response.status_code == 200 and TOKEN not in response.text and secret not in response.text
+    )
+    assert response.json()["topic"]["editable"] is False
+    proxy.responses["hands.tasks.list"]["recent_completed"] = [
+        {"task_id": "radar_science_1", "title": "密码：" + secret, "summary": "公开摘要"}
+    ]
+    status = await client.get("/admin/api/hands/status")
+    assert secret not in status.text and "公开摘要" in status.text
+
+
+async def test_hands_topic_save_checks_the_displayed_configuration(hands_admin_api):
+    from tests.test_hands_plugin import _connected_hands, _FakeHermesClient
+
+    app, client, _ = hands_admin_api
+    svc = app.state.service
+    token, _ = await svc.plugin_bus.create_plugin("hands", "Hands", ["actions", "sensors"])
+    bridge = SimpleNamespace(service=svc, clock=time.time)
+    base = "/admin/api/hands/topics"
+    topic = {"topic_key": "science", "goal": "公开研究进展", "run_time": "08:00"}
+    async with _connected_hands(bridge, token, _FakeHermesClient()) as plugin:
+
+        async def save(version, status=200, **changes):
+            res = await client.post(base, json={**topic, "expected_revision": version, **changes})
+            assert res.status_code == status, res.text
+            if status == 409:
+                assert res.json()["detail"] == "topic_changed"
+                return None
+            return res.json()["topic"]["edit_revision"]
+
+        version = await save("missing")
+        status = (await client.get("/admin/api/hands/status")).json()
+        assert (
+            status["topic_preconditions"] and status["radar_topics"][0]["edit_revision"] == version
+        )
+        await save("missing", 409)
+        # Completion statistics do not conflict with a schedule edit.
+        plugin.radar.record_success("science", updated=True, summary="已更新", now=time.time())
+        edited = await save(version, run_time="09:00")
+        assert edited != version
+        await save(version, 409)
+        for response in (
+            await client.post(
+                base + "/science/toggle", json={"enabled": False, "expected_revision": version}
+            ),
+            await client.post(base + "/science/run", json={"expected_revision": version}),
+            await client.delete(base + "/science", headers={"If-Match": f'"{version}"'}),
+        ):
+            assert response.status_code == 409 and response.json()["detail"] == "topic_changed", (
+                response.url,
+                response.text,
+            )
+        assert (
+            await client.post(
+                base + "/science/toggle", json={"enabled": False, "expected_revision": edited}
+            )
+        ).status_code == 200
+        await save(edited, 409, run_immediately=True)
+        assert not plugin.radar.topics["science"].enabled
+        paused = (await client.get("/admin/api/hands/status")).json()["radar_topics"][0][
+            "edit_revision"
+        ]
+        assert (
+            await client.delete(base + "/science", headers={"If-Match": "*"})
+        ).status_code == 400
+        assert (
+            await client.delete(base + "/science", headers={"If-Match": f'"{paused}"'})
+        ).status_code == 200
+        await save(paused, 409)
+        assert not plugin.radar.topics
+        version = await save("missing", run_immediately=True)
+        status = (await client.get("/admin/api/hands/status")).json()
+        assert status["radar_topics"][0]["edit_revision"] == version
+
+
 async def test_hands_status_online_and_offline_graceful(hands_admin_api) -> None:
     app, client, proxy = hands_admin_api
 
@@ -302,6 +575,12 @@ async def test_hands_status_online_and_offline_graceful(hands_admin_api) -> None
     assert len(body_ok["active_tasks"]) == 1
     assert len(body_ok["radar_topics"]) == 1
     assert len(body_ok["recent_completed"]) == 1
+    for key in ("recent_completed", "active_tasks", "radar_topics"):
+        field = "error" if key == "recent_completed" else "last_error"
+        proxy.responses["hands.tasks.list"][key][0][field] = "hermes_timeout"
+    unknown = (await client.get("/admin/api/hands/status")).json()
+    for key in ("recent_completed", "active_tasks", "radar_topics"):
+        assert unknown[key][0]["result_unconfirmed"] is True
 
 
 async def test_hands_mutating_routes_return_503_when_offline(hands_admin_api) -> None:
@@ -385,6 +664,17 @@ async def test_hands_task_close_validation_and_rpc(hands_admin_api) -> None:
     )
     assert r_nf.status_code == 404
     assert r_nf.json()["detail"] == "task_not_found"
+
+    for delete in (False, True):
+        proxy.responses["hands.tasks.close"] = {
+            "status": "gated_skip",
+            "reason": "task_dispatching",
+        }
+        conflict = await client.post(
+            "/admin/api/hands/tasks/h_abc123/close", json={"delete_session": delete}
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["detail"] == "task_dispatching"
 
 
 async def test_hands_topic_upsert_schedules_validation_and_reply_scope_auth(
@@ -588,6 +878,32 @@ async def test_hands_topic_upsert_schedules_validation_and_reply_scope_auth(
     assert r_lim.json()["detail"] == "topic_limit_reached"
 
 
+async def test_disabled_hands_allows_saves_but_never_requests_a_run(hands_admin_api) -> None:
+    app, client, proxy = hands_admin_api
+    _attach_hands(app, proxy)
+    proxy.enabled = False
+    run = await client.post("/admin/api/hands/topics/arxiv-daily/run", json={"force": True})
+    assert run.status_code == 409 and run.json()["detail"] == "plugin_disabled"
+    assert not proxy.calls
+
+    topic = {"topic_key": "arxiv-daily", "goal": "追踪最新论文", "run_time": "09:00"}
+    for immediate in (True, False):
+        saved = await client.post(
+            "/admin/api/hands/topics", json={**topic, "run_immediately": immediate}
+        )
+        assert saved.status_code == 200 and saved.json()["ok"]
+        method, params, _ = proxy.calls[-1]
+        assert method == "hands.topics.upsert" and params["run_immediately"] is False
+        if immediate:
+            assert saved.json()["queued"] is False and saved.json()["reason"] == "plugin_disabled"
+        else:
+            assert "queued" not in saved.json()
+
+    proxy.enabled = True
+    run = await client.post("/admin/api/hands/topics/arxiv-daily/run", json={"force": True})
+    assert run.status_code == 200 and run.json()["queued"] is True
+
+
 async def test_hands_topic_toggle_run_and_delete(hands_admin_api) -> None:
     app, client, proxy = hands_admin_api
     _attach_hands(app, proxy)
@@ -617,6 +933,10 @@ async def test_hands_topic_toggle_run_and_delete(hands_admin_api) -> None:
         {"topic_key": "arxiv-daily", "force": True},
     )
 
+    guard = {"expected_reply_scope": "", "expected_planner_owned": True}
+    guarded = await client.post("/admin/api/hands/topics/arxiv-daily/run", json=guard)
+    assert guarded.status_code == 200
+    assert proxy.calls[-1][1] == {"topic_key": "arxiv-daily", "force": True, **guard}
     r_run_extra = await client.post(
         "/admin/api/hands/topics/arxiv-daily/run", json={"force": True, "bad": 1}
     )
@@ -805,13 +1125,24 @@ def test_hands_admin_ui_js_runtime() -> None:
       ]
     }};
 
-    App.core.api = async (path, method = 'GET', data) => {{
-      apiCalls.push({{ path, method, data }});
-      if (path === 'hands/status') return statusResponse;
+    let saved = {{ ok: true, queued: true, reason: 'queued' }};
+    App.core.api = async (path, method = 'GET', data, opts) => {{
+      apiCalls.push({{ path, method, data, opts }});
+      if (path === 'hands/status') return {{...statusResponse}};
+      if (path === 'hands/topics') return saved;
       if (path.endsWith('/run')) return {{ ok: true, queued: true, reason: 'queued' }};
       return {{ ok: true }};
     }};
 
+    // Match the real form controls so dirty checks compare field snapshots.
+    for(const name of ['key','title','goal','schedule-kind','model-tier','interval',
+      'run-time','weekday','scope','enabled','run-now']) {{
+      const node=$('hands-topic-'+name);
+      node.tagName=name==='goal'?'TEXTAREA':
+        (['schedule-kind','model-tier','weekday'].includes(name)?'SELECT':'INPUT');
+      if(name==='enabled'||name==='run-now')node.type='checkbox';
+      $('hands-topic-form').append(node);
+    }}
     {hands_js}
 
     function findButtons(root) {{
@@ -827,6 +1158,7 @@ def test_hands_admin_ui_js_runtime() -> None:
 
     (async () => {{
       // 1. Online render
+      assert($('hands-topic-submit').disabled, 'wait for the first plugin status');
       await App.views.handsTab();
       assert(loadModuleCalls === 1, 'handsTab must call loadModule(hands)');
       assert($('hands-status-pills').textContent.includes('插件在线'), 'online pill missing');
@@ -842,6 +1174,31 @@ def test_hands_admin_ui_js_runtime() -> None:
         'artifact count pill missing'
       );
       assert($('hands-topic-submit').disabled === false, 'submit enabled when online');
+      for (const [rows,table] of [
+        [statusResponse.radar_topics,'hands-topics-table'],
+        [statusResponse.active_tasks,'hands-tasks-table'],
+        [statusResponse.recent_completed,'hands-recent-table']
+      ]) {{
+        const before=rows[0];
+        rows[0]={{...before,ok:false,status:'failed',last_status:'failed',result_unconfirmed:true}};
+        await App.views.handsTab();
+        assert($(table).textContent.includes('结果未确认'),'uncertain outcome in '+table);
+        assert($(table).textContent.includes('核对执行记录'),'check before retry in '+table);
+        rows[0]={{...rows[0],result_unconfirmed:false,not_submitted:true}};
+        await App.views.handsTab();
+        assert($(table).textContent.includes('未提交执行'),'preparation failure in '+table);
+        rows[0]={{...rows[0],result_unconfirmed:false,error:'',last_error:'',
+          not_submitted:false,last_summary:'旧执行结果',summary:'旧执行结果'}};
+        await App.views.handsTab();
+        assert(!$(table).textContent.includes('旧执行结果'),'stale summary for failure in '+table);
+        rows[0]=before;
+      }}
+      statusResponse.radar_topics[0].previous_run_active=true;
+      await App.views.handsTab();
+      assert($('hands-topics-table').textContent.includes('旧巡查'),'superseded run not marked');
+      assert(findButtons($('hands-topics-table')).find(b=>b.textContent==='立即运行').disabled);
+      delete statusResponse.radar_topics[0].previous_run_active;
+      await App.views.handsTab();
 
       // 2. Topic row actions: edit (daily w/ interval_minutes:0), toggle, run, delete
       const topicBtns = findButtons($('hands-topics-table'));
@@ -932,6 +1289,306 @@ def test_hands_admin_ui_js_runtime() -> None:
       assert(upsertCall.data.run_time === '10:30', 'run_time sent');
       assert(upsertCall.data.interval_minutes === undefined, 'unused interval omitted');
       assert(upsertCall.data.run_immediately === true, 'run_immediately sent');
+      assert($('notice-text').textContent.includes('已保存'), 'successful save must be confirmed');
+      assert($('notice-text').textContent.includes('已加入执行队列'), 'confirmed initial run');
+
+      // A live plugin can be disabled. Persist edits without asking it to run.
+      const topicButton = label => findButtons($('hands-topics-table'))
+        .find(b => b.textContent === label);
+      const saveForm = async () => {{
+        $('hands-topic-form').dispatch('submit', {{ submitter: $('hands-topic-submit') }});
+        await flush();
+      }};
+      topicButton('编辑').dispatch('click');
+      $('hands-topic-run-now').checked = true;
+      statusResponse.enabled = false;
+      await App.views.handsTab();
+      assert(topicButton('立即运行').disabled, 'module switch blocks forced runs');
+      assert($('hands-topic-run-now').disabled, 'module switch blocks initial runs');
+      assert(!$('hands-topic-run-now').checked, 'stale immediate run request must be cleared');
+      assert(!$('hands-topic-submit').disabled, 'disabled plugin can still save edits');
+      await saveForm();
+      const savedOnly = apiCalls.filter(c => c.path === 'hands/topics').at(-1);
+      assert(savedOnly.data.run_immediately === false, 'save should leave the scheduler idle');
+
+      const liveApi = App.core.api;
+      let finishStatus;
+      App.core.api = async (path, ...args) => {{
+        const d = await liveApi(path, ...args);
+        if (path !== 'hands/status') return d;
+        return new Promise(resolve => {{finishStatus = () => resolve(d);}});
+      }};
+      const staleRead = App.views.handsTab();
+      await flush();
+      statusResponse.enabled = true;
+      App.views.setHandsEnabled(true);
+      finishStatus();
+      await staleRead;
+      App.core.api = liveApi;
+      assert(!topicButton('立即运行').disabled, 'run restored after re-enabling');
+      assert(!$('hands-topic-run-now').disabled, 'initial run restored after re-enabling');
+      // Switching the module rerenders the page. A pending save must keep
+      // its lock, and its response must never discard a newer draft.
+      topicButton('编辑').dispatch('click');
+      let finishSave,posts=0;
+      App.core.api = async (path, ...args) => {{
+        if(path !== 'hands/topics')return liveApi(path, ...args);
+        posts++;
+        return new Promise(resolve => {{finishSave=()=>resolve({{ok:true}});}});
+      }};
+      await saveForm();
+      App.views.setHandsEnabled(false);
+      assert($('hands-topic-submit').disabled, 'module redraw must keep save locked');
+      $('hands-topic-goal').value = '编辑中的新目标';
+      $('hands-topic-form').dispatch('input');
+      await saveForm();
+      assert(posts === 1, 'duplicate submission while the first save is pending');
+      statusResponse.online = false;
+      finishSave();
+      await flush();
+      assert($('hands-topic-goal').value === '编辑中的新目标', 'late save overwrote edits');
+      assert($('hands-topic-details').open, 'new draft must stay visible');
+      assert($('hands-topic-submit').disabled, 'offline after save must stay locked');
+      statusResponse.online = true;
+      App.core.api = liveApi;
+      await App.views.handsTab();
+      assert(!$('hands-topic-submit').disabled, 'reconnected after save');
+      assert(App.core.isFormDirty('hands-topic-form'), 'keep edits typed during save marked dirty');
+      confirmAnswer=false;
+      topicButton('编辑').dispatch('click');
+      await flush();
+      assert(confirmCalls.at(-1).msg.includes('未保存'), 'confirm before replacing unsaved topic');
+      assert($('hands-topic-goal').value==='编辑中的新目标', 'switch cancelled, draft intact');
+      $('hands-topic-reset').dispatch('click');
+      await flush();
+      assert($('hands-topic-goal').value==='编辑中的新目标', 'cancel reset keeps draft');
+      confirmAnswer=true;
+      for (const [response, expected] of [
+        [{{ok:true, queued:false, reason:'hands_busy'}}, ['已保存','未入队','并发']],
+        [{{ok:true, queued:false, reason:'previous_run_active',
+          topic:{{previous_run_active:true}}}}, ['已保存','未入队','旧']],
+        [{{ok:true}}, ['已保存','未确认']]
+      ]) {{
+        saved = response;
+        topicButton('编辑').dispatch('click');
+        await flush();
+        $('hands-topic-run-now').checked = true;
+        await saveForm();
+        const msg = $('notice-text').textContent;
+        assert(expected.every(word => msg.includes(word)), 'wrong queue feedback: '+msg);
+      }}
+      saved={{ok:true,topic:{{previous_run_active:true}}}};
+      topicButton('编辑').dispatch('click');
+      await flush();
+      $('hands-topic-run-now').checked=false;
+      await saveForm();
+      const scheduleNotice=$('notice-text').textContent;
+      assert(scheduleNotice.includes('旧巡查')&&!scheduleNotice.includes('未入队'),scheduleNotice);
+      saved={{ok:true}};
+
+      // Planner subscriptions have a different destination and manual previews.
+      const radar = statusResponse.radar_topics[0];
+      radar.reply_scope = '';
+      await App.views.handsTab();
+      assert($('hands-topics-table').textContent.includes('未指定推送目标'), 'legacy no target');
+      topicButton('编辑').dispatch('click');
+      await flush();
+      $('hands-topic-run-time').value='08:30';
+      confirmAnswer=false;
+      const beforeLegacy=apiCalls.filter(c=>c.path==='hands/topics').length;
+      await saveForm();
+      assert(apiCalls.filter(c=>c.path==='hands/topics').length===beforeLegacy,
+        'do not silently route an unassigned topic to the default owner');
+      assert(confirmCalls.at(-1).msg.includes('Owner 私聊（QQ）'),'name the new recipient');
+      confirmAnswer=true;
+      $('hands-topic-reset').dispatch('click');
+      await flush();
+      radar.planner_owned = true;
+      await App.views.handsTab();
+      assert($('hands-topics-table').textContent.includes('规划器私有待办'), 'planner audience');
+      assert(topicButton('预览运行'), 'planner admin runs are previews');
+      topicButton('预览运行').dispatch('click');
+      await flush();
+      const guard = apiCalls.filter(c=>c.path.endsWith('/run')).at(-1).data;
+      assert(guard.expected_planner_owned && guard.expected_reply_scope==='',
+        'preview must be bound to the displayed planner subscription');
+      topicButton('编辑').dispatch('click');
+      $('hands-topic-title').value = '调整后的标题';
+      confirmAnswer = false;
+      const countPosts = () => apiCalls.filter(c=>c.path==='hands/topics').length;
+      const priorSaves = countPosts();
+      await saveForm();
+      assert(countPosts()===priorSaves, 'must not change planner destination on cancel');
+      assert(confirmCalls.at(-1).msg.includes('Owner 私聊（QQ）'), 'explain actual destination');
+      assert($('hands-topic-title').value==='调整后的标题', 'cancel preserves draft');
+      confirmAnswer = true;
+      let fresh;
+      App.core.api = async (path,...args) => {{
+        const result = await liveApi(path,...args);
+        if(path!=='hands/status')return result;
+        return new Promise(resolve=>{{fresh=()=>resolve(result);}});
+      }};
+      await saveForm();
+      assert(topicButton('预览运行').disabled, 'old target must stay locked after save');
+      assert(topicButton('编辑').disabled, 'stale audience must not refill the form');
+      App.core.api = liveApi;
+      fresh();
+      await flush();
+      const post = apiCalls.filter(c=>c.path==='hands/topics').at(-1);
+      assert(countPosts()===priorSaves+1 && post.data.reply_scope==='owner:20000',
+        'confirmed target');
+      assert(!('planner_owned' in post.data), 'admin cannot grant planner ownership');
+
+      // The POST succeeded, but the refreshed list is unavailable. A schedule-only
+      // edit must never copy the previous audience or goal into the next POST.
+      radar.planner_owned=false;
+      radar.reply_scope='onebot:40000';
+      await App.views.handsTab();
+      topicButton('编辑').dispatch('click');
+      $('hands-topic-scope').value='owner:20000';
+      $('hands-topic-goal').value='仅私聊推送';
+      $('hands-topic-form').dispatch('input');
+      App.core.api = async (path,...args) => {{
+        if(path==='hands/status')throw Error('HTTP 503');
+        return liveApi(path,...args);
+      }};
+      await saveForm();
+      assert($('notice-text').textContent.includes('已保存'), 'confirm save despite refresh error');
+      for (const name of ['编辑','暂停','立即运行','删除']) {{
+        assert(topicButton(name).disabled, 'disable stale '+name);
+      }}
+      topicButton('编辑').dispatch('click');
+      assert(!$('hands-topic-scope').value, 'never restore the previous group');
+      const committed=countPosts();
+      $('hands-topic-key').value=radar.topic_key;
+      $('hands-topic-goal').value='再次尝试';
+      await saveForm();
+      assert(countPosts()===committed, 'block same-key save until status confirms it');
+      App.core.api=liveApi;
+      radar.reply_scope='owner:20000';
+      radar.goal='仅私聊推送';
+      await App.views.handsTab();
+      assert(!topicButton('编辑').disabled, 'fresh row is editable again');
+      topicButton('编辑').dispatch('click');
+      await flush();
+      assert($('hands-topic-scope').value==='owner:20000', 'fresh scope');
+      assert($('hands-topic-goal').value===radar.goal, 'fresh goal');
+
+      // The server has accepted the group destination. Returning to the original
+      // owner while awaiting its response is now an unsaved, private change.
+      const scopeInput = $('hands-topic-scope');
+      scopeInput.value='onebot:40000';
+      $('hands-topic-form').dispatch('input');
+      App.core.api = async (path,...args) => {{
+        if(path!=='hands/topics')return liveApi(path,...args);
+        return new Promise(resolve=>{{finishSave=()=>resolve({{ok:true, topic:radar}});}});
+      }};
+      await saveForm();
+      scopeInput.value='owner:20000';
+      $('hands-topic-form').dispatch('input');
+      radar.reply_scope='onebot:40000';
+      finishSave();
+      await flush();
+      App.core.api=liveApi;
+      assert(scopeInput.value==='owner:20000'&&App.core.isFormDirty('hands-topic-form'),
+        'the new baseline must be the submitted destination');
+
+      // Pausing or deleting this subscription must not be silently undone by
+      // submitting an older editor that still has the enabled box checked.
+      const beforeConflict=countPosts();
+      confirmAnswer=false;
+      radar.enabled=false;
+      await App.views.handsTab();
+      await saveForm();
+      assert(countPosts()===beforeConflict && confirmCalls.at(-1).msg.includes('启用自动调度'),
+        'warn before re-enabling a paused topic');
+      statusResponse.radar_topics=[];
+      await App.views.handsTab();
+      await saveForm();
+      assert(countPosts()===beforeConflict && confirmCalls.at(-1).msg.includes('重新创建'),
+        'warn before restoring a deleted topic');
+      confirmAnswer=true;
+      await saveForm();
+      assert(countPosts()===beforeConflict+1, 'deliberate restore allowed');
+      statusResponse.radar_topics=[radar];
+      radar.enabled=true;
+      await App.views.handsTab();
+
+      // A manually entered key also replaces an existing topic. A pending
+      // pause must take precedence even before the list has been refreshed.
+      confirmAnswer=false;
+      $('hands-topic-key').value=radar.topic_key;
+      $('hands-topic-goal').value='新输入的目标';
+      $('hands-topic-form').dispatch('input');
+      await saveForm();
+      assert(confirmCalls.at(-1).msg.includes('覆盖最新设置'),'warn on duplicate key');
+      assert(countPosts()===beforeConflict+1,'duplicate key was not confirmed');
+      confirmAnswer=true;
+      let finishPause;
+      App.core.api=async(path,...args)=>{{
+        if(!path.endsWith('/toggle'))return liveApi(path,...args);
+        return new Promise(resolve=>{{finishPause=()=>resolve({{ok:true}});}});
+      }};
+      topicButton('暂停').dispatch('click');
+      await flush();
+      await saveForm();
+      assert(countPosts()===beforeConflict+1,'do not race an outstanding pause');
+      assert($('notice-text').textContent.includes('正在更新'),'explain pending change');
+      App.core.api=liveApi;
+      finishPause();
+      await flush();
+      $('hands-topic-reset').dispatch('click');
+      await flush();
+
+      // An accepted initial run is a one-shot choice. Only a fresh user
+      // selection during the request should carry over into the next draft.
+      for (const rechecked of [false,true]) {{
+        topicButton('编辑').dispatch('click');
+        await flush();
+        const form=$('hands-topic-form'),check=$('hands-topic-run-now');
+        check.checked=true;
+        form.dispatch('change',{{target:check}});
+        App.core.api=async(path,...args)=>{{
+          if(path!=='hands/topics')return liveApi(path,...args);
+          return new Promise(resolve=>{{
+            finishSave=()=>resolve({{ok:true,queued:true,topic:radar}});
+          }});
+        }};
+        await saveForm();
+        $('hands-topic-goal').value='下一次要保存的内容';
+        form.dispatch('input',{{target:$('hands-topic-goal')}});
+        if(rechecked)for(const selected of [false,true]){{
+          check.checked=selected;
+          form.dispatch('change',{{target:check}});
+        }}
+        finishSave();
+        await flush();
+        App.core.api=liveApi;
+        assert(check.checked===rechecked,'consume only the submitted run request');
+        assert(App.core.isFormDirty('hands-topic-form'),'the continued draft must stay dirty');
+        $('hands-topic-reset').dispatch('click');
+        await flush();
+      }}
+
+      statusResponse.topic_preconditions=true;
+      radar.editable=false;
+      await App.views.handsTab();
+      for(const label of ['编辑','暂停','立即运行','删除']){{
+        assert(topicButton(label).disabled, 'no unguarded write for missing version: '+label);
+      }}
+      radar.edit_revision='a'.repeat(24);
+      await App.views.handsTab();
+      assert(topicButton('编辑').disabled&&!topicButton('删除').disabled, 'masked controls');
+      assert(topicButton('立即运行').disabled&&!topicButton('暂停').disabled,
+        'only allow pausing masked topics');
+      radar.enabled=false;
+      await App.views.handsTab();
+      assert(topicButton('恢复').disabled,'do not resume masked topics');
+      topicButton('删除').dispatch('click');
+      await flush();
+      const guardedDelete=apiCalls.filter(c=>c.method==='DELETE').at(-1);
+      assert(guardedDelete.opts?.extraHeaders?.['If-Match']==='"'+radar.edit_revision+'"',
+        'a masked topic still requires a matching version');
 
       // 4. Task close button (archive + delete_session)
       const taskBtns = findButtons($('hands-tasks-table'));
@@ -945,6 +1602,25 @@ def test_hands_admin_ui_js_runtime() -> None:
         ),
         'archive click must POST close with delete_session:false'
       );
+      assert($('notice-text').textContent.includes('未确认工单是否已关闭'), 'missing close ack');
+      for (const [result, msg] of [
+        [new Error('task_dispatching'),'正在派发，尚未关闭'],
+        [{{session_cleaned:false, deleted:false}},'未确认 Hermes 会话是否已删除'],
+        [{{session_cleaned:true, deleted:false}},'未确认 Hermes 会话是否已删除'],
+        [{{session_cleaned:true, deleted:true}},'并删除会话'],
+      ]) {{
+        App.core.api = async (path,...args)=>{{
+          if(!path.endsWith('/close'))return liveApi(path,...args);
+          assert(args[1].delete_session===true,'delete click must request deletion');
+          if(result instanceof Error)throw result;
+          return {{status:'done',reason:'closed',details:result}};
+        }};
+        findButtons($('hands-tasks-table')).find(b=>b.textContent==='删除会话').dispatch('click');
+        await flush();
+        const outcome = $('notice-text').textContent;
+        assert(outcome.includes(msg), 'close outcome: '+outcome);
+      }}
+      App.core.api = liveApi;
 
       // 5. Offline graceful rendering
       loadModuleOffline = true;
@@ -971,9 +1647,13 @@ def test_hands_admin_ui_js_runtime() -> None:
       assert($('hands-tasks-table').children.length === 0, 'logout clears tasks table');
       assert($('hands-recent-table').children.length === 0, 'logout clears recent table');
       assert($('hands-status-note').textContent === '', 'logout clears note');
+      assert($('hands-topic-submit').disabled, 'logout locks the previous plugin session');
+      if (typeof print === 'function') print('HANDS_UI_OK');
+      else console.log('HANDS_UI_OK');
     }})().catch(err => {{
       console.error(err && err.stack || String(err));
       process.exit(1);
     }});
     """
-    run_js_harness(harness, cwd=REPO_ROOT)
+    proc = run_js_harness(harness, cwd=REPO_ROOT)
+    assert proc.returncode == 0 and "HANDS_UI_OK" in proc.stdout, proc.stderr or proc.stdout

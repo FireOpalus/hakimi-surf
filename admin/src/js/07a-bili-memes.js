@@ -34,11 +34,6 @@ function mapMemeError(err){
   if(code.startsWith('HTTP 413'))return memeErrorLabels['HTTP 413'];
   return msg;
 }
-function checkFormDirty(formId){
-  if(App.core.isFormDirty)return Boolean(App.core.isFormDirty&&App.core.isFormDirty(formId));
-  const form=typeof formId==='string'?$(formId):formId;
-  return Boolean(form&&App.core.dirtyRegistry?.get(form)?.dirty);
-}
 
 const BILI_QR_MAX_RETRIES=3;
 let biliQrTimer=null,biliQrKey='',biliQrPolling=false,biliQrPaused=false,biliQrRetries=0;
@@ -127,9 +122,25 @@ function parseBiliInt(id,fallback,min,max,label){
   if(!Number.isInteger(n)||n<min||n>max)throw Error(label+'须为 '+min+'～'+max+' 的整数');
   return n;
 }
+// 保存后的重读使同一接口此前的结果失效。巡逻、看片、关注和草稿互不干扰。
+const biliReads=new Map();
+async function readBili(path){
+  const id=Symbol();
+  biliReads.set(path,id);
+  let result;
+  try{result=await api(path);}catch(err){if(biliReads.get(path)===id)throw err;}
+  return App.core.token&&biliReads.get(path)===id?result:null;
+}
+const fillPatrol=App.core.createConfigLoader('bili-policy',['bili-reset'],c=>{
+  for(const [id,k,def] of BILI_BOOL_FIELDS)$(id).checked=def?c[k]!==false:Boolean(c[k]);
+  for(const [id,k,def] of BILI_INT_FIELDS)$(id).value=String(c[k]??def);
+  $('bili-folder').value=c.favorite_folder_id||'';
+  $('bili-owner-uid').value=c.owner_bili_uid||'';
+  syncBiliPolicyDeps();
+});
 async function biliAccount(opts={}){
   let d;
-  try{d=await api('bili-account');}catch(err){
+  try{d=await readBili('bili-account');}catch(err){
     if(err?.name!=='AbortError'&&App.core.token){
       const msg=err?.message||String(err);
       text('bili-state','B 站账号状态加载失败：'+msg);
@@ -137,16 +148,9 @@ async function biliAccount(opts={}){
     }
     throw err;
   }
-  if(!App.core.token)return;
-  const c=d.config||d.policy||{},h=d.watch_history_counts||{},rf=d.cookie_refresh||{};
-  if(opts.forceConfig||!checkFormDirty('bili-policy')){
-    for(const [id,k,def] of BILI_BOOL_FIELDS)$(id).checked=def?c[k]!==false:Boolean(c[k]);
-    for(const [id,k,def] of BILI_INT_FIELDS)$(id).value=String(c[k]??def);
-    $('bili-folder').value=c.favorite_folder_id||'';
-    $('bili-owner-uid').value=c.owner_bili_uid||'';
-    syncBiliPolicyDeps();
-    clearDirty('bili-policy');
-  }
+  if(!d)return;
+  const c=d.config||d.policy,h=d.watch_history_counts||{},rf=d.cookie_refresh||{};
+  fillPatrol(c,opts.forceConfig);
   const coinRaw=d.coin_balance,coinVal=(coinRaw===null||coinRaw===undefined||coinRaw==='')?null:Number(coinRaw);
   const coinText=Number.isFinite(coinVal)?(coinVal+' 枚'):'未知';
   const followedCount=Number.isFinite(Number(d.auto_followed_count))?Number(d.auto_followed_count):0;
@@ -163,25 +167,25 @@ async function biliAccount(opts={}){
   const rfLabel=biliRefreshLabels[rf.status]||rf.status||'未知';
   text('bili-refresh-state','Cookie 自动续期：'+rfLabel+(rf.last_check_at?' · 上次检查 '+dateTime(rf.last_check_at):'')+(rf.last_refreshed_at?' · 上次续期 '+dateTime(rf.last_refreshed_at):''));
   table('bili-runs',['触发来源','状态','时间','原因'],(d.recent_runs||[]).map(x=>[x.slot.startsWith('life-')?'世界引擎':x.slot.startsWith('manual')?'手动':x.slot,biliRunStatusLabels[x.status]||x.status,dateTime(x.created),x.reason||'—']),'暂无最近巡逻记录。');
-  await videoWatch(opts);
+  await videoWatch();
   await Promise.allSettled([biliFollows(),biliDrafts()]);
 }
 for(let n=1;n<=20;n++)$('video-watch-limit').add(new Option(n+' 次',String(n),n===3,n===3));
+const fillVideoWatch=App.core.createConfigLoader('video-watch-policy',['video-watch-reset'],c=>{
+  $('video-watch-enabled').checked=Boolean(c.enabled);
+  $('video-watch-seconds').value=String(c.max_seconds??180);
+  $('video-watch-limit').value=String(c.daily_limit??3);
+  $('video-watch-prefer-nas').checked=c.prefer_nas_media!==false;
+  $('video-watch-long-audio').checked=c.allow_long_audio_keyframes!==false;
+  $('video-watch-audio-seconds').value=String(c.max_audio_seconds??1800);
+  if($('video-watch-whisper-enabled'))$('video-watch-whisper-enabled').checked=c.colab_whisper_enabled!==false;
+  if($('video-watch-whisper-max-seconds'))$('video-watch-whisper-max-seconds').value=String(c.whisper_max_seconds??3600);
+  if($('video-watch-whisper-model'))$('video-watch-whisper-model').value=String(c.whisper_model||'large-v3-turbo');
+});
 async function videoWatch(opts={}){
-  const d=await api('bili-account/video-watch');if(!App.core.token)return;
-  const c=d.config||{};
-  if(opts.forceConfig||!checkFormDirty('video-watch-policy')){
-    $('video-watch-enabled').checked=Boolean(c.enabled);
-    $('video-watch-seconds').value=String(c.max_seconds??180);
-    $('video-watch-limit').value=String(c.daily_limit??3);
-    $('video-watch-prefer-nas').checked=c.prefer_nas_media!==false;
-    $('video-watch-long-audio').checked=c.allow_long_audio_keyframes!==false;
-    $('video-watch-audio-seconds').value=String(c.max_audio_seconds??1800);
-    if($('video-watch-whisper-enabled'))$('video-watch-whisper-enabled').checked=c.colab_whisper_enabled!==false;
-    if($('video-watch-whisper-max-seconds'))$('video-watch-whisper-max-seconds').value=String(c.whisper_max_seconds??3600);
-    if($('video-watch-whisper-model'))$('video-watch-whisper-model').value=String(c.whisper_model||'large-v3-turbo');
-    clearDirty('video-watch-policy');
-  }
+  const d=await readBili('bili-account/video-watch');if(!d)return;
+  const c=d.config;
+  fillVideoWatch(c,opts.forceConfig);
   const nasReady=Boolean(d.nas_media_ready);
   const whisperPending=Number.isFinite(Number(d.whisper_pending_count))?Number(d.whisper_pending_count):0;
   const whisperReady=Boolean(d.whisper_ready);
@@ -194,21 +198,26 @@ async function videoWatch(opts={}){
   text('video-watch-state','原片分析 '+(c.enabled?'已开启':'已关闭')+' · NAS 通道'+(nasReady?'就绪':'未就绪')+' · 配置来自 '+(cfgSourceLabels[d.source]||d.source)+' · 今日已尝试 '+(d.attempts_today??0)+' 次 · '+remaining+(whisperPending?' · Whisper 排队 '+whisperPending+' 条':'')+(d.remote_cleanup_pending?' · 远端文件待清理 '+d.remote_cleanup_pending+' 个（自动重试）':''));
   table('video-watch-attempts',['时间','视频','状态','原因'],(d.recent_attempts||[]).map(x=>[dateTime(x.created),x.bvid,videoStatusLabels[x.status]||x.status,d.reasons?.[x.reason]||x.reason||'—']),'暂无最近原片分析尝试记录。');
 }
-bindFormSubmit('video-watch-policy',async()=>{
+App.core.bindFormActions('video-watch-policy','video-watch-reset',async()=>{
   const seconds=parseBiliInt('video-watch-seconds',180,30,900,'原片最长时长'),audioSeconds=parseBiliInt('video-watch-audio-seconds',1800,60,3600,'纯音轨最长时长'),selected=$('video-watch-limit').value;
   const whisperMaxSeconds=$('video-watch-whisper-max-seconds')?parseBiliInt('video-watch-whisper-max-seconds',3600,900,7200,'Whisper 最长时长'):3600;
   const whisperModel=$('video-watch-whisper-model')?.value||'large-v3-turbo';
   const whisperEnabled=$('video-watch-whisper-enabled')?$('video-watch-whisper-enabled').checked:true;
+  const saved=App.core.captureFormSave('video-watch-policy');
   await api('bili-account/video-watch','PUT',{enabled:$('video-watch-enabled').checked,max_seconds:seconds,daily_limit:selected==='unlimited'?'unlimited':Number(selected),prefer_nas_media:$('video-watch-prefer-nas').checked,allow_long_audio_keyframes:$('video-watch-long-audio').checked,max_audio_seconds:audioSeconds,colab_whisper_enabled:whisperEnabled,whisper_max_seconds:whisperMaxSeconds,whisper_model:whisperModel});
-  notice('看片设置已保存并立即生效');await videoWatch({forceConfig:true});
-});
-$('video-watch-reset').addEventListener('click',e=>busy(e.target,async()=>{
+  saved();
+  notice('看片设置已保存并立即生效');await videoWatch();
+},async()=>{
   if(!(await confirmDialog('恢复 .env 中的原片分析设置？',{danger:true,confirmLabel:'恢复默认'})))return;
-  await api('bili-account/video-watch','DELETE');notice('看片设置已恢复 .env 初始值');await videoWatch({forceConfig:true});
-}));
+  const reset=App.core.captureFormReset('video-watch-policy');
+  const d=await api('bili-account/video-watch','DELETE');
+  reset();
+  if(d.config)fillVideoWatch(d.config);
+  notice('看片设置已恢复 .env 初始值');await videoWatch();
+});
 $('bili-refresh').addEventListener('click',e=>busy(e.target,async()=>{
   if(!(await confirmDiscardTabChanges('bili-account','刷新 B 站账号状态')))return;
-  await biliAccount({forceConfig:true});
+  await biliAccount();
 }));
 $('bili-qr-start').addEventListener('click',e=>busy(e.target,async()=>{
   stopBiliQr('正在生成 B 站登录二维码…');
@@ -228,24 +237,37 @@ $('bili-refresh-cookie').addEventListener('click',e=>busy(e.target,async()=>{
   else notice('Cookie 续期结果：'+(r.status||r.reason||'ok'));
   await biliAccount();
 }));
-bindFormSubmit('bili-credentials',async()=>{
+App.core.bindFormActions('bili-credentials','bili-clear',async()=>{
   const clearCooldown=$('bili-clear-cooldown').checked;
+  const saved=App.core.captureFormSave('bili-credentials',{writeOnly:true});
   await api('bili-account/credentials','POST',{sessdata:$('bili-sessdata').value.trim(),bili_jct:$('bili-jct').value.trim(),buvid3:$('bili-buvid3').value.trim(),buvid4:$('bili-buvid4').value.trim(),refresh_token:$('bili-refresh-token').value.trim(),clear_cooldown:clearCooldown});
-  for(const id of ['bili-sessdata','bili-jct','bili-buvid3','bili-buvid4','bili-refresh-token'])$(id).value='';
-  $('bili-clear-cooldown').checked=false;clearDirty('bili-credentials');
+  saved();
   notice(clearCooldown?'凭证已加密保存并解除 12 小时冷却':'凭证已加密保存；原有风控冷却继续有效');
   await biliAccount();
+},async()=>{
+  if(!(await confirmDialog('清除保存的 B 站凭证，停止账号巡逻？',{danger:true,confirmLabel:'清除凭证'})))return;
+  const saved=App.core.captureFormSave('bili-credentials',{writeOnly:true});
+  await api('bili-account/credentials','POST',{clear:true});saved();notice('已清除保存的 B 站凭证');await biliAccount();
 });
-bindFormSubmit('bili-policy',async()=>{
+App.core.bindFormActions('bili-policy','bili-reset',async()=>{
   const ownerUid=$('bili-owner-uid').value.trim();
   if(ownerUid&&!BILI_UID_RE.test(ownerUid))throw Error('Owner B 站 UID 须为 1～20 位正整数');
   if($('bili-owner-dm-reply').checked&&(!BILI_UID_RE.test(ownerUid)||!$('bili-owner-dm-watch').checked))throw Error('开启 Owner B 站私信回复前须填写 Owner UID 并启用私信投喂');
   const payload={favorite_folder_id:$('bili-folder').value.trim(),owner_bili_uid:ownerUid};
   for(const [id,k] of BILI_BOOL_FIELDS)payload[k]=$(id).checked;
   for(const [id,k,def,min,max,lbl] of BILI_INT_FIELDS)payload[k]=parseBiliInt(id,def,min,max,lbl);
+  const saved=App.core.captureFormSave('bili-policy');
   await api('bili-account','PUT',payload);
+  saved();
   notice('小号巡逻与全套策略已保存');
-  await biliAccount({forceConfig:true});
+  await biliAccount();
+},async()=>{
+  if(!(await confirmDialog('恢复 B 站小号巡逻的 .env 初始设置？',{danger:true,confirmLabel:'恢复 .env 设置'})))return;
+  const reset=App.core.captureFormReset('bili-policy',{sync:syncBiliPolicyDeps});
+  const d=await api('bili-account','DELETE');
+  reset();
+  if(d.config||d.policy)fillPatrol(d.config||d.policy);
+  notice('小号巡逻设置已恢复 .env 初始值');await biliAccount();
 });
 $('bili-check-inbox').addEventListener('click',e=>busy(e.target,async()=>{
   text('bili-inbox-result','正在检查 B 站私信投喂与消息中心…');
@@ -254,24 +276,16 @@ $('bili-check-inbox').addEventListener('click',e=>busy(e.target,async()=>{
   const c=r.inbox_counts||{},msg='投喂视频 '+(r.owner_dm_videos??0)+' 条 · 回复 '+(c.reply??0)+' / @ '+(c.at??0)+' / 赞 '+(c.like??0)+(r.summary?' · '+r.summary:'');
   text('bili-inbox-result',msg);notice('B 站消息检查完成：'+msg);
 }));
-$('bili-clear').addEventListener('click',e=>busy(e.target,async()=>{
-  if(!(await confirmDialog('清除保存的 B 站凭证，停止账号巡逻？',{danger:true,confirmLabel:'清除凭证'})))return;
-  await api('bili-account/credentials','POST',{clear:true});for(const id of ['bili-sessdata','bili-jct','bili-buvid3','bili-buvid4','bili-refresh-token'])$(id).value='';$('bili-clear-cooldown').checked=false;clearDirty('bili-credentials');notice('已清除保存的 B 站凭证');await biliAccount();
-}));
-$('bili-reset').addEventListener('click',e=>busy(e.target,async()=>{
-  if(!(await confirmDialog('恢复 B 站小号巡逻的 .env 初始设置？',{danger:true,confirmLabel:'恢复 .env 设置'})))return;
-  await api('bili-account','DELETE');notice('小号巡逻设置已恢复 .env 初始值');await biliAccount({forceConfig:true});
-}));
 for(const [id,action] of [['bili-test','test'],['bili-run','run']]){
   $(id).addEventListener('click',e=>busy(e.target,async()=>{notice('正在执行，低频请求可能需要一些时间…');const r=await api('bili-account/'+action,'POST',undefined,{timeout:180000});notice('小号巡逻：'+r.status+(r.reason?' · '+r.reason:''));await biliAccount();}));
 }
 async function biliFollows(){
   let d;
-  try{d=await api('bili-account/follows');}catch(err){
+  try{d=await readBili('bili-account/follows');}catch(err){
     if(err?.name!=='AbortError'&&App.core.token)$('bili-follows-table').replaceChildren(el('p','自主关注列表加载失败：'+(err?.message||err),'empty-state error'));
     throw err;
   }
-  if(!App.core.token)return;
+  if(!d)return;
   const items=Array.isArray(d?.items)?d.items:[],total=Number.isFinite(Number(d?.total))?Number(d.total):items.length,maxTotal=Number.isFinite(Number(d?.max_total))?Number(d.max_total):20;
   text('bili-follows-summary','已关注：'+total+' / '+maxTotal);
   table('bili-follows-table',['UP 主','MID','理由','来源 BV','时间','状态','操作'],items.map(x=>{
@@ -353,11 +367,11 @@ function renderBiliDrafts(){
 }
 async function biliDrafts(){
   let d;
-  try{d=await api('bili-account/drafts');}catch(err){
+  try{d=await readBili('bili-account/drafts');}catch(err){
     if(err?.name!=='AbortError'&&App.core.token){clearDraftPreviews();$('bili-drafts-list').replaceChildren(el('p','动态草稿队列加载失败：'+(err?.message||err),'empty-state error'));}
     throw err;
   }
-  if(!App.core.token)return;
+  if(!d)return;
   draftCacheItems=Array.isArray(d?.items)?d.items:[];
   const pending=Number.isFinite(Number(d?.pending_count))?Number(d.pending_count):draftCacheItems.filter(x=>x.status==='pending_approval').length;
   text('bili-drafts-summary','待审批：'+pending);
@@ -378,9 +392,19 @@ async function fileToBase64(file){
     reader.readAsDataURL(file);
   });
 }
+let composerRevision=0;
+$('bili-draft-compose').addEventListener('input',()=>{composerRevision++;});
 function renderDraftPicked(){
+  composerRevision++;
   const box=$('bili-draft-picked');box.replaceChildren();
   draftPickedFiles.forEach((f,idx)=>{box.append(el('span',[el('span',(f.name||'图片')+' · '+Math.max(1,Math.ceil((f.size||0)/1024))+' KiB'),button('移除',()=>{draftPickedFiles.splice(idx,1);renderDraftPicked();},'secondary')],'bili-draft-picked-item'));});
+  App.core.syncFormDirty('bili-draft-compose',draftPickedFiles.length>0);
+}
+function resetDraftComposer(){
+  composerRevision++;
+  $('bili-draft-text').value='';$('bili-draft-topic').value='';$('bili-draft-images').value='';
+  draftPickedFiles=[];
+  $('bili-draft-picked').replaceChildren();
 }
 $('bili-draft-images').addEventListener('change',e=>{
   let skipped=0;
@@ -391,8 +415,9 @@ $('bili-draft-images').addEventListener('change',e=>{
   e.target.value='';renderDraftPicked();
   if(skipped)notice('已跳过 '+skipped+' 张超限或不支持格式的图片（最多 4 张 jpg/png/webp，单张 ≤ 5 MiB）',true);
 });
-$('bili-draft-clear').addEventListener('click',()=>{$('bili-draft-text').value='';$('bili-draft-topic').value='';$('bili-draft-images').value='';draftPickedFiles=[];renderDraftPicked();clearDirty('bili-draft-compose');});
+$('bili-draft-clear').addEventListener('click',()=>{resetDraftComposer();clearDirty('bili-draft-compose');});
 bindFormSubmit('bili-draft-compose',async()=>{
+  const revision=composerRevision;
   const bodyText=$('bili-draft-text').value.trim();
   if(!bodyText)throw Error('请输入动态正文');
   if(bodyText.length>500)throw Error('动态正文不能超过 500 字');
@@ -400,12 +425,19 @@ bindFormSubmit('bili-draft-compose',async()=>{
   for(const f of draftPickedFiles.slice(0,BILI_DRAFT_MAX_IMAGES)){
     const mime=/^image\/(?:jpeg|png|webp)$/i.test(f.type||'')?f.type.toLowerCase():'image/jpeg';
     images.push({data_b64:await fileToBase64(f),mime_type:mime});
+    // 读图期间可能已放弃草稿、退出或开始编辑另一份，不能再提交旧内容。
+    if(composerRevision!==revision){
+      if(App.core.isFormDirty('bili-draft-compose'))notice('读取图片期间草稿已修改，本次未提交，请重新创建。',true);
+      return;
+    }
   }
   const payload={text:bodyText,...(topic?{topic_hint:topic}:{}),...(images.length?{images}:{})};
   await api('bili-account/drafts','POST',payload,{timeout:60000});
-  $('bili-draft-text').value='';$('bili-draft-topic').value='';$('bili-draft-images').value='';
-  draftPickedFiles=[];renderDraftPicked();clearDirty('bili-draft-compose');
-  notice('动态草稿已创建并进入待审批队列');await biliDrafts();
+  if(composerRevision===revision){
+    resetDraftComposer();clearDirty('bili-draft-compose');
+  }
+  notice(App.core.isFormDirty('bili-draft-compose')?'上一份动态草稿已进入待审批队列，当前修改尚未提交。':'动态草稿已创建并进入待审批队列');
+  await biliDrafts();
 });
 
 let memeGeneration=0;
@@ -671,14 +703,17 @@ bindFormSubmit('meme-upload',async()=>{
 
 trackDirty('bili-credentials','B 站小号凭证');
 trackDirty('bili-policy','小号巡逻设置');
+App.core.registerDiscardHandler('bili-policy',syncBiliPolicyDeps);
 trackDirty('video-watch-policy','原片分析设置');
 trackDirty('bili-draft-compose','新建动态草稿');
+App.core.registerDiscardHandler('bili-draft-compose',resetDraftComposer);
 
 onLogout(()=>{
+  biliReads.clear();
   stopBiliQr('');
   clearDraftPreviews();
   draftCacheItems=[];
-  draftPickedFiles=[];
+  resetDraftComposer();
   clearMemePreviews(true);
   clearMemeQueue();
   memeLimits={...DEFAULT_MEME_LIMITS};

@@ -1,5 +1,5 @@
 ((App)=>{
-const {$,text,el,hideNotice,updatePageDirtyBadge,isTabDirty,runDiscardHandlers,abortTabRequests,onLogout,bindFormSubmit}=App.core;
+const {$,text,el,hideNotice,updatePageDirtyBadge,isTabDirty,abortTabRequests,onLogout,bindFormSubmit}=App.core;
 const api=(...a)=>App.core.api(...a),busy=(...a)=>App.core.busy(...a),notice=(...a)=>App.core.notice(...a),confirmDiscardTabChanges=(...a)=>App.core.confirmDiscardTabChanges(...a);
 
 const tabLoaders={
@@ -203,7 +203,6 @@ async function navigate(key,{focusContent=false,heading=null,fromHash=false,repl
       if(fromHash&&!sameTab)App.actions.syncHash(App.core.tab,false);
       return;
     }
-    runDiscardHandlers(prevTab);
   }
   const visit=++lastVisit;
   const drawerOpen=$('sidebar').classList.contains('open');
@@ -440,7 +439,6 @@ $('reload-modules').addEventListener('click',()=>navigate('modules'));
 $('refresh-module').addEventListener('click',async()=>{
   const curTab=App.core.tab;
   if(!(await confirmDiscardTabChanges(curTab,'刷新模块状态')))return;
-  runDiscardHandlers(curTab);
   await navigate(curTab);
 });
 function handleDataActionClick(b){

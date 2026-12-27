@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Literal, NoReturn
+from typing import Annotated, Any, Literal, NoReturn
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from hakimi_plugin_sdk.hands_results import annotate_hands_result
+
 from .admin_common import body, domain_lock, service
+from .hands_bridge import hidden_hands_text, mask_hands_history
+from .plugin_bus import _sanitize_payload
 from .security import Rejected, authorize
 from .social import RecipientResolver, allowlisted_proactive_groups, owner_target_candidates
 from .social_speak import resolve_social_message
@@ -18,6 +22,7 @@ router = APIRouter(prefix="/admin/api/hands")
 
 ScheduleKind = Literal["interval", "daily", "weekly"]
 ModelTier = Literal["fast", "standard", "deep", "max"]
+TopicRevision = Annotated[str, Field(pattern=r"^(?:missing|[0-9a-f]{24})$")]
 
 _TOPIC_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}\Z")
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{1,39}\Z")
@@ -75,6 +80,7 @@ class HandsTopicUpsertBody(BaseModel):
     weekday: int | None = Field(default=None, ge=0, le=6)
     model_tier: ModelTier = "standard"
     reply_scope: str = Field(default="", max_length=128)
+    expected_revision: TopicRevision | None = None
     enabled: bool = True
     run_immediately: bool = False
 
@@ -133,6 +139,7 @@ class HandsTopicToggleBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     enabled: bool
+    expected_revision: TopicRevision | None = None
 
 
 class HandsTopicRunBody(BaseModel):
@@ -141,6 +148,9 @@ class HandsTopicRunBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     force: bool = True
+    expected_reply_scope: str | None = Field(default=None, max_length=128)
+    expected_planner_owned: bool | None = None
+    expected_revision: TopicRevision | None = None
 
 
 def _hands_module(svc: Any) -> Any:
@@ -302,6 +312,86 @@ def _offline_status_payload(
     }
 
 
+_CTRL_OR_BIDI_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+
+
+def _restore_topic_fields(source, row, settings):
+    if not isinstance(source, dict) or not isinstance(row, dict):
+        return
+    for field, limit in (("goal", 800), ("title", 60)):
+        value = source.get(field)
+        if not isinstance(value, str):
+            continue
+        if (
+            source.get("editable") is False
+            or len(value) > limit
+            or hidden_hands_text(value, settings)
+        ):
+            # A title or report can contain a shortened copy of the goal.
+            row.update(
+                goal="[已隐去]", title="[已隐去]", last_summary="", last_error="", editable=False
+            )
+            return
+        # The form uses DOM .value / textContent. Strip control/BiDi chars
+        # without HTML escaping so schedule-only edits preserve literal text.
+        cleaned = _CTRL_OR_BIDI_RE.sub("", value)
+        if field == "title":
+            cleaned = cleaned.replace("\r", " ").replace("\n", " ")
+        row[field] = cleaned
+
+
+async def _topic_rpc(mod, settings, method: str, params: dict, *, rpc_timeout: float = 15.0):
+    """Apply identical field protection to snapshots and mutation replies."""
+    read = getattr(mod, "call_raw_rpc", None)
+    if not callable(read):
+        read = mod.call_custom_rpc
+    raw = await read(method, params, timeout=rpc_timeout)
+    if not isinstance(raw, dict):
+        return {}
+    for key in ("active_tasks", "recent_completed", "topics", "radar_topics"):
+        items = raw.get(key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    mask_hands_history(item, settings)
+                    annotate_hands_result(item)
+    if isinstance(raw.get("topic"), dict):
+        mask_hands_history(raw["topic"], settings)
+        annotate_hands_result(raw["topic"])
+    view = _sanitize_payload(raw, settings)
+    _restore_topic_fields(raw.get("topic"), view.get("topic"), settings)
+    topics = raw.get("radar_topics")
+    if isinstance(topics, list):
+        for source, row in zip(topics, view.get("radar_topics", []), strict=False):
+            _restore_topic_fields(source, row, settings)
+    return view
+
+
+async def _guard_topic_launch(mod, svc, params: dict) -> None:
+    # Older subscriptions may contain a configured secret known only to
+    # the host. Bind the check to the exact revision the plugin will use.
+    snapshot = await _topic_rpc(mod, svc.s, "hands.tasks.list", {})
+    for row in snapshot.get("radar_topics") or ():
+        if not isinstance(row, dict) or row.get("topic_key") != params["topic_key"]:
+            continue
+        if snapshot.get("topic_preconditions"):
+            version = row.get("edit_revision")
+            if not version or params.get("expected_revision", version) != version:
+                raise HTTPException(409, "topic_changed")
+            params["expected_revision"] = version
+        if row.get("editable") is False:
+            raise HTTPException(400, "sensitive_goal_blocked")
+        if scope := row.get("reply_scope"):
+            _resolve_admin_reply_scope(svc, scope)
+        return
+    if snapshot.get("topic_preconditions"):
+        if "expected_revision" in params:
+            raise HTTPException(409, "topic_changed")
+        raise HTTPException(404, "topic_not_found")
+
+
 @router.get("/status")
 async def hands_status(request: Request):
     svc = service(request)
@@ -309,15 +399,14 @@ async def hands_status(request: Request):
     if mod is None or not hasattr(mod, "call_custom_rpc"):
         return _offline_status_payload(svc, enabled=False, plugin_registered=False)
 
-    enabled = bool(getattr(mod, "enabled", True))
     try:
-        raw = await mod.call_custom_rpc("hands.tasks.list", {}, timeout=15.0)
+        raw = await _topic_rpc(mod, svc.s, "hands.tasks.list", {})
     except Rejected as exc:
         code = str(exc).strip() or "plugin_disconnected"
         if code in _UNAVAILABLE_CODES:
             return _offline_status_payload(
                 svc,
-                enabled=enabled,
+                enabled=bool(getattr(mod, "enabled", True)),
                 plugin_registered=True,
                 offline_reason=code,
             )
@@ -331,7 +420,7 @@ async def hands_status(request: Request):
     recent_completed = res.get("recent_completed")
     return {
         "online": True,
-        "enabled": enabled,
+        "enabled": bool(getattr(mod, "enabled", True)),
         "plugin_registered": True,
         "offline_reason": "",
         "hermes_online": bool(res.get("hermes_online", False)),
@@ -347,6 +436,7 @@ async def hands_status(request: Request):
         "inbox_enabled": bool(res.get("inbox_enabled", False)),
         "active_tasks": list(active_tasks) if isinstance(active_tasks, list) else [],
         "radar_topics": list(radar_topics) if isinstance(radar_topics, list) else [],
+        "topic_preconditions": res.get("topic_preconditions") is True,
         "recent_completed": (list(recent_completed) if isinstance(recent_completed, list) else []),
         "default_reply_scope": default_scope,
         "reply_scope_choices": scope_choices,
@@ -368,12 +458,12 @@ async def hands_close_task(request: Request, task_id: str):
             )
         except Rejected as exc:
             _raise_hands_rpc_http_error(exc)
-        if (
-            isinstance(res, dict)
-            and res.get("status") == "gated_skip"
-            and res.get("reason") == "task_not_found"
-        ):
-            raise HTTPException(404, "task_not_found")
+        if isinstance(res, dict) and res.get("status") == "gated_skip":
+            if res.get("reason") == "task_not_found":
+                raise HTTPException(404, "task_not_found")
+            if res.get("reason") == "task_dispatching":
+                raise HTTPException(409, "task_dispatching")
+            raise HTTPException(409, "task_close_unconfirmed")
         return res
 
 
@@ -381,6 +471,8 @@ async def hands_close_task(request: Request, task_id: str):
 async def hands_upsert_topic(request: Request):
     payload = await body(request, HandsTopicUpsertBody)
     svc = service(request)
+    if any(hidden_hands_text(value, svc.s) for value in (payload.goal, payload.title)):
+        raise HTTPException(400, "sensitive_goal_blocked")
     resolved_scope = _resolve_admin_reply_scope(svc, payload.reply_scope)
     rpc_params: dict[str, Any] = {
         "topic_key": payload.topic_key,
@@ -392,6 +484,8 @@ async def hands_upsert_topic(request: Request):
         "enabled": payload.enabled,
         "run_immediately": payload.run_immediately,
     }
+    if payload.expected_revision is not None:
+        rpc_params["expected_revision"] = payload.expected_revision
     if payload.schedule_kind == "interval":
         rpc_params["interval_minutes"] = payload.interval_minutes
     elif payload.schedule_kind == "daily":
@@ -402,10 +496,20 @@ async def hands_upsert_topic(request: Request):
 
     async with domain_lock(request, "hands"):
         mod = _require_hands_module(svc)
+        # A disabled module can still be configured. Don't ask an older or
+        # still-switching plugin to start a run alongside this save.
+        skip_run = payload.run_immediately and not bool(getattr(mod, "enabled", True))
+        if skip_run:
+            rpc_params["run_immediately"] = False
         try:
-            return await mod.call_custom_rpc("hands.topics.upsert", rpc_params, timeout=20.0)
+            result = await _topic_rpc(
+                mod, svc.s, "hands.topics.upsert", rpc_params, rpc_timeout=20.0
+            )
         except Rejected as exc:
             _raise_hands_rpc_http_error(exc)
+        if skip_run:
+            return {**result, "queued": False, "reason": "plugin_disabled"}
+        return result
 
 
 @router.post("/topics/{topic_key}/toggle")
@@ -416,11 +520,10 @@ async def hands_toggle_topic(request: Request, topic_key: str):
     async with domain_lock(request, "hands"):
         mod = _require_hands_module(svc)
         try:
-            return await mod.call_custom_rpc(
-                "hands.topics.toggle",
-                {"topic_key": key, "enabled": payload.enabled},
-                timeout=15.0,
-            )
+            params = {"topic_key": key, **payload.model_dump(exclude_none=True)}
+            if payload.enabled:
+                await _guard_topic_launch(mod, svc, params)
+            return await _topic_rpc(mod, svc.s, "hands.topics.toggle", params)
         except Rejected as exc:
             _raise_hands_rpc_http_error(exc)
 
@@ -432,12 +535,12 @@ async def hands_run_topic(request: Request, topic_key: str):
     svc = service(request)
     async with domain_lock(request, "hands"):
         mod = _require_hands_module(svc)
+        if not bool(getattr(mod, "enabled", True)):
+            raise HTTPException(409, "plugin_disabled")
         try:
-            return await mod.call_custom_rpc(
-                "hands.topics.run_now",
-                {"topic_key": key, "force": payload.force},
-                timeout=20.0,
-            )
+            params = {"topic_key": key, **payload.model_dump(exclude_none=True)}
+            await _guard_topic_launch(mod, svc, params)
+            return await _topic_rpc(mod, svc.s, "hands.topics.run_now", params, rpc_timeout=20.0)
         except Rejected as exc:
             _raise_hands_rpc_http_error(exc)
 
@@ -445,13 +548,19 @@ async def hands_run_topic(request: Request, topic_key: str):
 @router.delete("/topics/{topic_key}")
 async def hands_delete_topic(request: Request, topic_key: str):
     key = _validate_topic_key_path(topic_key)
+    params = {"topic_key": key}
+    version = request.headers.get("If-Match")
+    if version is not None:
+        if not re.fullmatch(r'"[0-9a-f]{24}"', version):
+            raise HTTPException(400, "invalid_admin_input")
+        params["expected_revision"] = version[1:-1]
     svc = service(request)
     async with domain_lock(request, "hands"):
         mod = _require_hands_module(svc)
         try:
             return await mod.call_custom_rpc(
                 "hands.topics.delete",
-                {"topic_key": key},
+                params,
                 timeout=15.0,
             )
         except Rejected as exc:

@@ -202,6 +202,7 @@ function moduleSchedulePanel(d){
   return panel;
 }
 const switchingModules=new Set();
+const moduleSwitchVersions=new Map();
 const moduleTitle=m=>m.title||(modulePage.has(m.id)&&App.actions.sections?.get(modulePage.get(m.id))?.title)||m.id;
 function moduleIssue(d){
   return d.configuration_issue==='weather_location_missing'?'尚未设置观测地点':d.configuration_issue||'';
@@ -251,6 +252,9 @@ function moduleSwitch(d){
         }
       }
     }finally{
+      // A slower detail GET may still carry the state before this PUT.
+      moduleSwitchVersions.set(d.id,(moduleSwitchVersions.get(d.id)||0)+1);
+      if(d.id==='hands'&&App.core.token)App.views.setHandsEnabled?.(confirmed);
       switchingModules.delete(d.id);syncModuleSwitches(d.id,confirmed);
     }
   });
@@ -276,6 +280,7 @@ function renderModuleTools(container,d){
   renderModuleActions(actions,d.actions);
 }
 async function loadModule(id,{handleOffline=true}={}){
+  const version=moduleSwitchVersions.get(id);
   const pageKey=modulePage.get(id);
   const tools=pageKey?$(pageKey+'-actions'):null;
   if(tools){
@@ -296,9 +301,10 @@ async function loadModule(id,{handleOffline=true}={}){
   }
   try{
     const d=await api('life/modules/'+encodeURIComponent(id));
-    applyModuleDetail(d);
+    if(version===moduleSwitchVersions.get(id))applyModuleDetail(d);
     return d;
   }catch(err){
+    if(version!==moduleSwitchVersions.get(id))return null;
     if(handleOffline&&err?.name!=='AbortError'&&App.core.token&&isModuleOfflineError(err)){
       if(pageKey&&App.core.tab===pageKey){
         const slot=$('module-heading-switch');
@@ -680,6 +686,7 @@ async function moduleDirectory({background=false}={}){
 }
 
 onLogout(()=>{
+  moduleSwitchVersions.clear();
   for(const remove of pluginPages.values())remove();
   lastKnownPlugins=[];
   App.views.lastOnebotStatus=null;

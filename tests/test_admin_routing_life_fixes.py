@@ -126,6 +126,17 @@ def test_routing_reply_fixes_runtime() -> None:
     const {{ $, markDirty }} = App.core;
     assert(typeof App.core.isFormDirty === 'function', 'App.core.isFormDirty missing');
     App.core.token = 'routing-test-token';
+    const creds = $('prov-cred-form');
+    const policy = $('prov-policy-form'), tokens = $('prov-decision-tokens');
+    tokens.tagName = 'INPUT';
+    tokens.type = 'number';
+    policy.append(tokens);
+    for (const id of ['prov-free-key', 'prov-vertex-key', 'prov-clear-free']) {{
+      const field = $(id);
+      field.tagName = 'INPUT';
+      field.type = id === 'prov-clear-free' ? 'checkbox' : 'password';
+      creds.append(field);
+    }}
 
     const pendingTasks = [];
     const origBusy = App.core.busy;
@@ -305,6 +316,23 @@ def test_routing_reply_fixes_runtime() -> None:
       assert($('img-max-mib').value === '12', 'replySettings() skips dirty image-limits');
       assert(App.core.isFormDirty('image-limits-form') === true, 'keeps dirty flag');
 
+      // Editing only the token cap on a blank form would disable Vertex and both fallbacks.
+      const initialApi = App.core.api;
+      const routingControls = [tokens, $('prov-save-policy'), $('prov-reset-policy')];
+      App.core.api = () => Promise.reject(Error('HTTP 503'));
+      $('refresh-providers').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(routingControls.every(c => c.disabled) && !$('refresh-providers').disabled,
+        'first read failure must leave the routing form locked and offer retry');
+      App.core.api = () => Promise.resolve({{config: {{
+        decision_context_tokens: 2500, vertex_enabled: true, vertex_project: 'original'
+      }}}});
+      $('refresh-providers').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(routingControls.every(c => !c.disabled) && $('prov-vertex-enabled').checked
+        && $('prov-vertex-project').value === 'original', 'retry must load the saved policy');
+      App.core.api = initialApi;
+
       // Saving credentials preserves dirty prov-policy-form.
       $('prov-decision-tokens').value = '3100';
       markDirty('prov-policy-form');
@@ -313,6 +341,209 @@ def test_routing_reply_fixes_runtime() -> None:
       await Promise.all(pendingTasks.splice(0));
       assert($('prov-decision-tokens').value === '3100', 'cred save keeps dirty policy');
       assert(App.core.isFormDirty('prov-policy-form') === true, 'policy stays dirty');
+
+      // Write-only secrets are absent from the reload response. Discard must remove them locally.
+      $('prov-free-key').value = 'discard-this';
+      $('prov-clear-free').checked = true;
+      $('prov-clear-free').dispatch('change');
+      creds.dispatch('input', {{target: $('prov-free-key')}});
+      assert($('prov-save-creds').className === 'danger', 'deletion warning must be visible');
+      $('refresh-providers').dispatch('click');
+      await Promise.all(pendingTasks.splice(0));
+      assert(!$('prov-free-key').value && !$('prov-clear-free').checked
+        && $('prov-save-creds').className === 'primary' && !App.core.isFormDirty(creds),
+        'confirmed discard clears the key, deletion intent and warning');
+      $('prov-vertex-key').value = 'keep-this';
+      apiCalls.length = 0;
+      creds.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      const sent = apiCalls.find(c => c.path === 'global/providers/credentials')?.data;
+      assert(sent?.vertex_api_key === 'keep-this' && sent.gemini_free_api_key === ''
+        && !sent.clear_gemini_free_api_key, 'later credential save must omit discarded changes');
+
+      // A successful write only clears submitted fields. Secrets never become a discard baseline.
+      $('prov-free-key').value = 'first';
+      $('prov-vertex-key').value = 'submitted';
+      creds.dispatch('input', {{target: $('prov-free-key')}});
+      creds.dispatch('submit');
+      $('prov-free-key').value = 'replacement';
+      creds.dispatch('input', {{target: $('prov-free-key')}});
+      await Promise.all(pendingTasks.splice(0));
+      assert($('prov-free-key').value === 'replacement' && !$('prov-vertex-key').value
+        && App.core.isFormDirty(creds), 'a new in-flight key must survive credential save');
+      App.core.clearTabDirty('api-routing');
+      assert(!$('prov-free-key').value && !$('prov-vertex-key').value
+        && !App.core.isFormDirty(creds),
+        'discard must not restore the submitted credentials');
+
+      // A refresh started before a successful PUT cannot roll back a clean form or its cache.
+      const originalApi = App.core.api;
+      let releaseProviders, savedPolicy;
+      App.core.api = (path, method='GET', data) => {{
+        if (path !== 'global/providers') return originalApi(path, method, data);
+        if (method === 'GET') return new Promise(resolve => {{
+          releaseProviders = () => resolve({{config: {{decision_context_tokens: 2500}}}});
+        }});
+        savedPolicy = data;
+        return Promise.resolve({{config: data}});
+      }};
+      const refresh = App.views.providers();
+      tokens.value = '3100';
+      policy.dispatch('input', {{target: tokens}});
+      policy.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      releaseProviders();
+      await refresh;
+      assert(Number(tokens.value) === 3100 && !App.core.isFormDirty(policy)
+        && App.views.cachedProvidersOverview.config.decision_context_tokens === 3100,
+        'late provider GET must not replace a newer policy');
+      $('prov-vertex-project').value = 'another-project';
+      policy.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(savedPolicy.decision_context_tokens === 3100, 'second PUT must keep the saved limit');
+
+      // A successful clear must remain visible if a concurrent policy write
+      // returned older credential flags and the final refresh is unavailable.
+      let finishClear;
+      App.core.api = (path, method='GET', data) => {{
+        if (method === 'GET') return Promise.reject(Error('HTTP 503'));
+        if (method === 'PUT') return Promise.resolve({{
+          config:data, credentials:{{gemini_free_configured:true,gemini_free_source:'sqlite'}}
+        }});
+        assert(data.clear_gemini_free_api_key, 'clear request missing');
+        return new Promise(resolve => {{finishClear = () => resolve({{
+          config:{{decision_context_tokens:2700}}, credentials:{{gemini_free_configured:false}}
+        }});}});
+      }};
+      $('prov-clear-free').checked = true;
+      $('prov-clear-free').dispatch('change');
+      creds.dispatch('submit');
+      const clearing = pendingTasks.shift();
+      await flush();
+      tokens.value = '3150';
+      policy.dispatch('input', {{target:tokens}});
+      policy.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      finishClear();
+      await clearing;
+      assert(Number(tokens.value) === 3150 && !$('prov-clear-free').checked
+        && App.views.cachedProvidersOverview.credentials.gemini_free_configured === false
+        && $('prov-cred-pills').textContent.includes('Free Tier Gemini · 未配置')
+        && $('notice-text').textContent.includes('凭据')
+        && $('notice-text').textContent.includes('刷新'),
+        'failed refresh after credential clear must preserve both confirmed writes');
+
+      // A second client changed the policy. Both refresh and the credential POST see the update.
+      let remoteTokens = 3300, finishRead;
+      App.core.api = (path, method='GET', data) => {{
+        if (method === 'PUT') remoteTokens = data.decision_context_tokens;
+        const result = {{config: {{decision_context_tokens: remoteTokens}}, credentials: {{}}}};
+        if (method === 'GET' && !finishRead) return new Promise(resolve => {{
+          finishRead = () => resolve(result);
+        }});
+        return Promise.resolve(result);
+      }};
+      const read = App.views.providers();
+      $('prov-free-key').value = 'test-value';
+      creds.dispatch('input', {{target: $('prov-free-key')}});
+      creds.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      finishRead();
+      await read;
+      assert(Number(tokens.value) === 3300 && !App.core.isFormDirty(policy),
+        'credential save must not discard the refreshed server policy');
+      $('prov-vertex-project').value = 'new-project';
+      policy.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(remoteTokens === 3300, 'later project edit must not roll back a refreshed policy');
+
+      // Each endpoint returns an entire snapshot. Delay one successful response at a time.
+      for (const credentialsFirst of [true, false]) {{
+        let finish, savedTokens = 3100, free = !credentialsFirst;
+        App.core.api = (path, method='GET', data) => {{
+          const credential = path === 'global/providers/credentials';
+          if (credential) free = credentialsFirst;
+          else if (method === 'PUT') savedTokens = data.decision_context_tokens;
+          const snapshot = {{
+            config: {{decision_context_tokens: savedTokens}},
+            credentials: {{gemini_free_configured: free}}
+          }};
+          if (credential !== credentialsFirst || finish) return Promise.resolve(snapshot);
+          return new Promise(resolve => {{ finish = () => resolve(snapshot); }});
+        }};
+        $('prov-free-key').value = 'test-value';
+        creds.dispatch('input', {{target: $('prov-free-key')}});
+        tokens.value = credentialsFirst ? '3150' : '3200';
+        policy.dispatch('input', {{target: tokens}});
+        const first = credentialsFirst ? creds : policy;
+        const second = credentialsFirst ? policy : creds;
+        first.dispatch('submit');
+        const pendingFirst = pendingTasks.shift();
+        second.dispatch('submit');
+        await Promise.all(pendingTasks.splice(0));
+        assert($(credentialsFirst ? 'prov-save-creds' : 'prov-save-policy').disabled,
+          'render must not re-enable a pending submit button');
+        assert($('prov-reset-policy').disabled === !credentialsFirst,
+          'only an in-flight policy save should block policy reset');
+        finish();
+        await pendingFirst;
+        const current = App.views.cachedProvidersOverview;
+        assert(Number(tokens.value) === savedTokens
+          && current.config.decision_context_tokens === savedTokens
+          && current.credentials.gemini_free_configured === free,
+          'late write must preserve both the policy and credential status');
+        const limit = savedTokens;
+        $('prov-vertex-project').value = 'project-' + limit;
+        policy.dispatch('submit');
+        await Promise.all(pendingTasks.splice(0));
+        assert(savedTokens === limit, 'subsequent PUT must not undo the limit');
+      }}
+      let releaseReset;
+      App.core.api = (path, method='GET') => {{
+        const snapshot = {{config: {{decision_context_tokens: 2000}}, credentials: {{}}}};
+        if (method !== 'DELETE') return Promise.resolve(snapshot);
+        return new Promise(resolve => {{ releaseReset = () => resolve(snapshot); }});
+      }};
+      tokens.value = '2800';
+      policy.dispatch('input', {{target: tokens}});
+      $('prov-reset-policy').dispatch('click');
+      const reset = pendingTasks.shift();
+      await flush();
+      assert($('prov-save-policy').disabled && !$('prov-save-creds').disabled,
+        'reset must block resubmitting the old policy but allow credential saves');
+      $('prov-free-key').value = 'another-value';
+      creds.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert($('prov-save-policy').disabled, 'credential update must not unlock a pending reset');
+      releaseReset();
+      await reset;
+      assert(!$('prov-save-policy').disabled && Number(tokens.value) === 2000
+        && !App.core.isFormDirty(policy), 'reset unlocks the restored policy');
+      // The credential POST finishes while the reset response is delayed. Its follow-up GET fails.
+      const resetApi = App.core.api;
+      App.core.api = (path, method='GET', data) => {{
+        if (method === 'GET') return Promise.reject(Error('HTTP 503'));
+        if (method === 'PUT') savedPolicy = data;
+        return resetApi(path, method);
+      }};
+      tokens.value = '2950';
+      policy.dispatch('input', {{target: tokens}});
+      $('prov-reset-policy').dispatch('click');
+      const pendingReset = pendingTasks.shift();
+      await flush();
+      $('prov-free-key').value = 'changed';
+      creds.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      releaseReset();
+      await pendingReset;
+      assert(Number(tokens.value) === 2000 && !App.core.isFormDirty(policy)
+        && !$('prov-save-policy').disabled, 'a failed GET must not resurrect pre-reset values');
+      $('prov-vertex-project').value = 'only-project';
+      policy.dispatch('submit');
+      await Promise.all(pendingTasks.splice(0));
+      assert(savedPolicy.decision_context_tokens === 2000,
+        'project edit keeps the reset token cap');
+      App.core.api = originalApi;
 
       // 3. D9: Serial filter + bot threshold save with clear error attribution.
       await filters({{ force: true }});
@@ -470,6 +701,8 @@ def test_routing_reply_fixes_runtime() -> None:
         'revealed excerpt persists across rebuild'
       );
 
+      App.core.logout();
+      assert(routingControls.every(c => c.disabled), 'logout must lock the provider controls');
       emitOk('ROUTING_REPLY_FIXES_OK');
     }})().catch(err => {{
       console.error(err && err.stack ? err.stack : err);
