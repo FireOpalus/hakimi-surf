@@ -174,7 +174,7 @@ def verify_qq(body: bytes, timestamp: str, signature: str, secret: str, max_age:
 CREDENTIAL_RE = re.compile(
     r"(?i)(?:(?:api[_ -]?key|password|passwd|token|secret|sessdata|bili_jct|密钥|密码)"
     r"\s*[:=：]\s*\S{6,}|bearer\s+\S+|\bsk-[A-Za-z0-9_-]{16,}|\bAIza[0-9A-Za-z_-]{20,}"
-    r"|-----BEGIN [^-]+PRIVATE KEY-----)"
+    r"|hs1_[a-z0-9_-]{32,}|-----BEGIN [^-]+PRIVATE KEY-----)"
 )
 ROLE_TAG_RE = re.compile(r"\[role=", re.IGNORECASE)
 

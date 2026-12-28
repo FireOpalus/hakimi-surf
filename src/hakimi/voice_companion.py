@@ -231,6 +231,17 @@ class VoiceCompanion(OwnerWsBase[VoiceCompanionConfig, _CompanionPeer]):
     _ws_token_attr = "companion_ws_token"
     _ws_max_frame_bytes_attr = "companion_ws_max_frame_bytes"
 
+    def has_live_session(self) -> bool:
+        """Activity only. A ready transport or a finalized session is not a call."""
+        peer = self._peer
+        return bool(
+            self.config.enabled
+            and self._is_peer_online(peer)
+            and peer is not None
+            and peer.session is not None
+            and not peer.session.finalized
+        )
+
     def has_active_owner_session(self) -> bool:
         """Whether an authenticated owner_private voice session is ready and allows screen_watch."""
         peer = self._peer

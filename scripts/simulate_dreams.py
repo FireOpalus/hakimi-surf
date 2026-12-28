@@ -81,6 +81,7 @@ async def rehearse(store: Store, days: int, rng: random.Random) -> dict[str, obj
             event_ledger=ledger,
             ai=None,
             modules=SimpleNamespace(active=tuple),
+            voice_companion=SimpleNamespace(has_live_session=lambda: False),
             life_engine=SimpleNamespace(config=SimpleNamespace(enabled=True)),
             memory_hub=SimpleNamespace(public_experience_summaries=synthetic_images),
         ),

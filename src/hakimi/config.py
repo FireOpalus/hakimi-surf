@@ -303,6 +303,8 @@ class Settings(BaseSettings):
             "NODE_BILI_FALLBACK_LOCAL", "HAKIMI_NODE_BILI_FALLBACK_LOCAL"
         ),
     )
+    sanctuary_device_sha256: SecretStr = SecretStr("")
+    sanctuary_warmth: bool | None = None
     companion_ws_enabled: bool = Field(
         default=False,
         validation_alias=AliasChoices("COMPANION_WS_ENABLED", "HAKIMI_COMPANION_WS_ENABLED"),

@@ -38,6 +38,8 @@ from .node_transport import NodeTransport
 from .plugin_admin import router as plugin_router
 from .provider_admin import router as provider_router
 from .runtime_state import bind_admin_audit_context, reset_admin_audit_context
+from .sanctuary import companion_response
+from .sanctuary import router as sanctuary_router
 from .security import (
     Rejected,
     check_fresh,
@@ -349,6 +351,7 @@ def create_app(
         openapi_url=None,
     )
     app.include_router(admin_router)
+    app.include_router(sanctuary_router)
     app.include_router(community_router)
     app.include_router(bili_account_router)
     app.include_router(meme_router)
@@ -382,6 +385,8 @@ def create_app(
 
     @app.middleware("http")
     async def protect_admin(request: Request, call_next):
+        if request.scope["path"].startswith("/companion/"):
+            return await companion_response(request, call_next)
         if request.url.path != "/admin" and not request.url.path.startswith("/admin/"):
             return await call_next(request)
 

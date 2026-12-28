@@ -72,7 +72,13 @@ class DreamEngine:
 
     async def _idle_since_tx(self, now: float, window: Window | None) -> float | None:
         current = self.service.world_state.current
-        if not self._ready() or current.current_module != "idle" or current.focus_level != "LOW":
+        if (
+            not self._ready()
+            or current.current_module != "idle"
+            or current.focus_level != "LOW"
+            or self.service.world_state.experience.audio_activity
+            or self.service.voice_companion.has_live_session()
+        ):
             return None
         row = await self.store.one(
             "SELECT r.mc_task,r.mc_until,r.bili_until,r.mood_until,w.mood,w.last_proactive_at,"

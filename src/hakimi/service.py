@@ -313,6 +313,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
         # Existing chat and maintenance callers use these handles. Workers come from the registry.
         self.diary = self.modules.systems["patrol_diary"].diary
         self.dreams = self.modules.systems["dreams"].engine
+        self.sanctuary = self.modules.systems["sanctuary"].companion
         self.drive_sync = self.modules.systems["drive_sync"]
         self.diary_sync = self.modules.systems["patrol_diary"].delivery
         self.db_backup = self.modules.systems["database_backup"].backup

@@ -1,0 +1,577 @@
+{
+  "$defs": {
+    "DreamCard": {
+      "additionalProperties": false,
+      "properties": {
+        "reality": {
+          "const": "fiction",
+          "default": "fiction",
+          "title": "Reality",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "daily",
+            "nostalgia",
+            "wish",
+            "absurd",
+            "serial",
+            "lucid"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "world": {
+          "title": "World",
+          "type": "string",
+          "enum": [
+            "云端车站",
+            "潮汐书店",
+            "方块花园",
+            "雨巷影院",
+            "月面厨房",
+            "玻璃森林",
+            "雪夜邮局",
+            "水下天台",
+            "风筝小镇",
+            "凌晨画室"
+          ]
+        },
+        "motifs": {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "string",
+              "enum": [
+                "星星",
+                "贝壳",
+                "雪花",
+                "毛线",
+                "纸船",
+                "风铃",
+                "麦穗",
+                "积木",
+                "小灯",
+                "羽毛",
+                "唱片",
+                "枫叶",
+                "雨伞",
+                "齿轮",
+                "茶杯",
+                "花瓣",
+                "松果",
+                "胶片",
+                "铃铛",
+                "画笔"
+              ]
+            },
+            {
+              "type": "string",
+              "enum": [
+                "星星",
+                "贝壳",
+                "雪花",
+                "毛线",
+                "纸船",
+                "风铃",
+                "麦穗",
+                "积木",
+                "小灯",
+                "羽毛",
+                "唱片",
+                "枫叶",
+                "雨伞",
+                "齿轮",
+                "茶杯",
+                "花瓣",
+                "松果",
+                "胶片",
+                "铃铛",
+                "画笔"
+              ]
+            }
+          ],
+          "title": "Motifs",
+          "type": "array"
+        },
+        "fragment_index": {
+          "minimum": 0,
+          "title": "Fragment Index",
+          "type": "integer",
+          "maximum": 8
+        },
+        "ending_index": {
+          "minimum": 0,
+          "title": "Ending Index",
+          "type": "integer",
+          "maximum": 19
+        },
+        "age_days": {
+          "maximum": 6,
+          "minimum": 0,
+          "title": "Age Days",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "reality",
+        "kind",
+        "world",
+        "motifs",
+        "fragment_index",
+        "ending_index",
+        "age_days"
+      ],
+      "title": "DreamCard",
+      "type": "object"
+    },
+    "Interaction": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "pet",
+            "focus_complete"
+          ],
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind"
+      ],
+      "title": "Interaction",
+      "type": "object"
+    },
+    "Keepsake": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "companion/v1",
+          "default": "companion/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "rest",
+            "adventure",
+            "practice",
+            "company"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "protocol",
+        "kind",
+        "text"
+      ],
+      "title": "Keepsake",
+      "type": "object"
+    },
+    "Letters": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "companion/v1",
+          "default": "companion/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "cards": {
+          "items": {
+            "$ref": "#/$defs/DreamCard"
+          },
+          "maxItems": 3,
+          "title": "Cards",
+          "type": "array"
+        }
+      },
+      "required": [
+        "protocol",
+        "cards"
+      ],
+      "title": "Letters",
+      "type": "object"
+    },
+    "Minecraft": {
+      "additionalProperties": false,
+      "properties": {
+        "online": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Online"
+        },
+        "stage": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Stage",
+          "enum": [
+            null,
+            "wood",
+            "stone",
+            "iron",
+            "shelter_camp",
+            "diamond",
+            "nether_prep",
+            "nether",
+            "end_prep",
+            "end_boss"
+          ]
+        },
+        "last_public_stage": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Last Public Stage",
+          "enum": [
+            null,
+            "wood",
+            "stone",
+            "iron",
+            "shelter_camp",
+            "diamond",
+            "nether_prep",
+            "nether",
+            "end_prep",
+            "end_boss"
+          ]
+        },
+        "highlight": {
+          "anyOf": [
+            {
+              "enum": [
+                "progression",
+                "rare_find",
+                "session"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Highlight"
+        },
+        "today_minutes": {
+          "anyOf": [
+            {
+              "maximum": 1440,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Today Minutes"
+        },
+        "deaths": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Deaths"
+        }
+      },
+      "required": [
+        "online",
+        "stage",
+        "last_public_stage",
+        "highlight",
+        "today_minutes",
+        "deaths"
+      ],
+      "title": "Minecraft",
+      "type": "object"
+    },
+    "Receipt": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "companion/v1",
+          "default": "companion/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "accepted": {
+          "const": true,
+          "default": true,
+          "title": "Accepted",
+          "type": "boolean"
+        },
+        "duplicate": {
+          "title": "Duplicate",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "protocol",
+        "accepted",
+        "duplicate"
+      ],
+      "title": "Receipt",
+      "type": "object"
+    },
+    "Status": {
+      "additionalProperties": false,
+      "properties": {
+        "protocol": {
+          "const": "companion/v1",
+          "default": "companion/v1",
+          "title": "Protocol",
+          "type": "string"
+        },
+        "activity": {
+          "enum": [
+            "unknown",
+            "idle",
+            "busy",
+            "sleeping",
+            "napping",
+            "dreaming",
+            "minecraft",
+            "bili_patrol",
+            "chatting",
+            "voice",
+            "singing",
+            "studying",
+            "warmth"
+          ],
+          "title": "Activity",
+          "type": "string"
+        },
+        "status_line": {
+          "maxLength": 60,
+          "minLength": 1,
+          "title": "Status Line",
+          "type": "string"
+        },
+        "capabilities": {
+          "items": {
+            "enum": [
+              "keepsake",
+              "interaction",
+              "dreams"
+            ],
+            "type": "string"
+          },
+          "maxItems": 3,
+          "title": "Capabilities",
+          "type": "array"
+        },
+        "energy": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Energy"
+        },
+        "social_battery": {
+          "anyOf": [
+            {
+              "maximum": 100,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Social Battery"
+        },
+        "mood": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Mood",
+          "enum": [
+            null,
+            "calm",
+            "cozy",
+            "creative",
+            "curious",
+            "excited",
+            "focused",
+            "happy",
+            "playful",
+            "pleased",
+            "relaxed",
+            "resting",
+            "sleeping",
+            "sleepy"
+          ]
+        },
+        "rhythm": {
+          "anyOf": [
+            {
+              "enum": [
+                "just_woke_up",
+                "bedtime_drowsy",
+                "late_night_catch"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rhythm"
+        },
+        "rest": {
+          "anyOf": [
+            {
+              "enum": [
+                "awake",
+                "sleep",
+                "day_rest"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Rest"
+        },
+        "sleeping": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Sleeping"
+        },
+        "dreaming": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Dreaming"
+        },
+        "warmth": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Warmth"
+        },
+        "mc": {
+          "$ref": "#/$defs/Minecraft"
+        }
+      },
+      "required": [
+        "protocol",
+        "activity",
+        "status_line",
+        "capabilities",
+        "energy",
+        "social_battery",
+        "mood",
+        "rhythm",
+        "rest",
+        "sleeping",
+        "dreaming",
+        "warmth",
+        "mc"
+      ],
+      "title": "Status",
+      "type": "object"
+    }
+  },
+  "title": "Hakimi Companion v1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Status"
+    },
+    {
+      "$ref": "#/$defs/Letters"
+    },
+    {
+      "$ref": "#/$defs/Keepsake"
+    },
+    {
+      "$ref": "#/$defs/Receipt"
+    },
+    {
+      "$ref": "#/$defs/Interaction"
+    }
+  ],
+  "x-responses": {
+    "GET /companion/v1/status": {
+      "$ref": "#/$defs/Status"
+    },
+    "GET /companion/v1/dreams": {
+      "$ref": "#/$defs/Letters"
+    },
+    "GET /companion/v1/keepsake": {
+      "$ref": "#/$defs/Keepsake"
+    },
+    "POST /companion/v1/interaction": {
+      "$ref": "#/$defs/Receipt"
+    }
+  },
+  "x-interaction-request": {
+    "$ref": "#/$defs/Interaction"
+  }
+}

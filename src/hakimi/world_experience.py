@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import html
 import re
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, time, timedelta
 from math import trunc
+from sqlite3 import Row
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -539,6 +541,26 @@ class WorldExperience:
         self.zone = ZoneInfo(self.s.bot_timezone)
         self._mc_day_rest_exit_pending = False
         self._mc_day_rest_exit_grace_until = 0.0
+        self._singing = self._speaking = 0
+
+    @contextmanager
+    def audio_delivery(self, *, is_song: bool) -> Iterator[None]:
+        """Track overlapping live sends in memory, never their content or recipients."""
+        if is_song:
+            self._singing += 1
+        else:
+            self._speaking += 1
+        try:
+            yield
+        finally:
+            if is_song:
+                self._singing -= 1
+            else:
+                self._speaking -= 1
+
+    @property
+    def audio_activity(self) -> str | None:
+        return "singing" if self._singing else "voice" if self._speaking else None
 
     async def initialize_tx(self, now):
         cols = {row[1] for row in await self.store.all("PRAGMA table_info(world_rhythm)")}
@@ -670,6 +692,11 @@ class WorldExperience:
                 else "idle"
             )
             yield kind, left, right
+
+    async def vitals_tx(self, now: float) -> tuple[Row | None, float | None]:
+        """Read under the caller's lock without settling time, waking or changing drives."""
+        row = await self._values() if self.ready else None
+        return row, round(self._charge_at(row, now), 1) if row else None
 
     async def _values(self):
         return await self.store.one(

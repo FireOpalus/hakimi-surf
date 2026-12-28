@@ -730,19 +730,22 @@ async def _deliver_audio_or_fallback(
             if not await valid():
                 raise Rejected("reply_invalidated")
             voice_gate = before_dispatch if before_dispatch is not None else valid
-            receipt = await _dispatch_platform_audio(
-                service,
-                message,
-                audio_bytes,
-                fmt=fmt,
-                mime_type=mime_type,
-                duration_ms=duration_ms,
-                anchor=anchor,
-                include_anchor=include_anchor,
-                voice_gate=voice_gate,
-                proactive=proactive,
-                title=title,
-            )
+            experience = opt_attr(service_world_state(service), "experience")
+            track = opt_attr(experience, "audio_delivery")
+            with track(is_song=is_song) if track else nullcontext():
+                receipt = await _dispatch_platform_audio(
+                    service,
+                    message,
+                    audio_bytes,
+                    fmt=fmt,
+                    mime_type=mime_type,
+                    duration_ms=duration_ms,
+                    anchor=anchor,
+                    include_anchor=include_anchor,
+                    voice_gate=voice_gate,
+                    proactive=proactive,
+                    title=title,
+                )
             if receipt is not None:
                 await acknowledge(ack_label, receipt)
                 voice_client.note_sent(scope)

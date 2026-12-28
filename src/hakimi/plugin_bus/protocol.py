@@ -60,6 +60,7 @@ RESERVED_PLUGIN_IDS = frozenset(
         "meme_library",
         "automation_bridge",
         "dreams",
+        "sanctuary",
         "admin",
         "system",
         "core",
