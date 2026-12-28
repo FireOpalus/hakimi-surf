@@ -12,7 +12,8 @@ from cryptography.fernet import InvalidToken
 
 from ..security import Rejected
 from ..sqlite_ddl import exec_ddl_statements
-from .types import DAY, SCENE, ZONE, Browse, Draft, DreamSettings, Image, Window
+from .sharing import LETTER_TTL, project_card, wants_to_share
+from .types import DAY, SCENE, ZONE, Browse, Draft, DreamCard, DreamSettings, Image, Window
 
 if TYPE_CHECKING:
     from ..store import Store
@@ -32,6 +33,12 @@ CREATE INDEX IF NOT EXISTS dream_date
     ON dream_entries(day DESC, created_at DESC) WHERE payload IS NOT NULL;
 CREATE INDEX IF NOT EXISTS dream_wake
     ON dream_entries(wake_at) WHERE settled_at IS NULL AND payload IS NOT NULL;
+CREATE TABLE IF NOT EXISTS dream_letters (
+    window TEXT PRIMARY KEY, sent_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dream_share_clock (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), next_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS dream_passes (
     window TEXT PRIMARY KEY, day TEXT NOT NULL, token TEXT NOT NULL
 );
@@ -89,6 +96,8 @@ class Journal:
             await self.store.db.execute(
                 "INSERT OR REPLACE INTO dream_settings VALUES (1,?,?)", (revision, sealed)
             )
+            if not policy.shares:
+                await self.store.db.execute("DELETE FROM dream_letters")
             if not policy.enabled or not policy.afterglow:
                 await self.store.db.execute(
                     "UPDATE dream_entries SET settled_at=COALESCE(settled_at,?),"
@@ -117,6 +126,11 @@ class Journal:
     async def occupied_tx(self, key: str) -> bool:
         return bool(await self.store.one("SELECT 1 FROM dream_entries WHERE window=?", (key,)))
 
+    async def skip_tx(self, key: str) -> None:
+        await self.store.db.execute(
+            "INSERT INTO dream_entries(window) VALUES (?) ON CONFLICT(window) DO NOTHING", (key,)
+        )
+
     async def insert_tx(
         self, window: Window, draft: Draft, policy: DreamSettings, now: float
     ) -> str | None:
@@ -143,11 +157,52 @@ class Journal:
         await self.store.db.execute(
             "UPDATE dream_entries SET afterglow_until=NULL WHERE afterglow_until IS NOT NULL"
         )
+        if wants_to_share(policy, window.key, draft):
+            # The clock has no entry ID and survives revoke, delete, disable and NTP rollback.
+            claimed = await self.store.db.execute(
+                "INSERT INTO dream_share_clock VALUES(1,?) ON CONFLICT(singleton) "
+                "DO UPDATE SET next_at=excluded.next_at WHERE next_at<=?",
+                (now + policy.share_cooldown_hours * 3600, now),
+            )
+            if claimed.rowcount:
+                await self.store.db.execute(
+                    "INSERT INTO dream_letters VALUES(?,?)", (window.key, now)
+                )
+                await self.store.db.execute(
+                    "DELETE FROM dream_letters WHERE window NOT IN "
+                    "(SELECT window FROM dream_letters ORDER BY sent_at DESC LIMIT 3)"
+                )
         return entry_id
+
+    async def revoke(self, entry_id: str, now: float) -> None:
+        async with self.store.transaction():
+            row = await self._entry_tx(entry_id, now)
+            await self.store.db.execute(
+                "DELETE FROM dream_letters WHERE window=?", (row["window"],)
+            )
+
+    async def cards(self, now: float) -> list[DreamCard] | None:
+        async with self.store.lock:
+            policy, _ = await self.settings_tx()
+            if not policy.shares:
+                return None
+            rows = await self.store.all(
+                "SELECT e.* FROM dream_letters l JOIN dream_entries e USING(window) "
+                f"WHERE {_LIVE} AND l.sent_at>? AND l.sent_at<=? ORDER BY l.sent_at DESC LIMIT 3",
+                (now, now - LETTER_TTL, now),
+            )
+            return [
+                card
+                for row in rows
+                if (draft := self._draft(row))
+                and (card := project_card(draft, now - row["created_at"], clarity(row, now)))
+            ]
 
     async def history_tx(self, now: float, echoes: bool) -> tuple[list[Draft], list[Image]]:
         recent = await self.store.all(
-            f"SELECT * FROM dream_entries WHERE {_LIVE} ORDER BY created_at DESC LIMIT 8", (now,)
+            f"SELECT * FROM dream_entries WHERE {_LIVE} AND created_at<=? "
+            "ORDER BY created_at DESC,rowid DESC LIMIT ?",
+            (now, now, 64 if echoes else 8),
         )
         drafts = [d for row in recent if (d := self._draft(row))]
         images: list[Image] = []
@@ -172,6 +227,11 @@ class Journal:
             ):
                 return
         async with self.store.transaction():
+            await self.store.db.execute(
+                "DELETE FROM dream_letters WHERE window IN "
+                f"(SELECT window FROM dream_entries WHERE {where})",
+                (now,),
+            )
             await self.store.db.execute(_FORGET + where, (now,))
 
     async def overview(self, now: float) -> dict[str, Any]:
@@ -216,6 +276,9 @@ class Journal:
             return {**view, **draft.public_view()}
         return {
             **view,
+            "kind": draft.kind,
+            "stage": draft.stage,
+            "chapter": draft.chapter,
             "title": draft.title,
             "world": draft.world,
             "style": draft.style,
@@ -255,10 +318,23 @@ class Journal:
 
     async def detail(self, entry_id: str, now: float) -> dict[str, Any]:
         async with self.store.lock:
-            return self._view(await self._entry_tx(entry_id, now), now, detail=True)
+            row = await self._entry_tx(entry_id, now)
+            view = self._view(row, now, detail=True)
+            view["shared"] = bool(
+                await self.store.one(
+                    "SELECT 1 FROM dream_letters WHERE window=? AND sent_at>?",
+                    (row["window"], now - LETTER_TTL),
+                )
+            )
+            return view
 
     async def delete(self, entry_id: str) -> None:
         async with self.store.transaction():
+            await self.store.db.execute(
+                "DELETE FROM dream_letters WHERE window="
+                "(SELECT window FROM dream_entries WHERE id=?)",
+                (entry_id,),
+            )
             await self.store.db.execute(_FORGET + "id=?", (entry_id,))
 
     async def favorite(self, entry_id: str, pinned: bool, now: float) -> None:

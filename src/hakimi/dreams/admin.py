@@ -103,6 +103,13 @@ async def rewarm(request: Request, entry_id: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+@router.delete("/entries/{entry_id}/share")
+async def revoke_share(request: Request, entry_id: str) -> dict[str, bool]:
+    with _errors():
+        await _journal(request).revoke(entry_id, time.time())
+    return {"ok": True}
+
+
 @router.delete("/entries/{entry_id}")
 async def delete(request: Request, entry_id: str) -> dict[str, bool]:
     await _journal(request).delete(entry_id)

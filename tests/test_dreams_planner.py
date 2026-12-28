@@ -26,7 +26,10 @@ async def _wake_state(svc: Service) -> list[Any]:
     ]
 
 
-async def test_once_only_repeated_wake_reads_ttl_and_delete(settings: Settings) -> None:
+async def test_once_only_repeated_wake_reads_ttl_and_delete(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("hakimi.dreams.engine.draw_slot", lambda slot, policy: True)
     async with dream_app(settings) as app:
         svc = app.state.service
         engine = svc.dreams

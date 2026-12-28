@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
@@ -14,6 +15,7 @@ from .composer import compose
 from .journal import Journal
 from .materials import diary_images_tx, public_images
 from .prose import polish
+from .rhythm import current_slot, draw_slot
 from .types import DreamSettings, Window
 
 if TYPE_CHECKING:
@@ -29,6 +31,8 @@ class DreamEngine:
         self.journal = Journal(service.store)
         self._observing: tuple[str, float] | None = None
         self._next_prune = 0.0
+        self._awake: tuple[float, float, str] | None = None
+        self._bedtime: tuple[str, float, str] | None = None
 
     def window(self, now: float) -> Window | None:
         runtime = self.store.runtime
@@ -129,46 +133,74 @@ class DreamEngine:
             self._next_prune = ts + 3600
         window = self.window(ts)
         if not window:
-            self._observing = None
+            self._observing = self._bedtime = None
+            if self._ready():
+                state = self.service.world_state.current
+                self._awake = ts, state.energy, state.mood
             await self._wake(ts, read_hint=False)
             return None
 
         async with self.store.lock:
-            if not self._ready() or await self.journal.occupied_tx(window.key):
+            if not self._ready():
                 self._observing = None
                 return None
+            if not self._bedtime or self._bedtime[0] != window.key:
+                # The world clock switches to "sleeping" and restores energy.
+                # Prefer the last real awake sample over a later sleep reading.
+                state = self.service.world_state.current
+                energy, mood = state.energy, state.mood
+                if self._awake and 0 <= window.start - self._awake[0] <= 300:
+                    _, energy, mood = self._awake
+                self._bedtime = window.key, energy, mood
+            _, energy, mood = self._bedtime
             policy, revision = await self.journal.settings_tx()
-            if not policy.enabled or (window.kind == "day_rest" and not policy.naps):
+            slot = current_slot(window, policy, ts)
+            if not slot or await self.journal.occupied_tx(slot.key):
                 self._observing = None
                 return None
         if not await self._modules_idle():
             self._observing = None
             return None
+        # Keep the true end for wake settlement, even for the first slot.
+        visit = replace(window, key=slot.key, start=slot.start)
         async with self.store.lock:
-            if not await self._quiet_tx(window, policy, ts):
+            if not await self._quiet_tx(visit, policy, ts):
                 return None
-
-        signals = await public_images(self.service, policy, ts)
+        hit = draw_slot(slot, policy)
+        signals = await public_images(self.service, policy, ts) if hit else []
         if not await self._modules_idle():
             self._observing = None
             return None
         async with self.store.transaction():
             ts = time.time() if now is None else now
-            current = self.window(ts)
             if (
-                not current
-                or current.key != window.key
+                self.window(ts) != window
+                or current_slot(window, policy, ts) != slot
                 or (await self.journal.settings_tx())[1] != revision
-                or await self.journal.occupied_tx(window.key)
-                or not await self._quiet_tx(current, policy, ts)
+                or await self.journal.occupied_tx(slot.key)
+                or not await self._quiet_tx(visit, policy, ts)
             ):
+                return None
+            if not hit:
+                await self.journal.skip_tx(slot.key)
                 return None
             signals.extend(await diary_images_tx(self.service.diary, policy, ts))
             recent, echoes = await self.journal.history_tx(ts, policy.echoes)
-            draft = compose(window.key, signals + echoes, recent)
-            if now is None and time.time() >= current.end:
+            draft = compose(
+                slot.key,
+                signals + echoes,
+                recent,
+                stage=slot.stage,
+                policy=policy,
+                energy=energy,
+                mood=mood,
+            )
+            if not draft:
+                await self.journal.skip_tx(slot.key)
                 return None
-            entry_id = await self.journal.insert_tx(current, draft, policy, ts)
+            if now is None and time.time() >= slot.stop:
+                return None
+            entry_id = await self.journal.insert_tx(visit, draft, policy, ts)
         if entry_id and policy.mode == "assisted":
             await polish(self.service, self.journal, entry_id, draft, policy, revision)
         return entry_id

@@ -202,8 +202,15 @@ const panel=get('dreams');
 panel.tagName='SECTION';panel.className='tab';panel.append(form);form.tagName='FORM';
 for(const [key,value] of Object.entries(defaults)){
   const n=get('dream-'+key);
-  n.tagName=key==='mode'?'SELECT':'INPUT';
-  n.type=key==='mode'?'select-one':typeof value==='boolean'?'checkbox':'number';
+  if(key==='weights'){
+    for(const k of Object.keys(value)){
+      const weight=get('dream-weight-'+k);weight.tagName='INPUT';weight.type='number';
+      form.append(weight);
+    }
+    continue;
+  }
+  n.tagName=typeof value==='string'?'SELECT':'INPUT';
+  n.type=typeof value==='string'?'select-one':typeof value==='boolean'?'checkbox':'number';
   form.append(n);
 }
 save.tagName='BUTTON';save.setAttribute('type','submit');
@@ -236,6 +243,10 @@ C.api=async (path,method,body)=>{
   reset.dispatch('click');await flush();
   assert(!C.isFormDirty(form),'no false dirty at defaults');
   const field=get('dream-quiet_minutes');
+  for(const k of Object.keys(defaults.weights))get('dream-weight-'+k).value=k==='serial'?'20':'0';
+  form.dispatch('submit');await flush();
+  assert(submitCount===0&&!get('dream-error').hidden,'serial alone is invalid');
+  get('dream-weight-wish').value='34';
   field.value='22';form.dispatch('input',{target:field});
   form.dispatch('submit');
   assert(save.disabled&&reset.disabled,'mutual exclusion while saving');
@@ -243,6 +254,7 @@ C.api=async (path,method,body)=>{
   field.value='29';form.dispatch('input',{target:field});
   finish();await flush(30);
   assert(submitCount===1&&current.quiet_minutes===22,'only one submitted snapshot');
+  assert(current.sharing==='private'&&current.weights.wish===34,'typed nested policy snapshot');
   assert(field.value==='29'&&C.isFormDirty(form),'concurrent edit survives acknowledgement');
   assert(!save.disabled&&!reset.disabled,'actions unlock');
   visible=false;field.validationMessage='out of range';form.dispatch('invalid',{target:field});

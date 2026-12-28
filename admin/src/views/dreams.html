@@ -42,9 +42,34 @@
         <div class="dream-controls">
           <label>睡眠安静时长（分钟）<input id="dream-quiet_minutes" type="number" min="5" max="120" required></label>
           <label>小憩安静时长（分钟）<input id="dream-nap_quiet_minutes" type="number" min="2" max="60" required></label>
+          <label>每夜机会（1–4 次）<input id="dream-night_slots" type="number" min="1" max="4" required></label>
+          <label>夜间概率（0–1）<input id="dream-night_probability" type="number" min="0" max="1" step="any" required></label>
+          <label>小憩概率（0–1）<input id="dream-nap_probability" type="number" min="0" max="1" step="any" required></label>
           <label>未收藏保留天数<input id="dream-retention_days" type="number" min="1" max="365" required></label>
         </div>
-        <p class="muted">跟随世界作息，每段睡眠至多一篇。醒后空闲时，虚构心情可供规划器参考，最长 15 分钟。保留天数对新梦和主动重温生效，收藏期间暂停衰减。</p>
+        <p class="muted">夜晚过短会减少机会，小憩最多一次。错过就留白。醒来空闲时，虚构心情与创意主题可供规划器参考，最长 15 分钟。保留天数对新梦和主动重温生效，收藏期间暂停衰减。</p>
+      </fieldset>
+      <fieldset class="panel-group">
+        <legend>梦型权重</legend>
+        <div id="dream-weights" class="dream-controls">
+          <label>日常梦<input id="dream-weight-daily" type="number" min="0" max="100" required></label>
+          <label>怀旧梦<input id="dream-weight-nostalgia" type="number" min="0" max="100" required></label>
+          <label>愿望梦<input id="dream-weight-wish" type="number" min="0" max="100" required></label>
+          <label>噩梦<input id="dream-weight-nightmare" type="number" min="0" max="100" required></label>
+          <label>荒诞梦<input id="dream-weight-absurd" type="number" min="0" max="100" required></label>
+          <label>连续梦<input id="dream-weight-serial" type="number" min="0" max="100" required></label>
+          <label>清醒梦<input id="dream-weight-lucid" type="number" min="0" max="100" required></label>
+        </div>
+        <p class="muted">填写 0–100 的整数，0 表示关闭。至少保留一种能独立开篇的梦。精力、心情、睡眠阶段和近期梦册会影响实际概率。</p>
+      </fieldset>
+      <fieldset class="panel-group">
+        <legend>梦中来信</legend>
+        <div class="dream-controls">
+          <label>分享范围<select id="dream-sharing"><option value="private">仅自己可见</option><option value="spontaneous">允许自主分享给配对小屋</option></select></label>
+          <label>分享冷却（小时）<input id="dream-share_cooldown_hours" type="number" min="1" max="168" required></label>
+          <label>分享概率（0–1）<input id="dream-share_probability" type="number" min="0" max="1" step="any" required></label>
+        </div>
+        <p class="muted">仅新梦有机会留下梦卡。只展示七天内最多三张，清晰度须达 55%，不含噩梦、正文或来源。切回私密会撤回全部梦卡，冷却继续。</p>
       </fieldset>
       <fieldset class="panel-group">
         <legend>意象来源</legend>
@@ -54,7 +79,7 @@
           <label><input id="dream-summaries" type="checkbox"> 公开日摘要</label>
           <label><input id="dream-wishes" type="checkbox"> 有效公开心愿与策略</label>
           <label><input id="dream-group_activity" type="checkbox"> 群活跃计数</label>
-          <label><input id="dream-echoes" type="checkbox"> 八天前的旧梦意象</label>
+          <label><input id="dream-echoes" type="checkbox"> 旧梦回声与世界连载</label>
         </div>
         <p class="muted">只保留匹配到的内置意象和来源类别，全部关闭时仅使用内置素材。梦境独立加密保存，不写入真实记忆。</p>
       </fieldset>
@@ -80,6 +105,8 @@
     <h2>本地试梦</h2>
     <p class="muted">只用内置场景和意象。不会读取经历、写入梦册或调用模型。固定种子可以重现同一篇短梦。</p>
     <form id="dream-sample" class="dream-controls">
+      <label>梦型<select id="dream-type"><option value="">随机</option></select></label>
+      <label>睡眠阶段<select id="dream-stage"></select></label>
       <label>世界<select id="dream-world"><option value="">随机</option></select></label>
       <label>情节<select id="dream-style"><option value="">随机</option></select></label>
       <label>意象<select id="dream-motif"><option value="">随机</option></select></label>

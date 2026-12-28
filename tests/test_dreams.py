@@ -39,6 +39,12 @@ async def dream_app(settings: Settings) -> AsyncIterator[FastAPI]:
         yield app
 
 
+@pytest.fixture(autouse=True)
+def guarantee_draw(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These preexisting clock and concurrency tests exercise a successful draw."""
+    monkeypatch.setattr("hakimi.dreams.engine.draw_slot", lambda slot, policy: True)
+
+
 @pytest.fixture
 async def svc(settings: Settings) -> AsyncIterator[Service]:
     async with dream_app(settings) as app:
