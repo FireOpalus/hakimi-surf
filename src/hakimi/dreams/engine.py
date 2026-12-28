@@ -109,6 +109,11 @@ class DreamEngine:
                 (row["mood_until"] or 0) > now
                 or row["mood"] not in gentle
                 or current.mood not in gentle
+                or await self.store.one(
+                    "SELECT 1 FROM scheduled_intents WHERE status='pending' AND expire_at>?"
+                    " LIMIT 1",
+                    (now,),
+                )
             ):
                 return None
         return max(

@@ -22,7 +22,7 @@ STORIES: dict[str, tuple[Mood, str, str]] = {
         "pleased",
         "拿{a}换什么",
         "有人拿{b}来换我的{a}。我想了想，只肯把影子换给它。"
-        "两道影子郑重地握了握手，各自跑到新主人脚边，走起路来竟比从前更合拍。",
+        "我们把两道影子埋进土里，轮流浇水。冒出来的第一片小叶子，竟长得像一双握在一起的手。",
     ),
     "漂流": (
         "relaxed",
@@ -313,7 +313,7 @@ def compose(
         title=title.format(a=a, b=b),
         kind=kind,
         stage=stage,
-        theme=THEMES[style],
+        theme="rest" if kind == "nightmare" else THEMES[style],
         chapter=chapter,
         guest=guest,
         world=world,

@@ -451,7 +451,7 @@ class Journal:
             (now, now, now),
         )
         if row and (draft := self._draft(row)):
-            return {"reality": "fiction", "mood": draft.mood}
+            return {"reality": "fiction", "mood": draft.mood, "theme": draft.theme}
         return None
 
     async def projection(self, now: float) -> list[dict[str, Any]]:

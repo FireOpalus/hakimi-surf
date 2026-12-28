@@ -205,7 +205,17 @@ class _PlannerContextMixin:
         }
         if active_session is not None:
             current_world_state["active_session_exit_action"] = active_session[1].name
-        elif not preflight.checkpoint and not near_horizon["has_pending"]:
+        elif (
+            not preflight.checkpoint
+            and not near_horizon["has_pending"]
+            and not events
+            and not ledger_items
+            and not ledger_due_digest
+            and next_ledger_due is None
+            and not any(
+                r["status"] in {"pending", "executing"} and r["expire_at"] > ts for r in agenda_rows
+            )
+        ):
             dreams = getattr(self.service, "dreams", None)
             if dreams is not None and (hint := await dreams.inspiration(ts)):
                 current_world_state["dream_hint"] = hint

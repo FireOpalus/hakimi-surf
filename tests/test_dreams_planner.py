@@ -45,6 +45,7 @@ async def test_once_only_repeated_wake_reads_ttl_and_delete(
         assert await DreamEngine(svc).inspiration(WAKE + 8) == {
             "reality": "fiction",
             "mood": draft["mood"],
+            "theme": draft["theme"],
         }
         assert not await engine.inspiration(WAKE + 901)
         await engine.tick(WAKE + 1200)
@@ -114,9 +115,11 @@ async def test_planning_snapshot_to_real_ai_input_and_local_fallback(
         preflight, stop = await planner._preflight_plan_gate(WAKE, automatic=False)
         assert preflight and not stop
         snapshot = await planner._collect_planning_snapshot(WAKE, preflight)
-        hint = {"reality": "fiction", "mood": draft.mood}
+        hint = {"reality": "fiction", "mood": draft.mood, "theme": draft.theme}
         assert snapshot.planner_payload["current_world_state"]["dream_hint"] == hint
-        assert "dream_hint" in LIFE_PLAN_INSTRUCTION and "fiction" in LIFE_PLAN_INSTRUCTION
+        assert all(
+            s in LIFE_PLAN_INSTRUCTION for s in ("dream_hint", "fiction", "theme", draft.theme)
+        )
         # Use the ordinary planner, through the exact payload passed to Service.ai.
         await planner._generate_llm_or_fallback_plan(
             WAKE,
@@ -201,3 +204,86 @@ async def test_fallback_does_not_disclose_hint_to_modules_or_skip_limits() -> No
     for fn in (module.local_focus, module.local_activity):
         assert "dream_hint" not in fn.call_args.args[0]["current_world_state"]
     assert context["current_world_state"]["dream_hint"] == hint
+
+
+async def test_live_idle_theme_changes_offline_plan_only_without_business(
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with dream_app(settings) as app:
+        svc = app.state.service
+        planner = svc.life_engine.planner
+        await svc.store.db.execute("UPDATE world_rhythm SET settled=?", (WAKE - 1,))
+        draft = compose(7, style="寻路", kind="daily")
+        assert draft and draft.mood == "curious" and draft.theme == "architecture"
+        await seed(svc.dreams.journal, WAKE - 3600, draft=draft)
+        preflight, _ = await planner._preflight_plan_gate(WAKE, automatic=False)
+        snapshot = await planner._collect_planning_snapshot(WAKE, preflight)
+        hint = snapshot.planner_payload["current_world_state"]["dream_hint"]
+        assert hint == {"theme": "architecture", "mood": "curious", "reality": "fiction"}
+        with monkeypatch.context() as patch:
+            patch.setattr(svc.modules, "active", Mock(return_value=[]))
+            plan, source, _ = await planner._generate_llm_or_fallback_plan(
+                WAKE,
+                run_id="test",
+                morning=True,
+                thinking_level="medium",
+                planner_funded=False,
+                snapshot=snapshot,
+            )
+            assert source == "local_fallback" and plan.mood == "creative"
+            assert plan.current_module == "idle" and plan.focus_level == "LOW"
+            assert not any(
+                (
+                    plan.intents,
+                    plan.ledger_posts,
+                    plan.ledger_consumes,
+                    plan.agenda_changes,
+                    plan.mood_longnick,
+                    plan.rest_minutes,
+                )
+            )
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                planner.ledger, "planner_state", AsyncMock(return_value=([], "", WAKE + 100))
+            )
+            blocked = await planner._collect_planning_snapshot(WAKE, preflight)
+            assert "dream_hint" not in blocked.planner_payload["current_world_state"]
+        await svc.store.db.execute(
+            "INSERT INTO scheduled_intents(id,created_at,execute_after,expire_at,target_module,"
+            "action_type,status) VALUES('later',?,?,?,'minecraft','play','pending')",
+            (WAKE, WAKE + 5 * 3600, WAKE + 8 * 3600),
+        )
+        assert not await svc.dreams.inspiration(WAKE + 1)
+        assert not svc.ai.calls
+
+
+async def test_offline_inspiration_never_reorders_real_choices() -> None:
+    def module(name: str, priority: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            module_id=name,
+            local_focus=Mock(return_value=None),
+            local_activity=Mock(
+                return_value=SimpleNamespace(
+                    priority=priority,
+                    one_outstanding=False,
+                    focus=("MEDIUM", "focused"),
+                    intent={"action_name": name, "intent_note": "正常任务"},
+                )
+            ),
+        )
+
+    high = module("normal", 50)
+    weak = module("painting", 1)
+    check = AsyncMock(return_value=True)
+    engine = SimpleNamespace(
+        config=object(),
+        gatekeeper=SimpleNamespace(daily_limit_allows=check),
+        service=SimpleNamespace(modules=SimpleNamespace(active=lambda: [weak, high])),
+    )
+    hint = {"reality": "fiction", "theme": "painting", "mood": "curious"}
+    args = SimpleNamespace(hour=8), WAKE, {"normal", "painting"}, False
+    base = await fallback_plan(engine, {"current_world_state": {}}, *args)
+    projected = await fallback_plan(engine, {"current_world_state": {"dream_hint": hint}}, *args)
+    assert base == projected and base.intents[0].action_name == "normal"
+    assert check.await_count == 2
