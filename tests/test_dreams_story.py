@@ -11,8 +11,11 @@ from hakimi.dreams.composer import (
     ALL_ENDINGS,
     CUTS,
     FALSE_WAKE,
+    GLIMPSES,
     MOTIFS,
+    SHADOWS,
     STORIES,
+    THEMES,
     VOICES,
     WORLDS,
     adjusted_weights,
@@ -131,3 +134,28 @@ async def test_only_live_encrypted_book_moves_the_arc(store: Store) -> None:
     assert (await next_page(ts)).chapter == 4
     assert (await next_page(NIGHT + 33 * DAY)).chapter == 1
     assert not await store.one("SELECT 1 FROM memory")
+
+
+def test_recent_story_shapes_repeat_only_when_policy_leaves_no_choice() -> None:
+    assert set(STORIES) == set(GLIMPSES) == set(SHADOWS) == set(THEMES)
+    recent: list[Draft] = []
+    cuts = 0
+    for n in range(500):
+        draft = compose(n, recent=recent, stage=get_args(Stage)[n % 4])
+        assert draft
+        assert not recent or draft.kind != recent[0].kind
+        assert draft.theme not in {d.theme for d in recent[:2]}
+        assert draft.style not in {d.style for d in recent[:10]}
+        if draft.kind != "nightmare" and draft.body.endswith(CUTS):
+            a, b = (i.motif for i in draft.images)
+            assert GLIMPSES[draft.style].format(a=a, b=b) in draft.body
+            assert STORIES[draft.style][2].format(a=a, b=b) not in draft.body
+            cuts += 1
+        recent.insert(0, draft)
+        del recent[64:]
+    assert cuts > 40
+    weight = dict.fromkeys(get_args(Kind), 0)
+    only_one = DreamSettings(weights=Weights.model_validate({**weight, "wish": 1}))
+    wish = preview(Preview(kind="wish"))
+    repeat = compose(42, recent=[wish], policy=only_one)
+    assert repeat and repeat.kind == "wish" and repeat.theme != wish.theme

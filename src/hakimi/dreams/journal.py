@@ -120,6 +120,8 @@ class Journal:
                 self._context("entry", row["window"], row["id"]), row["payload"]
             )
             data["images"] = tuple(data["images"])
+            if "stage" not in data and row["rest_kind"] == "day_rest":
+                data["stage"] = "nap"
             return Draft.model_validate(data)
         except (InvalidToken, Rejected, KeyError, TypeError, ValueError):
             return None

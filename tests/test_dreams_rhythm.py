@@ -109,3 +109,24 @@ async def test_pre_sleep_snapshot_survives_recovery_and_restart_skips_earlier_sl
         assert not await restarted.journal.occupied_tx(deep.key)
         assert not await DreamEngine(svc).tick(WAKE + DAY)
         assert (await svc.store.one("SELECT COUNT(*) FROM dream_entries"))[0] == 2
+
+
+async def test_dawn_does_not_move_when_config_adds_deep_slots(settings: Settings) -> None:
+    async with dream_app(settings) as app:
+        svc = app.state.service
+        engine = svc.dreams
+        night = engine.window(NIGHT)
+        assert night
+        policy = DreamSettings(night_probability=0.0)
+        await engine.journal.save(policy, 0, NIGHT)
+        dawn = slots(night, policy)[-1]
+        await engine.tick(dawn.start)
+        assert not await engine.tick(dawn.start + 1200)
+        assert await engine.journal.occupied_tx(dawn.key)
+        revised = DreamSettings(night_slots=4, night_probability=1.0)
+        await engine.journal.save(revised, 1, dawn.start + 1201)
+        assert slots(night, revised)[-1].key == dawn.key
+        resumed = DreamEngine(svc)
+        assert not await resumed.tick(dawn.start + 1250)
+        assert not await resumed.tick(dawn.start + 2450)
+        assert not await svc.store.one("SELECT 1 FROM dream_entries WHERE payload IS NOT NULL")

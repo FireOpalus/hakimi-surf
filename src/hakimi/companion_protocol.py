@@ -9,7 +9,7 @@ from pydantic.json_schema import models_json_schema
 
 from hakimi_plugin_sdk.mc_common import PROGRESSION_STAGE_LABELS
 
-from .dreams.composer import ALL_ENDINGS, MOTIFS, STORIES, WORLDS
+from .dreams.composer import CARD_ENDINGS, MOTIFS, STORIES, WORLDS
 from .dreams.types import DreamCard
 from .life_agenda import PUBLIC_PLAN_MOODS
 
@@ -126,5 +126,9 @@ def protocol_schema() -> dict[str, Any]:
     for item in props["motifs"]["prefixItems"]:
         item["enum"] = list(MOTIFS)
     props["fragment_index"]["maximum"] = len(STORIES) - 1
-    props["ending_index"]["maximum"] = len(ALL_ENDINGS) - 1
+    props["ending_index"]["maximum"] = len(CARD_ENDINGS) - 1
+    schema["x-dream-card-catalog"] = {
+        "fragments": list(STORIES),
+        "endings": list(CARD_ENDINGS),
+    }
     return schema

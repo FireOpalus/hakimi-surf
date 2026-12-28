@@ -41,7 +41,9 @@ def require(condition: bool, message: str) -> None:
 
 def check_story(draft: Draft, recent: list[Draft]) -> None:
     require(draft.world not in {d.world for d in recent[:7]}, "world repeat")
-    require(draft.style not in {d.style for d in recent[:6]}, "story repeat")
+    require(draft.style not in {d.style for d in recent[:10]}, "story repeat")
+    require(not recent or draft.kind != recent[0].kind, "adjacent type repeat")
+    require(draft.theme not in {d.theme for d in recent[:2]}, "recent theme repeat")
     require(draft.title not in {d.title for d in recent[:8]}, "title repeat")
     require(draft.ending_index not in {d.ending_index for d in recent[:5]}, "ending repeat")
     require(
@@ -61,7 +63,9 @@ def check_story(draft: Draft, recent: list[Draft]) -> None:
     require("合成样本" not in draft.body, "raw source leak")
 
 
-async def rehearse(store: Store, days: int, rng: random.Random) -> dict[str, object]:
+async def rehearse(
+    store: Store, days: int, rng: random.Random, night_slots: int = 2
+) -> dict[str, object]:
     world = WorldStateManager(store.s, store, clock=lambda: START)
     await world.initialize()
     diary = PatrolDiary(store.s, store)
@@ -87,8 +91,10 @@ async def rehearse(store: Store, days: int, rng: random.Random) -> dict[str, obj
         ),
     )
     engine = DreamEngine(service)
-    policy = DreamSettings()
+    policy = DreamSettings(night_slots=night_slots)
     await engine.journal.initialize()
+    if night_slots != DreamSettings().night_slots:
+        await engine.journal.save(policy, 0, START)
     writes: Counter[str] = Counter()
 
     def count_writes(sql: str) -> None:
@@ -169,8 +175,11 @@ async def rehearse(store: Store, days: int, rng: random.Random) -> dict[str, obj
         require(set(kinds) == set(get_args(Kind)), "missing dream type")
         require(bool(routes) and max_chapter >= 5, "no visitor return")
         require(misses > 0, "no blank slots")
+        if night_slots >= 3:
+            require(phases["deep"] > 0, "no deep sleep draw")
     return {
         "days": days,
+        "night_slots": night_slots,
         "opportunities": opportunities,
         "dreams": len(bodies),
         "blank": misses,
@@ -185,7 +194,7 @@ async def rehearse(store: Store, days: int, rng: random.Random) -> dict[str, obj
     }
 
 
-async def simulate(days: int, seed: int) -> dict[str, object]:
+async def simulate(days: int, seed: int, night_slots: int = 2) -> dict[str, object]:
     rng = random.Random(seed)
     with tempfile.TemporaryDirectory(prefix="dream-rehearsal-") as temp:
         # No .env, user credentials, external client or production file path.
@@ -198,7 +207,7 @@ async def simulate(days: int, seed: int) -> dict[str, object]:
         store = Store(config)
         await store.open()
         try:
-            return {"seed": seed, **await rehearse(store, days, rng)}
+            return {"seed": seed, **await rehearse(store, days, rng, night_slots)}
         finally:
             await store.close()
 
@@ -207,11 +216,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--days", type=int, default=180)
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--night-slots", type=int, choices=range(1, 5), default=2)
     args = parser.parse_args()
     if not 1 <= args.days <= 3650:
         parser.error("days must be between 1 and 3650")
     print(
-        json.dumps(asyncio.run(simulate(args.days, args.seed)), ensure_ascii=False, sort_keys=True)
+        json.dumps(
+            asyncio.run(simulate(args.days, args.seed, args.night_slots)),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
     )
 
 

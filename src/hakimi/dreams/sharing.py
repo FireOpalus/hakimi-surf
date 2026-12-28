@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 
-from .composer import ALL_ENDINGS, MOTIFS, STORIES, WORLDS
+from .composer import CARD_ENDINGS, MOTIFS, STORIES, WORLDS
 from .types import DAY, Draft, DreamCard, DreamSettings
 
 MIN_CLARITY = 0.55
@@ -17,7 +17,7 @@ def project_card(draft: Draft, age: float, clarity: float) -> DreamCard | None:
         or draft.world not in WORLDS
         or draft.style not in STORIES
         or any(i.motif not in MOTIFS for i in draft.images)
-        or not 0 <= draft.ending_index < len(ALL_ENDINGS)
+        or not 0 <= draft.ending_index < len(CARD_ENDINGS)
         or not 0 <= age < LETTER_TTL
         or clarity < MIN_CLARITY
     ):

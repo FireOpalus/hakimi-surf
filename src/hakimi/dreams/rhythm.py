@@ -36,8 +36,10 @@ def slots(window: Window, policy: DreamSettings) -> tuple[Slot, ...]:
     for index in range(count):
         start = window.start + index * stride
         stage: Stage = "first" if index == 0 else "dawn" if index == count - 1 else "deep"
-        # Slot zero preserves pre-upgrade entries and deletion tombstones.
-        key = window.key if index == 0 else f"{window.key}.{index}"
+        # Keep the old night key and the default dawn key stable. Adding a deep
+        # opportunity in Admin must not turn a failed dawn draw into a new one.
+        suffix = 1 if stage == "dawn" else index + 1
+        key = window.key if index == 0 else f"{window.key}.{suffix}"
         result.append(Slot(key, stage, start, min(start + width, window.end)))
     return tuple(result)
 

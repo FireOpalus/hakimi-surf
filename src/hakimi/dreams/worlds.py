@@ -97,14 +97,27 @@ def opening(world: str, chapter: int) -> tuple[str, str | None]:
     route, leaving = divmod(chapter - 4, 2)
     guest = names[(names.index(world) + 1 + route % (len(names) - 1)) % len(names)]
     visitor = WORLDS[guest]
+    scene = (route + names.index(world)) % 4
     if leaving:
-        return (
+        departures = (
             f"在{world}送别{visitor.resident}时，我把{host.souvenir}装进行囊。"
             f"它说要带回{guest}，换我下次去做客。",
-            guest,
+            f"{world}的早晨静悄悄的。{visitor.resident}要回{guest}了。"
+            f"它送我的{visitor.souvenir}还在桌上，我悄悄回赠了{host.souvenir}。",
+            f"从{world}去{guest}的路有多远呢？我陪{visitor.resident}走到路口，"
+            f"它揣好{host.souvenir}，说等口袋里这份礼物想家了就回来。",
+            f"{world}又只剩我一个了。{visitor.resident}临走时借走了{host.souvenir}，"
+            f"要我去{guest}取。说好了，给我留个靠窗的位置。",
         )
-    return (
+        return departures[scene], guest
+    arrivals = (
         f"{world}今天有客人。{visitor.resident}从{guest}赶来，"
         f"带了{visitor.souvenir}，一路上都小心捧着。",
-        guest,
+        f"{world}的门被轻轻敲了两下。门外是{visitor.resident}，"
+        f"怀里揣着从{guest}带来的{visitor.souvenir}，冻得直跺脚。",
+        f"我在{world}捡到{visitor.souvenir}。沿着来路找过去，"
+        f"正好碰见从{guest}来玩的{visitor.resident}，急得快哭了。",
+        f"今夜{world}多了一副碗筷。坐在对面的是{guest}的{visitor.resident}，"
+        f"它把{visitor.souvenir}推到我面前，说这是见面礼。",
     )
+    return arrivals[scene], guest

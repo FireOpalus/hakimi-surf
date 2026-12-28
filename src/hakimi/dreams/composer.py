@@ -66,6 +66,42 @@ STORIES: dict[str, tuple[Mood, str, str]] = {
         "我在{b}旁边找到一扇只有猫能进的小门。门后住着{a}，它往里挪了挪，"
         "给我腾出一小块暖烘烘的位置。我们谁也没说话，只听外面的世界渐渐安静下来。",
     ),
+    "搭桥": (
+        "creative",
+        "{a}的那一头",
+        "我架了座从{a}通往{b}的桥，桥面只够排下一串脚印。走到中间，"
+        "对面也来了一串。我们只好在半道上多钉一块木板，坐下来一起晃脚。",
+    ),
+    "播种": (
+        "pleased",
+        "一小畦{b}",
+        "我把{a}种进花盆，标签却写成了{b}。第二天长出来两棵歪歪扭扭的小苗，"
+        "头顶各举一块牌子，问我能不能把它们种近一点。",
+    ),
+    "守夜": (
+        "cozy",
+        "{b}睡着以后",
+        "轮到我给{a}和{b}守夜。我把被角掖好，轻轻走开。"
+        "才走出半步，两条小尾巴从被窝里伸出来，一左一右，牢牢勾住了我的小指。",
+    ),
+    "收音": (
+        "playful",
+        "借{a}一点声音",
+        "我把{a}贴在耳朵上，居然能听见{b}心里的话。"
+        "它说今天想偷个懒，别告诉别人。我偷偷把音量拧到最小，陪它一起躺平了。",
+    ),
+    "上色": (
+        "creative",
+        "{a}选的蓝",
+        "我请{a}给天空挑个颜色。它把一滴蓝放在{b}上，蓝色顺着边缘慢慢晕开。"
+        "等我回过神来，爪缝间已经有小鱼游过，碰得我直发痒。",
+    ),
+    "迁徙": (
+        "curious",
+        "跟着{b}往南走",
+        "一队{a}正往南飞，领头的却是{b}。我追上去问，怎么知道哪边是南呀？"
+        "它们齐刷刷指向有热气冒出来的地方。原来是隔壁刚蒸好的一笼包子。",
+    ),
 }
 
 # Named images are also the complete vocabulary accepted by preview.
@@ -120,7 +156,8 @@ UNSETTLED = (
     "耳朵还竖着。等了好一会儿，才听清那是我的心跳。",
     "我醒得太快，爪子还紧紧攥着被角。",
 )
-ALL_ENDINGS = ENDINGS + FALSE_WAKE + CUTS + UNSETTLED
+CARD_ENDINGS = ENDINGS + FALSE_WAKE + CUTS
+ALL_ENDINGS = CARD_ENDINGS + UNSETTLED
 
 VOICES: dict[Kind, tuple[str, ...]] = {
     "daily": (
@@ -160,7 +197,7 @@ VOICES: dict[Kind, tuple[str, ...]] = {
     ),
 }
 # Fear changes the outcome of the scene itself, even if the same two images recur.
-SHADOWS = {
+SHADOWS: dict[str, str] = {
     "寻路": "我追着{a}拼的箭头跑，尽头只有{b}。每过一个路口，身后的那段路就被悄悄卷走了。",
     "交换": "我用{a}换回了{b}，才发觉自己的名字也被换走了。有人一直在叫我，我却怎么也应不出声。",
     "漂流": "脚下的{a}漏了水。不远处的{b}一点点往下沉，我拼命伸出爪子，水面却离我越来越远。",
@@ -170,6 +207,31 @@ SHADOWS = {
     "变身": "镜子里的{a}变成了{b}，只有我没变。可我明明往后退了一步，镜子里的我却往前走了两步。",
     "倒带": "{a}落回枝头，{b}退回远处。所有东西都在往回走，只有我被留在原地，一点点变小。",
     "藏身": "我躲在{a}后面，门外的{b}越靠越近。平时怎么都藏不住的尾巴，这次却怎么也摸不到了。",
+    "搭桥": "我站在{a}和{b}之间的桥上。脚下的木板一块块松了，桥两头却同时亮起了禁止通行的红灯。",
+    "播种": "埋下的{a}破土而出，根须缠住了{b}。我使劲往后缩，低头一看，脚底也长出了细细的根。",
+    "守夜": "我守着{a}和{b}，听见门外有人学我的声音数数。数到三，两床小被子忽然一起瘪了下去。",
+    "收音": "我把{a}贴在耳边，里面传来{b}的呼救。我拿它离远些，才听出那声音分明是我自己的。",
+    "上色": "我给{a}上了一点蓝，颜色却一直往外淌。先淹没了{b}，接着漫过了我的膝盖，怎么也擦不掉。",
+    "迁徙": "头顶的{a}和{b}忽然掉转方向，成群朝我飞来。我想躲开，双脚却牢牢钉在了自己的影子上。",
+}
+
+# Interrupted naps stop before the miniature's resolution. All pairs remain visible.
+GLIMPSES: dict[str, str] = {
+    "寻路": "脚下有幅用{a}拼成的地图。通往{b}的那条线忽然动了，像一根绷紧的胡须。",
+    "交换": "有人捧着{b}来换我的{a}，可是它背后还藏着一样东西，露出了一个小角。",
+    "漂流": "我跟{a}挤在半只核桃壳里。快漂到{b}跟前时，水下忽然有谁拍了拍船底。",
+    "合奏": "我正跟着{a}和{b}拍手，旋律突然空了一拍。四周一下子安静得能听见我的心跳。",
+    "修补": "我从{a}里抽出一根细线，想把{b}缝在天上。线的另一头好像有什么在拽。",
+    "来信": "信封上画着{a}，收信人却是{b}。我刚摸到封口，里面传来一声小小的喷嚏。",
+    "变身": "镜子里没有我，只有{a}和{b}。我试着眨了眨眼，它们竟然也一齐朝我眨眼。",
+    "倒带": "时间倒着走了三秒，地上的{a}跳回半空。躲在{b}背后的那个人慢慢转过了脸。",
+    "藏身": "我在{b}旁边找到一扇小门。门后露出一截{a}的影子，朝我悄悄招了招手。",
+    "搭桥": "从{a}到{b}之间有座桥，桥面只够一双脚走。对面传来一串急匆匆的脚步声。",
+    "播种": "刚种下{a}，花盆里就钻出一个小脑袋，指着旁边的{b}，好像有话要跟我说。",
+    "守夜": "我给{a}和{b}掖好被角，刚想走，枕头下突然伸出一只暖乎乎的小爪子。",
+    "收音": "把{a}贴在耳边，就听得见{b}心里的话。我听见它小声说，千万别告诉别人。",
+    "上色": "我请{a}给天空挑个颜色。一滴蓝刚落在{b}上面，里面就有小鱼往外游。",
+    "迁徙": "我跟着一群{a}往南飞，领头的{b}忽然收起翅膀，指着云下的一小片空地。",
 }
 THEMES: dict[str, Theme] = {
     "寻路": "architecture",
@@ -181,6 +243,12 @@ THEMES: dict[str, Theme] = {
     "变身": "nature",
     "倒带": "painting",
     "藏身": "rest",
+    "搭桥": "architecture",
+    "播种": "planting",
+    "守夜": "rest",
+    "收音": "sound",
+    "上色": "painting",
+    "迁徙": "nature",
 }
 
 
@@ -223,6 +291,16 @@ def adjusted_weights(
         weights[draft.kind] *= penalty
     if any(d.kind == "nightmare" for d in recent[:2]):
         weights["nightmare"] = 0
+    if recent:
+        # Zeroes in the policy are absolute. Never manufacture another type just
+        # to vary a very narrow policy or force a serial without a prior episode.
+        last = recent[0]
+        if any(d.theme == "rest" for d in recent[:2]) and any(
+            v for k, v in weights.items() if k != "nightmare"
+        ):
+            weights["nightmare"] = 0
+        if any(v for k, v in weights.items() if k != last.kind):
+            weights[last.kind] = 0
     return weights
 
 
@@ -295,7 +373,7 @@ def compose(
     first, second = _images(rng, signals, recent, stage, kind)
     a, b = first.motif, second.motif
     if not style:
-        styles = {d.style for d in recent[:6]}
+        styles = {d.style for d in recent[:10]}
         titles = {d.title for d in recent[:8]}
         themes = {d.theme for d in recent[:2]}
         options = [
@@ -303,12 +381,20 @@ def compose(
             for name, (_, pattern, _) in STORIES.items()
             if name not in styles and pattern.format(a=a, b=b) not in titles
         ]
-        style = rng.choice([k for k in options if THEMES[k] not in themes] or options)
+        style = rng.choice(
+            [k for k in options if THEMES[k] not in themes]
+            or [k for k in options if THEMES[k] != recent[0].theme]
+            or options
+        )
     feeling, title, story = STORIES[style]
     if kind == "nightmare":
         feeling, story = "relaxed", SHADOWS[style]
-    voice = rng.choice(VOICES[kind])
+    voices = VOICES[kind]
+    heard = [d.body for d in recent[:8] if d.kind == kind]
+    voice = rng.choice([v for v in voices if not any(v in body for body in heard)] or voices)
     ending = _ending(rng, kind, stage, recent)
+    if kind != "nightmare" and ALL_ENDINGS[ending] in CUTS:
+        story = GLIMPSES[style]
     return Draft(
         title=title.format(a=a, b=b),
         kind=kind,
