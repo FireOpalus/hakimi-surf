@@ -75,6 +75,7 @@ Hakimi Surf 标准本地发布与运维脚本 (scripts/release.sh)
 子命令:
   check     仅在本地执行静态检查、Admin 构建校验与 pytest 门禁（不碰远端）
   push      按「二级平台子模块 -> 一级 modules -> 主仓」自底向上校验并推送至 origin
+            Mac 客户端须独立发布，主仓只验证其 gitlink，不代推客户端
   deploy    通过单次 SSH 完成远端拉取、按需部署受影响服务与健康验收
   ship      端到端一键发布（check -> push -> deploy，全程最多 1 次 SSH）
   status    通过单次 SSH 只读体检（Git 对齐、容器健康、/healthz、Worker、磁盘内存与日志）
@@ -299,65 +300,88 @@ guard_handbook_untracked() {
 }
 
 SUBMODULE_LIST=()
+MAC_CLIENT=clients/sanctuary
 
-collect_submodules_bottom_up() {
-    local parent_rel=$1
-    local parent_abs="$REPO_ROOT"
-    if [[ "$parent_rel" != "." ]]; then
-        parent_abs="$REPO_ROOT/$parent_rel"
+# Match by the committed path, not by the section name or a developer's local override.
+declared_url() {
+    local parent=$1 path=$2 item key="" match
+    while IFS= read -r -d '' item; do
+        [[ "${item#*$'\n'}" == "$path" ]] || continue
+        [[ -z "$key" ]] || return 1
+        match=${item%%$'\n'*}
+        key="${match%.path}.url"
+    done < <(git -C "$parent" config -z --blob HEAD:.gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null)
+    [[ -n "$key" ]] && git -C "$parent" config --blob HEAD:.gitmodules --get-all "$key"
+}
+
+verify_client_pin() {
+    local client="$REPO_ROOT/$MAC_CLIENT" pin=$1 url=$2 base origin heads tip ref
+    check_repo_clean "$MAC_CLIENT"
+    if [[ "$url" == ../* || "$url" == ./* ]]; then
+        base=$(git -C "$REPO_ROOT" remote get-url origin)
+        while [[ "$url" == ../* ]]; do
+            [[ "$base" == */* ]] || die "无法解析 $MAC_CLIENT 相对远端"
+            base=${base%/*}
+            url=${url#../}
+        done
+        url="$base/${url#./}"
     fi
-    if [[ ! -f "$parent_abs/.gitmodules" ]]; then
+    origin=$(git -C "$client" remote get-url origin) || die "$MAC_CLIENT 缺少 origin"
+    if [[ "$origin" != "$(git -C "$REPO_ROOT" ls-remote --get-url -- "$url")" ]]; then
+        die "$MAC_CLIENT 的 origin 与父仓声明不一致，拒绝推送 gitlink"
+    fi
+    if [[ $DRY_RUN -eq 1 ]]; then
+        # No SSH in dry-run. A cached ref is useful only for planning.
+        ref=$(git -C "$client" for-each-ref --contains="$pin" --count=1 \
+            --format='%(refname)' refs/remotes/origin/)
+        [[ -n "$ref" ]] || die "$MAC_CLIENT 未找到已发布的本地跟踪引用，拒绝悬空 gitlink"
+        info "[DRY-RUN] $MAC_CLIENT 仅检查本地跟踪引用，正式推送前将在线核验远端分支"
         return 0
     fi
-    local line sub_rel full_rel
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        sub_rel=$(printf '%s\n' "$line" | awk '{print $2}')
-        [[ -n "$sub_rel" ]] || continue
-        if [[ "$parent_rel" == "." ]]; then
-            full_rel="$sub_rel"
-        else
-            full_rel="$parent_rel/$sub_rel"
+    heads=$(git -C "$client" ls-remote --heads origin) || die "无法核实 $MAC_CLIENT 远端分支"
+    while read -r tip ref; do
+        [[ "$ref" == refs/heads/* ]] || continue
+        if [[ "$tip" == "$pin" ]] || git -C "$client" merge-base --is-ancestor "$pin" "$tip" 2>/dev/null; then
+            ok "$MAC_CLIENT 指针 ${pin:0:12} 已在远端分支中"
+            return 0
         fi
-        if [[ -e "$REPO_ROOT/$full_rel/.git" ]]; then
+    done <<< "$heads"
+    die "$MAC_CLIENT 指针 ${pin:0:12} 未证实可达，拒绝悬空 gitlink。请先独立发布并刷新客户端远端引用。"
+}
+
+collect_submodules_bottom_up() {
+    local parent_rel=$1 parent_abs="$REPO_ROOT"
+    local entry header sub_rel full_rel child pinned actual url count=0 registered=0
+    [[ "$parent_rel" == "." ]] || parent_abs="$REPO_ROOT/$parent_rel"
+    # Walk the tree itself. A missing .gitmodules entry must never hide an orphan gitlink.
+    while IFS= read -r -d '' entry; do
+        header=${entry%%$'\t'*}
+        [[ "$header" == '160000 commit '* ]] || continue
+        pinned=${header##* }
+        sub_rel=${entry#*$'\t'}
+        full_rel=$sub_rel
+        [[ "$parent_rel" == "." ]] || full_rel="$parent_rel/$sub_rel"
+        url=$(declared_url "$parent_abs" "$sub_rel") || die "未登记或重复的 gitlink：$full_rel"
+        [[ -n "$url" && "$url" != *$'\n'* ]] || die "gitlink 远端缺失或不唯一：$full_rel"
+        count=$((count+1))
+        child="$REPO_ROOT/$full_rel"
+        [[ -e "$child/.git" && ! -L "$child" ]] || die "子模块未初始化：$full_rel"
+        actual=$(git -C "$child" rev-parse HEAD)
+        if [[ "$pinned" != "$actual" ]]; then
+            die "子模块指针未对齐：$full_rel 当前 HEAD=${actual:0:8}，但父仓 $parent_rel 记录为 ${pinned:0:8}。"
+        fi
+        if [[ "$full_rel" == "$MAC_CLIENT" ]]; then
+            verify_client_pin "$pinned" "$url"
+        else
             collect_submodules_bottom_up "$full_rel"
             SUBMODULE_LIST+=("$full_rel")
         fi
-    done < <(git -C "$parent_abs" config --file .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
-}
-
-verify_gitlink_alignment_recursive() {
-    local parent_rel=$1
-    local parent_abs="$REPO_ROOT"
-    if [[ "$parent_rel" != "." ]]; then
-        parent_abs="$REPO_ROOT/$parent_rel"
+    done < <(git -C "$parent_abs" ls-tree -rz HEAD)
+    if [[ -f "$parent_abs/.gitmodules" ]]; then
+        registered=$(git -C "$parent_abs" config --blob HEAD:.gitmodules --name-only --list |
+            awk '/^submodule\..*\.path$/ {n++} END {print n+0}') || die "$parent_rel 子模块声明无效"
     fi
-    if [[ ! -f "$parent_abs/.gitmodules" ]]; then
-        return 0
-    fi
-    local line sub_rel full_rel pinned actual
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        sub_rel=$(printf '%s\n' "$line" | awk '{print $2}')
-        [[ -n "$sub_rel" ]] || continue
-        if [[ "$parent_rel" == "." ]]; then
-            full_rel="$sub_rel"
-        else
-            full_rel="$parent_rel/$sub_rel"
-        fi
-        if [[ ! -e "$REPO_ROOT/$full_rel/.git" ]]; then
-            die "子模块未初始化：${full_rel}（请先执行 git submodule update --init --recursive）"
-        fi
-        verify_gitlink_alignment_recursive "$full_rel"
-        pinned=$(git -C "$parent_abs" rev-parse "HEAD:$sub_rel" 2>/dev/null || true)
-        actual=$(git -C "$REPO_ROOT/$full_rel" rev-parse HEAD)
-        if [[ -z "$pinned" ]]; then
-            die "无法读取 $parent_rel 中子模块 $sub_rel 的 gitlink 提交指针"
-        fi
-        if [[ "$pinned" != "$actual" ]]; then
-            die "子模块指针未对齐：$full_rel 当前 HEAD=${actual:0:8}，但父仓 $parent_rel 记录为 ${pinned:0:8}。请先在 $parent_rel 提交更新子模块指针后再推送。"
-        fi
-    done < <(git -C "$parent_abs" config --file .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null || true)
+    [[ "$count" -eq "$registered" ]] || die "$parent_rel 的 gitlink 与 .gitmodules 声明数量不一致"
 }
 
 check_repo_clean() {
@@ -486,7 +510,7 @@ check_and_plan_repo_push() {
             info "[DRY-RUN] git -C $rel push origin $BRANCH  (领先 $ahead 个提交 -> ${head_sha:0:8})"
         else
             info "推送 [$rel] -> origin/$BRANCH (领先 $ahead 个提交, ${head_sha:0:8})..."
-            git -C "$abs" push origin "$BRANCH"
+            git -C "$abs" push --recurse-submodules=no origin "$BRANCH"
             ok "[$rel] 已推送至 origin/$BRANCH (${head_sha:0:8})"
         fi
     else
@@ -494,7 +518,7 @@ check_and_plan_repo_push() {
             info "[DRY-RUN] git -C $rel push -u origin $BRANCH  (新建远端分支 -> ${head_sha:0:8})"
         else
             info "推送 [$rel] -> origin/$BRANCH (首次推送, ${head_sha:0:8})..."
-            git -C "$abs" push -u origin "$BRANCH"
+            git -C "$abs" push --recurse-submodules=no -u origin "$BRANCH"
             ok "[$rel] 已推送至 origin/$BRANCH (${head_sha:0:8})"
         fi
     fi
@@ -519,7 +543,6 @@ cmd_push() {
     for repo in "${all_repos[@]}"; do
         check_repo_clean "$repo"
     done
-    verify_gitlink_alignment_recursive "."
     ok "全部仓库工作树干净且各级子模块指针已对齐"
 
     # Phase 2: Push strictly bottom-up (level-2 platforms -> level-1 modules -> root).
@@ -752,21 +775,28 @@ LOG_LINES=${10}
 cd "$REMOTE_DIR"
 
 echo "=== [1/4] Git 同步与版本核对 ==="
+server_paths=(. ':(exclude,literal)clients/sanctuary')
 if [[ "$SKIP_PULL" -eq 0 ]]; then
-    if ! git diff --quiet || ! git diff --cached --quiet; then
+    if ! git diff --quiet -- "${server_paths[@]}" || ! git diff --cached --quiet -- "${server_paths[@]}"; then
         echo "ERROR: 远端主仓存在未提交的已跟踪文件改动，拒绝拉取以避免冲突：" >&2
-        git status --short -uno >&2
+        git status --short -uno -- "${server_paths[@]}" >&2
         exit 1
     fi
-    if ! git submodule foreach --recursive 'git diff --quiet && git diff --cached --quiet' >/dev/null 2>&1; then
-        echo "ERROR: 远端某个子模块存在未提交改动，拒绝拉取。" >&2
-        git submodule status --recursive >&2
-        exit 1
-    fi
-    git fetch origin --prune
-    git pull --ff-only origin "$BRANCH"
-    git submodule sync --recursive
-    git submodule update --init --recursive
+    # foreach does not accept pathspecs. Start it inside each checked-out server root.
+    while IFS= read -r -d '' entry; do
+        [[ "$entry" == '160000 '* ]] || continue
+        path=${entry#*$'\t'}
+        [[ -e "$path/.git" ]] || continue
+        if ! git -C "$path" diff --quiet || ! git -C "$path" diff --cached --quiet ||
+            ! git -C "$path" submodule foreach --recursive 'git diff --quiet && git diff --cached --quiet' >/dev/null; then
+            echo "ERROR: 远端子模块 $path 存在未提交改动，拒绝拉取。" >&2
+            exit 1
+        fi
+    done < <(git ls-files -z --stage -- "${server_paths[@]}")
+    git fetch --no-recurse-submodules origin --prune
+    git -c submodule.recurse=false pull --no-recurse-submodules --ff-only origin "$BRANCH"
+    git submodule sync --recursive -- "${server_paths[@]}"
+    git submodule update --init --recursive -- "${server_paths[@]}"
 else
     echo "跳过 git pull（--skip-pull）"
 fi
@@ -777,7 +807,7 @@ if [[ -n "$EXPECTED_REV" && "$REMOTE_REV" != "$EXPECTED_REV" ]]; then
     echo "ERROR: 远端 HEAD (${REMOTE_REV:0:12}) 与本地期望 (${EXPECTED_REV:0:12}) 不一致！请确认本地提交是否已 push 到 origin/${BRANCH}。" >&2
     exit 1
 fi
-git submodule status --recursive
+git submodule status --recursive -- "${server_paths[@]}"
 
 echo ""
 echo "=== [2/4] 按需部署受影响服务 ==="
@@ -959,14 +989,15 @@ if [[ "$LOCAL_REV" != "unknown" ]]; then
         echo "版本对齐 : 存在差异 (远端 ${REMOTE_REV:0:12} != 本地 ${LOCAL_REV:0:12})"
     fi
 fi
-dirty=$(git status --short -uno)
+server_paths=(. ':(exclude,literal)clients/sanctuary')
+dirty=$(git status --short -uno -- "${server_paths[@]}")
 if [[ -n "$dirty" ]]; then
     echo "远端已跟踪改动:"
     printf '%s\n' "$dirty"
 else
     echo "远端工作树: 干净 (无已跟踪改动)"
 fi
-git submodule status --recursive
+git submodule status --recursive -- "${server_paths[@]}"
 
 echo ""
 echo "=== [2/5] 容器运行状态 ==="

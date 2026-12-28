@@ -20,6 +20,7 @@ docs/
 cn/
 deploy/
 voice_client/
+clients/sanctuary/
 voice_gateway/
 architecture.html
 README.md
