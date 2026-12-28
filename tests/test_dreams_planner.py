@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
+from hakimi.bot_server import untrusted_input
 from hakimi.config import Settings
 from hakimi.dreams.composer import compose
 from hakimi.dreams.engine import DreamEngine
 from hakimi.dreams.types import DreamSettings
-from hakimi.gemini_wire import LIFE_PLAN_INSTRUCTION
+from hakimi.gemini import GeminiGateway
+from hakimi.gemini_wire import LIFE_PLAN_INSTRUCTION, WireLifePlan
 from hakimi.life_defaults import fallback_plan
+from hakimi.provider_routing import ProviderRoutingConfig
 from hakimi.service import Service
 from tests.test_dreams import NIGHT, WAKE, dream_app, seed
+from tests.test_gemini_cache_control import _gc_json_response
+from tests.test_provider_routing_and_vertex import _client_pair, _close_clients
+from tests.test_sdk_contract import decision_response, interaction_response
 
 
 async def _wake_state(svc: Service) -> list[Any]:
@@ -175,6 +183,81 @@ async def test_planning_snapshot_to_real_ai_input_and_local_fallback(
             )
             active = await planner._collect_planning_snapshot(WAKE, preflight)
             assert "dream_hint" not in active.planner_payload["current_world_state"]
+
+
+@pytest.mark.parametrize("vertex", [False, True])
+async def test_hint_survives_full_planner_sdk_serialization(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, vertex: bool
+) -> None:
+    calls: list[dict[str, Any]] = []
+    answer = WireLifePlan(current_module="idle", focus_level="LOW", mood="creative")
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("decisions"):
+            return httpx.Response(200, json=decision_response())
+        calls.append(json.loads(request.content))
+        if "generatecontent" in request.url.path.lower():
+            return httpx.Response(200, json=_gc_json_response(answer.model_dump_json()))
+        response = interaction_response()
+        response["steps"][0]["content"][0]["text"] = answer.model_dump_json()
+        return httpx.Response(200, json=response)
+
+    async with dream_app(settings) as app:
+        svc: Service = app.state.service
+        await svc.store.db.execute("UPDATE world_rhythm SET settled=?", (WAKE - 1,))
+        draft = compose(12, style="上色", kind="wish")
+        assert draft
+        entry = await seed(svc.dreams.journal, WAKE - 3600, draft=draft)
+        planner = svc.life_engine.planner
+        preflight, stop = await planner._preflight_plan_gate(WAKE, automatic=False)
+        assert preflight and not stop
+        snapshot = await planner._collect_planning_snapshot(WAKE, preflight)
+        clients, transports = _client_pair(reply)
+        v, others, extra = _client_pair(reply, vertex=True)
+        gateway = GeminiGateway(svc.s, svc.store, *clients, vertex_chat_client=v)
+        try:
+            await gateway.routing.set_config(
+                ProviderRoutingConfig(
+                    vertex_enabled=vertex,
+                    vertex_protocol="generate_content",
+                    vertex_fallback_to_gemini=False,
+                )
+            )
+            with monkeypatch.context() as patch:
+                patch.setattr(svc, "ai", gateway)
+                plan, source, _ = await planner._generate_llm_or_fallback_plan(
+                    WAKE,
+                    run_id="wire-dream",
+                    morning=True,
+                    thinking_level="medium",
+                    planner_funded=True,
+                    snapshot=snapshot,
+                )
+        finally:
+            await gateway.close()
+            await _close_clients([*clients, *others], transports + extra)
+        assert source == "llm" and plan == answer
+        (wire,) = calls
+        if vertex:
+            system = wire["systemInstruction"]["parts"][0]["text"]
+            payload = wire["contents"][0]["parts"][0]["text"]
+        else:
+            system = wire["system_instruction"]
+            payload = wire["input"]
+        assert LIFE_PLAN_INSTRUCTION in system
+        expected = {
+            k: v for k, v in snapshot.planner_payload.items() if k != "desktop_active_recently"
+        }
+        assert expected["current_world_state"]["dream_hint"] == {
+            "mood": draft.mood,
+            "theme": "painting",
+            "reality": "fiction",
+        }
+        assert payload == untrusted_input(expected)
+        assert all(
+            secret not in payload for secret in (entry, draft.title, draft.body, draft.world)
+        )
+        assert not await svc.store.one("SELECT 1 FROM dream_passes")
 
 
 async def test_fallback_does_not_disclose_hint_to_modules_or_skip_limits() -> None:
