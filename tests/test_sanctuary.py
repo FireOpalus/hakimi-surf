@@ -82,6 +82,9 @@ async def test_unpaired_malformed_and_reused_secret_fail_closed(settings: Settin
 
 async def test_authentication_isolated_no_browser_no_cache(pair: Pair) -> None:
     svc, client = pair
+    digest = DIGEST.get_secret_value()
+    scrubbed = redact_secrets(f"paired {digest} with {DEVICE}", svc.s)
+    assert digest not in scrubbed and DEVICE not in scrubbed
     for path in PATHS:
         for headers in (
             {},

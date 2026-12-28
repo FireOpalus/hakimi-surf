@@ -97,6 +97,7 @@ def configured_secrets(settings: Settings) -> list[str]:
             settings.memory_owner_token,
             settings.memory_session_token,
             settings.memory_world_token,
+            settings.sanctuary_device_sha256,
         )
     ]
     buckets = getattr(settings, "_runtime_secret_buckets", None)
