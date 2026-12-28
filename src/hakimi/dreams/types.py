@@ -88,6 +88,7 @@ class Browse(Input):
     rest_kind: RestKind | None = None
     favorite: bool | None = None
     polished: bool | None = None
+    shared: bool | None = None
     since: date | None = None
     until: date | None = None
 

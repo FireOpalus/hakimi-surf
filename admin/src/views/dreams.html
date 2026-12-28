@@ -10,6 +10,7 @@
       <label>作息<select id="dream-kind"><option value="">全部作息</option><option value="sleep">睡眠</option><option value="day_rest">小憩</option></select></label>
       <label>收藏<select id="dream-pinned"><option value="">全部状态</option><option value="yes">已收藏</option><option value="no">未收藏</option></select></label>
       <label>创作方式<select id="dream-polished"><option value="">全部短篇</option><option value="no">本地创作</option><option value="yes">模型润色</option></select></label>
+      <label>小屋来信<select id="dream-shared"><option value="">全部短篇</option><option value="yes">已选为梦卡</option><option value="no">没有梦卡</option></select></label>
       <label>起始日<input type="date" id="dream-since"></label>
       <label>截止日<input type="date" id="dream-until"></label>
       <button id="dream-filter" class="secondary" type="submit">筛选</button>
@@ -41,15 +42,15 @@
           <label><input id="dream-naps" type="checkbox"> 小憩也可入梦</label>
           <label><input id="dream-afterglow" type="checkbox"> 醒后保留短暂余韵</label>
         </div>
-        <div class="dream-controls">
+        <div class="dream-controls dream-triples">
           <label>睡眠安静时长（分钟）<input id="dream-quiet_minutes" type="number" min="5" max="120" required></label>
           <label>小憩安静时长（分钟）<input id="dream-nap_quiet_minutes" type="number" min="2" max="60" required></label>
-          <label>每夜机会（1–4 次）<input id="dream-night_slots" type="number" min="1" max="4" required></label>
+          <label>每夜机会数<input id="dream-night_slots" type="number" min="1" max="4" required></label>
           <label>夜间概率（0–1）<input id="dream-night_probability" type="number" min="0" max="1" step="any" required></label>
           <label>小憩概率（0–1）<input id="dream-nap_probability" type="number" min="0" max="1" step="any" required></label>
           <label>未收藏保留天数<input id="dream-retention_days" type="number" min="1" max="365" required></label>
         </div>
-        <p class="muted">夜晚过短会减少机会，小憩最多一次。错过就留白。醒来空闲时，虚构心情与创意主题可供规划器参考，最长 15 分钟。保留天数对新梦和主动重温生效，收藏期间暂停衰减。</p>
+        <p class="muted">每夜可设 1–4 次机会，睡眠过短时自动减少。小憩最多一次。错过就留白。醒来空闲时，虚构心情与创意主题可供规划器参考，最长 15 分钟。保留天数对新梦和主动重温生效，收藏期间暂停衰减。</p>
       </fieldset>
       <fieldset class="panel-group">
         <legend>梦型权重</legend>
@@ -75,7 +76,7 @@
       </fieldset>
       <fieldset class="panel-group">
         <legend>意象来源</legend>
-        <div class="dream-controls">
+        <div class="dream-controls dream-triples">
           <label><input id="dream-zone0" type="checkbox"> Zone 0 公开经历</label>
           <label><input id="dream-patrol" type="checkbox"> 公开巡逻事件</label>
           <label><input id="dream-summaries" type="checkbox"> 公开日摘要</label>
@@ -83,7 +84,7 @@
           <label><input id="dream-group_activity" type="checkbox"> 群活跃计数</label>
           <label><input id="dream-echoes" type="checkbox"> 旧梦回声与世界连载</label>
         </div>
-        <p class="muted">只保留匹配到的内置意象和来源类别，全部关闭时仅使用内置素材。梦境独立加密保存，不写入真实记忆。</p>
+        <p class="muted">仅保留白名单意象和核验所需的来源标记，原文不会写入梦册。全部关闭时只用内置素材。梦境独立加密保存，不写入现实记忆。</p>
       </fieldset>
       <fieldset class="panel-group">
         <legend>创作与费用</legend>

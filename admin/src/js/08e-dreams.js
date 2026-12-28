@@ -100,7 +100,7 @@ App.core.bindFormActions(id,'dream-reset',async()=>{
   saved();
   policyError();
   App.core.notice(App.core.isFormDirty(id)?'已保存提交时的策略，新修改仍待保存。':'梦境策略已保存。');
-  if(App.core.tab==='dreams')await loadOverview();
+  if(App.core.tab==='dreams')await refresh();
 },async()=>{
   if(!defaults)return;
   writePolicy(defaults);
@@ -114,7 +114,7 @@ $('dream-reload').addEventListener('click',()=>busy([$('dream-reload'),$('dream-
 
 function narrative(d,meta){
   return [
-    pillRow(pill(meta,'paid'),pill(kinds[d.kind]),pill(stages[d.stage]),pill(d.style),pill(moods[d.mood])),
+    pillRow(pill(meta,'paid'),pill(kinds[d.kind]),pill(stages[d.stage]),pill(d.style),pill(d.kind==='nightmare'?'醒后缓神':moods[d.mood])),
     el('p',d.world+' · 第 '+d.chapter+' 章'+(d.guest?' · 来自'+d.guest+'的客人':'')+' · '+themes[d.theme],'muted'),
     el('h3',d.title),el('p',d.body,'dream-body')
   ];
@@ -169,10 +169,10 @@ function showDetail(d){
     sources.setAttribute('aria-live','polite');
     actions.append(verify);
     action(d.favorite?'取消收藏':'收藏','PUT','/favorite',{favorite:!d.favorite},'primary');
-    if(d.shared)action('撤回分享','DELETE','/share');
     const minutes=Math.ceil(d.cooldown_seconds/60);
     setButtonDisabled(action(minutes?'重温还需 '+minutes+' 分钟':'重温','POST','/rewarm',{}),minutes>0);
   }
+  if(d.shared)action('撤回分享','DELETE','/share');
   action('删除','DELETE','',undefined,'danger');
 }
 async function selectDream(entryId,focus=false){
@@ -203,7 +203,7 @@ async function loadPage(start){
   for(const d of data.items){
     const date=d.day+' · '+(d.rest_kind==='sleep'?'睡眠':'小憩');
     const b=el('button',[
-      el('span',date+(d.favorite?' · 已收藏':''),'muted'),el('strong',d.title||'内容不可用'),
+      el('span',date+(d.favorite?' · 已收藏':'')+(d.shared?' · 梦卡':''),'muted'),el('strong',d.title||'内容不可用'),
       el('span',d.unavailable?'校验失败':d.world+' · '+kinds[d.kind]+' · '+stages[d.stage],'muted')
     ],'dream-entry');
     b.type='button';
@@ -230,7 +230,7 @@ const locks=b=>[b,...paging.filter(c=>c!==b)];
 App.core.bindFormSubmit('dream-filters',locks($('dream-filter')),async()=>{
   const next={},keyword=$('dream-keyword').value.trim();
   if(keyword)next.keyword=keyword;
-  for(const [key,field] of [['rest_kind','kind'],['favorite','pinned'],['polished','polished'],['since','since'],['until','until']]){
+  for(const [key,field] of [['rest_kind','kind'],['favorite','pinned'],['polished','polished'],['shared','shared'],['since','since'],['until','until']]){
     const val=$('dream-'+field).value;
     if(val)next[key]=val==='yes'?true:val==='no'?false:val;
   }

@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS dream_passes (
 CREATE INDEX IF NOT EXISTS dream_pass_day ON dream_passes(day);
 """
 _LIVE = "payload IS NOT NULL AND (pinned_at IS NOT NULL OR expires_at>?)"
+# An offer can be withdrawn even when temporarily hidden by low clarity or clock skew.
+_OFFER = "EXISTS(SELECT 1 FROM dream_letters l WHERE l.window=dream_entries.window AND l.sent_at>?)"
 # The opaque primary key survives deletion. No original content, ID, or active hint survives.
 _FORGET = """UPDATE dream_entries SET id=NULL,day=NULL,rest_kind=NULL,created_at=NULL,wake_at=NULL,
     fresh_at=NULL,expires_at=NULL,pinned_at=NULL,reviewed_at=NULL,polished=0,
@@ -281,6 +283,8 @@ class Journal:
             "cooldown_seconds": cooldown(row, now),
             "reality": "fiction",
         }
+        if not detail:
+            view["shared"] = bool(row["offered"])
         if not draft:
             return {**view, "unavailable": True}
         if detail:
@@ -299,6 +303,9 @@ class Journal:
     async def browse(self, query: Browse, now: float) -> dict[str, Any]:
         where = [_LIVE]
         params: list[float | str | bool] = [now]
+        if query.shared is not None:
+            where.append(_OFFER if query.shared else "NOT " + _OFFER)
+            params.append(now - LETTER_TTL)
         if query.favorite is not None:
             where.append("pinned_at IS NOT NULL" if query.favorite else "pinned_at IS NULL")
         for clause, value in (
@@ -316,8 +323,12 @@ class Journal:
         async with self.store.lock:
             count = await self.store.one("SELECT COUNT(*)" + sql, tuple(params))
             rows = await self.store.all(
-                "SELECT *" + sql + " ORDER BY day DESC,created_at DESC,rowid DESC LIMIT ? OFFSET ?",
-                (*params, limit, offset),
+                "SELECT *, "
+                + _OFFER
+                + " AS offered"
+                + sql
+                + " ORDER BY day DESC,created_at DESC,rowid DESC LIMIT ? OFFSET ?",
+                (now - LETTER_TTL, *params, limit, offset),
             )
         if not keyword:
             return {"total": count[0], "items": [self._view(r, now) for r in rows]}

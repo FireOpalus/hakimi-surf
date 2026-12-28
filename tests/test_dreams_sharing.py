@@ -8,7 +8,7 @@ import pytest
 
 from hakimi.dreams.composer import preview
 from hakimi.dreams.journal import Journal
-from hakimi.dreams.types import DAY, DreamSettings, Preview
+from hakimi.dreams.types import DAY, Browse, DreamSettings, Preview
 from hakimi.store import Store
 from tests.test_dreams import NIGHT, seed
 
@@ -104,3 +104,24 @@ async def test_newest_three_do_not_backfill_after_withdrawal_and_expire_despite_
     cards = await journal.cards(now)
     assert cards and [c.age_days for c in cards] == [1, 2]
     assert await journal.cards(now + 6 * DAY) == []
+
+
+async def test_admin_offer_filter_tracks_revocation_and_temporary_hidden_cards(
+    store: Store,
+) -> None:
+    journal = Journal(store)
+    await journal.initialize()
+    short = OPEN.model_copy(update={"retention_days": 1})
+    await journal.save(short, 0, NIGHT)
+    private = await seed(journal, NIGHT - 1, "private", GOOD)
+    selected = await seed(journal, NIGHT, "selected", GOOD, short)
+    now = NIGHT + 0.5 * DAY
+    assert await journal.cards(now) == []  # below the 55% threshold, still revocable
+    active = await journal.browse(Browse(shared=True, keyword=GOOD.title), now)
+    assert active["total"] == 1 and active["items"][0]["shared"]
+    assert active["items"][0]["id"] == selected
+    hidden = await journal.browse(Browse(shared=False), now)
+    assert hidden["total"] == 1 and hidden["items"][0]["id"] == private
+    await journal.revoke(selected, now)
+    assert (await journal.browse(Browse(shared=True), now))["total"] == 0
+    assert not any(item["shared"] for item in (await journal.browse(Browse(), now))["items"])
