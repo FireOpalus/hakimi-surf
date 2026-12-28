@@ -6,6 +6,7 @@
     </div>
     <div id="dream-stats" class="stats"></div>
     <form id="dream-filters" class="dream-controls">
+      <label>关键词<input type="search" id="dream-keyword" maxlength="48" placeholder="标题、正文、世界或意象" autocomplete="off"></label>
       <label>作息<select id="dream-kind"><option value="">全部作息</option><option value="sleep">睡眠</option><option value="day_rest">小憩</option></select></label>
       <label>收藏<select id="dream-pinned"><option value="">全部状态</option><option value="yes">已收藏</option><option value="no">未收藏</option></select></label>
       <label>创作方式<select id="dream-polished"><option value="">全部短篇</option><option value="no">本地创作</option><option value="yes">模型润色</option></select></label>
@@ -13,6 +14,7 @@
       <label>截止日<input type="date" id="dream-until"></label>
       <button id="dream-filter" class="secondary" type="submit">筛选</button>
     </form>
+    <p id="dream-window" class="muted" aria-live="polite">关键词只在筛选后最新的 240 篇中查找。可缩短日期范围查找更早的梦。</p>
     <div class="dream-book">
       <div class="dream-index">
         <div id="dream-list" aria-label="梦境目录"></div>

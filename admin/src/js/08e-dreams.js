@@ -11,6 +11,8 @@ const choices=map=>Object.entries(map).map(([k,v])=>selectOption(k,v));
 $('dream-type').replaceChildren(selectOption('','随机'),...choices(kinds));
 $('dream-stage').replaceChildren(...choices(stages));
 const moods={curious:'好奇',cozy:'温暖',relaxed:'放松',playful:'俏皮',creative:'灵感',pleased:'愉快'};
+const verification={builtin:'内置意象',candidate:'仍在候选集',expired:'已超期',disabled:'来源已关',withdrawn:'已撤回',outside_sample:'当前样本未找到',unavailable:'暂时无法核验',legacy_match:'旧记录仅匹配到同类意象'};
+const windowNote='关键词只在筛选后最新的 240 篇中查找。可缩短日期范围查找更早的梦。';
 const errors={dream_cooldown:'这篇梦刚刚重温过，请在 24 小时后再试。',dream_not_found:'这篇梦已被删除或遗忘，请刷新梦册。',dream_revision_conflict:'策略已在另一处更改。请重新载入后再编辑。',invalid_date_range:'起始日不能晚于截止日。'};
 let revision=null,defaults=null,filters={},offset=0,selected='',pageSeq=0,detailSeq=0,overviewSeq=0;
 
@@ -150,6 +152,22 @@ function showDetail(d){
     paper.replaceChildren(...narrative(d,'虚构 · '+(d.polished?'已润色':'本地')),
       el('p',dateTime(d.created_at)+' · 清晰度 '+Math.round(100*d.clarity)+'% · '+freshness,'muted'),
       el('h4','意象来源'),sources,actions);
+    const verify=el('button','核验来源','secondary');
+    verify.type='button';
+    verify.addEventListener('click',()=>busy([verify,...[...actions.children].filter(c=>c!==verify)],async()=>{
+      const seq=detailSeq;
+      let result;
+      try{result=await api('dreams/entries/'+d.id+'/verify','GET',undefined,{signal:App.core.activeRequestSignal()});}
+      catch(e){throw Error(errors[e.message]||e.message);}
+      if(seq!==detailSeq||selected!==d.id)return;
+      sources.replaceChildren(...result.items.map((item,index)=>{
+        const i=d.images[index];
+        const origin=[labels[i.origin],events[i.event],i.day].filter(Boolean).join(' · ');
+        return el('li',[el('strong',i.motif),el('span',origin,'muted'),pill(verification[item.status]||'暂时无法核验')]);
+      }));
+    }));
+    sources.setAttribute('aria-live','polite');
+    actions.append(verify);
     action(d.favorite?'取消收藏':'收藏','PUT','/favorite',{favorite:!d.favorite},'primary');
     if(d.shared)action('撤回分享','DELETE','/share');
     const minutes=Math.ceil(d.cooldown_seconds/60);
@@ -178,6 +196,8 @@ async function loadPage(start){
   if(seq!==pageSeq)return;
   if(!data.items.length&&start>0)return loadPage(Math.max(0,Math.ceil(data.total/limit)-1)*limit);
   offset=start;
+  text('dream-window',data.searched===undefined?windowNote:
+    '已在筛选后最新的 '+data.searched+' 篇中找到 '+data.total+' 篇。'+(data.truncated?'已达 240 篇上限，可缩短日期范围继续查找。':''));
   const list=$('dream-list');
   list.replaceChildren();
   for(const d of data.items){
@@ -208,7 +228,8 @@ async function refresh(){await Promise.all([loadOverview(),loadPage(offset)]);}
 const paging=['dream-filter','dream-prev','dream-next','dream-refresh'].map($);
 const locks=b=>[b,...paging.filter(c=>c!==b)];
 App.core.bindFormSubmit('dream-filters',locks($('dream-filter')),async()=>{
-  const next={};
+  const next={},keyword=$('dream-keyword').value.trim();
+  if(keyword)next.keyword=keyword;
   for(const [key,field] of [['rest_kind','kind'],['favorite','pinned'],['polished','polished'],['since','since'],['until','until']]){
     const val=$('dream-'+field).value;
     if(val)next[key]=val==='yes'?true:val==='no'?false:val;
@@ -235,6 +256,7 @@ App.core.onLogout(()=>{
   pageSeq++;detailSeq++;overviewSeq++;
   defaults=revision=null;
   filters={};offset=0;selected='';
+  text('dream-window',windowNote);
   for(const target of ['dream-filters','dream-sample','dream-policy'])$(target).reset();
   for(const target of ['dream-list','dream-detail','dream-stats','dream-page','dream-result'])$(target).replaceChildren();
   $('dream-result').hidden=true;

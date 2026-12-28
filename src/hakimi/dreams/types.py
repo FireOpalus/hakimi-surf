@@ -82,6 +82,7 @@ class Preview(Input):
 
 
 class Browse(Input):
+    keyword: str = Field(default="", max_length=48)
     limit: int = Field(default=12, ge=1, le=48)
     offset: int = Field(default=0, ge=0, le=100_000)
     rest_kind: RestKind | None = None
@@ -112,6 +113,8 @@ class Image(Input):
     """One catalog image with a reviewable attribution, never a source excerpt or ID."""
 
     motif: str
+    proof: str = Field(default="", pattern=r"^(?:[0-9a-f]{32})?$", repr=False)
+    valid_until: float | None = Field(default=None, repr=False)
     origin: Origin = "builtin"
     day: str = Field(default="", pattern=r"^(?:\d{4}-\d{2}-\d{2})?$")
     event: Literal[
@@ -141,7 +144,10 @@ class Draft(Input):
     images: tuple[Image, Image]
 
     def public_view(self) -> dict[str, object]:
-        return {**self.model_dump(mode="json"), "reality": "fiction"}
+        data = self.model_dump(
+            mode="json", exclude={"images": {"__all__": {"proof", "valid_until"}}}
+        )
+        return {**data, "reality": "fiction"}
 
 
 class DreamCard(Input):

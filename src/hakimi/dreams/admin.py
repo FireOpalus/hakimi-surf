@@ -17,6 +17,7 @@ from ..security import Rejected
 from .composer import MOTIFS, STORIES, WORLDS, preview
 from .journal import Journal
 from .types import Browse, DreamSettings, Input, Preview
+from .verify import verify_images
 
 router = APIRouter(prefix="/admin/api/dreams")
 
@@ -86,6 +87,12 @@ async def query(request: Request) -> dict[str, Any]:
 async def detail(request: Request, entry_id: str) -> dict[str, Any]:
     with _errors():
         return await _journal(request).detail(entry_id, time.time())
+
+
+@router.get("/entries/{entry_id}/verify")
+async def verify(request: Request, entry_id: str) -> dict[str, list[dict[str, str]]]:
+    with _errors():
+        return {"items": await verify_images(service(request), entry_id, time.time())}
 
 
 @router.put("/entries/{entry_id}/favorite")

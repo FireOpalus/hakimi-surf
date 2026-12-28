@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,7 @@ from .types import ZONE, DreamSettings, Image
 if TYPE_CHECKING:
     from ..roaming_logger import PatrolDiary
     from ..service import Service
+    from ..store import Store
 
 # A single Han character is usually ambiguous (星期三, 上海). English words
 # are tokenized separately so that Chinese adjoining a word is a valid boundary.
@@ -60,20 +62,42 @@ def motifs(text: str) -> tuple[str, ...]:
     )
 
 
-async def public_images(service: Service, policy: DreamSettings, now: float) -> list[Image]:
+@dataclass(slots=True)
+class Review:
+    """Per-request evidence for the two images under review. Never persisted."""
+
+    targets: tuple[Image, Image]
+    unavailable: set[str] = field(default_factory=set)
+    withdrawn: set[str] = field(default_factory=set)
+
+
+def _proof(store: Store | None, origin: str, key: str) -> str:
+    if store is None:
+        return ""
+    return store.vault.digest("dream-source", store.s.namespace, origin, key)[:32]
+
+
+async def public_images(
+    service: Service, policy: DreamSettings, now: float, *, review: Review | None = None
+) -> list[Image]:
     """Read potentially remote sources outside the SQLite write transaction."""
     images: list[Image] = []
+    store = getattr(service, "store", None)
     if policy.zone0:
         try:
             async with asyncio.timeout(3):
                 texts = await service.memory_hub.public_experience_summaries(now=now)
                 for text in texts:
-                    images.extend(Image(motif=m, origin="zone0") for m in motifs(text))
+                    proof = _proof(store, "zone0", text)
+                    images.extend(Image(motif=m, origin="zone0", proof=proof) for m in motifs(text))
         except Exception:
             # A missing public source must never trigger a broader recall.
-            pass
+            if review:
+                review.unavailable.add("zone0")
     if policy.wishes:
         for source, kind in _WISHES:
+            if review and not any(i.event == kind for i in review.targets):
+                continue
             try:
                 async with asyncio.timeout(2):
                     events = await service.event_ledger.read(
@@ -94,15 +118,25 @@ async def public_images(service: Service, policy: DreamSettings, now: float) -> 
                         ):
                             day = datetime.fromtimestamp(event.created_at, ZONE).date().isoformat()
                             images.extend(
-                                Image(motif=m, origin="ledger", day=day, event=kind)
+                                Image(
+                                    motif=m,
+                                    origin="ledger",
+                                    day=day,
+                                    event=kind,
+                                    proof=_proof(store, "ledger", event.id),
+                                    valid_until=event.expires_at,
+                                )
                                 for m in motifs(event.summary)
                             )
             except Exception:
-                continue
+                if review:
+                    review.unavailable.add(kind)
     return images
 
 
-async def diary_images_tx(diary: PatrolDiary, policy: DreamSettings, now: float) -> list[Image]:
+async def diary_images_tx(
+    diary: PatrolDiary, policy: DreamSettings, now: float, *, review: Review | None = None
+) -> list[Image]:
     """Use the same snapshot for withdrawals, public markers and local composition."""
     store = diary.store
     today = diary.local(now).date()
@@ -131,6 +165,8 @@ async def diary_images_tx(diary: PatrolDiary, policy: DreamSettings, now: float)
             return ()
 
     for day in days:
+        if review and not any(i.day == day for i in review.targets):
+            continue
         rows = []
         summary = None
         if policy.patrol:
@@ -146,16 +182,29 @@ async def diary_images_tx(diary: PatrolDiary, policy: DreamSettings, now: float)
                 "WHERE p.day=? AND s.status='done' AND s.created<=? AND s.payload IS NOT NULL",
                 (day, now),
             )
+        if review and policy.summaries and not summary:
+            review.withdrawn.add("summary:" + day)
         if not rows and not summary:
             continue
         try:
             hidden = await diary.withheld_milestone_keys_tx(day)
         except Exception:
+            if review:
+                review.unavailable.add(day)
             continue  # No visibility decision, no material from that day.
+        if review and hidden:
+            review.withdrawn.add("summary:" + day)
+            review.withdrawn.update(_proof(store, "patrol", key) for key in hidden)
         for row in rows:
             if row["id"] not in hidden:
                 images.extend(
-                    Image(motif=m, origin="patrol", day=day, event=row["event_kind"])
+                    Image(
+                        motif=m,
+                        origin="patrol",
+                        day=day,
+                        event=row["event_kind"],
+                        proof=_proof(store, "patrol", row["id"]),
+                    )
                     for m in decode(row["id"], row["payload"])
                 )
         # Even a previously public digest can predate a withdrawal.

@@ -18,6 +18,7 @@ from .types import DAY, SCENE, ZONE, Browse, Draft, DreamCard, DreamSettings, Im
 if TYPE_CHECKING:
     from ..store import Store
 
+SEARCH_LIMIT = 240
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS dream_settings (
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
@@ -205,19 +206,25 @@ class Journal:
             (now, now, 64 if echoes else 8),
         )
         drafts = [d for row in recent if (d := self._draft(row))]
-        images: list[Image] = []
-        if echoes:
-            older = await self.store.all(
-                f"SELECT * FROM dream_entries WHERE {_LIVE} AND created_at<=? "
-                "ORDER BY created_at DESC LIMIT 4",
-                (now, now - 8 * DAY),
+        return drafts, await self.echoes_tx(now) if echoes else []
+
+    async def echoes_tx(self, now: float) -> list[Image]:
+        older = await self.store.all(
+            f"SELECT * FROM dream_entries WHERE {_LIVE} AND created_at<=? "
+            "ORDER BY created_at DESC,rowid DESC LIMIT 4",
+            (now, now - 8 * DAY),
+        )
+        return [
+            Image(
+                motif=i.motif,
+                origin="echo",
+                day=row["day"],
+                proof=self._context("echo", row["id"])[:32],
             )
-            for row in older:
-                if draft := self._draft(row):
-                    images.extend(
-                        Image(motif=i.motif, origin="echo", day=row["day"]) for i in draft.images
-                    )
-        return drafts, images
+            for row in older
+            if (draft := self._draft(row))
+            for i in draft.images
+        ]
 
     async def prune(self, now: float) -> None:
         where = "payload IS NOT NULL AND pinned_at IS NULL AND expires_at<=?"
@@ -257,8 +264,10 @@ class Journal:
             },
         }
 
-    def _view(self, row: Row, now: float, *, detail: bool = False) -> dict[str, Any]:
-        draft = self._draft(row)
+    def _view(
+        self, row: Row, now: float, *, detail: bool = False, draft: Draft | None = None
+    ) -> dict[str, Any]:
+        draft = draft or self._draft(row)
         view = {
             "id": row["id"],
             "rest_kind": row["rest_kind"],
@@ -299,14 +308,48 @@ class Journal:
             if value is not None:
                 where.append(clause)
                 params.append(value)
+        keyword = query.keyword.strip().casefold()
+        limit, offset = (SEARCH_LIMIT, 0) if keyword else (query.limit, query.offset)
         sql = " FROM dream_entries WHERE " + " AND ".join(where)
         async with self.store.lock:
             count = await self.store.one("SELECT COUNT(*)" + sql, tuple(params))
             rows = await self.store.all(
                 "SELECT *" + sql + " ORDER BY day DESC,created_at DESC,rowid DESC LIMIT ? OFFSET ?",
-                (*params, query.limit, query.offset),
+                (*params, limit, offset),
             )
-        return {"total": count[0], "items": [self._view(r, now) for r in rows]}
+        if not keyword:
+            return {"total": count[0], "items": [self._view(r, now) for r in rows]}
+        # Search only the newest filtered window. Offset pages the hits, never
+        # moves the decrypt window. Reuse the decoded draft for each result.
+        items = []
+        matches = 0
+        for row in rows:
+            if not (draft := self._draft(row)):
+                continue
+            fields = (
+                draft.title,
+                draft.body,
+                draft.world,
+                draft.style,
+                draft.guest or "",
+                *(i.motif for i in draft.images),
+            )
+            if any(keyword in v.casefold() for v in fields):
+                if query.offset <= matches < query.offset + query.limit:
+                    items.append(self._view(row, now, draft=draft))
+                matches += 1
+        return {
+            "total": matches,
+            "items": items,
+            "searched": len(rows),
+            "truncated": count[0] > len(rows),
+        }
+
+    async def images_tx(self, entry_id: str, now: float) -> tuple[Image, Image]:
+        draft = self._draft(await self._entry_tx(entry_id, now))
+        if not draft:
+            raise Rejected("dream_unavailable")
+        return draft.images
 
     async def _entry_tx(self, entry_id: str, now: float) -> Row:
         row = await self.store.one(
