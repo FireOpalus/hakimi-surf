@@ -14,7 +14,15 @@ from hakimi import outgoing
 from hakimi.companion_protocol import Status
 from hakimi.dreams.types import DAY, ZONE, DreamSettings
 from hakimi.models import Message
+from hakimi.plugin_bus import RemoteModuleProxy
 from hakimi.sanctuary import PREFIX
+from plugins.minecraft.play_brain import McBrainConfig
+from tests.helpers.mc_play_brain import (
+    connect_mc_plugin_on_bus,
+    connected_snapshot,
+    make_mc_node_transport,
+    wait_until,
+)
 from tests.test_dreams import NIGHT
 from tests.test_dreams_sharing import GOOD
 from tests.test_sanctuary import AUTH, Pair
@@ -126,6 +134,46 @@ async def test_mc_requires_real_fresh_status_and_heartbeat(
     payload.update(connected=True)
     await world.experience.mc_snapshot("", now, disconnected=True)
     assert (await view(pair)).activity != "minecraft"
+
+
+async def test_plugin_snapshot_to_house_via_real_bus_and_world_heartbeat(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, _ = pair
+    now = NOON
+    svc.world_state.clock = svc.plugin_bus.clock = lambda: now
+    svc.modules.unregister("minecraft")
+    monkeypatch.setattr(svc, "node_transport", make_mc_node_transport())
+    async with connect_mc_plugin_on_bus(
+        svc.plugin_bus, clock=lambda: now, brain_config=McBrainConfig(pure_virtual_clock=True)
+    ) as (plugin, _):
+        proxy = svc.modules.get("minecraft")
+        assert isinstance(proxy, RemoteModuleProxy)
+        await wait_until(lambda: proxy.status_dict().get("bridge_ready") is True)
+        assert (await view(pair)).mc.online is False
+        plugin.session_intent = PRIVATE
+        await svc.plugin_bus.relay_node_event(
+            {
+                "type": "event",
+                "event": "mc.snapshot",
+                "payload": connected_snapshot(
+                    recent_chat_or_sign=PRIVATE,
+                    active_task="mine",
+                    updated_at=now,
+                    equipment={"main_hand": "diamond_pickaxe"},
+                    inventory_summary=["diamond_pickaxe:1"],
+                ),
+            }
+        )
+        await wait_until(lambda: proxy.status_dict().get("connected") is True)
+        await wait_until(lambda: svc.world_state.current.current_module == "minecraft")
+        assert proxy.status_dict()["recent_chat_or_sign"] == PRIVATE
+        live = await view(pair)
+        assert live.activity == "minecraft" and live.mc.online is True
+        assert live.mc.stage == "diamond" and live.mc.deaths is None
+        now += 41
+        stale = await view(pair)
+        assert stale.activity != "minecraft" and stale.mc.online is stale.mc.stage is None
 
 
 async def test_highlights_recheck_visibility_no_history_as_presence(pair: Pair) -> None:
