@@ -1,3 +1,6 @@
 [submodule "src/hakimi/modules"]
 	path = src/hakimi/modules
 	url = ../hakimi-modules.git
+[submodule "clients/sanctuary"]
+	path = clients/sanctuary
+	url = git@github.com:FireOpalus/hakimi-sanctuary.git
