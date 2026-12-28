@@ -11,7 +11,7 @@ This guide documents **hakimi-surf's dual-mode Automation Bridge**, covering:
 
 | Layer | Runtime Location | Transport & Auth | Primary Responsibilities |
 | :--- | :--- | :--- | :--- |
-| **Antigravity Local Automations (Default)** | MacBook Air (awake hours: `11:00`, `13:30`/`20:30`, `22:30`, `22:45` `Asia/Shanghai`) | Single batched SSH (`DX4600` LAN -> fast fallback `DX4600-remote`) into `hakimi-bot` loopback `127.0.0.1:12141` (`ADMIN_TOKEN` read strictly inside container env) | ① Daily DX4600 Docker & SQLite ops check (`ops_daily_check.py`), ② Bilibili study notes & draft curation, ③ Multi-day patrol diary narrative, ④ Overnight MC macro strategy & morning narrative seed |
+| **Antigravity Local Automations (Default)** | MacBook Air (awake hours: `11:00`, `13:30`/`20:30`, `22:30`, `22:45` `Asia/Shanghai`) | Single batched SSH (`DX4600` LAN -> `dx4600-tailscale` P2P -> fallback `DX4600-remote`) into `hakimi-bot` loopback `127.0.0.1:12141` (`ADMIN_TOKEN` read strictly inside container env) | ① Daily DX4600 Docker & SQLite ops check (`ops_daily_check.py`), ② Bilibili study notes & draft curation, ③ Multi-day patrol diary narrative, ④ Overnight MC macro strategy & morning narrative seed |
 | **Antigravity Cloud Automations (24×7 Upgrade)** | Google Cloud hosted scheduler (independent of Mac lid sleep) | Google Drive `GDRIVE_ROAMING_FOLDER_ID` (`1Jng1a_iB4i6hU6FRnNhVyKlPboe0hhco`) in-place JSON exchange + GitHub `FireOpalus/hakimi-surf` | Same 4 content pipelines runnable overnight (`23:55`, `01:30`, `07:30`, `13:00`/`20:00`) when Mac is asleep, PLUS weekly GitHub repo / cost / security audit PRs (`Sunday 10:00`) |
 | **DX4600 Hermes `hands` Topic Radar** | Isolated `hermes-agent:8642` + `plugins/hands/radar.py` (`google-ai-ultra`) | `hands_radar_v1` KV + `direct_reply` + narrow POSIX ACL `workspace/{outbox:ro,inbox:rw}` | Owner-subscribed high-frequency web/news topic monitoring (`hands.subscribe_topic`, `[NO_UPDATE]` silent dedupe, 5-failure auto-pause, direct QQ/Telegram report delivery) |
 
@@ -327,7 +327,7 @@ Records a sanitized public study note in `event_ledger` (`source_module="automat
 
 ### 5.1 CLI Tools (Zero Third-Party Dependencies)
 
-Both scripts run directly with macOS system `python3` (3.9+) or `.venv/bin/python`, automatically try LAN `DX4600` first (3s connect timeout), and transparently fall back to `DX4600-remote`:
+Both scripts run directly with macOS system `python3` (3.9+) or `.venv/bin/python`, automatically try LAN `DX4600` first (3s connect timeout), then direct Tailscale P2P `dx4600-tailscale`, and finally fall back to `DX4600-remote`:
 
 ```bash
 # 1) Read-only DX4600 daily ops health check (Markdown default, or --json)

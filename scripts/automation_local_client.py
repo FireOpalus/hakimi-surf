@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Local-first CLI client for hakimi-surf's Automation Bridge admin API on DX4600.
 
-Connects from Mac to DX4600 (with automatic fast fallback to DX4600-remote) via
+Connects from Mac to DX4600 (with automatic fast fallback: DX4600 ->
+dx4600-tailscale -> DX4600-remote) via
 a SINGLE batched SSH command that invokes hakimi-bot's loopback HTTP API
 (`http://127.0.0.1:12141/admin/api/automation-bridge/*`) inside the container.
 
@@ -26,7 +27,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-DEFAULT_HOSTS: tuple[str, ...] = ("DX4600", "DX4600-remote")
+DEFAULT_HOSTS: tuple[str, ...] = ("DX4600", "dx4600-tailscale", "DX4600-remote")
 DEFAULT_CONNECT_TIMEOUT = 3
 DEFAULT_COMMAND_TIMEOUT = 30
 MAX_INGEST_BYTES = 256 * 1024  # 256 KiB ceiling matching AutomationBridge
@@ -230,7 +231,7 @@ def invoke_bridge_api(
     connect_timeout: int = DEFAULT_CONNECT_TIMEOUT,
     command_timeout: int = DEFAULT_COMMAND_TIMEOUT,
 ) -> tuple[str, dict[str, Any], list[dict[str, str]]]:
-    """Execute one batched SSH request with automatic DX4600 -> DX4600-remote fallback."""
+    """Execute one batched SSH request with DX4600 -> dx4600-tailscale -> DX4600-remote fallback."""
     remote_cmd = build_remote_shell_command(method, path)
     attempts: list[dict[str, str]] = []
     stdin_bytes = body_bytes if body_bytes is not None else b""
@@ -288,7 +289,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--host",
         default="",
-        help="Override SSH host (default: try DX4600, fallback to DX4600-remote).",
+        help="Override SSH host (default: try DX4600, then dx4600-tailscale, then DX4600-remote).",
     )
     parser.add_argument(
         "--connect-timeout",

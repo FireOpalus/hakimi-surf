@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Read-only daily operations health check for hakimi-surf on DX4600.
 
-Connects from Mac to DX4600 (with automatic fast fallback to DX4600-remote)
+Connects from Mac to DX4600 (with automatic fast fallback: DX4600 ->
+dx4600-tailscale -> DX4600-remote)
 via a SINGLE batched read-only SSH command, inspects container health and
 non-sensitive SQLite aggregates (`mode=ro`, `PRAGMA query_only=ON`), and
 renders a concise Markdown or JSON ops report.
@@ -23,7 +24,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-DEFAULT_HOSTS: tuple[str, ...] = ("DX4600", "DX4600-remote")
+DEFAULT_HOSTS: tuple[str, ...] = ("DX4600", "dx4600-tailscale", "DX4600-remote")
 DEFAULT_CONNECT_TIMEOUT = 3
 DEFAULT_COMMAND_TIMEOUT = 25
 DEFAULT_DAILY_COST_THRESHOLD = 3.50
@@ -1410,7 +1411,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--host",
         default="",
-        help="Override SSH host (default: try DX4600, fallback to DX4600-remote).",
+        help="Override SSH host (default: try DX4600, then dx4600-tailscale, then DX4600-remote).",
     )
     parser.add_argument(
         "--connect-timeout",

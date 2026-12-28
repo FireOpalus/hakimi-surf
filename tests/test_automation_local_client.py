@@ -91,7 +91,7 @@ def test_ingest_from_file_and_fallback_to_remote(
 
     rc = client.main(["ingest", "--file", str(inbox_file)])
     assert rc == 0
-    assert seen_hosts == ["DX4600", "DX4600-remote"]
+    assert seen_hosts == ["DX4600", "dx4600-tailscale"]
     # Body travels over stdin, NOT CLI argv.
     assert json.loads(seen_stdin[-1].decode("utf-8")) == body
     out = json.loads(capsys.readouterr().out)

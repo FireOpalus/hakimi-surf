@@ -308,16 +308,19 @@ def test_ssh_fast_fallback_from_lan_to_remote(monkeypatch: pytest.MonkeyPatch) -
     def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         host = cmd[-2]
         seen_hosts.append(host)
-        if host == "DX4600":
+        if host in {"DX4600", "dx4600-tailscale"}:
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=3)
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(ops.subprocess, "run", fake_run)
 
     ssh_host, raw, attempts = ops.collect_remote_snapshot()
-    assert seen_hosts == ["DX4600", "DX4600-remote"]
+    assert seen_hosts == ["DX4600", "dx4600-tailscale", "DX4600-remote"]
     assert ssh_host == "DX4600-remote"
-    assert attempts == [{"host": "DX4600", "error": "timeout"}]
+    assert attempts == [
+        {"host": "DX4600", "error": "timeout"},
+        {"host": "dx4600-tailscale", "error": "timeout"},
+    ]
     assert raw["hostname"] == "DX4600-7C57"
 
 
