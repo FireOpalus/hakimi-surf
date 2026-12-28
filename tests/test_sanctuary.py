@@ -10,6 +10,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -103,6 +104,27 @@ async def test_authentication_isolated_no_browser_no_cache(pair: Pair) -> None:
     r = await client.post(url, headers=AUTH)
     assert r.status_code == 405 and r.headers["cache-control"] == "no-store"
     assert not svc.ai.calls
+
+
+async def test_device_limit_covers_all_routes_and_uses_monotonic_time(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc, client = pair
+    clock = 100.0
+    monkeypatch.setattr("hakimi.sanctuary.time", SimpleNamespace(monotonic=lambda: clock))
+    url = PREFIX + "/dreams"
+    assert (await client.get(url, headers=ADMIN)).status_code == 401
+    for _ in range(120):
+        assert (await client.get(url, headers=AUTH)).status_code == 404
+    for path in PATHS:
+        response = await client.request(
+            "POST" if path == "/interaction" else "GET", PREFIX + path, headers=AUTH
+        )
+        assert response.status_code == 429
+        assert response.headers["cache-control"] == "no-store"
+    assert not await svc.store.one("SELECT 1 FROM sanctuary_receipts")
+    clock += 60
+    assert (await client.get(PREFIX + "/status", headers=AUTH)).status_code == 200
 
 
 async def test_reads_are_scoped_read_only_and_sanitized(
