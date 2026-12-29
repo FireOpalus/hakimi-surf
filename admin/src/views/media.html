@@ -438,7 +438,7 @@
         <label><input id="automation-enabled" type="checkbox" disabled> 启用自动化桥</label>
         <label><input id="automation-bili" type="checkbox" disabled> 委派 B 站选片与文本批读</label>
       </div>
-      <p class="muted">本地 API 可独立使用。巡逻小报、晨间排程和梦章会在原定时段优先使用已验收内容。缺少有效结果时按原流程生成。</p>
+      <p class="muted">本地 API 可独立使用。巡逻小报、晨间排程和梦章会在原定时段优先使用已验收内容。清醒时收到日内修订，默认约 15 秒后复查行程。缺少有效结果时按原流程生成。</p>
       <div class="row">
         <label for="automation-hours">B 站等待上限（1～24 小时）
           <input id="automation-hours" type="number" min="1" max="24" step="1" required disabled>
@@ -456,6 +456,7 @@
         <option value="">全部任务</option>
         <option value="owner_digest">巡逻小报</option>
         <option value="world_morning_plan">晨间排程</option>
+        <option value="world_revision_plan">日内修订</option>
         <option value="bili_watch_result">B 站批读</option>
         <option value="dream_chapter">梦章</option>
       </select>

@@ -771,3 +771,93 @@ async def test_revision_slot_order_and_no_replay_across_replacements(dm):
     assert not fake.calls
     assert (await send_revision(dm, revision(id="consumed")))["skipped"] == 1
     assert (await dm.service.automation_bridge.status())["delegation"]["world_revision_plan"] == 0
+
+
+async def start_active_mc(dm, engine, review):
+    config = {"planner_min_minutes": 480, "planner_max_minutes": 480}
+    if review is not None:
+        config["active_session_review_minutes"] = review
+    await engine.set_config(config)
+    mc = dm.service.modules.get("minecraft")
+    mc.node_online = lambda: True
+    mc.remote_dispatcher = AsyncMock(side_effect=AssertionError("planning cannot dispatch MC"))
+    mc.apply_status({"bridge_ready": True, "snapshot": {"connected": True}})
+    await dm.service.world_state.update_state(
+        current_module="minecraft", focus_level="MEDIUM", mood="curious"
+    )
+    return mc
+
+
+@pytest.mark.parametrize(
+    ("review", "override", "due", "seconds"),
+    [
+        (None, None, None, 90 * 60),
+        (480, None, None, 480 * 60),
+        (720, None, None, 480 * 60),
+        (30, None, None, 30 * 60),
+        (480, 150, None, 150),
+        (480, None, 1200, 1200),
+    ],
+)
+async def test_active_minecraft_review_limit_and_earlier_signals(
+    dm, monkeypatch, review, override, due, seconds
+):
+    engine, fake, _ = await after_morning(dm)
+    mc = await start_active_mc(dm, engine, review)
+    if override is not None:
+        monkeypatch.setattr("hakimi.life_engine.ACTIVE_SESSION_REVIEW_SECONDS", override)
+    if due is not None:
+        await dm.service.event_ledger.post(
+            "farm", "crop_ready", "收菜", now=dm.clock(), due_at=dm.clock() + due
+        )
+    exported = await dm.service.automation_bridge.build_export_payload(now=dm.clock())
+    state = exported["world_state"]["today_revision"]["current_state"]
+    assert state["current_module"] == "minecraft" and state["mood"] == "curious"
+    assert state["active_session_exit_action"] == "mc.disconnect"
+    assert not fake.calls
+    fake.plan_json = json.dumps(item(current_module="minecraft", intents=[])["plan"])
+    result = await engine.trigger_plan_once()
+    assert result["next_plan_at"] == dm.clock() + seconds
+    assert len(fake.calls) == 1
+    if seconds > 90 * 60:
+        dm.time[0] += 90 * 60
+        assert (await engine.trigger_plan_once(automatic=True))["status"] == "scheduled"
+        assert len(fake.calls) == 1
+    mc.remote_dispatcher.assert_not_called()
+
+
+async def test_revision_wakes_eight_hour_mc_session_and_resumes_long_review(dm):
+    engine, fake, (started, done, move) = await after_morning(dm, "13:15", "13:30", "17:00")
+    mc = await start_active_mc(dm, engine, 480)
+    fake.plan_json = json.dumps(item(current_module="minecraft", intents=[])["plan"])
+    assert (await engine.trigger_plan_once())["next_plan_at"] == at("21:00")
+    fake.calls.clear()
+    dm.time[0] = at("14:00")
+    await dm.service.world_state.mark_intent(done, "done", now=dm.clock())
+    edits = [
+        {"intent_id": started, "action": "cancel"},
+        {"intent_id": done, "action": "cancel"},
+        {"intent_id": move, "action": "move", "at_local_time": "18:30"},
+        {"intent_id": move, "action": "cancel"},
+    ]
+    plan = item(current_module="minecraft", intents=[], agenda_changes=edits)["plan"]
+    entry = revision(created_at="2026-11-15T14:00:00+08:00", plan=plan)
+    assert (await send_revision(dm, entry))["applied"] == 1
+    assert engine.planner.next_plan_at == dm.clock() + 15
+    dm.time[0] += 15
+    applied = await engine.trigger_plan_once(automatic=True)
+    assert applied["source"] == "automation_bridge"
+    assert applied["next_plan_at"] == dm.clock() + 480 * 60
+    assert [call[0] for call in fake.calls] == ["screen"]
+    rows = await dm.store.all("SELECT id,status,execute_after FROM scheduled_intents")
+    assert {r["id"]: (r["status"], r["execute_after"]) for r in rows} == {
+        started: ("pending", at("13:15")),
+        done: ("done", at("13:30")),
+        move: ("pending", at("18:30")),
+    }
+    record = await dm.store.one(
+        "SELECT reasons FROM life_plan_runs WHERE source='automation_bridge'"
+    )
+    assert json.loads(record[0]) == {"agenda_item_unavailable": 3, "agenda_moved": 1}
+    assert dm.service.world_state.current.current_module == "minecraft"
+    mc.remote_dispatcher.assert_not_called()

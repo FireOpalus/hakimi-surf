@@ -1117,6 +1117,7 @@ def test_life_companion_fixes_runtime() -> None:
         resonance_enabled: false,
         planner_min_minutes: 90,
         planner_max_minutes: 120,
+        active_session_review_minutes: 360,
         sleep_min_minutes: 360,
         sleep_max_minutes: 480,
         module_settings: {{}}
@@ -1265,6 +1266,7 @@ def test_life_companion_fixes_runtime() -> None:
       assert($('social-schedule-save').disabled === false, 'save enabled');
       assert($('life-max-owner-daily').value === '4', 'max_owner_proactive_per_day set');
       assert($('life-max-group-daily').value === '2', 'max_group_proactive_per_day set');
+      assert(Number($('life-session-review').value) === 360, 'session limit loaded');
       assert($('life-resonance-enabled').checked === false, 'resonance_enabled set');
       assert($('life-stats').textContent.includes('语义共鸣'), 'resonance KPI shown');
 
@@ -1295,6 +1297,7 @@ def test_life_companion_fixes_runtime() -> None:
       // 2. A5: Dirty isolation across the 3 forms on #life tab.
       await life({{ force: true }});
       $('life-max-daily').value = '11';
+      $('life-session-review').value = '480';
       $('rest-start').value = '22:00';
       markDirty('life-config-form');
       $('social-group-cooldown').value = '2222';
@@ -1305,6 +1308,7 @@ def test_life_companion_fixes_runtime() -> None:
       $('life-world-form').dispatch('submit');
       await Promise.all(pendingTasks.splice(0));
       assert($('life-max-daily').value === '11', 'config kept after world save');
+      assert($('life-session-review').value === '480', 'dirty session limit kept');
       assert($('rest-start').value === '22:00', 'rest-start kept after world save');
       assert($('social-group-cooldown').value === '2222', 'social kept after world save');
       assert(App.core.isFormDirty('life-config-form') === true, 'config remains dirty');
@@ -1338,6 +1342,7 @@ def test_life_companion_fixes_runtime() -> None:
         'falls back to lastValidRestHours: ' + rhythmPut.data.rest.rest_hours
       );
       assert(rhythmPut.data.schedule.max_owner_proactive_per_day === 5, 'owner cap sent');
+      assert(rhythmPut.data.schedule.active_session_review_minutes === 480, 'session limit sent');
       assert(rhythmPut.data.schedule.max_group_proactive_per_day === null, 'blank -> null');
       assert(rhythmPut.data.schedule.resonance_enabled === true, 'resonance sent');
 

@@ -239,6 +239,9 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
             review_sec = _facade_attr(
                 "ACTIVE_SESSION_REVIEW_SECONDS", ACTIVE_SESSION_REVIEW_SECONDS
             )
+            # Preserve explicit overrides of the legacy facade constant.
+            if review_sec == ACTIVE_SESSION_REVIEW_SECONDS:
+                review_sec = cfg.active_session_review_minutes * 60
             next_at = min(next_at, ts + review_sec)
 
         paid_lane_fn = _facade_attr("paid_lane_available", paid_lane_available)

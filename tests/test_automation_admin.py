@@ -6,11 +6,47 @@ from pathlib import Path
 from admin.build import _IdCollector, build_html
 from hakimi import bili_automation
 from hakimi.bili_bridge import ensure_bili_private_tables
+from hakimi.life_engine import LifeEngine
 from scripts.automation_local_client import validate_ingest_payload
 from tests.js_runtime import load_admin_dom_harness, run_js_harness
 from tests.test_admin import admin_api as admin_api
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+async def test_active_session_review_setting_round_trips_both_life_routes(admin_api):
+    app, client, _ = admin_api
+    svc = app.state.service
+    path = "/admin/api/life"
+    key = "active_session_review_minutes"
+    assert (await client.get(path + "/overview")).json()["config"][key] == 90
+    for value in (30, 720):
+        saved = await client.put(path, json={key: value})
+        assert saved.status_code == 200 and saved.json()["config"][key] == value
+    for value in (29, 721, True, 31.5, "480", None):
+        assert (await client.put(path, json={key: value})).status_code == 400
+    assert svc.life_engine.config.active_session_review_minutes == 720
+    schedule = {"planner_min_minutes": 480, "planner_max_minutes": 480, key: 480}
+    saved = await client.put(path + "/rhythm", json={"schedule": schedule, "rest": {}})
+    assert saved.status_code == 200
+    assert schedule.items() <= saved.json()["world"]["config"].items()
+    invalid = await client.put(path + "/rhythm", json={"schedule": {key: 0}, "rest": {}})
+    assert invalid.status_code == 400
+    partial = await client.put(path, json={"max_proactive_per_day": 4})
+    assert partial.json()["config"][key] == 480
+    reboot = LifeEngine(svc)
+    await reboot.initialize()
+    assert reboot.config.active_session_review_minutes == 480
+    assert reboot.config.max_proactive_per_day == 4
+    reset = await client.delete(path + "/rhythm")
+    assert reset.json()["world"]["config"][key] == 90
+    legacy = svc.life_engine.config.model_dump(exclude={key})
+    legacy["planner_max_minutes"] = 270
+    await svc.store.runtime.save_config("life_engine", legacy)
+    previous = LifeEngine(svc)
+    await previous.initialize()
+    assert previous.config.planner_max_minutes == 270
+    assert previous.config.active_session_review_minutes == 90
 
 
 async def test_documented_batch_via_local_encoder_and_real_routes(admin_api):
@@ -43,6 +79,33 @@ async def test_documented_batch_via_local_encoder_and_real_routes(admin_api):
         "needs_native_video": 0,
         "bili_expired": 0,
     }
+
+
+async def test_documented_revision_ingest_queue_and_filtered_receipt(admin_api):
+    app, client, gateway = admin_api
+    text = (ROOT / "docs/automation-bridge.md").read_text()
+    example = (
+        text.split("#### Minimal afternoon envelope", 1)[1]
+        .split("```json", 1)[1]
+        .split("```", 1)[0]
+    )
+    wire = validate_ingest_payload(example)
+    bridge = app.state.service.automation_bridge
+    now = datetime.fromisoformat("2026-12-29T14:01:00+08:00").timestamp()
+    bridge.clock = lambda: now
+    await bridge.update_config(automation_bridge_enabled=True)
+    prefix = "/admin/api/automation-bridge"
+    kwargs = {"content": wire, "headers": {"Content-Type": "application/json"}}
+    assert (await client.post(prefix + "/ingest", **kwargs)).json()["applied"] == 1
+    assert (await client.post(prefix + "/ingest", **kwargs)).json()["skipped"] == 1
+    kind = "world_revision_plan"
+    assert (await client.get(prefix + "/status")).json()["delegation"][kind] == 1
+    page = await client.post(prefix + "/receipts/query", json={"kind": kind})
+    assert page.json()["total"] == 1
+    receipt = page.json()["items"][0]
+    assert receipt["kind"] == kind and receipt["item_id"] == "revision.20261229"
+    assert receipt["detail"] == "staged" and "rest_minutes" not in page.text
+    assert [call[0] for call in gateway.calls] == ["screen"]
 
 
 async def test_admin_queue_counts_only_unconsumed_results_and_no_content(admin_api):
@@ -86,7 +149,13 @@ async def test_admin_queue_counts_only_unconsumed_results_and_no_content(admin_a
         "needs_native_video": 1,
         "bili_expired": 0,
     }
-    for kind in ("owner_digest", "bili_watch_result", "world_morning_plan", "dream_chapter"):
+    for kind in (
+        "owner_digest",
+        "bili_watch_result",
+        "world_morning_plan",
+        "world_revision_plan",
+        "dream_chapter",
+    ):
         page = await client.post(prefix + "/receipts/query", json={"kind": kind, "limit": 8})
         assert page.status_code == 200
         assert page.json()["total"] == int(kind in {"owner_digest", "bili_watch_result"})
@@ -129,7 +198,9 @@ let resolveOlder, resolveSave, sent=[];
 C.notice=()=>{};
 C.api=async (path,method,body)=>{
   if(path==='drive-sync')return {status:{detail:'ok'},consumers:[]};
-  if(path==='automation-bridge/status')return {enabled:true,config,delegation:{dream_chapter:3}};
+  if(path==='automation-bridge/status')return {
+    enabled:true,config,delegation:{dream_chapter:3,world_revision_plan:1}
+  };
   if(path==='automation-bridge/receipts/query'){
     assert(method==='POST'&&body.limit===8,'bounded query without URL parameters');
     if(body.kind==='dream_chapter')return new Promise(resolve=>{resolveOlder=resolve;});
@@ -150,12 +221,16 @@ C.api=async (path,method,body)=>{
   await App.views.driveSync();
   assert(master.checked&&!bili.checked&&hours.value==='4'&&!save.disabled,'initial values');
   assert(get('automation-queue').textContent.includes('待用梦章 3'),'queue count');
+  assert(get('automation-queue').textContent.includes('日内修订 1'),'revision queue count');
   assert(receipts.textContent.includes('巡逻小报')&&!receipts.textContent.includes('NO_RAW_TEXT'),
     'safe metadata');
   kind.value='dream_chapter';kind.dispatch('change');
   kind.value='world_morning_plan';kind.dispatch('change');await flush();
   resolveOlder({total:0,items:[]});await flush();
   assert(receipts.textContent.includes('晨间排程'),'stale filter must not replace current results');
+  kind.value='world_revision_plan';kind.dispatch('change');await flush();
+  assert(receipts.textContent.includes('日内修订'),'revision status filter');
+  assert(get('automation-total').textContent.includes('15 秒'),'wake hint for revisions');
   hours.value='25';form.dispatch('submit');await flush();assert(!sent.length,'range check');
   hours.value='2';bili.checked=true;form.dispatch('input',{target:hours});
   await App.views.driveSync();assert(hours.value==='2'&&bili.checked,'refresh keeps unsaved edits');

@@ -101,6 +101,8 @@ function lifeSummaryJson(obj){
 const planLabels={
   morning:'晨间行程',planned:'已规划',scheduled:'等待下次规划',not_due:'尚未到点',resting:'本轮留白',agenda_revised:'已调整行程',agenda_kept:'沿用已有行程',agenda_moved:'已改期',agenda_cancelled:'已取消',
   agenda_item_unavailable:'事项已开始或不属于本轮待办',invalid_agenda_time:'改期超出可用时段',
+  active_session_review:'活跃会话复查',automation_plan_unusable:'委派内容已无可执行项',automation_plan_unavailable:'委派排程不可用',
+  automation_revision_expired:'日内修订已跨日失效',private_action:'仅限私密场景的动作',
   agenda_duplicate:'同一时刻已安排该动作',
   accepted:'已采纳',all_filtered:'所有建议均被过滤',day_rest:'白天小憩',day_rest_unavailable:'当前不适合小憩',model_chose_idle:'选择清醒空闲',model_chose_rest:'模型未安排行动（旧记录）',local_rest:'本地未安排行动（旧记录）',
   unchanged_state:'状态与可用动作未变，延后付费规划',no_available_actions:'当前没有可用动作',
@@ -409,6 +411,7 @@ function renderLifeConfigForm(c,opts={}){
   $('life-max-group-daily').value=c.max_group_proactive_per_day==null?'':String(c.max_group_proactive_per_day);
   $('life-planner-min').value=c.planner_min_minutes??120;
   $('life-planner-max').value=c.planner_max_minutes??240;
+  $('life-session-review').value=c.active_session_review_minutes??90;
   $('life-sleep-min').value=c.sleep_min_minutes??360;
   $('life-sleep-max').value=c.sleep_max_minutes??480;
   clearDirty('life-config-form');
@@ -597,6 +600,7 @@ bindFormSubmit('life-config-form','life-save-config',async()=>{
   const pMin=intVal('life-planner-min',30,720,'活跃规划最小间隔');
   const pMax=intVal('life-planner-max',60,720,'活跃规划最大间隔');
   if(pMin>pMax)throw Error('活跃规划最小间隔不能大于最大间隔');
+  const review=intVal('life-session-review',30,720,'活跃会话复查上限');
   const sMin=intVal('life-sleep-min',120,960,'夜间休眠最小间隔');
   const sMax=intVal('life-sleep-max',180,960,'夜间休眠最大间隔');
   if(sMin>sMax)throw Error('夜间休眠最小间隔不能大于最大间隔');
@@ -616,6 +620,7 @@ bindFormSubmit('life-config-form','life-save-config',async()=>{
     quiet_hours:restHours,
     planner_min_minutes:pMin,
     planner_max_minutes:pMax,
+    active_session_review_minutes:review,
     sleep_min_minutes:sMin,
     sleep_max_minutes:sMax,
     max_proactive_per_day:intVal('life-max-daily',0,30,'自主活动共用每日上限'),

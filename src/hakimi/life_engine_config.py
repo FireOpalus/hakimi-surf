@@ -124,6 +124,7 @@ class LifeEngineConfig(LegacyScheduleAccess, BaseModel):
     morning_thinking_level: Literal["medium", "high"] = Field(default="medium", exclude=True)
     planner_min_minutes: int = Field(default=90, ge=30, le=720)
     planner_max_minutes: int = Field(default=120, ge=60, le=720)
+    active_session_review_minutes: int = Field(default=90, ge=30, le=720)
     sleep_min_minutes: int = Field(default=360, ge=120, le=960)
     sleep_max_minutes: int = Field(default=480, ge=180, le=960)
     max_proactive_per_day: int = Field(default=6, ge=0, le=30)

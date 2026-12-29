@@ -882,7 +882,7 @@ async function subscriptions(){
 $('add-sub').addEventListener('click',e=>busy(e.target,async()=>{await api('subscriptions','POST',{kind:$('sub-kind').value,uid:$('sub-uid').value.trim()});$('sub-uid').value='';await subscriptions();}));
 
 const automationNames={
-  owner_digest:'巡逻小报',world_morning_plan:'晨间排程',bili_watch_result:'B 站批读',dream_chapter:'梦章',
+  owner_digest:'巡逻小报',world_morning_plan:'晨间排程',world_revision_plan:'日内修订',bili_watch_result:'B 站批读',dream_chapter:'梦章',
   diary_summary:'日记摘要',world_morning_seed:'晨间愿望',bili_study_note:'研学笔记',bili_draft:'动态草稿',mc_strategy:'MC 策略'
 };
 let automationRead=0,receiptRead=0;
@@ -904,7 +904,7 @@ async function automationStatus(){
   fillAutomation(c);
   const state=!view.enabled?'自动化桥已关闭':c.bili_patrol_delegate_to_automation?'自动化桥与 B 站委派已启用':'自动化桥已启用，B 站按原流程巡逻';
   text('automation-state',[state,view.drive_configured?'已配置 Drive':'本地 API',App.core.cfgSourceLabels[c.source]].filter(Boolean).join(' · '));
-  const labels={owner_digest:'待用小报',world_morning_plan:'待用排程',dream_chapter:'待用梦章',bili_watch_result:'待批读',needs_native_video:'待看原片',bili_expired:'已超时'};
+  const labels={owner_digest:'待用小报',world_morning_plan:'待用排程',world_revision_plan:'日内修订',dream_chapter:'待用梦章',bili_watch_result:'待批读',needs_native_video:'待看原片',bili_expired:'已超时'};
   $('automation-queue').replaceChildren(...Object.entries(labels).map(([k,label])=>
     pill(label+' '+(q[k]??0),q[k]?(k==='bili_expired'?'warn':'ok'):'muted')));
 }
@@ -915,8 +915,11 @@ async function automationReceipts(){
   const labels={applied:'已验收',skipped:'已略过',rejected:'已拒绝',failed:'处理失败'};
   const details={staged:'已暂存',superseded:'已有更新或已使用',watched:'已看',skipped:'跳过视频',
     needs_native_video:'转交原片分析',bili_candidate_unavailable:'候选已失效',stale_automation_item:'已过期或时间不符',
-    credential_in_memory:'疑似包含密钥',screen_failed:'筛查失败'};
-  text('automation-total','共 '+result.total+' 条，显示最近 '+result.items.length+' 条。验收后，小报、排程和梦章仍需等待各自的触发时段。');
+    invalid_plan_day:'排程日期不符',credential_in_memory:'疑似包含密钥',screen_failed:'筛查失败'};
+  const hint=kind==='world_revision_plan'
+    ?'已验收的修订会在下次复查时重新核对，清醒时默认约 15 秒后复查。'
+    :'小报、晨间排程和梦章按原定时段执行。日内修订在复查行程时生效。';
+  text('automation-total','共 '+result.total+' 条，显示最近 '+result.items.length+' 条。'+hint);
   table('automation-receipts',['处理时间','任务','回执','结果','条目 ID'],result.items.map(r=>[
     dateTime(r.processed_at),automationNames[r.kind]||r.kind,
     pill(labels[r.status]||r.status,({applied:'ok',rejected:'warn',failed:'err'})[r.status]),
