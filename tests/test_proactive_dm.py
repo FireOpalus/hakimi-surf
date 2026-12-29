@@ -529,3 +529,139 @@ async def test_expire_and_disable_public_api_and_qq_on_switch(dm, monkeypatch):
     assert called == ["public"]
     assert dm.wakeup.is_set()
     assert await dm.delivery_status(pending_id) == "cancelled"
+
+
+def _digest_item(**changes):
+    return {
+        "kind": "owner_digest",
+        "id": "digest.1",
+        "day": "2026-11-14",
+        "body": "发现了新星图。http://invalid.local/private",
+        "daily_longnick": "跟着星星回家",
+        "created_at": "2026-11-14T22:55:00+08:00",
+        **changes,
+    }
+
+
+async def _digest_ingest(dm, *items):
+    dm.s.automation_bridge_enabled = True
+    dm.time[0] = stamp("2026-11-14T23:20:00")
+    return await dm.service.automation_bridge.ingest_payload(
+        {"schema_version": 1, "items": list(items)}, now=dm.clock()
+    )
+
+
+async def test_automation_digest_sealed_latest_single_delivery_and_presence(dm, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    svc = dm.service
+    presence = AsyncMock()
+    monkeypatch.setattr(svc.modules, "presence_enabled_for", lambda _: True)
+    monkeypatch.setattr(svc.modules, "apply_presence", presence)
+    item = _digest_item()
+    old = _digest_item(id="old", body="更早的版本。", created_at="2026-11-14T21:00:00+08:00")
+    result = await _digest_ingest(dm, {**old, "id": "original"}, item, old, item)
+    assert [r["status"] for r in result["results"]] == ["applied", "applied", "skipped", "skipped"]
+    assert [c[0] for c in svc.ai.calls] == ["screen"] * 3
+    svc.ai.calls.clear()
+    row = await dm.store.one("SELECT * FROM automation_staging")
+    assert row["item_id"] == item["id"] and "新星图".encode() not in row["payload"]
+    before = await svc.automation_bridge.build_export_payload(now=dm.clock())
+    assert "新星图" not in str(before)
+    assert before["owner_digest_context"] == {
+        "day": item["day"],
+        "generated": False,
+        "attempted": False,
+        "presence_enabled": True,
+        "approximate_api_usd_including_reservations": "0.0000",
+    }
+    async with dm.store.transaction():
+        await dm.store.db.execute(
+            "INSERT INTO ledger VALUES ('reservation',?,'s','chat',125000,125000,'reserved')",
+            (item["day"],),
+        )
+    assert await dm.has_digest_attempt(dm.clock())
+    first, second = await asyncio.gather(
+        dm.prepare_digest(automatic=True), dm.prepare_digest(automatic=True)
+    )
+    assert first["id"] == second["id"]
+    rows = await queued(dm)
+    assert len(rows) == 1 and "新星图".encode() not in rows[0]["payload"]
+    text = dm.store.vault.open(first["id"], rows[0]["payload"])["text"]
+    assert text == svc.output(
+        "2026-11-14 巡逻小报\n发现了新星图。\n"
+        "今日 API 约 $0.1250（本地估算，含预留，不含本次汇报）。"
+    )
+    presence.assert_awaited_once_with(item["daily_longnick"], kind="digest", platform="onebot")
+    assert (await dm.store.one("SELECT payload FROM automation_staging"))[0] is None
+    after = await svc.automation_bridge.build_export_payload(now=dm.clock())
+    assert after["owner_digest_context"]["generated"] and after["owner_digest_context"]["attempted"]
+    assert "新星图" not in str(after)
+    assert not svc.ai.calls
+    await dm.deliver_once()
+    assert await dm.delivery_status(first["id"]) == "sent"
+
+
+@pytest.mark.parametrize("reason", ["manual", "expired", "corrupt", "binding", "link", "disabled"])
+async def test_automation_digest_miss_uses_original_paid_path_once(dm, reason):
+    item = _digest_item(body="http://invalid.local" if reason == "link" else "巡逻新闻。")
+    assert (await _digest_ingest(dm, item))["applied"] == 1
+    if reason in {"expired", "corrupt"}:
+        change = "expires_at=0" if reason == "expired" else "payload=x'00'"
+        async with dm.store.transaction():
+            await dm.store.db.execute("UPDATE automation_staging SET " + change)
+    elif reason == "disabled":
+        dm.s.automation_bridge_enabled = False
+    elif reason == "binding":
+        dm.scope = "different-owner-scope"
+    dm.service.ai.calls.clear()
+    for _ in range(2):
+        await dm.prepare_digest(automatic=reason != "manual")
+    assert [c[0] for c in dm.service.ai.calls] == ["screen", "generate"]
+    await dm.service.automation_bridge.prune(dm.clock() + 86400)
+    assert not await dm.store.one("SELECT 1 FROM automation_staging")
+
+
+async def test_offline_digest_preserves_binding_and_revocation_before_send(dm):
+    await _digest_ingest(dm, _digest_item())
+    dm.service.ai.calls.clear()
+    result = await dm.prepare_digest(automatic=True)
+    dm.s.owner_qq_id = "30300"
+    await dm.expire_and_disable(revoked=True)
+    await dm.deliver_once()
+    assert not dm.service.ai.calls and not dm.service.sender.onebot.calls
+    assert await dm.delivery_status(result["id"]) != "sent"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"day": "2026-02-30"},
+        {"body": " "},
+        {"body": "巡" * 451},
+        {"daily_longnick": "心" * 81},
+        {"id": "a/b"},
+        {"created_at": "yesterday"},
+        {"created_at": "2026-11-14T22:00"},
+        {"receiver": "someone"},
+    ],
+)
+async def test_automation_digest_closed_input(dm, change):
+    with pytest.raises(Rejected, match="automation_inbox_invalid"):
+        await _digest_ingest(dm, _digest_item(**change))
+    assert not dm.service.ai.calls
+
+
+async def test_digest_invalid_secrets_timing_and_screening_cannot_stage(dm):
+    dm.service.ai.block_purpose = "source"
+    result = await _digest_ingest(
+        dm,
+        _digest_item(body="SESSDATA=secret123"),
+        _digest_item(id="secret", daily_longnick="to\u200bken=secret123"),
+        _digest_item(id="late", day="2026-11-13"),
+        _digest_item(id="future", created_at="2026-12-23T12:00:00+08:00"),
+        _digest_item(id="blocked"),
+    )
+    assert result["rejected"] == 5
+    assert [c[0] for c in dm.service.ai.calls] == ["screen"]
+    assert not await dm.store.one("SELECT 1 FROM automation_staging")

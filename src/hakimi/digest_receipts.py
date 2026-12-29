@@ -2,6 +2,18 @@
 
 from .modules.actions import Outcome
 
+
+async def digest_cost_tx(store, day, start, end):
+    """Same local estimate for automation and delivery, including unsettled reservations."""
+    row = await store.one(
+        "SELECT COALESCE(SUM(l.amount),0) FROM ledger l "
+        "LEFT JOIN ledger_times t ON t.id=l.id "
+        "WHERE (t.created>=? AND t.created<?) OR (t.id IS NULL AND l.day=?)",
+        (start, end, day),
+    )
+    return f"{row[0] / 1000000:.4f}"
+
+
 # The encrypted body moves from the generation receipt to the outbox. The projection
 # never selects either ciphertext, the OneBot receipt, or anything from private memory.
 _HISTORY = """

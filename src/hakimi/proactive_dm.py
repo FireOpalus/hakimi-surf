@@ -15,9 +15,10 @@ from contextlib import AsyncExitStack
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .automation_staging import consume_tx
 from .bot_server import untrusted_input
 from .budget_policy import PROACTIVE_LANE, paid_lane_available
-from .digest_receipts import DigestReceipts, world_outcome
+from .digest_receipts import DigestReceipts, digest_cost_tx, world_outcome
 from .generation_policy import Scenario
 from .models import Message
 from .modules.actions import Action, ActionCall, DailyAction, DailyReceipt, Outcome
@@ -541,18 +542,11 @@ class OwnerProactive:
                 for row in reversed(rows)
             ]
         async with self.store.lock:
-            amount = (
-                await self.store.one(
-                    "SELECT COALESCE(SUM(l.amount),0) FROM ledger l "
-                    "LEFT JOIN ledger_times t ON t.id=l.id "
-                    "WHERE (t.created>=? AND t.created<?) OR (t.id IS NULL AND l.day=?)",
-                    (start, end, self.local(now).date().isoformat()),
-                )
-            )[0]
+            cost = await digest_cost_tx(self.store, day, start, end)
         world = getattr(self.service, "world_state", None)
         if world and world.experience.ready:
             await world.experience.filter_digest(payload, now)
-        payload["approximate_api_usd_including_reservations"] = f"{amount / 1000000:.4f}"
+        payload["approximate_api_usd_including_reservations"] = cost
         while (
             len(untrusted_input(payload).encode()) > self.s.max_context_bytes
             and payload["public_summaries"]
@@ -560,6 +554,53 @@ class OwnerProactive:
             payload["public_summaries"].pop(0)
             payload["omitted_public_summaries"] = payload.get("omitted_public_summaries", 0) + 1
         return payload
+
+    def _digest_text(self, day, generated, cost):
+        generated = filter_reply_links(self.service.output(generated), public=False)
+        body = trim_complete_text(generated, 450)
+        if not body:
+            raise Rejected("empty_digest")
+        return self.service.output(
+            f"{day} 巡逻小报\n{body}\n今日 API 约 ${cost}（本地估算，含预留，不含本次汇报）。"
+        )
+
+    async def _offline_digest_tx(self, day, now):
+        bridge = getattr(self.service, "automation_bridge", None)
+        if not bridge:
+            return None
+        item = await bridge.pending_tx("owner_digest", day, now, binding=self.scope)
+        if item is None:
+            return None
+        try:
+            cost = await digest_cost_tx(self.store, day, *self.day_bounds(now))
+            return item, self._digest_text(day, item.body, cost)
+        except Rejected:
+            return None
+
+    async def _reserve_digest_tx(self, key, day, now, expires, intent_id):
+        if await self.store.one(
+            "SELECT 1 FROM proactive_schedule WHERE day=? AND kind='digest' "
+            "AND status!='planned' AND scope!=?",
+            (day, self.scope),
+        ):
+            return {
+                "status": "skipped",
+                "reason": "already_attempted_on_other_channel",
+                "id": key,
+            }
+        inserted = await self.store.db.execute(
+            "INSERT OR IGNORE INTO proactive_schedule VALUES "
+            "(?,?,?,'digest',?,?,'generating',NULL)",
+            (key, self.scope, day, now, expires),
+        )
+        await self.digests.link_tx(key, intent_id)
+        if not inserted.rowcount:
+            existing = await self.store.one(
+                "SELECT status,reason FROM proactive_schedule WHERE id=?", (key,)
+            )
+            await self.digests.sync_intents_tx(key, now)
+            return {"id": key, **dict(existing)}
+        return None
 
     async def prepare_digest(self, *, automatic=False, expires=None, intent_id=None):
         now = self.clock()
@@ -583,32 +624,37 @@ class OwnerProactive:
                     await self.digests.link_tx(key, intent_id)
                     await self.digests.sync_intents_tx(key, now)
                     return {"status": row["status"], "reason": row["reason"], "id": key}
-            reason = await self._generation_reason(now, automatic=automatic)
-            if reason or expires <= now:
-                return {"status": "skipped", "reason": reason or "expired", "id": key}
-            async with self.store.transaction():
-                if await self.store.one(
-                    "SELECT 1 FROM proactive_schedule WHERE day=? AND kind='digest' "
-                    "AND status!='planned' AND scope!=?",
-                    (day, self.scope),
-                ):
-                    return {
-                        "status": "skipped",
-                        "reason": "already_attempted_on_other_channel",
-                        "id": key,
-                    }
-                inserted = await self.store.db.execute(
-                    "INSERT OR IGNORE INTO proactive_schedule VALUES "
-                    "(?,?,?,'digest',?,?,'generating',NULL)",
-                    (key, self.scope, day, now, expires),
+                # Keep admission, consumption and the durable result in one transaction.
+                # Manual requests keep their original generation semantics.
+                offline = await self._offline_digest_tx(day, now) if automatic else None
+                if offline:
+                    reason = self._delivery_reason("digest", now, automatic=True)
+                    if reason or expires <= now:
+                        return {"status": "skipped", "reason": reason or "expired", "id": key}
+                    if existing := await self._reserve_digest_tx(key, day, now, expires, intent_id):
+                        return existing
+                    item, text = offline
+                    await self._save_digest_tx(key, text, automatic)
+                    await consume_tx(self.store, item.id)
+            if not offline:
+                reason = await self._generation_reason(now, automatic=automatic)
+                if reason or expires <= now:
+                    return {"status": "skipped", "reason": reason or "expired", "id": key}
+                async with self.store.transaction():
+                    if existing := await self._reserve_digest_tx(key, day, now, expires, intent_id):
+                        return existing
+        if offline:
+            registry = getattr(self.service, "modules", None)
+            nickname = (
+                item.daily_longnick
+                if (
+                    item.daily_longnick
+                    and registry
+                    and registry.presence_enabled_for(self.platform)
                 )
-                await self.digests.link_tx(key, intent_id)
-                if not inserted.rowcount:
-                    existing = await self.store.one(
-                        "SELECT status,reason FROM proactive_schedule WHERE id=?", (key,)
-                    )
-                    await self.digests.sync_intents_tx(key, now)
-                    return {"id": key, **dict(existing)}
+                else None
+            )
+            return await self._queue_digest(key, nickname)
         daily_longnick = None
         try:
             payload = await self._public_digest(now)
@@ -644,11 +690,8 @@ class OwnerProactive:
                         daily_longnick = value.get("daily_longnick")
                 except (ValueError, TypeError):
                     pass  # A malformed optional signature must not suppress the digest.
-            generated = filter_reply_links(self.service.output(generated), public=False)
-            body = trim_complete_text(generated, 450)
-            cost = payload["approximate_api_usd_including_reservations"]
-            text = self.service.output(
-                f"{day} 巡逻小报\n{body}\n今日 API 约 ${cost}（本地估算，含预留，不含本次汇报）。"
+            text = self._digest_text(
+                day, generated, payload["approximate_api_usd_including_reservations"]
             )
         except asyncio.CancelledError:
             raise  # A paid call without a durable result must never be repeated automatically.
@@ -678,6 +721,11 @@ class OwnerProactive:
                 await self.digests.sync_intents_tx(key, self.clock())
             log.info("event=owner_dm_failed")
             return {"status": "failed", "reason": reason, "id": key}
+        async with self.store.transaction():
+            await self._save_digest_tx(key, text, automatic)
+        return await self._queue_digest(key, daily_longnick)
+
+    async def _save_digest_tx(self, key, text, automatic):
         # The daily result is durable before the queue handoff. Subsequent work is local
         # and can resume after a crash even if this model call just exhausted the budget.
         encrypted = self.store.vault.seal(
@@ -690,14 +738,15 @@ class OwnerProactive:
                 "world_digest": automatic,
             },
         )
-        async with self.store.transaction():
-            await self.store.db.execute(
-                "INSERT INTO owner_digest_receipts(id,generated_at,payload) VALUES (?,?,?)",
-                (key, self.clock(), encrypted),
-            )
-            await self.store.db.execute(
-                "UPDATE proactive_schedule SET status='generated' WHERE id=?", (key,)
-            )
+        await self.store.db.execute(
+            "INSERT INTO owner_digest_receipts(id,generated_at,payload) VALUES (?,?,?)",
+            (key, self.clock(), encrypted),
+        )
+        await self.store.db.execute(
+            "UPDATE proactive_schedule SET status='generated' WHERE id=?", (key,)
+        )
+
+    async def _queue_digest(self, key, daily_longnick):
         async with self.store.transaction():
             await self.digests.enqueue_generated_tx(self.clock(), key)
         self.wakeup.set()
@@ -1110,7 +1159,11 @@ class OwnerProactive:
         return await self.digests.history(connected=self.connected())
 
     async def has_digest_attempt(self, now):
-        return await self.digest_attempted(self.local(now).date().isoformat())
+        day = self.local(now).date().isoformat()
+        if await self.digest_attempted(day):
+            return True
+        async with self.store.lock:
+            return await self._offline_digest_tx(day, now) is not None
 
     async def digest_attempted(self, day):
         async with self.store.lock:

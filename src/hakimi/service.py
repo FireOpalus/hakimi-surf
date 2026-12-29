@@ -1615,6 +1615,7 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 self._last_moderation_prune_at = now
             if now - self._last_session_prune_at >= 1800:
                 await self.sessions.prune()
+                await self.automation_bridge.prune(now)
                 self._last_session_prune_at = now
             await self.proactive.prune()
             await self.world_state.experience.prune(now)

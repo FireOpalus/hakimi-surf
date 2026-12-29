@@ -24,7 +24,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from hakimi_plugin_sdk.mc_common import resolve_mc_strategy
 
+from . import automation_staging
 from .bili_drafts import MAX_DRAFT_TEXT_CHARS, MAX_PENDING_DRAFTS, MAX_SOURCE_REF_CHARS
+from .digest_receipts import digest_cost_tx
 from .life_agenda import PUBLIC_PLAN_MOODS
 from .memory_compressor import check_memory_text
 from .minecraft_bridge import public_mc_recap
@@ -75,6 +77,7 @@ VALID_INBOX_KINDS = frozenset(
         "bili_draft",
         "world_morning_seed",
         "bili_study_note",
+        "owner_digest",
     }
 )
 VALID_RECEIPT_STATUSES = frozenset({"applied", "rejected", "skipped", "failed"})
@@ -194,6 +197,46 @@ def _reject_bool_int(value: Any, *, field_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{field_name} must be an integer")
     return value
+
+
+class DatedItem(BaseModel):
+    """New work has an explicit local target day and a timezone-aware creation time."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    id: str
+    day: str
+    created_at: str = Field(min_length=1, max_length=64)
+
+    _v_id = field_validator("id", mode="before")(_validate_item_id)
+    _v_day = field_validator("day", mode="before")(_validate_day)
+
+    @field_validator("created_at")
+    @classmethod
+    def _timestamp(cls, value: str) -> str:
+        if datetime.fromisoformat(value).tzinfo is None:
+            raise ValueError("created_at requires a timezone")
+        return value
+
+    @property
+    def created(self) -> float:
+        return datetime.fromisoformat(self.created_at).timestamp()
+
+    def expires(self, zone: ZoneInfo) -> float:
+        return self.created + 86400
+
+    @property
+    def slot(self) -> str:
+        return ""
+
+
+class OwnerDigestItem(DatedItem):
+    kind: Literal["owner_digest"]
+    body: str = Field(min_length=1, max_length=450)
+    daily_longnick: str | None = Field(default=None, max_length=80)
+
+    def expires(self, zone: ZoneInfo) -> float:
+        tomorrow = date.fromisoformat(self.day) + timedelta(days=1)
+        return datetime.combine(tomorrow, datetime.min.time(), zone).timestamp()
 
 
 class DiarySummaryItem(BaseModel):
@@ -489,7 +532,12 @@ class BiliStudyNoteItem(BaseModel):
 
 
 AutomationInboxItem = Annotated[
-    DiarySummaryItem | McStrategyItem | BiliDraftItem | WorldMorningSeedItem | BiliStudyNoteItem,
+    DiarySummaryItem
+    | McStrategyItem
+    | BiliDraftItem
+    | WorldMorningSeedItem
+    | BiliStudyNoteItem
+    | OwnerDigestItem,
     Field(discriminator="kind"),
 ]
 
@@ -769,6 +817,7 @@ class AutomationBridge:
                 return
             async with self.store.transaction():
                 await exec_ddl_statements(self.store.db, SCHEMA)
+                await exec_ddl_statements(self.store.db, automation_staging.SCHEMA)
                 await self.store.db.execute(
                     "INSERT OR IGNORE INTO automation_bridge_state(id, updated_at) VALUES (1, 0)"
                 )
@@ -898,6 +947,29 @@ class AutomationBridge:
             return self.current_config()
 
     # ── 0-LLM Export Builders ────────────────────────────────────────────────
+
+    async def _export_owner_digest(self, today: date) -> dict[str, Any]:
+        day = today.isoformat()
+        start = datetime.combine(today, datetime.min.time(), self.zone)
+        async with self.store.lock:
+            cost = await digest_cost_tx(
+                self.store, day, start.timestamp(), (start + timedelta(days=1)).timestamp()
+            )
+            row = await self.store.one(
+                "SELECT MAX(r.generated_at) FROM proactive_schedule s "
+                "LEFT JOIN owner_digest_receipts r ON r.id=s.id "
+                "WHERE s.day=? AND s.kind='digest' AND s.status!='planned' HAVING COUNT(*)>0",
+                (day,),
+            )
+        registry = getattr(self.svc, "modules", None)
+        presence = getattr(registry, "presence_enabled_for", None)
+        return {
+            "day": day,
+            "approximate_api_usd_including_reservations": cost,
+            "attempted": row is not None,
+            "generated": row is not None and row[0] is not None,
+            "presence_enabled": bool(presence and presence(self.s.owner_delivery_platform)),
+        }
 
     async def _export_patrol_diary(self, today_str: str, today_date: date) -> dict[str, Any]:
         diary = self._diary()
@@ -1532,6 +1604,7 @@ class AutomationBridge:
             "schema_version": 1,
             "generated_at": local_dt.isoformat(timespec="seconds"),
             "day": today_str,
+            "owner_digest_context": await self._export_owner_digest(today_date),
             "patrol_diary": await self._export_patrol_diary(today_str, today_date),
             "minecraft": await self._export_minecraft(ts),
             "bilibili": await self._export_bilibili(ts),
@@ -1641,6 +1714,88 @@ class AutomationBridge:
         if self._scrub_text(raw, limit=80) != raw:
             return "blocked-" + self.store.vault.digest("automation-blocked-id", raw)[:32]
         return raw
+
+    def _prepare_dated(self, item: DatedItem, now: float) -> DatedItem:
+        secrets = self._all_secrets()
+
+        def sanitize(value):
+            if isinstance(value, str) and value:
+                return safe_output(value, secrets, limit=4096)
+            if isinstance(value, list):
+                return [sanitize(v) for v in value]
+            if isinstance(value, dict):
+                return {k: sanitize(v) for k, v in value.items()}
+            return value
+
+        data = sanitize(item.model_dump(mode="json"))
+        # Recheck after Unicode normalization and control-character removal as well.
+        self._check_item_secrets(data)
+        try:
+            cleaned = type(item).model_validate(data)
+            if cleaned.created > now + 300 or cleaned.expires(self.zone) <= now:
+                raise Rejected("stale_automation_item")
+            if isinstance(cleaned, OwnerDigestItem) and (
+                cleaned.day != datetime.fromtimestamp(now, self.zone).date().isoformat()
+                or cleaned.day
+                != datetime.fromtimestamp(cleaned.created, self.zone).date().isoformat()
+            ):
+                raise Rejected("invalid_digest_day")
+        except (ValueError, OverflowError, OSError):
+            raise Rejected("invalid_automation_item") from None
+        return cleaned
+
+    async def _stage(self, item: DatedItem, now: float) -> tuple[str, str]:
+        binding = self.svc.proactive.scope if isinstance(item, OwnerDigestItem) else ""
+        async with self.store.transaction():
+            await self.store.db.execute(
+                "DELETE FROM automation_staging WHERE expires_at<=?", (now,)
+            )
+            saved = await automation_staging.put_tx(
+                self.store,
+                item.model_dump(mode="json"),
+                item.created,
+                item.expires(self.zone),
+                slot=item.slot,
+                binding=binding,
+            )
+            status, detail = ("applied", "staged") if saved else ("skipped", "superseded")
+            await self._write_receipt(item.id, status=status, detail=detail, now=now)
+        return status, detail
+
+    async def pending_tx(
+        self, kind: str, day: str, now: float, *, slot: str = "", binding: str = ""
+    ) -> DatedItem | None:
+        """Use the caller's store lock. Never initialize, contact Drive or screen here."""
+        if not self.enabled or not self._initialized:
+            return None
+        try:
+            data = await automation_staging.read_tx(
+                self.store, kind, day, now, slot=slot, binding=binding
+            )
+            if data is None:
+                return None
+            self._check_item_secrets(data)
+            item = AutomationInboxPayload.model_validate(
+                {"schema_version": 1, "items": [data]}
+            ).items[0]
+            if (
+                isinstance(item, DatedItem)
+                and item.kind == kind
+                and item.day == day
+                and item.slot == slot
+                and item.expires(self.zone) > now
+            ):
+                return item
+        except Exception:
+            log.info("event=automation_staging_unavailable")
+        return None
+
+    async def prune(self, now: float) -> None:
+        if self._initialized:
+            async with self.store.transaction():
+                await self.store.db.execute(
+                    "DELETE FROM automation_staging WHERE expires_at<=?", (now,)
+                )
 
     async def _dispatch_diary_summary(self, item: DiarySummaryItem, now: float) -> tuple[str, str]:
         secrets = self._all_secrets()
@@ -2014,6 +2169,9 @@ class AutomationBridge:
                     if receipt_id != item.id:
                         raise Rejected("credential_in_memory")
                     self._check_item_secrets(item_dict)
+                    if isinstance(item, DatedItem):
+                        item = self._prepare_dated(item, ts)
+                        item_dict = item.model_dump(mode="json")
                 except Rejected as exc:
                     code = _safe_detail(str(exc), default="credential_in_memory")
                     await self._claim_receipt(
@@ -2112,6 +2270,7 @@ class AutomationBridge:
                     continue
 
                 # 6. Dispatch verified item.
+                receipt_written = False
                 try:
                     if isinstance(item, DiarySummaryItem):
                         status, detail = await self._dispatch_diary_summary(item, ts)
@@ -2123,6 +2282,9 @@ class AutomationBridge:
                         status, detail = await self._dispatch_world_morning_seed(item, ts)
                     elif isinstance(item, BiliStudyNoteItem):
                         status, detail = await self._dispatch_bili_study_note(item, ts)
+                    elif isinstance(item, DatedItem):
+                        status, detail = await self._stage(item, ts)
+                        receipt_written = True
                     else:  # pragma: no cover - exhaustive discriminated union
                         status, detail = "rejected", "unknown_kind"
                 except asyncio.CancelledError:
@@ -2134,7 +2296,8 @@ class AutomationBridge:
                     status = "failed"
                     detail = "dispatch_failed"
 
-                await self._update_receipt(item.id, status=status, detail=detail, now=ts)
+                if not receipt_written:
+                    await self._update_receipt(item.id, status=status, detail=detail, now=ts)
                 counts[status] = counts.get(status, 0) + 1
                 results.append(
                     {
