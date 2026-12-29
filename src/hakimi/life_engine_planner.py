@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from .automation_staging import consume_tx
 from .budget_policy import PROACTIVE_LANE, paid_lane_available
 from .config import Settings
 from .gemini import WireLifePlan
@@ -310,6 +311,66 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
             reasons=json.loads(row["reasons"]),
         )
 
+    async def _automation_morning_plan(self, ts, run_id, snapshot, reasons):
+        bridge = getattr(self.service, "automation_bridge", None)
+        if not bridge or not bridge.enabled:
+            return None
+        async with self.store.transaction():
+            item = await bridge.pending_tx("world_morning_plan", snapshot.day, ts)
+            if not item:
+                return None
+            plan = item.plan
+            acquired = _AcquiredPlan(
+                run_id,
+                ts,
+                True,
+                snapshot.calendar,
+                snapshot.agenda_rows,
+                plan,
+                "automation_bridge",
+                reasons,
+            )
+            valid = []
+            for index, intent in enumerate(plan.intents):
+                try:
+                    ticket, reason = self._validate_intent_item(
+                        intent,
+                        index=index,
+                        acquired=acquired,
+                        snapshot=snapshot,
+                        calendar=snapshot.calendar,
+                        applied_at=ts,
+                        resolved_mood=plan.mood,
+                        modules_reg=self.service.modules,
+                    )
+                except Exception:
+                    ticket, reason = None, "invalid_action"
+                if ticket is not None:
+                    valid.append(intent)
+                else:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+            rest = plan.rest_minutes
+            if rest and not (
+                plan.current_module == "idle"
+                and snapshot.preferences["day_rest_available"]
+                and self.engine.day_rest_limit(ts) > ts
+            ):
+                rest = 0
+                reasons["day_rest_unavailable"] = 1
+            if not valid and not rest:
+                reasons["automation_plan_unusable"] = 1
+                return None
+            plan = plan.model_copy(update={"intents": valid, "rest_minutes": rest})
+            # A restart between validation and ticket creation resumes the same screened plan.
+            await self.journal.checkpoint_tx(
+                run_id,
+                "automation_bridge",
+                {**plan.model_dump(), "_tainted_by_owner_memory": False},
+                reasons,
+            )
+            await consume_tx(self.store, item.id)
+            return plan
+
     async def _generate_llm_or_fallback_plan(
         self,
         ts: float,
@@ -323,6 +384,13 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
         plan: WireLifePlan | None = None
         reasons: dict[str, int] = {}
         plan_source = "local_fallback"
+        if morning:
+            try:
+                plan = await self._automation_morning_plan(ts, run_id, snapshot, reasons)
+                if plan is not None:
+                    return plan, "automation_bridge", reasons
+            except Exception:
+                reasons["automation_plan_unavailable"] = 1
         if planner_funded:
             subject = self.store.vault.digest("life-planner", self.s.namespace)
             try:
@@ -417,6 +485,16 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
             }
 
         can_choose_rest = planner_funded and snapshot.preferences["day_rest_available"]
+        if (
+            preflight.morning
+            and not snapshot.offered
+            and not planner_funded
+            and snapshot.preferences["day_rest_available"]
+            and (bridge := getattr(self.service, "automation_bridge", None))
+        ):
+            async with self.store.lock:
+                item = await bridge.pending_tx("world_morning_plan", snapshot.day, ts)
+                can_choose_rest = bool(item and item.plan.rest_minutes)
         if quiet or (not snapshot.offered and not can_choose_rest):
             reason = "unchanged_state" if quiet else "no_available_actions"
             await self.journal.commit(
@@ -446,9 +524,10 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
             planner_funded=planner_funded,
             snapshot=snapshot,
         )
-        checkpoint = plan.model_dump()
-        checkpoint["_tainted_by_owner_memory"] = snapshot.tainted_by_owner_memory
-        await self.journal.checkpoint(run_id, plan_source, checkpoint, reasons)
+        if plan_source != "automation_bridge":
+            checkpoint = plan.model_dump()
+            checkpoint["_tainted_by_owner_memory"] = snapshot.tainted_by_owner_memory
+            await self.journal.checkpoint(run_id, plan_source, checkpoint, reasons)
         return (
             _AcquiredPlan(
                 run_id=run_id,

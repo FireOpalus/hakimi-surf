@@ -100,6 +100,16 @@ class _PlannerCommitMixin:
 
         owner_check = _facade_attr("is_verified_owner_scope", is_verified_owner_scope)
         is_owner_scope = bool(resolved_scope and owner_check(resolved_scope, self.s))
+        if acquired.plan_source == "automation_bridge":
+            module = modules_reg.get(catalog.owners[spec.name])
+            if (
+                spec.owner_only
+                or is_owner_scope
+                or ("owner_context_only" in getattr(module, "capabilities", ()))
+            ):
+                return None, "private_action"
+            if spec.unavailable():
+                return None, "unavailable_action"
         if not is_owner_scope and snapshot.tainted_by_owner_memory:
             if spec.social:
                 bounded_note = _facade_attr(
@@ -248,24 +258,31 @@ class _PlannerCommitMixin:
         snapshot: _PlanSnapshot,
         ts: float,
     ) -> None:
-        if plan_source != "llm" or self.ledger is None:
+        delegated = plan_source == "automation_bridge"
+        if (plan_source != "llm" and not delegated) or self.ledger is None:
             return
         parse_due_fn = _facade_attr("_parse_local_due", _parse_local_due)
         for post_item in plan.ledger_posts[:4]:
             if not str(post_item.summary or "").strip():
                 continue
             vis: Literal["public", "owner_private"] = (
-                "owner_private" if snapshot.tainted_by_owner_memory else post_item.visibility
+                "public"
+                if delegated
+                else ("owner_private" if snapshot.tainted_by_owner_memory else post_item.visibility)
             )
             due_ts = parse_due_fn(post_item.due_at_local, snapshot.local_dt, snapshot.zone)
             ttl_sec = max(1, min(int(post_item.ttl_hours), 336)) * 3600.0
             try:
                 await self.ledger.post(
-                    "planner",
+                    "automation_bridge" if delegated else "planner",
                     "self_memo",
                     post_item.summary,
                     target_module=post_item.target_module,
-                    dedupe_key=post_item.key or None,
+                    dedupe_key=(
+                        f"morning:{snapshot.day}:{post_item.key}"
+                        if delegated and post_item.key
+                        else post_item.key or None
+                    ),
                     due_at=due_ts,
                     ttl_seconds=ttl_sec,
                     visibility=vis,
@@ -273,6 +290,8 @@ class _PlannerCommitMixin:
                 )
             except ValueError:
                 continue
+        if delegated:
+            return
         for consume_ref in plan.ledger_consumes[:6]:
             await self.ledger.consume(
                 consume_ref,
@@ -390,7 +409,7 @@ class _PlannerCommitMixin:
             source=acquired.plan_source,
             outcome=outcome,
             reasons=acquired.reasons,
-            avoided=False,
+            avoided=acquired.plan_source == "automation_bridge",
             plan=(resolved_module, resolved_focus, resolved_mood),
             day_rest=day_rest,
             release_mc=release_mc,

@@ -27,11 +27,13 @@ from hakimi_plugin_sdk.mc_common import resolve_mc_strategy
 from . import automation_staging
 from .bili_drafts import MAX_DRAFT_TEXT_CHARS, MAX_PENDING_DRAFTS, MAX_SOURCE_REF_CHARS
 from .digest_receipts import digest_cost_tx
-from .life_agenda import PUBLIC_PLAN_MOODS
+from .gemini_wire import WireLifePlan
+from .life_agenda import MORNING_INTENT_LIMIT, PUBLIC_PLAN_MOODS
 from .memory_compressor import check_memory_text
 from .minecraft_bridge import public_mc_recap
 from .modules.base import sanitize_sensor_text
 from .plugin_bus.protocol import _VAULT_KV_PREFIX, ensure_plugin_kv_state_table
+from .proactive_policy import minute_of_day
 from .reply_style import trim_complete_text
 from .roaming_logger import SCHEMA as ROAMING_SCHEMA
 from .roaming_logger import format_chat_entry, redact_public_summary
@@ -76,6 +78,7 @@ VALID_INBOX_KINDS = frozenset(
         "mc_strategy",
         "bili_draft",
         "world_morning_seed",
+        "world_morning_plan",
         "bili_study_note",
         "owner_digest",
     }
@@ -237,6 +240,72 @@ class OwnerDigestItem(DatedItem):
     def expires(self, zone: ZoneInfo) -> float:
         tomorrow = date.fromisoformat(self.day) + timedelta(days=1)
         return datetime.combine(tomorrow, datetime.min.time(), zone).timestamp()
+
+
+class WorldMorningPlanItem(DatedItem):
+    kind: Literal["world_morning_plan"]
+    plan: WireLifePlan
+    ttl_hours: int = Field(default=24, ge=6, le=36)
+
+    def expires(self, zone: ZoneInfo) -> float:
+        return self.created + self.ttl_hours * 3600
+
+    @field_validator("plan", mode="before")
+    @classmethod
+    def _closed_plan(cls, value):
+        # WireLifePlan silently upgrades legacy drive fields for old paid checkpoints only.
+        if isinstance(value, dict) and value.keys() - WireLifePlan.model_fields.keys():
+            raise ValueError("unexpected plan field")
+        return value
+
+    @field_validator("plan")
+    @classmethod
+    def _public_plan(cls, plan: WireLifePlan) -> WireLifePlan:
+        if (
+            plan.mood not in PUBLIC_PLAN_MOODS
+            or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", plan.current_module)
+            or len(plan.mood_longnick) > 80
+            or len(plan.intents) > MORNING_INTENT_LIMIT
+            or plan.agenda_changes
+            or plan.ledger_consumes
+            or len(plan.ledger_posts) > 4
+        ):
+            raise ValueError("invalid public morning plan")
+        for intent in plan.intents:
+            if (
+                not 1 <= len(intent.intent_note.strip()) <= 120
+                or max(map(len, (intent.target_module, intent.target_scope, intent.action_type)))
+                > 128
+                or intent.target_scope.strip().startswith(("owner", "boundowner:", "private:"))
+                or intent.allow_desktop_care
+                or not 0 <= intent.delay_minutes <= 1440
+                or not 1 <= intent.ttl_minutes <= 360
+            ):
+                raise ValueError("invalid public intent")
+            if intent.at_local_time:
+                minute_of_day(intent.at_local_time)
+            # Decode escaped characters before the credential scan and source screen.
+            args = _parse_strict_json_object(intent.arguments_json.encode())
+            if any(_SENSITIVE_KEY_RE.search(k) for k in args):
+                raise ValueError("sensitive argument")
+            intent.arguments_json = json.dumps(args, ensure_ascii=False, allow_nan=False)
+            if len(intent.arguments_json) > 512:
+                raise ValueError("oversized arguments")
+        for post in plan.ledger_posts:
+            if (
+                post.visibility != "public"
+                or not 1 <= len(post.summary.strip()) <= 300
+                or len(post.key) > 64
+                or len(post.target_module) > 64
+                or not 1 <= post.ttl_hours <= 336
+            ):
+                raise ValueError("invalid public ledger post")
+            if post.due_at_local:
+                if len(post.due_at_local) == 5:
+                    minute_of_day(post.due_at_local)
+                else:
+                    datetime.strptime(post.due_at_local, "%Y-%m-%d %H:%M")
+        return plan
 
 
 class DiarySummaryItem(BaseModel):
@@ -537,7 +606,8 @@ AutomationInboxItem = Annotated[
     | BiliDraftItem
     | WorldMorningSeedItem
     | BiliStudyNoteItem
-    | OwnerDigestItem,
+    | OwnerDigestItem
+    | WorldMorningPlanItem,
     Field(discriminator="kind"),
 ]
 
@@ -1300,6 +1370,48 @@ class AutomationBridge:
             },
         }
 
+    def _tomorrow_planning(self, now: float, public_events: list[dict]) -> dict[str, Any]:
+        day = datetime.fromtimestamp(now, self.zone).date() + timedelta(days=1)
+        block = {
+            "day": day.isoformat(),
+            "activity_windows": [],
+            "offered": [],
+            "public_ledger": [
+                {k: ev[k] for k in ("event_type", "summary", "due_at", "expires_at")}
+                for ev in public_events[:10]
+            ],
+        }
+        engine = getattr(self.svc, "life_engine", None)
+        if engine is None:
+            return block
+        # Do not build a real planning snapshot here: it includes private memory and targets.
+        calendar = engine.planner.calendar(day)
+        block["activity_windows"] = [
+            [
+                datetime.fromtimestamp(start, self.zone).strftime("%H:%M"),
+                end_dt.strftime("%H:%M")
+                if (end_dt := datetime.fromtimestamp(end, self.zone)).date() == day
+                else "24:00",
+            ]
+            for start, end in calendar.windows
+        ]
+        if engine.config.enabled:
+            public_modules = {
+                m.module_id
+                for m in self.svc.modules.active()
+                if "owner_context_only" not in getattr(m, "capabilities", ())
+            }
+            block["offered"] = [
+                {
+                    "name": row["name"],
+                    "module": row["module"],
+                    "description": self._scrub_text(row["description"], limit=90),
+                }
+                for row in engine.catalog.view(engine.config.action_modes, planner=True)
+                if row["audience"] != "owner" and row["module"] in public_modules
+            ][:24]
+        return block
+
     async def _export_world_state(self, now: float) -> dict[str, Any]:
         recent_runs: list[dict[str, Any]] = []
         ledger = self._event_ledger()
@@ -1407,7 +1519,7 @@ class AutomationBridge:
                         now=now,
                     )
                 for ev in events:
-                    if ev.visibility != "public":
+                    if ev.visibility != "public" or ev.expires_at <= now:
                         continue
                     summary, payload = ev.summary, ev.payload
                     if ev.event_type == "mc_session_recap":
@@ -1438,6 +1550,7 @@ class AutomationBridge:
         return {
             "recent_life_plan_runs": recent_runs,
             "active_public_events": active_public_events,
+            "tomorrow_planning": self._tomorrow_planning(now, active_public_events),
             "expiring_commitments_summary": expiring_summary,
         }
 
@@ -1734,6 +1847,10 @@ class AutomationBridge:
             cleaned = type(item).model_validate(data)
             if cleaned.created > now + 300 or cleaned.expires(self.zone) <= now:
                 raise Rejected("stale_automation_item")
+            if isinstance(cleaned, WorldMorningPlanItem):
+                today = datetime.fromtimestamp(now, self.zone).date()
+                if not today <= date.fromisoformat(cleaned.day) <= today + timedelta(days=1):
+                    raise Rejected("invalid_plan_day")
             if isinstance(cleaned, OwnerDigestItem) and (
                 cleaned.day != datetime.fromtimestamp(now, self.zone).date().isoformat()
                 or cleaned.day

@@ -202,13 +202,16 @@ class PlannerJournal:
         return run_id
 
     async def checkpoint(self, run_id, source, plan, reasons):
-        sealed = self.store.vault.seal("world-plan:" + run_id, plan)
         async with self.store.transaction():
-            await self.store.db.execute(
-                "UPDATE life_plan_runs SET source=?,outcome='prepared',checkpoint=?,reasons=? "
-                "WHERE id=?",
-                (source, sealed, json.dumps(reasons), run_id),
-            )
+            await self.checkpoint_tx(run_id, source, plan, reasons)
+
+    async def checkpoint_tx(self, run_id, source, plan, reasons):
+        sealed = self.store.vault.seal("world-plan:" + run_id, plan)
+        await self.store.db.execute(
+            "UPDATE life_plan_runs SET source=?,outcome='prepared',checkpoint=?,reasons=? "
+            "WHERE id=?",
+            (source, sealed, json.dumps(reasons), run_id),
+        )
 
     async def commit(
         self,
