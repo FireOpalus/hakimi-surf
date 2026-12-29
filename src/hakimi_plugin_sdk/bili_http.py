@@ -1577,6 +1577,38 @@ def parse_inline_sub_replies(
     return threads, missing_roots
 
 
+def public_patrol_candidate(data: dict[str, Any]) -> dict[str, Any]:
+    """Project the same small allowlist at both ends of the patrol RPC."""
+
+    def text(value: Any, limit: int) -> str:
+        return clean_bili_text(value)[:limit] if isinstance(value, str) else ""
+
+    def lines(key: str, count: int, limit: int) -> list[str]:
+        values = data.get(key)
+        if not isinstance(values, list):
+            return []
+        return [s for value in values[:count] if (s := text(value, limit))]
+
+    def number(key: str) -> int:
+        value = data.get(key)
+        return int(value) if type(value) in (int, float) and 0 < value < 2**40 else 0
+
+    subtitle = text(data.get("subtitle_excerpt"), 600)
+    return {
+        "bvid": text(data.get("bvid"), 20),
+        "title": text(data.get("title"), 120),
+        "author": text(data.get("author"), 50),
+        "duration_sec": number("duration_sec"),
+        "desc": text(data.get("desc"), 200),
+        "tags": lines("tags", 5, 20),
+        "pubdate": number("pubdate"),
+        "has_subtitles": bool(subtitle),
+        "subtitle_excerpt": subtitle,
+        "hot_comments": lines("hot_comments", 3, 60),
+        "danmaku": lines("danmaku", 3, 60),
+    }
+
+
 def build_video_material(
     *,
     bvid: str,
@@ -2514,12 +2546,21 @@ class BiliAccountProtocolMixin:
         seen = await seen_or_coro if inspect.isawaitable(seen_or_coro) else seen_or_coro
         return [v for k, v in found.items() if k not in seen][:15]
 
-    async def material(self, bvid: str, *, page: int = 1) -> tuple[int, dict[str, Any]]:
+    async def material(
+        self, bvid: str, *, page: int = 1, lightweight: bool = False
+    ) -> tuple[int, dict[str, Any]]:
         """Collect bounded metadata, pages/season, subtitles, comments, sub-replies & danmaku."""
         self._ensure_current()
         if not isinstance(bvid, str) or not BVID_RE.fullmatch(bvid):
             raise self._error_cls("invalid_bvid")
         info = await self._request(VIEW_PATH, {"bvid": bvid})
+        if lightweight and (
+            info.get("state", 0) != 0
+            or info.get("is_upower_exclusive")
+            or info.get("need_pay")
+            or (isinstance(info.get("rights"), dict) and info["rights"].get("pay"))
+        ):
+            raise self._error_cls("bili_restricted_material")
         aid, default_cid, default_duration, cover_url = parse_view_info(
             bvid, info, error_cls=self._error_cls
         )
@@ -2562,7 +2603,7 @@ class BiliAccountProtocolMixin:
                 REPLY_PATH, {"type": 1, "oid": aid, "sort": 1, "ps": 5, "pn": 1}
             )
             comments = parse_hot_comments(replies)
-            if self.policy.enable_sub_replies:
+            if self.policy.enable_sub_replies and not lightweight:
                 comment_sub_replies, missing_sub_roots = parse_inline_sub_replies(replies)
         except self._error_cls as exc:
             if self._extract_error(exc)[0] not in ACCOUNT_UNAVAILABLE_ERRORS:
@@ -2607,6 +2648,10 @@ class BiliAccountProtocolMixin:
             danmaku_highlights=danmaku_highlights,
             comment_sub_replies=comment_sub_replies or None,
         )
+        if lightweight:
+            mat["pubdate"] = info.get("pubdate")
+            mat["tags"] = info.get("tags") or [info.get("tname")]
+            return aid, mat
         up_cache = getattr(self, "_last_material_up", None)
         if not isinstance(up_cache, dict):
             up_cache = {}
@@ -3127,6 +3172,7 @@ __all__ = [
     "parse_public_video",
     "parse_public_video_fields",
     "parse_rcmd_feed_candidates",
+    "public_patrol_candidate",
     "parse_rich_dynamics",
     "parse_search_results",
     "parse_space_updates",

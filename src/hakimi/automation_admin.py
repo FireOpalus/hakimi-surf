@@ -42,6 +42,8 @@ class AutomationConfigBody(BaseModel):
 
     automation_bridge_enabled: bool | None = None
     automation_diary_skip_paid_llm: bool | None = None
+    bili_patrol_delegate_to_automation: bool | None = None
+    bili_patrol_fallback_hours: int | None = Field(default=None, ge=1, le=24)
     automation_bridge_export_interval_seconds: int | None = Field(default=None, ge=300, le=86400)
     automation_bridge_inbox_interval_seconds: int | None = Field(default=None, ge=60, le=86400)
     reset: bool = False
@@ -178,6 +180,8 @@ async def automation_bridge_config(request: Request):
         for val in (
             payload.automation_bridge_enabled,
             payload.automation_diary_skip_paid_llm,
+            payload.bili_patrol_delegate_to_automation,
+            payload.bili_patrol_fallback_hours,
             payload.automation_bridge_export_interval_seconds,
             payload.automation_bridge_inbox_interval_seconds,
         )
@@ -188,6 +192,8 @@ async def automation_bridge_config(request: Request):
         config = await bridge.update_config(
             automation_bridge_enabled=payload.automation_bridge_enabled,
             automation_diary_skip_paid_llm=payload.automation_diary_skip_paid_llm,
+            bili_patrol_delegate_to_automation=payload.bili_patrol_delegate_to_automation,
+            bili_patrol_fallback_hours=payload.bili_patrol_fallback_hours,
             automation_bridge_export_interval_seconds=payload.automation_bridge_export_interval_seconds,
             automation_bridge_inbox_interval_seconds=payload.automation_bridge_inbox_interval_seconds,
             reset=payload.reset,

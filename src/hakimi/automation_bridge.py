@@ -20,11 +20,11 @@ from datetime import date, datetime, timedelta
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from hakimi_plugin_sdk.mc_common import resolve_mc_strategy
 
-from . import automation_staging
+from . import automation_staging, bili_automation
 from .bili_drafts import MAX_DRAFT_TEXT_CHARS, MAX_PENDING_DRAFTS, MAX_SOURCE_REF_CHARS
 from .digest_receipts import digest_cost_tx
 from .dreams.composer import MOTIFS, STORIES, WORLDS
@@ -84,6 +84,7 @@ VALID_INBOX_KINDS = frozenset(
         "world_morning_seed",
         "world_morning_plan",
         "bili_study_note",
+        "bili_watch_result",
         "owner_digest",
         "dream_chapter",
     }
@@ -99,7 +100,8 @@ _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(?:secret|token|cookie|password|passwd|api[_-]?key|sessdata|bili_jct|authorization|private_key)"
 )
 _INLINE_CRED_RE = re.compile(
-    r"(?i)(?:api[_ -]?key|password|passwd|token|secret|密钥|密码)\s*[:=：]\s*\S{6,}|"
+    r"(?i)(?:api[_ -]?key|password|passwd|token|secret|密钥|密码|sessdata|bili_jct|"
+    r"cookie|authorization)\s*[:=：]\s*\S+|"
     r"-----BEGIN .*PRIVATE KEY-----|\bsk-[A-Za-z0-9]{16,}"
 )
 
@@ -245,6 +247,25 @@ class OwnerDigestItem(DatedItem):
     def expires(self, zone: ZoneInfo) -> float:
         tomorrow = date.fromisoformat(self.day) + timedelta(days=1)
         return datetime.combine(tomorrow, datetime.min.time(), zone).timestamp()
+
+
+class BiliWatchResultItem(DatedItem):
+    kind: Literal["bili_watch_result"]
+    bvid: str
+    decision: Literal["watched", "skipped", "needs_native_video"]
+    summary: str = Field(default="", max_length=1200)
+    highlights: list[Annotated[str, Field(min_length=1, max_length=160)]] = Field(
+        default_factory=list, max_length=6
+    )
+    mood_longnick: str | None = Field(default=None, max_length=80)
+
+    @model_validator(mode="after")
+    def _valid_result(self):
+        if not _BVID_RE.fullmatch(self.bvid) or not bili_automation.BVID_RE.fullmatch(self.bvid):
+            raise ValueError("invalid_bvid")
+        if self.decision == "watched" and not self.summary:
+            raise ValueError("missing_summary")
+        return self
 
 
 class WorldMorningPlanItem(DatedItem):
@@ -667,6 +688,7 @@ AutomationInboxItem = Annotated[
     | BiliDraftItem
     | WorldMorningSeedItem
     | BiliStudyNoteItem
+    | BiliWatchResultItem
     | OwnerDigestItem
     | WorldMorningPlanItem
     | DreamChapterItem,
@@ -798,6 +820,12 @@ class AutomationBridge:
     def _snapshot_settings(self) -> dict[str, Any]:
         return {
             "automation_bridge_enabled": bool(getattr(self.s, "automation_bridge_enabled", False)),
+            "bili_patrol_delegate_to_automation": bool(
+                getattr(self.s, "bili_patrol_delegate_to_automation", False)
+            ),
+            "bili_patrol_fallback_hours": max(
+                1, min(24, int(getattr(self.s, "bili_patrol_fallback_hours", 4)))
+            ),
             "automation_diary_skip_paid_llm": bool(
                 getattr(self.s, "automation_diary_skip_paid_llm", False)
             ),
@@ -924,6 +952,11 @@ class AutomationBridge:
         return row is not None
 
     def _apply_config_dict(self, data: dict[str, Any]) -> None:
+        if isinstance(data.get("bili_patrol_delegate_to_automation"), bool):
+            self.s.bili_patrol_delegate_to_automation = data["bili_patrol_delegate_to_automation"]
+        hours = data.get("bili_patrol_fallback_hours")
+        if type(hours) is int:
+            self.s.bili_patrol_fallback_hours = max(1, min(24, hours))
         if "automation_bridge_enabled" in data and isinstance(
             data["automation_bridge_enabled"], bool
         ):
@@ -950,6 +983,7 @@ class AutomationBridge:
             async with self.store.transaction():
                 await exec_ddl_statements(self.store.db, SCHEMA)
                 await exec_ddl_statements(self.store.db, automation_staging.SCHEMA)
+                await exec_ddl_statements(self.store.db, bili_automation.SCHEMA)
                 await self.store.db.execute(
                     "INSERT OR IGNORE INTO automation_bridge_state(id, updated_at) VALUES (1, 0)"
                 )
@@ -1029,6 +1063,8 @@ class AutomationBridge:
         *,
         automation_bridge_enabled: bool | None = None,
         automation_diary_skip_paid_llm: bool | None = None,
+        bili_patrol_delegate_to_automation: bool | None = None,
+        bili_patrol_fallback_hours: int | None = None,
         automation_bridge_export_interval_seconds: int | None = None,
         automation_bridge_inbox_interval_seconds: int | None = None,
         reset: bool = False,
@@ -1047,6 +1083,14 @@ class AutomationBridge:
                 return self.current_config()
 
             merged = self._snapshot_settings()
+            if bili_patrol_delegate_to_automation is not None:
+                merged["bili_patrol_delegate_to_automation"] = bool(
+                    bili_patrol_delegate_to_automation
+                )
+            if bili_patrol_fallback_hours is not None:
+                merged["bili_patrol_fallback_hours"] = max(
+                    1, min(24, int(bili_patrol_fallback_hours))
+                )
             if automation_bridge_enabled is not None:
                 merged["automation_bridge_enabled"] = bool(automation_bridge_enabled)
             if automation_diary_skip_paid_llm is not None:
@@ -1461,6 +1505,7 @@ class AutomationBridge:
 
         return {
             "watched_history": watched_history,
+            "pending_candidates": await bili_automation.pending(self, now),
             "patrol_runs": patrol_runs,
             "drafts_quota": {
                 "pending": pending_drafts,
@@ -1778,6 +1823,9 @@ class AutomationBridge:
                 ("minecraft", "kv_metadata", 0),
                 ("patrol_diary", "recent_summaries", 0),
                 ("world_state", "active_public_events", 0),
+                ("dreams", "recent", 2),
+                ("bilibili", "pending_candidates", 4),
+                ("bilibili", "pending_candidates", 1),
             )
             working["truncated"] = True
             for section, field, keep in trim_steps:
@@ -1916,7 +1964,7 @@ class AutomationBridge:
     def _check_item_secrets(self, item_dict: dict[str, Any]) -> None:
         serialized = json.dumps(item_dict, ensure_ascii=False, separators=(",", ":"))
         check_memory_text(serialized, self.s)
-        if CREDENTIAL_RE.search(serialized):
+        if CREDENTIAL_RE.search(serialized) or _INLINE_CRED_RE.search(serialized):
             raise Rejected("credential_in_memory")
         for secret in self._all_secrets():
             # Compare the same wire representation for quotes, backslashes and controls.
@@ -2362,6 +2410,8 @@ class AutomationBridge:
             gateway = self._gateway()
 
             for item in payload.items:
+                if now is None:
+                    ts = self.clock()
                 item_dict = item.model_dump(mode="json")
                 receipt_id = self._receipt_id(item.id)
                 item_sha = hashlib.sha256(
@@ -2394,6 +2444,9 @@ class AutomationBridge:
                     if isinstance(item, DatedItem):
                         item = self._prepare_dated(item, ts)
                         item_dict = item.model_dump(mode="json")
+                    if isinstance(item, BiliWatchResultItem):
+                        async with self.store.lock:
+                            await bili_automation.candidate_tx(self, item, ts)
                 except Rejected as exc:
                     code = _safe_detail(str(exc), default="credential_in_memory")
                     await self._claim_receipt(
@@ -2504,6 +2557,10 @@ class AutomationBridge:
                         status, detail = await self._dispatch_world_morning_seed(item, ts)
                     elif isinstance(item, BiliStudyNoteItem):
                         status, detail = await self._dispatch_bili_study_note(item, ts)
+                    elif isinstance(item, BiliWatchResultItem):
+                        await bili_automation.apply(self, item, self.clock() if now is None else ts)
+                        status, detail = "applied", item.decision
+                        receipt_written = True
                     elif isinstance(item, DatedItem):
                         status, detail = await self._stage(item, ts)
                         receipt_written = True
@@ -2604,7 +2661,7 @@ class AutomationBridge:
                     raw_bytes,
                     source="drive_inbox",
                     require_enabled=False,
-                    now=ts,
+                    now=now,
                 )
             except Rejected as exc:
                 code = _safe_detail(str(exc), default="automation_inbox_invalid")
@@ -2727,7 +2784,7 @@ class AutomationBridge:
         last_inb = state.get("last_inbox_poll_at")
         if last_inb is None or (ts - float(last_inb)) >= self.inbox_interval_seconds:
             try:
-                out["inbox"] = await self.poll_inbox(now=ts)
+                out["inbox"] = await self.poll_inbox(now=now)
             except asyncio.CancelledError:
                 raise
             except Exception:

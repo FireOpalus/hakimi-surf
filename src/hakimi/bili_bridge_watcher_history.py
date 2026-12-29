@@ -9,6 +9,7 @@ from typing import Any
 
 from hakimi_plugin_sdk.bili_common import BVID_RE, COVER_URL_RE, MAX_COVER_THUMB_BYTES
 
+from .bili_automation import completed
 from .bili_bridge_common import (
     _PUBLIC_DEGRADE_ERRORS,
     _REVOCATION_ERRORS,
@@ -25,6 +26,26 @@ from .security import Rejected, clean_text, safe_output
 
 class RemoteBiliWatcherHistoryMixin:
     """Video public material, cover thumbnails, and KV/legacy watched-history lookups."""
+
+    async def _offline_watches(self) -> dict[str, dict]:
+        # The remote plugin may stay online with yesterday's in-memory index.
+        # Until it confirms saving these entries, read the sealed documents locally.
+        async with self.store.lock:
+            if not await self._table_exists("automation_bili_patrol"):
+                return {}
+            return completed(
+                await self.store.all(
+                    "SELECT bvid,created,status FROM automation_bili_patrol WHERE status='done'"
+                )
+            )
+
+    async def _patrol_index(self, *, missing=None):
+        extra = await self._offline_watches()
+        index = await self._kv_get("watched_index", missing=missing)
+        if extra:
+            items = index.get("items") if isinstance(index, dict) else None
+            return {"items": {**extra, **(items if isinstance(items, dict) else {})}}
+        return index
 
     async def public_patrol_snapshot(
         self, *, now: float
@@ -47,7 +68,7 @@ class RemoteBiliWatcherHistoryMixin:
             runs.sort(key=lambda row: row["created"], reverse=True)
             runs = runs[:10]
 
-        index = await self._kv_get("watched_index", missing=missing)
+        index = await self._patrol_index(missing=missing)
         if index is missing:
             return None, runs
         if not isinstance(index, dict) or not isinstance(index.get("items"), dict):
@@ -381,7 +402,7 @@ class RemoteBiliWatcherHistoryMixin:
         redact_fn = _facade_attr("redact_public_summary", redact_public_summary)
         safe_out_fn = _facade_attr("safe_output", safe_output)
         proxy = self._online_proxy()
-        if proxy is not None:
+        if proxy is not None and bvid not in await self._offline_watches():
             try:
                 res = await proxy.call_raw_rpc(
                     "bili.lookup_watched",
@@ -438,7 +459,7 @@ class RemoteBiliWatcherHistoryMixin:
             else ""
         )
         prio_map = await self._active_private_priority_map(current)
-        watched_index = await self._kv_get("watched_index")
+        watched_index = await self._patrol_index()
         if isinstance(watched_index, dict) and isinstance(watched_index.get("items"), dict):
             eligible: list[tuple[str, dict[str, Any], bool]] = []
             for bv, item in watched_index["items"].items():
@@ -564,7 +585,7 @@ class RemoteBiliWatcherHistoryMixin:
         redact_fn = _facade_attr("redact_public_summary", redact_public_summary)
         safe_out_fn = _facade_attr("safe_output", safe_output)
         proxy = self._online_proxy()
-        if proxy is not None:
+        if proxy is not None and not await self._offline_watches():
             try:
                 res = await proxy.call_raw_rpc(
                     "bili.recent_surfed",

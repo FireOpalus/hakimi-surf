@@ -30,6 +30,7 @@ from hakimi_plugin_sdk.bili_common import (
     validate_cookie as validate_cookie,
 )
 
+from .bili_automation import handle_exchange
 from .bili_bridge_client import RemoteBiliClient
 from .bili_bridge_common import (
     _BILI_PRIVATE_HANDLE_MAX_COMMITS,
@@ -212,6 +213,12 @@ def build_bili_domain_hook() -> DomainHook:
     return DomainHook(
         plugin_id="bilibili_surf",
         frame_handlers=(
+            DomainFrameSpec(
+                frame_type="bili.patrol_exchange",
+                handler=handle_exchange,
+                owner_plugin_id="bilibili_surf",
+                reply_on_backpressure=True,
+            ),
             DomainFrameSpec(
                 frame_type="bili.memory_preferences",
                 handler=_handle_bili_memory_preferences,

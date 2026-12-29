@@ -99,6 +99,7 @@ from hakimi_plugin_sdk.bili_http import (
     parse_inbox_notifications,
     parse_owner_dm_messages,
     parse_patrol_selection,
+    public_patrol_candidate,
     strip_legacy_policy_fields,
 )
 from hakimi_plugin_sdk.bili_wbi import (
@@ -315,6 +316,7 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         self._has_requested = False
 
         self.watched_index: dict[str, Any] = {"items": {}, "seeded": False}
+        self.supports_patrol_exchange = False
         self.recent_runs: list[dict[str, Any]] = []
         self.actions_log: list[dict[str, Any]] = []
         self.followed_ups: list[dict[str, Any]] = []
@@ -518,7 +520,7 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
             items.items(),
             key=lambda kv: (
                 1 if kv[1].get("status") in {"reading", "analyzing"} else 0,
-                0 if kv[1].get("status") == "done" else 1,
+                0 if kv[1].get("status") in {"done", "skipped"} else 1,
                 float(kv[1].get("created") or 0.0),
             ),
         )
@@ -583,6 +585,9 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
             await self.client.state_set("draft_dates", self.draft_dates)
 
     def _apply_env_defaults(self, raw_env: Any) -> None:
+        self.supports_patrol_exchange = (
+            isinstance(raw_env, dict) and raw_env.get("supports_patrol_exchange") is True
+        )
         if not isinstance(raw_env, dict):
             return
         tz_name, zone = _resolve_timezone(raw_env.get("bot_timezone"))
@@ -2147,6 +2152,138 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
         if not budget.get("available", True):
             raise BiliClientError("budget_exhausted")
 
+    async def _patrol_exchange(self, candidates=None) -> dict:
+        exchange = getattr(self.client, "bili_patrol_exchange", None)
+        if not self.supports_patrol_exchange or not callable(exchange):
+            return {}
+        self._ensure_current()
+        try:
+            result = await exchange(candidates)
+        except PluginRpcError as exc:
+            if exc.code in {"plugin_unknown_method", "plugin_unknown_frame"}:
+                return {}
+            # A timed-out offer may already be durable. Poll before using a paid fallback.
+            if candidates is None or exc.code in RISK_CODES:
+                raise
+            result = await exchange()
+        self._ensure_current()
+        if not isinstance(result, dict):
+            return {}
+        if finished := result.get("completed"):
+            async with self.state_lock:
+                items = self.watched_index.setdefault("items", {})
+                for bv, entry in finished.items():
+                    items.setdefault(bv, entry)
+                await self._save_watched_index()
+        return result
+
+    async def _public_patrol_batch(self, candidates: list[dict]) -> list[dict]:
+        batch = []
+        token = self.public_read_context.set((self.credentials_epoch, None))
+        try:
+            for candidate in candidates[:8]:
+                self._ensure_current()
+                bv = candidate["bvid"]
+                try:
+                    _, mat = await self.material(bv, lightweight=True)
+                except BiliClientError as exc:
+                    if (
+                        exc.code not in PUBLIC_DEGRADE_ERRORS
+                        and exc.code != "bili_restricted_material"
+                    ):
+                        raise
+                    continue
+                # Do not forward raw material, personalized preferences, URLs or identifiers.
+                fields = {
+                    "bvid": bv,
+                    "title": mat.get("title") or candidate.get("title"),
+                    "author": mat.get("up_name") or candidate.get("up"),
+                    "duration_sec": mat.get("duration"),
+                    "desc": mat.get("description"),
+                    "tags": candidate.get("tags") or mat.get("tags") or [candidate.get("category")],
+                    "pubdate": mat.get("pubdate"),
+                    "subtitle_excerpt": mat.get("subtitle_excerpt"),
+                    "hot_comments": mat.get("hot_comments_unverified"),
+                    "danmaku": (mat.get("danmaku_highlights") or {}).get("top_danmaku"),
+                }
+                raw = json.dumps(fields, ensure_ascii=False)
+                if not any(len(s) >= 6 and s in raw for s in self._secrets()):
+                    batch.append(public_patrol_candidate(fields))
+        finally:
+            self.public_read_context.reset(token)
+        return batch
+
+    async def _patrol_selection(self) -> tuple[Selection | None, dict | None, bool, str | None]:
+        handoff = await self._patrol_exchange()
+        if native := handoff.get("native"):
+            picks = [Pick(bvid=bv) for bv in native[:2]]
+            return Selection(selected=picks), None, True, "automation_native"
+        fallback = handoff.get("fallback")
+        if handoff.get("waiting") and not fallback:
+            return Selection(selected=[]), None, False, "automation_waiting"
+        candidates = fallback or await self.candidates()
+        self._ensure_current()
+        if not candidates:
+            return None, None, False, None
+
+        prefs: dict[str, Any] = {}
+        private_topic: dict[str, Any] | None = None
+        fetch_prefs = getattr(self.client, "bili_memory_preferences", None)
+        if callable(fetch_prefs):
+            try:
+                pref_res = await fetch_prefs()
+            except PluginRpcError as exc:
+                if exc.code not in {"plugin_unknown_method", "plugin_unknown_frame"}:
+                    raise
+                pref_res = {}
+            if isinstance(pref_res, dict):
+                raw_prefs = pref_res.get("preferences")
+                if isinstance(raw_prefs, dict) and raw_prefs:
+                    prefs = dict(raw_prefs)
+                raw_priv = pref_res.get("private_topic")
+                if (
+                    isinstance(raw_priv, dict)
+                    and isinstance(raw_priv.get("handle"), str)
+                    and raw_priv["handle"].strip()
+                ):
+                    private_topic = dict(raw_priv)
+
+        if handoff.get("enabled") and not fallback and private_topic is None:
+            batch = await self._public_patrol_batch(candidates)
+            if batch:
+                accepted = await self._patrol_exchange(batch)
+                if any(accepted.get(k) for k in ("waiting", "completed", "native")):
+                    return Selection(selected=[]), None, False, "automation_delegated"
+
+        raw_payload: dict[str, Any] = {
+            "candidates": candidates,
+            **({"memory_preferences": prefs} if prefs else {}),
+        }
+        non_av_dynamics = [
+            d for d in getattr(self, "_last_rich_dynamics", []) if d.get("type") != "av"
+        ][:5]
+        if self.policy.enable_rich_dynamics and non_av_dynamics:
+            raw_payload["rich_dynamics"] = non_av_dynamics
+        if self.policy.allow_coin or self.policy.allow_follow:
+            raw_payload["interaction_hints"] = {
+                "allow_coin": bool(self.policy.allow_coin),
+                "allow_follow": bool(self.policy.allow_follow),
+            }
+        payload = self._bounded(raw_payload)
+        if "memory_preferences" not in payload:
+            private_topic = None
+        self._ensure_current()
+        screen_res = await self.client.ai_screen(payload, budget_lane="patrol", purpose="source")
+        if screen_res.get("passed") is False:
+            raise BiliClientError("ai_screen_rejected")
+        self._ensure_current()
+        raw = await self.client.ai_generate("bili_selection", payload, budget_lane="patrol")
+        self._ensure_current()
+        selection = parse_patrol_selection(
+            raw, {v["bvid"] for v in candidates}, error_cls=BiliClientError
+        )
+        return selection, private_topic, False, None
+
     async def run_once(self, *, slot: str | None = None) -> dict[str, Any]:
         """Run one full autonomous patrol round with selection, reading, analysis, and events."""
         if not self._is_module_enabled():
@@ -2182,6 +2319,7 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
             await self._push_runtime_status(current_activity="bili_patrol")
 
             reason: str | None = None
+            outcome = None
             completed = 0
             token = self.patrol_context.set((self.policy_epoch, self.credentials_epoch))
             try:
@@ -2197,62 +2335,9 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
                         log.info("event=bili_patrol_autorefresh_skipped reason=%s", exc.code)
                 epoch = self.credentials_epoch
                 await self.nav()
-                candidates = await self.candidates()
-                self._ensure_current()
-                if not candidates:
+                selection, private_topic, native, outcome = await self._patrol_selection()
+                if selection is None:
                     return await self._finish(key, "empty", 0)
-
-                prefs: dict[str, Any] = {}
-                private_topic: dict[str, Any] | None = None
-                fetch_prefs = getattr(self.client, "bili_memory_preferences", None)
-                if callable(fetch_prefs):
-                    try:
-                        pref_res = await fetch_prefs()
-                    except PluginRpcError as exc:
-                        if exc.code not in {"plugin_unknown_method", "plugin_unknown_frame"}:
-                            raise
-                        pref_res = {}
-                    if isinstance(pref_res, dict):
-                        raw_prefs = pref_res.get("preferences")
-                        if isinstance(raw_prefs, dict) and raw_prefs:
-                            prefs = dict(raw_prefs)
-                        raw_priv = pref_res.get("private_topic")
-                        if (
-                            isinstance(raw_priv, dict)
-                            and isinstance(raw_priv.get("handle"), str)
-                            and raw_priv["handle"].strip()
-                        ):
-                            private_topic = dict(raw_priv)
-
-                raw_payload: dict[str, Any] = {
-                    "candidates": candidates,
-                    **({"memory_preferences": prefs} if prefs else {}),
-                }
-                non_av_dynamics = [
-                    d for d in getattr(self, "_last_rich_dynamics", []) if d.get("type") != "av"
-                ][:5]
-                if self.policy.enable_rich_dynamics and non_av_dynamics:
-                    raw_payload["rich_dynamics"] = non_av_dynamics
-                if self.policy.allow_coin or self.policy.allow_follow:
-                    raw_payload["interaction_hints"] = {
-                        "allow_coin": bool(self.policy.allow_coin),
-                        "allow_follow": bool(self.policy.allow_follow),
-                    }
-                payload = self._bounded(raw_payload)
-                if "memory_preferences" not in payload:
-                    private_topic = None
-                self._ensure_current()
-                screen_res = await self.client.ai_screen(
-                    payload, budget_lane="patrol", purpose="source"
-                )
-                if screen_res.get("passed") is False:
-                    raise BiliClientError("ai_screen_rejected")
-                self._ensure_current()
-                raw = await self.client.ai_generate("bili_selection", payload, budget_lane="patrol")
-                self._ensure_current()
-                selection = parse_patrol_selection(
-                    raw, {v["bvid"] for v in candidates}, error_cls=BiliClientError
-                )
 
                 picks = selection.selected[:2]
                 for idx, pick in enumerate(picks):
@@ -2272,7 +2357,10 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
                         raise BiliClientError("bili_watch_claim_lost")
 
                     res = await self.client.ai_video_analyze(
-                        pick.bvid, material, budget_lane="patrol"
+                        pick.bvid,
+                        material,
+                        budget_lane="patrol",
+                        **({"force_video": True} if native else {}),
                     )
                     raw_summary = str(res.get("text") or "")
                     mode = str(res.get("mode") or "text")
@@ -2403,7 +2491,7 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
                     if stop_for_risk:
                         reason = "bili_account_risk"
                         break
-                    if not private_first:
+                    if not private_first and not native:
                         await self._interaction(pick.bvid, aid, pick, epoch)
                 if not reason and (
                     self.policy.enable_owner_dm_watch or self.policy.enable_inbox_digest
@@ -2441,4 +2529,6 @@ class BiliPatrolEngine(BiliAccountProtocolMixin):
                     if self._client_connected():
                         await self._push_runtime_status(current_activity=None)
 
-            return await self._finish(key, "failed" if reason else "done", completed, reason)
+            return await self._finish(
+                key, "failed" if reason else "done", completed, reason or outcome
+            )

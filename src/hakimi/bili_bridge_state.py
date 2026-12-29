@@ -21,6 +21,7 @@ async def _load_bili_state_fallback(
             True,
             {
                 **env_policy_fn(bus.s),
+                "supports_patrol_exchange": True,
                 "bot_timezone": str(getattr(bus.s, "bot_timezone", "Asia/Shanghai")),
                 "bilibili_enabled": bool(getattr(bus.s, "bilibili_enabled", True)),
                 "bilibili_min_interval_seconds": float(

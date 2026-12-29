@@ -834,8 +834,11 @@ async def test_nonblocking_ai_rpcs_reentrancy_and_video_analyze(phase3_env: Any)
     # 4. ai.video_analyze via video_watch WITH re-entrant RPC over the same WebSocket!
     reentrant_result: dict[str, Any] = {}
 
-    async def _reentrant_analyze(bvid: str, material: dict[str, Any], subject: str, lane: str):
+    async def _reentrant_analyze(
+        bvid: str, material: dict[str, Any], subject: str, lane: str, *, force_video=False
+    ):
         assert bvid == BV1
+        assert force_video is True
         assert lane == "patrol"
         res = await b_proxy.call_raw_rpc("bili.ensure_buvid4", {})
         reentrant_result.update(res)
@@ -851,6 +854,7 @@ async def test_nonblocking_ai_rpcs_reentrancy_and_video_analyze(phase3_env: Any)
         {
             "type": "ai.video_analyze",
             "id": "va-1",
+            "force_video": True,
             "bvid": BV1,
             "material": {"title": "测试", "description": "desc"},
             "budget_lane": "patrol",
@@ -1063,6 +1067,10 @@ async def test_bili_kv_upgrades_fallbacks_secrets_and_64kb(settings: Any) -> Non
     assert g_env["value"]["enabled"] is True
     assert g_env["value"]["bot_timezone"] == s.bot_timezone
     assert g_env["value"]["bilibili_enabled"] is True
+    assert g_env["value"]["supports_patrol_exchange"] is True
+    await sock.push({"type": "bili.patrol_exchange", "id": "g-patrol"})
+    poll = (await sock.recv_until(lambda m: m.get("id") == "g-patrol"))[-1]
+    assert poll["ok"] and not poll["result"]["enabled"]
 
     await sock.push({"type": "state.get", "id": "g-pol", "key": "policy"})
     g_pol = (await sock.recv_until(lambda m: m.get("id") == "g-pol"))[-1]["result"]
@@ -1751,6 +1759,7 @@ async def test_bili_memory_preferences_and_private_topic_commit_isolation(
     # Foreign plugin cannot call bili.memory_preferences or bili.private_topic_commit -> 1008
     for bad_frame in (
         {"type": "bili.memory_preferences", "id": "f-mp"},
+        {"type": "bili.patrol_exchange", "id": "f-patrol"},
         {"type": "bili.private_topic_commit", "id": "f-cm", "handle": "h1", "bvid": BV1},
     ):
         f_sock = _Phase3Socket()

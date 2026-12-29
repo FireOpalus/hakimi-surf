@@ -28,6 +28,7 @@ class _ShareResonanceDispatchMixin:
         topic_key: str = "",
         source_event_id: str = "",
         ttl_seconds: float | None = None,
+        lexical_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Probe Owner & Groups one-way and pick unified Top-K (default Top-1) target per topic."""
         await self._ensure_ready()
@@ -100,7 +101,7 @@ class _ShareResonanceDispatchMixin:
             return []
 
         # Compute ONE semantic query vector across all target probes (None = lexical fallback).
-        query_vector = await self._embed_query(query_text)
+        query_vector = None if lexical_only else await self._embed_query(query_text)
 
         owner_target_pair = self._resolve_owner_target(ts)
         group_target_pairs = self._resolve_group_targets(ts)

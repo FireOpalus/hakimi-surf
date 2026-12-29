@@ -459,6 +459,7 @@ class PluginBusAIGatewayMixin:
         *,
         bvid: str,
         material: dict[str, Any],
+        force_video: bool = False,
     ) -> None:
         prepared = await self._prepare_ai_worker(
             session,
@@ -477,7 +478,13 @@ class PluginBusAIGatewayMixin:
         video_watch = getattr(self.service, "video_watch", None)
         if video_watch is not None and hasattr(video_watch, "analyze"):
             with model_work(f"plugin.{session.plugin_id}.video", req_id, independent=True):
-                res = await video_watch.analyze(bvid, clean_material, subject, PATROL_LANE)
+                res = await video_watch.analyze(
+                    bvid,
+                    clean_material,
+                    subject,
+                    PATROL_LANE,
+                    **({"force_video": True} if force_video else {}),
+                )
             out_text = redact_public_summary(
                 safe_output(str(res.text or ""), secrets_list, limit=1000)
             )
@@ -545,5 +552,6 @@ class PluginBusAIGatewayMixin:
                 req_id,
                 bvid=bvid,
                 material=material,
+                force_video=frame.get("force_video") is True,
             ),
         )

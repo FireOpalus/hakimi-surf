@@ -196,6 +196,7 @@ class _KernelApiMixin:
         material: dict[str, Any],
         *,
         budget_lane: str = "patrol",
+        force_video: bool = False,
         timeout: float = 720.0,  # noqa: ASYNC109
     ) -> dict[str, Any]:
         """Run kernel video analysis for a Bilibili video (``thinking_scenes`` scope)."""
@@ -204,11 +205,21 @@ class _KernelApiMixin:
                 "type": "ai.video_analyze",
                 "bvid": bvid,
                 "material": dict(material),
+                **({"force_video": True} if force_video else {}),
                 "budget_lane": budget_lane,
             },
             timeout=timeout,
         )
         return _as_result_dict(res)
+
+    async def bili_patrol_exchange(
+        self, candidates: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        """Poll delegated decisions or offer one public batch to the kernel."""
+        frame: dict[str, Any] = {"type": "bili.patrol_exchange"}
+        if candidates is not None:
+            frame["candidates"] = candidates
+        return _as_result_dict(await self._kernel_request(frame, timeout=None))
 
     async def bili_memory_preferences(
         self,

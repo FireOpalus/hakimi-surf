@@ -529,6 +529,13 @@ class Service(_ServiceOwnerActionsMixin, _ServiceDeliveryMixin, _ServiceTurnMixi
                 try:
                     on_exp = resonance.on_public_experience
                     extra_kwargs: dict[str, Any] = {}
+                    if (
+                        source == "bilibili_surf"
+                        and event_type == "bili_video_watched"
+                        and payload.get("automation_bridge") is True
+                        and supports_kwarg(on_exp, "lexical_only")
+                    ):
+                        extra_kwargs["lexical_only"] = True
                     for kw_name, kw_val in (
                         ("topic_key", topic_key),
                         ("source_event_id", event_id),

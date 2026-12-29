@@ -700,6 +700,20 @@ class Settings(BaseSettings):
             "AUTOMATION_DIARY_SKIP_PAID_LLM", "HAKIMI_AUTOMATION_DIARY_SKIP_PAID_LLM"
         ),
     )
+    bili_patrol_delegate_to_automation: bool = Field(
+        default=False,
+        validation_alias=AliasChoices(
+            "BILI_PATROL_DELEGATE_TO_AUTOMATION", "HAKIMI_BILI_PATROL_DELEGATE_TO_AUTOMATION"
+        ),
+    )
+    bili_patrol_fallback_hours: int = Field(
+        default=4,
+        ge=1,
+        le=24,
+        validation_alias=AliasChoices(
+            "BILI_PATROL_FALLBACK_HOURS", "HAKIMI_BILI_PATROL_FALLBACK_HOURS"
+        ),
+    )
     automation_bridge_export_interval_seconds: int = Field(
         default=1800,
         ge=300,

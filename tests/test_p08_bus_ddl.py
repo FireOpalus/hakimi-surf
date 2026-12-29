@@ -152,6 +152,7 @@ def test_plugin_bus_has_zero_bilibili_hardcoding_or_sql() -> None:
     hook = build_bili_domain_hook()
     assert hook.plugin_id == "bilibili_surf"
     assert {spec.frame_type for spec in hook.frame_handlers} == {
+        "bili.patrol_exchange",
         "bili.memory_preferences",
         "bili.private_topic_commit",
         "bili.draft_create",
