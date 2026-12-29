@@ -240,7 +240,7 @@ remote_build_image() {
 }
 
 remote_rollout_service() {
-    local compose_dir=$1 service=$2 repo=$3 candidate=$4 health_port=$5
+    local compose_dir=$1 service=$2 repo=$3 candidate=$4 health_port=${5:-}
     if [[ $DRY_RUN -eq 1 ]]; then
         info "[dry-run] rollout $service ($repo -> $candidate, dir=$compose_dir, port=${health_port:-none})"
         return 0
@@ -251,7 +251,7 @@ compose_dir=$1
 service=$2
 repo=$3
 candidate=$4
-health_port=$5
+health_port=${5:-}
 
 cd "$compose_dir"
 target_tag=$(awk -v svc="$service" -v repo="$repo" '
