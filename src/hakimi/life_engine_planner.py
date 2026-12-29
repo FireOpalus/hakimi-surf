@@ -11,7 +11,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from .automation_staging import consume_tx
+from .automation_staging import REVISION_SLOTS, consume_tx
 from .budget_policy import PROACTIVE_LANE, paid_lane_available
 from .config import Settings
 from .gemini import WireLifePlan
@@ -202,7 +202,7 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
 
         local_dt = self._local(ts)
         calendar = self.calendar(local_dt.date())
-        checkpoint = await self.journal.prepared() if state["prepared"] else None
+        checkpoint = await self.journal.prepared(day) if state["prepared"] else None
         if self.store.runtime.is_resting(ts):
             await self.engine.exit_active_session(ts, reason="sleeping")
             wake_at = self._schedule_sleep_wakeup(ts, cfg)
@@ -311,19 +311,30 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
             reasons=json.loads(row["reasons"]),
         )
 
-    async def _automation_morning_plan(self, ts, run_id, snapshot, reasons):
+    async def _pending_automation_tx(self, day, ts, morning):
         bridge = getattr(self.service, "automation_bridge", None)
         if not bridge or not bridge.enabled:
             return None
+        if morning:
+            return await bridge.pending_tx("world_morning_plan", day, ts)
+        for slot in REVISION_SLOTS:
+            item = await bridge.pending_tx("world_revision_plan", day, ts, slot=slot)
+            if item is not None:
+                return item
+        return None
+
+    async def _automation_plan(self, ts, run_id, snapshot, reasons, *, morning):
+        if not getattr(getattr(self.service, "automation_bridge", None), "enabled", False):
+            return None
         async with self.store.transaction():
-            item = await bridge.pending_tx("world_morning_plan", snapshot.day, ts)
+            item = await self._pending_automation_tx(snapshot.day, ts, morning)
             if not item:
                 return None
             plan = item.plan
             acquired = _AcquiredPlan(
                 run_id,
                 ts,
-                True,
+                morning,
                 snapshot.calendar,
                 snapshot.agenda_rows,
                 plan,
@@ -331,7 +342,7 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
                 reasons,
             )
             valid = []
-            for index, intent in enumerate(plan.intents):
+            for index, intent in enumerate(self._intent_candidates(acquired)):
                 try:
                     ticket, reason = self._validate_intent_item(
                         intent,
@@ -349,6 +360,9 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
                     valid.append(intent)
                 else:
                     reasons[reason] = reasons.get(reason, 0) + 1
+            edits = self._validate_agenda_changes(
+                acquired, calendar=snapshot.calendar, applied_at=ts
+            )
             rest = plan.rest_minutes
             if rest and not (
                 plan.current_module == "idle"
@@ -357,10 +371,16 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
             ):
                 rest = 0
                 reasons["day_rest_unavailable"] = 1
-            if not valid and not rest:
+            if not valid and not edits and not rest:
                 reasons["automation_plan_unusable"] = 1
                 return None
-            plan = plan.model_copy(update={"intents": valid, "rest_minutes": rest})
+            plan = plan.model_copy(
+                update={
+                    "intents": valid,
+                    "rest_minutes": rest,
+                    "agenda_changes": [change for change, _ in edits],
+                }
+            )
             # A restart between validation and ticket creation resumes the same screened plan.
             await self.journal.checkpoint_tx(
                 run_id,
@@ -384,13 +404,12 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
         plan: WireLifePlan | None = None
         reasons: dict[str, int] = {}
         plan_source = "local_fallback"
-        if morning:
-            try:
-                plan = await self._automation_morning_plan(ts, run_id, snapshot, reasons)
-                if plan is not None:
-                    return plan, "automation_bridge", reasons
-            except Exception:
-                reasons["automation_plan_unavailable"] = 1
+        try:
+            plan = await self._automation_plan(ts, run_id, snapshot, reasons, morning=morning)
+            if plan is not None:
+                return plan, "automation_bridge", reasons
+        except Exception:
+            reasons["automation_plan_unavailable"] = 1
         if planner_funded:
             subject = self.store.vault.digest("life-planner", self.s.namespace)
             try:
@@ -424,7 +443,9 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
                     }
                     valid = [edit for edit in plan.agenda_changes if edit.intent_id in editable]
                     if ignored := len(plan.agenda_changes) - len(valid):
-                        reasons["agenda_item_unavailable"] = ignored
+                        reasons["agenda_item_unavailable"] = (
+                            reasons.get("agenda_item_unavailable", 0) + ignored
+                        )
                     plan = plan.model_copy(update={"agenda_changes": valid})
                 plan_source = "llm"
             except asyncio.CancelledError:
@@ -485,17 +506,13 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
             }
 
         can_choose_rest = planner_funded and snapshot.preferences["day_rest_available"]
-        if (
-            preflight.morning
-            and not snapshot.offered
-            and not planner_funded
-            and snapshot.preferences["day_rest_available"]
-            and (bridge := getattr(self.service, "automation_bridge", None))
-        ):
+        idle = quiet or (not snapshot.offered and not can_choose_rest)
+        if idle and (not preflight.morning or snapshot.preferences["day_rest_available"]):
+            # A revision can move/cancel existing work even if no new action is offered.
             async with self.store.lock:
-                item = await bridge.pending_tx("world_morning_plan", snapshot.day, ts)
-                can_choose_rest = bool(item and item.plan.rest_minutes)
-        if quiet or (not snapshot.offered and not can_choose_rest):
+                item = await self._pending_automation_tx(snapshot.day, ts, preflight.morning)
+            idle = not item or (preflight.morning and not item.plan.rest_minutes)
+        if idle:
             reason = "unchanged_state" if quiet else "no_available_actions"
             await self.journal.commit(
                 self.service.world_state,
@@ -592,12 +609,12 @@ class LifeBlockPlanner(_PlannerContextMixin, _PlannerCommitMixin):
             resolved_mood=resolved_mood,
             modules_reg=modules_reg,
         )
-        changes = self._validate_agenda_changes(acquired, calendar=calendar, applied_at=applied_at)
+        edits = self._validate_agenda_changes(acquired, calendar=calendar, applied_at=applied_at)
         return await self._commit_plan_and_effects(
             acquired,
             snapshot,
             tickets=tickets,
-            changes=changes,
+            changes=[(change.intent_id, window) for change, window in edits],
             edit_candidates=edit_candidates,
             resolved_module=resolved_module,
             resolved_focus=resolved_focus,

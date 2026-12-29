@@ -1,5 +1,6 @@
 """The planning day and the execution windows on the bot's local calendar."""
 
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
@@ -16,23 +17,64 @@ PUBLIC_PLAN_MOODS = frozenset(
 GROUP_SCRUBBED_INTENT_NOTE = "去群里看看大家在聊什么，顺势自然接话或结合公开见闻互动"
 
 
-async def agenda_items(store, day: str) -> list[dict]:
+def public_plan_scope(scope: str) -> bool:
+    """Only untargeted actions and canonical platform group addresses."""
+    return not scope or (
+        not scope.startswith(("owner", "boundowner", "private", "channel:", "dm:"))
+        and re.fullmatch(r"[a-z][a-z0-9_]{0,31}:-?[0-9]{1,32}", scope) is not None
+    )
+
+
+def public_action_owners(engine) -> dict[str, str]:
+    modules = {
+        m.module_id
+        for m in engine.service.modules.active()
+        if "owner_context_only" not in getattr(m, "capabilities", ())
+    }
+    return {
+        name: owner
+        for name, owner in engine.catalog.owners.items()
+        if owner in modules and not engine.catalog.actions[name].owner_only
+    }
+
+
+def public_agenda_item(item, actions: dict[str, str]) -> bool:
+    return bool(
+        not item.get("owner_directed")
+        and not item.get("private_note", True)
+        and item.get("target_module")
+        and actions.get(item["action_name"]) == item["target_module"]
+    )
+
+
+async def agenda_items(
+    store, day: str, *, public_actions: dict[str, str] | None = None
+) -> list[dict]:
     """Read the itinerary and live execution status within the caller's SQLite lock."""
-    return [
-        dict(row)
-        for row in await store.all(
-            "SELECT i.id,i.action_name,i.execute_after,i.expire_at,i.status,i.result_reason,"
-            "CASE WHEN i.target_scope NOT LIKE 'owner:%' AND "
-            "i.target_scope NOT LIKE 'boundowner:%' AND "
-            "json_extract(i.gate_condition_json,'$.private_note') IS NOT 0 THEN '' "
-            "ELSE json_extract(i.intent_note_json,'$.note') END AS note, "
-            "(i.target_scope LIKE 'owner:%' OR i.target_scope LIKE 'boundowner:%') "
-            "AS owner_directed "
-            "FROM life_agenda_items a JOIN scheduled_intents i ON i.id=a.intent_id "
-            "WHERE a.day=? AND i.origin='planner' ORDER BY i.execute_after,i.rowid",
-            (day,),
-        )
-    ]
+    rows = await store.all(
+        "SELECT i.id,i.action_name,i.execute_after,i.expire_at,i.status,i.result_reason,"
+        "i.target_module,i.target_scope,"
+        "json_type(i.gate_condition_json,'$.private_note') IS NOT 'false' AS private_note,"
+        "CASE WHEN i.target_scope NOT LIKE 'owner:%' AND "
+        "i.target_scope NOT LIKE 'boundowner:%' AND "
+        "json_extract(i.gate_condition_json,'$.private_note') IS NOT 0 THEN '' "
+        "ELSE json_extract(i.intent_note_json,'$.note') END AS note, "
+        "(i.target_scope LIKE 'owner:%' OR i.target_scope LIKE 'boundowner:%') "
+        "AS owner_directed "
+        "FROM life_agenda_items a JOIN scheduled_intents i ON i.id=a.intent_id "
+        "WHERE a.day=? AND i.origin='planner' "
+        "AND (?=0 OR (owner_directed=0 AND private_note=0)) "
+        "ORDER BY i.execute_after,i.rowid",
+        (day, int(public_actions is not None)),
+    )
+    result = []
+    for row in rows:
+        item = dict(row)
+        if not public_plan_scope(item.pop("target_scope")):
+            item["private_note"] = True
+        if public_actions is None or public_agenda_item(item, public_actions):
+            result.append(item)
+    return result
 
 
 @dataclass(frozen=True)

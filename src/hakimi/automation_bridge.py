@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import date, datetime, timedelta
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -32,7 +32,14 @@ from .dreams.materials import diary_images_tx, public_images
 from .dreams.prose import valid_fiction_text
 from .dreams.types import Draft, Image, Kind, Mood, RestKind, Stage, Theme
 from .gemini_wire import WireLifePlan
-from .life_agenda import MORNING_INTENT_LIMIT, PUBLIC_PLAN_MOODS
+from .life_agenda import (
+    MORNING_INTENT_LIMIT,
+    PUBLIC_PLAN_MOODS,
+    REVISION_INTENT_LIMIT,
+    agenda_items,
+    public_action_owners,
+    public_plan_scope,
+)
 from .memory_compressor import check_memory_text
 from .minecraft_bridge import public_mc_recap
 from .modules.base import sanitize_sensor_text
@@ -83,6 +90,7 @@ VALID_INBOX_KINDS = frozenset(
         "bili_draft",
         "world_morning_seed",
         "world_morning_plan",
+        "world_revision_plan",
         "bili_study_note",
         "bili_watch_result",
         "owner_digest",
@@ -235,10 +243,6 @@ class DatedItem(BaseModel):
     def expires(self, zone: ZoneInfo) -> float:
         return self.created + 86400
 
-    @property
-    def slot(self) -> str:
-        return ""
-
 
 class OwnerDigestItem(DatedItem):
     kind: Literal["owner_digest"]
@@ -269,13 +273,10 @@ class BiliWatchResultItem(DatedItem):
         return self
 
 
-class WorldMorningPlanItem(DatedItem):
-    kind: Literal["world_morning_plan"]
+class _PublicWorldPlan(DatedItem):
+    intent_limit: ClassVar[int] = MORNING_INTENT_LIMIT
+    edit_limit: ClassVar[int] = 0
     plan: WireLifePlan
-    ttl_hours: int = Field(default=24, ge=6, le=36)
-
-    def expires(self, zone: ZoneInfo) -> float:
-        return self.created + self.ttl_hours * 3600
 
     @field_validator("plan", mode="before")
     @classmethod
@@ -283,6 +284,21 @@ class WorldMorningPlanItem(DatedItem):
         # WireLifePlan silently upgrades legacy drive fields for old paid checkpoints only.
         if isinstance(value, dict) and value.keys() - WireLifePlan.model_fields.keys():
             raise ValueError("unexpected plan field")
+        if (
+            cls.edit_limit
+            and isinstance(value, dict)
+            and isinstance(value.get("agenda_changes"), list)
+        ):
+            # The exchange calls this field action. WireAgendaChange uses operation.
+            changes = []
+            for edit in value["agenda_changes"]:
+                if isinstance(edit, dict) and "action" in edit:
+                    if "operation" in edit:
+                        raise ValueError("ambiguous agenda operation")
+                    edit = dict(edit)
+                    edit["operation"] = edit.pop("action")
+                changes.append(edit)
+            return {**value, "agenda_changes": changes}
         return value
 
     @field_validator("plan")
@@ -292,18 +308,23 @@ class WorldMorningPlanItem(DatedItem):
             plan.mood not in PUBLIC_PLAN_MOODS
             or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", plan.current_module)
             or len(plan.mood_longnick) > 80
-            or len(plan.intents) > MORNING_INTENT_LIMIT
-            or plan.agenda_changes
+            or len(plan.intents) > cls.intent_limit
+            or len(plan.agenda_changes) > cls.edit_limit
             or plan.ledger_consumes
             or len(plan.ledger_posts) > 4
         ):
-            raise ValueError("invalid public morning plan")
+            raise ValueError("invalid public plan")
+        for change in plan.agenda_changes:
+            if not _ITEM_ID_RE.fullmatch(change.intent_id):
+                raise ValueError("invalid agenda id")
+            if change.operation == "move" or change.at_local_time:
+                minute_of_day(change.at_local_time)
         for intent in plan.intents:
             if (
                 not 1 <= len(intent.intent_note.strip()) <= 120
                 or max(map(len, (intent.target_module, intent.target_scope, intent.action_type)))
                 > 128
-                or intent.target_scope.strip().startswith(("owner", "boundowner:", "private:"))
+                or not public_plan_scope(intent.target_scope)
                 or intent.allow_desktop_care
                 or not 0 <= intent.delay_minutes <= 1440
                 or not 1 <= intent.ttl_minutes <= 360
@@ -331,6 +352,28 @@ class WorldMorningPlanItem(DatedItem):
                 else:
                     datetime.strptime(post.due_at_local, "%Y-%m-%d %H:%M")
         return plan
+
+
+class WorldMorningPlanItem(_PublicWorldPlan):
+    kind: Literal["world_morning_plan"]
+    ttl_hours: int = Field(default=24, ge=6, le=36)
+
+    def expires(self, zone: ZoneInfo) -> float:
+        return self.created + self.ttl_hours * 3600
+
+
+class WorldRevisionPlanItem(_PublicWorldPlan):
+    kind: Literal["world_revision_plan"]
+    intent_limit = REVISION_INTENT_LIMIT
+    edit_limit = MORNING_INTENT_LIMIT
+    slot: automation_staging.RevisionSlot = "afternoon"
+    ttl_hours: int = Field(default=8, ge=1, le=16)
+    wake_now: bool = True
+
+    def expires(self, zone: ZoneInfo) -> float:
+        tomorrow = date.fromisoformat(self.day) + timedelta(days=1)
+        midnight = datetime.combine(tomorrow, datetime.min.time(), zone).timestamp()
+        return min(self.created + self.ttl_hours * 3600, midnight)
 
 
 class DreamChapterItem(DatedItem):
@@ -690,6 +733,7 @@ AutomationInboxItem = Annotated[
     | BiliWatchResultItem
     | OwnerDigestItem
     | WorldMorningPlanItem
+    | WorldRevisionPlanItem
     | DreamChapterItem,
     Field(discriminator="kind"),
 ]
@@ -1517,11 +1561,26 @@ class AutomationBridge:
             },
         }
 
+    def _activity_windows(self, day: date, now: float) -> list[list[str]]:
+        engine = getattr(self.svc, "life_engine", None)
+        if engine is None:
+            return []
+        return [
+            [
+                datetime.fromtimestamp(start, self.zone).strftime("%H:%M"),
+                end_dt.strftime("%H:%M")
+                if (end_dt := datetime.fromtimestamp(end, self.zone)).date() == day
+                else "24:00",
+            ]
+            for start, end in engine.planner.calendar(day).windows
+            if end > now
+        ]
+
     def _tomorrow_planning(self, now: float, public_events: list[dict]) -> dict[str, Any]:
         day = datetime.fromtimestamp(now, self.zone).date() + timedelta(days=1)
         block = {
             "day": day.isoformat(),
-            "activity_windows": [],
+            "activity_windows": self._activity_windows(day, now),
             "offered": [],
             "public_ledger": [
                 {k: ev[k] for k in ("event_type", "summary", "due_at", "expires_at")}
@@ -1529,25 +1588,8 @@ class AutomationBridge:
             ],
         }
         engine = getattr(self.svc, "life_engine", None)
-        if engine is None:
-            return block
-        # Do not build a real planning snapshot here: it includes private memory and targets.
-        calendar = engine.planner.calendar(day)
-        block["activity_windows"] = [
-            [
-                datetime.fromtimestamp(start, self.zone).strftime("%H:%M"),
-                end_dt.strftime("%H:%M")
-                if (end_dt := datetime.fromtimestamp(end, self.zone)).date() == day
-                else "24:00",
-            ]
-            for start, end in calendar.windows
-        ]
-        if engine.config.enabled:
-            public_modules = {
-                m.module_id
-                for m in self.svc.modules.active()
-                if "owner_context_only" not in getattr(m, "capabilities", ())
-            }
+        if engine and engine.config.enabled:
+            public = public_action_owners(engine)
             block["offered"] = [
                 {
                     "name": row["name"],
@@ -1555,8 +1597,70 @@ class AutomationBridge:
                     "description": self._scrub_text(row["description"], limit=90),
                 }
                 for row in engine.catalog.view(engine.config.action_modes, planner=True)
-                if row["audience"] != "owner" and row["module"] in public_modules
+                if row["audience"] != "owner" and public.get(row["name"]) == row["module"]
             ][:24]
+        return block
+
+    async def _today_revision(self, now: float, tomorrow: dict) -> dict[str, Any]:
+        local = datetime.fromtimestamp(now, self.zone)
+        day = local.date().isoformat()
+        block = {
+            "day": day,
+            "now_local": local.strftime("%H:%M"),
+            "activity_windows": self._activity_windows(local.date(), now),
+            "current_state": {},
+            "offered": tomorrow["offered"],
+            "today_agenda": [],
+            "public_ledger": tomorrow["public_ledger"],
+        }
+        engine = getattr(self.svc, "life_engine", None)
+        world = getattr(self.svc, "world_state", None)
+        if not engine or not world:
+            return block
+        # Never request a full planner snapshot, sensor payload, or owner context for export.
+        public = public_action_owners(engine)
+        current = world.current
+        state = block["current_state"]
+        state.update(
+            current_module=current.current_module
+            if current.current_module in public.values()
+            else "idle",
+            focus_level=current.focus_level,
+            energy=current.energy,
+            boredom=current.boredom,
+            day_rest_available=False,
+        )
+        if current.mood in PUBLIC_PLAN_MOODS:
+            state["mood"] = current.mood
+        active = engine.active_session_exit() if state["current_module"] != "idle" else None
+        if active and public.get(active[1].name) == active[0].module_id:
+            state["active_session_exit_action"] = active[1].name
+        if world.experience.ready and engine.day_rest_limit(now) > now:
+            preferences = await world.experience.preferences(
+                now, allow_release_mc=bool(active and active[0].module_id == "minecraft")
+            )
+            state["day_rest_available"] = preferences["day_rest_available"]
+        async with self.store.lock:
+            if not await self._table_exists("life_agenda_items"):
+                return block
+            rows = await agenda_items(self.store, day, public_actions=public)
+        # Keep upcoming work editable even after a busy morning.
+        future, history = [], []
+        for row in rows:
+            if row["status"] == "pending" and row["execute_after"] > now:
+                future.append(row)
+            else:
+                history.append(row)
+        block["today_agenda"] = [
+            {
+                "id": row["id"],
+                "action": row["action_name"],
+                "time": datetime.fromtimestamp(row["execute_after"], self.zone).strftime("%H:%M"),
+                "status": row["status"],
+                "note": redact_public_summary(self._scrub_text(row["note"], limit=100))[:100],
+            }
+            for row in (future + history[::-1])[:16]
+        ]
         return block
 
     async def _export_world_state(self, now: float) -> dict[str, Any]:
@@ -1694,10 +1798,12 @@ class AutomationBridge:
             except Exception:
                 pass
 
+        tomorrow = self._tomorrow_planning(now, active_public_events)
         return {
             "recent_life_plan_runs": recent_runs,
             "active_public_events": active_public_events,
-            "tomorrow_planning": self._tomorrow_planning(now, active_public_events),
+            "tomorrow_planning": tomorrow,
+            "today_revision": await self._today_revision(now, tomorrow),
             "expiring_commitments_summary": expiring_summary,
         }
 
@@ -1821,17 +1927,23 @@ class AutomationBridge:
                 ("world_state", "active_public_events", 8),
                 ("inbox_ack", "recent_receipts", 8),
                 ("world_state", "recent_life_plan_runs", 4),
+                ("world_state.today_revision", "public_ledger", 4),
+                ("world_state.today_revision", "today_agenda", 8),
                 ("bilibili", "watched_history", 0),
                 ("minecraft", "kv_metadata", 0),
                 ("patrol_diary", "recent_summaries", 0),
                 ("world_state", "active_public_events", 0),
                 ("dreams", "recent", 2),
+                ("world_state.today_revision", "offered", 8),
+                ("world_state.today_revision", "today_agenda", 3),
                 ("bilibili", "pending_candidates", 4),
                 ("bilibili", "pending_candidates", 1),
             )
             working["truncated"] = True
             for section, field, keep in trim_steps:
-                block = working.get(section)
+                block = working
+                for key in section.split("."):
+                    block = block.get(key) if isinstance(block, dict) else None
                 if isinstance(block, dict) and field in block:
                     val = block[field]
                     if isinstance(val, list):
@@ -2002,6 +2114,10 @@ class AutomationBridge:
                 today = datetime.fromtimestamp(now, self.zone).date()
                 if not today <= date.fromisoformat(cleaned.day) <= today + timedelta(days=1):
                     raise Rejected("invalid_plan_day")
+            if isinstance(cleaned, WorldRevisionPlanItem) and (
+                cleaned.day != datetime.fromtimestamp(now, self.zone).date().isoformat()
+            ):
+                raise Rejected("invalid_plan_day")
             if isinstance(cleaned, DreamChapterItem):
                 today = datetime.fromtimestamp(now, self.zone).date()
                 if abs((date.fromisoformat(cleaned.day) - today).days) > 1:
@@ -2018,6 +2134,9 @@ class AutomationBridge:
 
     async def _stage(self, item: DatedItem, now: float) -> tuple[str, str]:
         binding = self.svc.proactive.scope if isinstance(item, OwnerDigestItem) else ""
+        expires = item.expires(self.zone)
+        if expires <= now:
+            raise Rejected("stale_automation_item")
         async with self.store.transaction():
             await self.store.db.execute(
                 "DELETE FROM automation_staging WHERE expires_at<=?", (now,)
@@ -2026,12 +2145,24 @@ class AutomationBridge:
                 self.store,
                 item.model_dump(mode="json"),
                 item.created,
-                item.expires(self.zone),
-                slot=item.slot,
+                expires,
+                slot=getattr(item, "slot", ""),
                 binding=binding,
             )
             status, detail = ("applied", "staged") if saved else ("skipped", "superseded")
             await self._write_receipt(item.id, status=status, detail=detail, now=now)
+        # Signalling takes the journal's own transaction. The receipt is already durable.
+        if saved and isinstance(item, WorldRevisionPlanItem) and item.wake_now and self.enabled:
+            try:
+                planner = getattr(getattr(self.svc, "life_engine", None), "planner", None)
+                if (
+                    planner
+                    and planner.planning_enabled
+                    and self.store.runtime.rest_kind(now) == "awake"
+                ):
+                    await planner.request_replan(delay_seconds=15.0)
+            except Exception:
+                log.info("event=automation_revision_wake_unavailable")
         return status, detail
 
     async def pending_tx(
@@ -2054,7 +2185,7 @@ class AutomationBridge:
                 isinstance(item, DatedItem)
                 and item.kind == kind
                 and item.day == day
-                and item.slot == slot
+                and getattr(item, "slot", "") == slot
                 and item.expires(self.zone) > now
             ):
                 return item
@@ -2567,7 +2698,9 @@ class AutomationBridge:
                         status, detail = "applied", item.decision
                         receipt_written = True
                     elif isinstance(item, DatedItem):
-                        status, detail = await self._stage(item, ts)
+                        status, detail = await self._stage(
+                            item, self.clock() if now is None else ts
+                        )
                         receipt_written = True
                     else:  # pragma: no cover - exhaustive discriminated union
                         status, detail = "rejected", "unknown_kind"
@@ -2743,7 +2876,12 @@ class AutomationBridge:
         state = await self._load_state()
         counts = {"applied": 0, "rejected": 0, "skipped": 0, "failed": 0, "total": 0}
         now = self.clock()
-        queue = {"owner_digest": 0, "world_morning_plan": 0, "dream_chapter": 0}
+        queue = {
+            "owner_digest": 0,
+            "world_morning_plan": 0,
+            "world_revision_plan": 0,
+            "dream_chapter": 0,
+        }
         async with self.store.lock:
             rows = await self.store.all(
                 "SELECT status, COUNT(*) AS cnt FROM automation_inbox_receipts GROUP BY status"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, get_args
 
 from cryptography.fernet import InvalidToken
 
@@ -10,6 +10,9 @@ from .security import Rejected
 
 if TYPE_CHECKING:
     from .store import Store
+
+RevisionSlot = Literal["afternoon", "midday", "evening"]
+REVISION_SLOTS = get_args(RevisionSlot)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS automation_staging (

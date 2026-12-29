@@ -8,7 +8,13 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from .gemini import WireLifePlan
-from .life_agenda import MORNING_INTENT_LIMIT, REVISION_INTENT_LIMIT
+from .gemini_wire import WireAgendaChange
+from .life_agenda import (
+    MORNING_INTENT_LIMIT,
+    REVISION_INTENT_LIMIT,
+    public_action_owners,
+    public_agenda_item,
+)
 from .life_engine_config import (
     GROUP_SCRUBBED_INTENT_NOTE,
     NEAR_HORIZON_SECONDS,
@@ -158,6 +164,17 @@ class _PlannerCommitMixin:
             return None, "invalid_ticket"
         return ticket, None
 
+    @staticmethod
+    def _intent_candidates(acquired: _AcquiredPlan):
+        limit = (
+            _facade_attr("MORNING_INTENT_LIMIT", MORNING_INTENT_LIMIT)
+            if acquired.morning
+            else _facade_attr("REVISION_INTENT_LIMIT", REVISION_INTENT_LIMIT)
+        )
+        if len(acquired.plan.intents) > limit:
+            acquired.reasons["round_cap"] = len(acquired.plan.intents) - limit
+        return acquired.plan.intents[:limit]
+
     def _build_intent_tickets(
         self,
         acquired: _AcquiredPlan,
@@ -168,15 +185,8 @@ class _PlannerCommitMixin:
         resolved_mood: str,
         modules_reg: Any,
     ) -> list[IntentTicketCreate]:
-        limit = (
-            _facade_attr("MORNING_INTENT_LIMIT", MORNING_INTENT_LIMIT)
-            if acquired.morning
-            else _facade_attr("REVISION_INTENT_LIMIT", REVISION_INTENT_LIMIT)
-        )
-        if len(acquired.plan.intents) > limit:
-            acquired.reasons["round_cap"] = len(acquired.plan.intents) - limit
         tickets: list[IntentTicketCreate] = []
-        for index, item in enumerate(acquired.plan.intents[:limit]):
+        for index, item in enumerate(self._intent_candidates(acquired)):
             ticket, skip_reason = self._validate_intent_item(
                 item,
                 index=index,
@@ -199,15 +209,24 @@ class _PlannerCommitMixin:
         *,
         calendar: Any,
         applied_at: float,
-    ) -> list[tuple[str, tuple[float, float] | None]]:
+    ) -> list[tuple[WireAgendaChange, tuple[float, float] | None]]:
         if not (
-            acquired.plan.agenda_changes and not acquired.morning and acquired.plan_source == "llm"
+            acquired.plan.agenda_changes
+            and not acquired.morning
+            and acquired.plan_source in {"llm", "automation_bridge"}
         ):
             return []
+        public = (
+            public_action_owners(self.engine)
+            if acquired.plan_source == "automation_bridge"
+            else None
+        )
         pending = {
             i["id"]: i
             for i in acquired.agenda_rows
-            if i["status"] == "pending" and i["execute_after"] > applied_at
+            if i["status"] == "pending"
+            and i["execute_after"] > applied_at
+            and (public is None or public_agenda_item(i, public))
         }
         morning_limit = _facade_attr("MORNING_INTENT_LIMIT", MORNING_INTENT_LIMIT)
         if len(acquired.plan.agenda_changes) > morning_limit:
@@ -216,7 +235,7 @@ class _PlannerCommitMixin:
                 + len(acquired.plan.agenda_changes)
                 - morning_limit
             )
-        changes: list[tuple[str, tuple[float, float] | None]] = []
+        changes = []
         for change in acquired.plan.agenda_changes[:morning_limit]:
             item = pending.pop(change.intent_id, None)
             if not item:
@@ -247,7 +266,7 @@ class _PlannerCommitMixin:
                         acquired.reasons.get("invalid_agenda_time", 0) + 1
                     )
                     continue
-            changes.append((change.intent_id, window))
+            changes.append((change, window))
         return changes
 
     async def _sync_plan_ledger(
@@ -255,10 +274,12 @@ class _PlannerCommitMixin:
         plan: WireLifePlan,
         *,
         plan_source: str,
+        morning: bool,
         snapshot: _PlanSnapshot,
         ts: float,
     ) -> None:
         delegated = plan_source == "automation_bridge"
+        phase = "morning" if morning else "revision"
         if (plan_source != "llm" and not delegated) or self.ledger is None:
             return
         parse_due_fn = _facade_attr("_parse_local_due", _parse_local_due)
@@ -279,7 +300,7 @@ class _PlannerCommitMixin:
                     post_item.summary,
                     target_module=post_item.target_module,
                     dedupe_key=(
-                        f"morning:{snapshot.day}:{post_item.key}"
+                        f"{phase}:{snapshot.day}:{post_item.key}"
                         if delegated and post_item.key
                         else post_item.key or None
                     ),
@@ -414,6 +435,11 @@ class _PlannerCommitMixin:
             day_rest=day_rest,
             release_mc=release_mc,
             agenda_changes=changes,
+            public_actions=(
+                public_action_owners(self.engine)
+                if changes and acquired.plan_source == "automation_bridge"
+                else None
+            ),
             applied_at=applied_at,
             final_signature=final_signature,
         )
@@ -430,7 +456,11 @@ class _PlannerCommitMixin:
                 if release_mc:
                     await ws.experience.release_mc_after_day_rest_exit(applied_at, succeeded=exited)
         await self._sync_plan_ledger(
-            plan, plan_source=acquired.plan_source, snapshot=snapshot, ts=ts
+            plan,
+            plan_source=acquired.plan_source,
+            morning=acquired.morning,
+            snapshot=snapshot,
+            ts=ts,
         )
         await self.sync_wake(applied_at)
         await self._apply_plan_side_effects(

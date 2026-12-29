@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
+from .life_agenda import agenda_items
 from .sqlite_ddl import exec_ddl_statements
 
 RECEIPT_READ_TIMEOUT = 2.0
@@ -150,8 +151,16 @@ class PlannerJournal:
                 (uuid.uuid4().hex, day, now, reason, reason, next_at),
             )
 
-    async def prepared(self):
-        async with self.store.lock:
+    async def prepared(self, today: str):
+        async with self.store.transaction():
+            # A consumed revision can still be sealed here if the process died before
+            # commit. Never replay yesterday's rest, mood or ledger posts at wake-up.
+            await self.store.db.execute(
+                "UPDATE life_plan_runs SET outcome='interrupted',reasons=?,"
+                "avoided=1,checkpoint=NULL WHERE outcome='prepared' AND day<>? "
+                "AND source='automation_bridge' AND trigger<>'morning'",
+                ('{"automation_revision_expired":1}', today),
+            )
             row = await self.store.one(
                 "SELECT * FROM life_plan_runs WHERE outcome='prepared' ORDER BY started LIMIT 1"
             )
@@ -228,6 +237,7 @@ class PlannerJournal:
         day_rest=None,
         release_mc: bool = False,
         agenda_changes=(),
+        public_actions=None,
         applied_at=None,
         final_signature: str | None = None,
     ):
@@ -238,8 +248,23 @@ class PlannerJournal:
             )
             if row is None:
                 return []
+            # A ticket can become private or be claimed after the planning snapshot.
+            # Recheck access inside the same transaction as the update.
+            editable = None
+            if agenda_changes and source == "automation_bridge":
+                editable = {
+                    item["id"]
+                    for item in await agenda_items(
+                        self.store, row["day"], public_actions=public_actions or {}
+                    )
+                }
             edits_applied = 0
             for key, window in agenda_changes:
+                if editable is not None and key not in editable:
+                    reasons["agenda_item_unavailable"] = (
+                        reasons.get("agenda_item_unavailable", 0) + 1
+                    )
+                    continue
                 where = (
                     "WHERE id=? AND id IN (SELECT intent_id FROM life_agenda_items WHERE day=?) "
                     "AND origin='planner' AND status='pending' AND execute_after>?"
