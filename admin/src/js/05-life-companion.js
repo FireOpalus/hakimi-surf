@@ -105,7 +105,7 @@ const planLabels={
   accepted:'已采纳',all_filtered:'所有建议均被过滤',day_rest:'白天小憩',day_rest_unavailable:'当前不适合小憩',model_chose_idle:'选择清醒空闲',model_chose_rest:'模型未安排行动（旧记录）',local_rest:'本地未安排行动（旧记录）',
   unchanged_state:'状态与可用动作未变，延后付费规划',no_available_actions:'当前没有可用动作',
   sleeping:'休眠时段',disabled:'引擎关闭',running:'规划进行中',prepared:'规划已保存，待登记动作',
-  interrupted:'规划中断',local_idle:'本地延后',local_fallback:'本地规划',llm:'模型规划',pending:'处理中',
+  interrupted:'规划中断',local_idle:'本地延后',local_fallback:'本地规划',llm:'模型规划',automation_bridge:'自动化委派',pending:'处理中',
   manual:'手动',timer:'定时',milestone:'新事件',exploration:'自主探索',opportunities_changed:'可用动作变化',unchanged:'状态未变',
   model_unavailable_or_invalid:'模型不可用或返回无效结果',planner_budget_closed:'规划预算已用尽',
   process_interrupted:'运行时中断',empty_note:'缺少动机',prewritten_speech:'建议含预写发言',
@@ -510,7 +510,7 @@ function renderLife(d,opts={}){
   renderLifeWorldForm(ws,{force:Boolean(opts.forceWorld)});
   renderLifeConfigForm(c,{force:Boolean(opts.forceConfig)});
   const srcLabel=(d.source==='admin'||d.source==='sqlite')?'后台 SQLite（重启保留）':'.env / 默认值';
-  const planSrcLabels={llm:'模型规划',sleeping:'夜间休眠',local_fallback:'本地兜底',milestone:'里程碑重规划',none:'尚未规划'};
+  const planSrcLabels={llm:'模型规划',automation_bridge:'自动化委派',sleeping:'夜间休眠',local_fallback:'本地兜底',milestone:'里程碑重规划',none:'尚未规划'};
   const planSrcText=eng.last_plan_source?('（'+(planSrcLabels[eng.last_plan_source]||eng.last_plan_source)+'）'):'';
   text('life-source','配置来源：'+srcLabel+' · '+(eng.running?'引擎运行中':'引擎待机')+' · 时区 '+zoneLabel(tz)+(eng.next_plan_at?' · 下次行程规划 '+lifeFmt(eng.next_plan_at,tz):'')+(eng.last_plan_at?' · 上次规划 '+lifeFmt(eng.last_plan_at,tz)+planSrcText:'')+(eng.last_error?' · 最近提示：'+eng.last_error:''));
   for(const id of ['life-world-save','life-save-config','life-reset-config','life-plan-now','life-gatekeeper-now'])$(id).disabled=false;

@@ -169,7 +169,18 @@ async def test_dream_miss_uses_original_local_compose_and_assisted_policy(svc, m
     polish.assert_awaited_once()
 
 
-async def test_dream_export_catalog_daily_motifs_last_five_and_no_proofs(svc):
+async def test_dream_export_catalog_daily_motifs_last_five_and_no_proofs(svc, monkeypatch):
+    client = Mock(world_enabled=True)
+    recall = client.world_client.return_value.recall_public_experiences = AsyncMock(
+        return_value=[
+            {"summary": "今天的风铃", "created_at": NIGHT - 30},
+            {"summary": "昨天的花瓣", "created_at": NIGHT - DAY},
+            {"summary": "松果"},
+            {"summary": "来日纸船", "created_at": NIGHT + 60},
+            {"summary": "画笔", "created_at": NIGHT, "tainted_by_owner": True},
+        ]
+    )
+    monkeypatch.setattr(svc.memory_hub, "_memory_client", lambda: client)
     await svc.diary.patrol("previous", "枫叶和茶杯", now=NIGHT - DAY)
     await svc.diary.patrol("current", "我在海边看星光", now=NIGHT)
     await svc.event_ledger.post("planner", "self_memo", "生长的小麦", now=NIGHT)
@@ -190,8 +201,8 @@ async def test_dream_export_catalog_daily_motifs_last_five_and_no_proofs(svc):
     payload = await svc.automation_bridge.build_export_payload(now=NIGHT)
     dreams = payload["dreams"]
     assert dreams["enabled"] and dreams["mode"] == "local"
-    assert {"星星", "贝壳", "麦穗"} <= set(dreams["motifs"])
-    assert not {"毛线", "雪花", "枫叶", "茶杯"}.intersection(dreams["motifs"])
+    recall.assert_awaited_once_with("", limit=16, now=NIGHT)
+    assert set(dreams["motifs"]) == {"星星", "贝壳", "麦穗", "风铃"}
     assert "云端车站" in dreams["worlds"] and "漂流" in dreams["styles"]
     assert len(dreams["recent"]) == 5
     assert all(i not in str(dreams) for i in ids) and "proof" not in str(dreams)

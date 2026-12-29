@@ -881,7 +881,73 @@ async function subscriptions(){
 }
 $('add-sub').addEventListener('click',e=>busy(e.target,async()=>{await api('subscriptions','POST',{kind:$('sub-kind').value,uid:$('sub-uid').value.trim()});$('sub-uid').value='';await subscriptions();}));
 
-async function driveSync(){
+const automationNames={
+  owner_digest:'巡逻小报',world_morning_plan:'晨间排程',bili_watch_result:'B 站批读',dream_chapter:'梦章',
+  diary_summary:'日记摘要',world_morning_seed:'晨间愿望',bili_study_note:'研学笔记',bili_draft:'动态草稿',mc_strategy:'MC 策略'
+};
+let automationRead=0,receiptRead=0;
+trackDirty('automation-form','自动化委派');
+const fillAutomation=App.core.createConfigLoader('automation-form',[],c=>{
+  $('automation-enabled').checked=c.automation_bridge_enabled;
+  $('automation-bili').checked=c.bili_patrol_delegate_to_automation;
+  $('automation-hours').value=String(c.bili_patrol_fallback_hours);
+});
+async function automationStatus(){
+  const read=++automationRead;
+  const view=await api('automation-bridge/status');
+  if(!App.core.token||read!==automationRead)return;
+  const c=view.config,q=view.delegation||{};
+  if(typeof c?.bili_patrol_delegate_to_automation!=='boolean'||!Number.isInteger(c.bili_patrol_fallback_hours)){
+    text('automation-state','当前引擎尚未提供委派设置。');
+    return;
+  }
+  fillAutomation(c);
+  const state=!view.enabled?'自动化桥已关闭':c.bili_patrol_delegate_to_automation?'自动化桥与 B 站委派已启用':'自动化桥已启用，B 站按原流程巡逻';
+  text('automation-state',[state,view.drive_configured?'已配置 Drive':'本地 API',App.core.cfgSourceLabels[c.source]].filter(Boolean).join(' · '));
+  const labels={owner_digest:'待用小报',world_morning_plan:'待用排程',dream_chapter:'待用梦章',bili_watch_result:'待批读',needs_native_video:'待看原片',bili_expired:'已超时'};
+  $('automation-queue').replaceChildren(...Object.entries(labels).map(([k,label])=>
+    pill(label+' '+(q[k]??0),q[k]?(k==='bili_expired'?'warn':'ok'):'muted')));
+}
+async function automationReceipts(){
+  const read=++receiptRead,kind=$('automation-kind').value;
+  const result=await api('automation-bridge/receipts/query','POST',{limit:8,...(kind?{kind}:{})});
+  if(!App.core.token||read!==receiptRead)return;
+  const labels={applied:'已验收',skipped:'已略过',rejected:'已拒绝',failed:'处理失败'};
+  const details={staged:'已暂存',superseded:'已有更新或已使用',watched:'已看',skipped:'跳过视频',
+    needs_native_video:'转交原片分析',bili_candidate_unavailable:'候选已失效',stale_automation_item:'已过期或时间不符',
+    credential_in_memory:'疑似包含密钥',screen_failed:'筛查失败'};
+  text('automation-total','共 '+result.total+' 条，显示最近 '+result.items.length+' 条。验收后，小报、排程和梦章仍需等待各自的触发时段。');
+  table('automation-receipts',['处理时间','任务','回执','结果','条目 ID'],result.items.map(r=>[
+    dateTime(r.processed_at),automationNames[r.kind]||r.kind,
+    pill(labels[r.status]||r.status,({applied:'ok',rejected:'warn',failed:'err'})[r.status]),
+    details[r.detail]||r.detail||'—',r.item_id
+  ]),'暂无收件回执');
+}
+const refreshAutomation=()=>Promise.all([automationStatus(),automationReceipts()]);
+$('automation-refresh').addEventListener('click',e=>busy(e.target,refreshAutomation));
+$('automation-kind').addEventListener('change',()=>busy(null,automationReceipts));
+bindFormSubmit('automation-form',[$('automation-save')],async()=>{
+  const hours=Number($('automation-hours').value);
+  if(!Number.isInteger(hours)||hours<1||hours>24)throw Error('B 站等待上限须为 1～24 的整数小时。');
+  const saved=App.core.captureFormSave('automation-form');
+  automationRead++;
+  await api('automation-bridge/config','POST',{
+    automation_bridge_enabled:$('automation-enabled').checked,
+    bili_patrol_delegate_to_automation:$('automation-bili').checked,bili_patrol_fallback_hours:hours
+  });
+  if(!App.core.token)return;
+  saved();
+  notice(isFormDirty('automation-form')?'已保存提交时的设置，新修改仍待保存。':'委派设置已保存。');
+  if(App.core.tab==='drive-sync')await automationStatus();
+});
+onLogout(()=>{
+  automationRead++;receiptRead++;
+  $('automation-kind').value='';$('automation-hours').value='';
+  $('automation-enabled').checked=$('automation-bili').checked=false;
+  for(const id of ['automation-state','automation-total','automation-queue','automation-receipts'])$(id).replaceChildren();
+});
+
+async function driveConsumers(){
   const view=await api('drive-sync');
   text('drive-connection',view.status.detail);
   const access={unconfigured:'等待配置 Drive',unauthorized:'等待归档授权',inactive:'模块未就绪'};
@@ -891,7 +957,8 @@ async function driveSync(){
     return [item.title,item.usage,access[item.access]||result,dateTime(item.last_attempt),dateTime(item.last_success)];
   }));
 }
-$('refresh-drive-sync').addEventListener('click',e=>busy(e.target,driveSync));
+const driveSync=()=>Promise.all([driveConsumers(),refreshAutomation()]);
+$('refresh-drive-sync').addEventListener('click',e=>busy(e.target,driveConsumers));
 
 async function diaries(){
   const [rows,drive]=await Promise.all([api('diaries'),api('diaries/status')]);

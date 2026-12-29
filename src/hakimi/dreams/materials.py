@@ -78,7 +78,12 @@ def _proof(store: Store | None, origin: str, key: str) -> str:
 
 
 async def public_images(
-    service: Service, policy: DreamSettings, now: float, *, review: Review | None = None
+    service: Service,
+    policy: DreamSettings,
+    now: float,
+    *,
+    review: Review | None = None,
+    since: float | None = None,
 ) -> list[Image]:
     """Read potentially remote sources outside the SQLite write transaction."""
     images: list[Image] = []
@@ -86,7 +91,8 @@ async def public_images(
     if policy.zone0:
         try:
             async with asyncio.timeout(3):
-                texts = await service.memory_hub.public_experience_summaries(now=now)
+                bounds = {"since": since} if since is not None else {}
+                texts = await service.memory_hub.public_experience_summaries(now=now, **bounds)
                 for text in texts:
                     proof = _proof(store, "zone0", text)
                     images.extend(Image(motif=m, origin="zone0", proof=proof) for m in motifs(text))
@@ -114,6 +120,7 @@ async def public_images(
                             and event.event_type == kind
                             and event.visibility == "public"
                             and event.status == "pending"
+                            and (since is None or since <= event.created_at)
                             and event.created_at <= now < event.expires_at
                         ):
                             day = datetime.fromtimestamp(event.created_at, ZONE).date().isoformat()

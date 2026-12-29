@@ -197,6 +197,8 @@ async def test_offline_morning_rest_does_not_need_a_paid_lane(dm, monkeypatch):
         {"intents": [intent(at_local_time="24:00")]},
         {"intents": [intent(arguments_json='{"a":true,"a":1}')]},
         {"intents": [intent(arguments_json="[]")]},
+        {"intents": [intent(arguments_json='{"layers":[{"SeSsDaTa":"hidden"}]}')]},
+        {"intents": [intent(arguments_json=r'{"layer":{"api\u0020key":"hidden"}}')]},
         {"intents": [intent(unknown_key=1)]},
     ],
 )

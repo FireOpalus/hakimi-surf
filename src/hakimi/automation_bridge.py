@@ -97,11 +97,12 @@ _BVID_RE = re.compile(r"^BV[A-Za-z0-9]{6,20}\Z")
 _SAFE_DETAIL_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,96}\Z")
 _TARGET_POS_KEYS = frozenset({"x", "y", "z", "dimension", "label", "name"})
 _SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(?:secret|token|cookie|password|passwd|api[_-]?key|sessdata|bili_jct|authorization|private_key)"
+    r"(?i)(?:secret|token|cookie|password|passwd|api[_ -]?key|sessdata|bili_jct|authorization|"
+    r"private[_ -]?key)"
 )
 _INLINE_CRED_RE = re.compile(
     r"(?i)(?:api[_ -]?key|password|passwd|token|secret|密钥|密码|sessdata|bili_jct|"
-    r"cookie|authorization)\s*[:=：]\s*\S+|"
+    r"cookie|authorization)(?:\\*[\"'])?\s*[:=：]\s*[^\r\n]+|"
     r"-----BEGIN .*PRIVATE KEY-----|\bsk-[A-Za-z0-9]{16,}"
 )
 
@@ -311,9 +312,7 @@ class WorldMorningPlanItem(DatedItem):
             if intent.at_local_time:
                 minute_of_day(intent.at_local_time)
             # Decode escaped characters before the credential scan and source screen.
-            args = _parse_strict_json_object(intent.arguments_json.encode())
-            if any(_SENSITIVE_KEY_RE.search(k) for k in args):
-                raise ValueError("sensitive argument")
+            args = _parse_strict_json_object(intent.arguments_json.encode(), public_arguments=True)
             intent.arguments_json = json.dumps(args, ensure_ascii=False, allow_nan=False)
             if len(intent.arguments_json) > 512:
                 raise ValueError("oversized arguments")
@@ -717,12 +716,15 @@ class AutomationInboxPayload(BaseModel):
         return _validate_optional_text(value, max_len=64, field_name="updated_at")
 
 
-def _parse_strict_json_object(raw: bytes) -> dict[str, Any]:
+def _parse_strict_json_object(raw: bytes, *, public_arguments: bool = False) -> dict[str, Any]:
     def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, val in pairs:
             if key in out:
                 raise ValueError("duplicate_json_key")
+            # object_pairs_hook visits every object, including objects nested in arrays.
+            if public_arguments and _SENSITIVE_KEY_RE.search(clean_text(key)):
+                raise ValueError("sensitive argument")
             out[key] = val
         return out
 
@@ -886,8 +888,8 @@ class AutomationBridge:
         for secret in self._all_secrets():
             if len(secret) >= 6 and secret in text:
                 text = text.replace(secret, "[redacted]")
-        text = CREDENTIAL_RE.sub("[redacted]", text)
         text = _INLINE_CRED_RE.sub("[redacted]", text)
+        text = CREDENTIAL_RE.sub("[redacted]", text)
         if len(text) > limit:
             text = trim_complete_text(text, limit)
         return text
@@ -1145,7 +1147,10 @@ class AutomationBridge:
                 block.update(policy.model_dump(include={"enabled", "mode", "naps", "night_slots"}))
                 if not policy.enabled:
                     return block
-            images = await public_images(self.svc, policy, now)
+            midnight = datetime.fromtimestamp(now, self.zone).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            images = await public_images(self.svc, policy, now, since=midnight.timestamp())
             async with self.store.lock:
                 if (await journal.settings_tx())[1] != revision:
                     return {**block, "enabled": False}
@@ -1154,10 +1159,7 @@ class AutomationBridge:
                     images.extend(
                         await diary_images_tx(self._diary(), policy, now, today_only=True)
                     )
-            day = datetime.fromtimestamp(now, self.zone).date().isoformat()
-            block["motifs"] = sorted(
-                {i.motif for i in images if i.day in ("", day) and i.motif in MOTIFS}
-            )
+            block["motifs"] = sorted({i.motif for i in images if i.motif in MOTIFS})
         except Exception:
             log.info("event=automation_dreams_export_unavailable")
         return block
@@ -2400,7 +2402,10 @@ class AutomationBridge:
                 payload = AutomationInboxPayload.model_validate(raw_payload)
             else:
                 raise ValueError("invalid_payload_type")
-        except (UnicodeDecodeError, ValueError, ValidationError):
+            # JSON escapes can represent lone surrogate code points that cannot be
+            # serialized for the receipt hash. Reject the batch before any dispatch.
+            payload.model_dump_json()
+        except (ValueError, ValidationError, RecursionError):
             raise Rejected("automation_inbox_invalid") from None
 
         async with self._ingest_lock:
@@ -2737,10 +2742,20 @@ class AutomationBridge:
         await self.initialize()
         state = await self._load_state()
         counts = {"applied": 0, "rejected": 0, "skipped": 0, "failed": 0, "total": 0}
+        now = self.clock()
+        queue = {"owner_digest": 0, "world_morning_plan": 0, "dream_chapter": 0}
         async with self.store.lock:
             rows = await self.store.all(
                 "SELECT status, COUNT(*) AS cnt FROM automation_inbox_receipts GROUP BY status"
             )
+            for kind, count in await self.store.all(
+                "SELECT kind,COUNT(*) FROM automation_staging "
+                "WHERE expires_at>? AND payload IS NOT NULL GROUP BY kind",
+                (now,),
+            ):
+                if kind in queue:
+                    queue[kind] = count
+            queue.update(await bili_automation.queue_counts_tx(self, now))
         for row in rows:
             st = str(row["status"])
             cnt = int(row["cnt"] or 0)
@@ -2761,6 +2776,7 @@ class AutomationBridge:
             "last_inbox_sha256": str(state.get("inbox_sha256") or ""),
             "last_inbox_error": str(state.get("last_inbox_error") or ""),
             "receipts_summary": counts,
+            "delegation": queue,
             "config": self.current_config(),
         }
 

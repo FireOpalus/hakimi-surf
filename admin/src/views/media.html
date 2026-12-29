@@ -431,6 +431,39 @@
 
 <section id="drive-sync" class="tab" role="tabpanel" aria-labelledby="nav-drive-sync" hidden>
   <div class="card">
+    <div class="row between"><h2>自动化委派</h2><button id="automation-refresh" type="button" class="secondary">刷新状态</button></div>
+    <p id="automation-state" class="muted" aria-live="polite">正在读取配置…</p>
+    <form id="automation-form">
+      <div class="bili-check-row">
+        <label><input id="automation-enabled" type="checkbox" disabled> 启用自动化桥</label>
+        <label><input id="automation-bili" type="checkbox" disabled> 委派 B 站选片与文本批读</label>
+      </div>
+      <p class="muted">本地 API 可独立使用。巡逻小报、晨间排程和梦章会在原定时段优先使用已验收内容。缺少有效结果时按原流程生成。</p>
+      <div class="row">
+        <label for="automation-hours">B 站等待上限（1～24 小时）
+          <input id="automation-hours" type="number" min="1" max="24" step="1" required disabled>
+        </label>
+        <button id="automation-save" type="submit" class="primary" disabled>保存委派设置</button>
+      </div>
+      <p class="muted">等待时长适用于新候选。超时后在下一轮巡逻恢复本地选片。需要看原片的视频仍受原有预算和风控限制。</p>
+    </form>
+    <div id="automation-queue" class="row" aria-live="polite"></div>
+  </div>
+  <div class="card">
+    <div class="row between">
+      <h2>自动化收件回执</h2>
+      <select id="automation-kind" aria-label="筛选自动化任务">
+        <option value="">全部任务</option>
+        <option value="owner_digest">巡逻小报</option>
+        <option value="world_morning_plan">晨间排程</option>
+        <option value="bili_watch_result">B 站批读</option>
+        <option value="dream_chapter">梦章</option>
+      </select>
+    </div>
+    <p id="automation-total" class="muted" aria-live="polite"></p>
+    <div id="automation-receipts" class="table" aria-live="polite"></div>
+  </div>
+  <div class="card">
     <div class="row between"><h2>模块同步回执</h2><button id="refresh-drive-sync" class="secondary" type="button">刷新回执</button></div>
     <p id="drive-connection" class="muted" aria-live="polite"></p>
     <div id="drive-consumers" class="table" aria-live="polite"></div>

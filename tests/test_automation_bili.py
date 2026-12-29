@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import SecretStr
 
 from hakimi import bili_automation
 from hakimi.automation_bridge import MAX_EXPORT_BYTES, AutomationBridge
@@ -15,6 +16,7 @@ from hakimi.security import Rejected
 from hakimi.service import Service
 from hakimi_plugin_sdk import PluginRpcError
 from plugins.bilibili.patrol import BiliPatrolEngine, BiliPolicy
+from plugins.bilibili.plugin_main import BILIBILI_SCOPES, build_bilibili_plugin_from_env
 from tests.fakes import FakeBili, FakeGateway, FakeSender
 from tests.test_admin import admin_api as admin_api
 from tests.test_phase3_hotplug_bilibili import (
@@ -25,6 +27,8 @@ from tests.test_phase3_hotplug_bilibili import (
     _make_bili_http_responses,
     _make_mock_http,
 )
+from tests.test_plugin_bus_phase3 import _Phase3Pipe
+from tests.test_plugin_bus_phase3 import phase3_env as phase3_env
 
 TIME = "2026-12-29T22:30:00+08:00"
 NOW = datetime.fromisoformat(TIME).timestamp()
@@ -53,6 +57,53 @@ async def ingest(svc, *items, now=NOW):
     )
 
 
+async def test_live_sdk_and_kernel_roundtrip_over_in_memory_socket(phase3_env):
+    _, svc, bus, gateway = phase3_env
+    svc.modules.unregister("bilibili_surf")
+    token, _ = await bus.create_plugin("bilibili_surf", "B 站巡逻", list(BILIBILI_SCOPES))
+    pipe = _Phase3Pipe(bus, "bilibili_surf")
+    svc.s.bili_sessdata = SecretStr("test-only-sdk-credential")
+    bus.clock = svc.automation_bridge.clock = lambda: NOW
+    await svc.automation_bridge.update_config(
+        automation_bridge_enabled=True, bili_patrol_delegate_to_automation=True
+    )
+    responses = _make_bili_http_responses()
+    views = {bv: {**responses["/x/web-interface/view"], "bvid": bv} for bv in (BV1, BV2)}
+    async with _make_mock_http(responses, [], view_by_bvid=views) as http:
+        plugin = build_bilibili_plugin_from_env(
+            ws_url="ws://127.0.0.1:12141/ws/plugin",
+            token=token,
+            connect_factory=pipe.connect_factory,
+            http_client=http,
+            clock=lambda: NOW,
+            sleep=lambda _: asyncio.sleep(0),
+        )
+        ready = asyncio.Event()
+        plugin.client.on_connect(lambda _: ready.set())
+        await plugin.client.start()
+        try:
+            await asyncio.wait_for(ready.wait(), 3)
+            assert plugin.engine.supports_patrol_exchange
+            await plugin.engine.set_policy(BiliPolicy(enabled=True, enable_danmaku=False))
+            assert (await plugin.engine.run_once())["reason"] == "automation_delegated"
+            export = await svc.automation_bridge.build_export_payload(now=NOW)
+            assert len(export["bilibili"]["pending_candidates"]) == 2
+            assert not gateway.calls and "test-only-sdk-credential" not in str(export)
+            assert (await ingest(svc, result(), result(BV2, "skipped")))["applied"] == 2
+            assert (await plugin.engine.run_once())["status"] == "empty"
+            assert (await plugin.client.state_get("watched_index"))["items"][BV1][
+                "status"
+            ] == "done"
+            assert (await plugin.client.state_get("watched." + BV1))["summary"].endswith(
+                result()["summary"]
+            )
+            assert [c[0] for c in gateway.calls] == ["screen", "screen"]
+        finally:
+            await plugin.close()
+            if pipe.server_task is not None:
+                await asyncio.wait_for(pipe.server_task, 2)
+
+
 @pytest.fixture
 async def patrol(settings, store, monkeypatch):
     settings.external_plugins = {"bilibili_surf"}
@@ -63,7 +114,6 @@ async def patrol(settings, store, monkeypatch):
     svc.world_state.clock = lambda: clock[0]
     svc.bili_watcher.clock = lambda: clock[0]
     svc.automation_bridge.clock = lambda: clock[0]
-    await svc.world_state.initialize()
     await svc.automation_bridge.initialize()
     responses = _make_bili_http_responses()
     views = {
@@ -187,6 +237,8 @@ async def test_native_picks_without_selection_and_resumes_expired_siblings(patro
     assert [c[0] for c in paid(engine)] == ["video_analyze"]
     call = paid(engine)[0][1]
     assert call["bvid"] == BV2 and call["force_video"] is True
+    queued = (await svc.automation_bridge.status())["delegation"]
+    assert queued["needs_native_video"] == 0 and queued["bili_expired"] == 1
     assert not any(req.method == "POST" for req in http)
     assert (await engine.run_once())["learned"] == 1
     assert [c[0] for c in paid(engine)] == ["video_analyze", "screen", "generate", "video_analyze"]
@@ -277,6 +329,7 @@ async def test_candidate_secrets_and_private_topic_never_leave_the_plugin(patrol
             [
                 {"bvid": BV1, "title": "公开信息", "private_scope": "secret"},
                 {"bvid": BV2, "title": "危险", "subtitle_excerpt": "SESSDATA=abc"},
+                {"bvid": BV2, "title": "危险", "subtitle_excerpt": '{"SESSDATA":"abc"}'},
                 {"bvid": BV3, "title": "危险", "desc": svc.s.gemini_api_key.get_secret_value()},
             ]
         )
@@ -332,6 +385,8 @@ async def test_strict_result_before_screen(patrol, changes):
         {"summary": "SESSDATA=bad"},
         {"highlights": ["bili_jct=abc"]},
         {"summary": "Cookie: a=b"},
+        {"summary": '{"bili_jct":"abc"}'},
+        {"summary": "日志中出现 'SESSDATA': 'abc'"},
         {"mood_longnick": "ADMIN_TOKEN=abcd"},
         {"day": "2026-12-28"},
         {"created_at": "2026-12-29T17:00:00+08:00"},

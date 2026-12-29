@@ -129,6 +129,24 @@ async def pending(bridge, now: float) -> list[dict]:
     return result
 
 
+async def queue_counts_tx(bridge, now: float) -> dict[str, int]:
+    """Reflect completed native watches and private withdrawals before the next poll."""
+    counts = {"bili_watch_result": 0, "needs_native_video": 0, "bili_expired": 0}
+    rows = await bridge.store.all(
+        "SELECT bvid,status,expires FROM automation_bili_patrol "
+        "WHERE status IN ('pending','needs_native_video')"
+    )
+    blocked = await _blocked_tx(bridge, [r["bvid"] for r in rows])
+    for row in rows:
+        if row["bvid"] in blocked:
+            continue
+        if row["status"] == "needs_native_video":
+            counts["needs_native_video"] += 1
+        else:
+            counts["bili_expired" if row["expires"] <= now else "bili_watch_result"] += 1
+    return counts
+
+
 async def exchange(bridge, candidates: list | None, now: float) -> dict[str, Any]:
     """Serialize deadline handback with inbox commits. Polling never renews the deadline."""
     store = bridge.store
@@ -273,6 +291,8 @@ async def apply(bridge, item, now: float) -> None:
     store, svc, bv = bridge.store, bridge.svc, item.bvid
     status = "done" if item.decision == "watched" else item.decision
     world = getattr(svc, "world_state", None)
+    if status == "done" and not getattr(getattr(world, "experience", None), "ready", True):
+        await world.initialize()
     async with store.transaction():
         data = await candidate_tx(bridge, item, now)
         if status == "done":
