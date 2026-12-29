@@ -10,13 +10,14 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from ..automation_staging import consume_tx
 from ..proactive_policy import hours_bounds
 from .composer import compose
 from .journal import Journal
 from .materials import diary_images_tx, public_images
 from .prose import polish
 from .rhythm import current_slot, draw_slot
-from .types import DreamSettings, Window
+from .types import DreamSettings, Stage, Window
 
 if TYPE_CHECKING:
     from ..service import Service
@@ -137,6 +138,21 @@ class DreamEngine:
         minutes = policy.nap_quiet_minutes if window.kind == "day_rest" else policy.quiet_minutes
         return now - since >= minutes * 60
 
+    async def _chapter_tx(self, window: Window, stage: Stage, now: float):
+        bridge = self.service.automation_bridge
+        # Dawn may be on the next calendar day. Use the actual sleep start, not the slot.
+        start = datetime.fromtimestamp(window.start, ZoneInfo(self.store.s.bot_timezone))
+        for candidate in dict.fromkeys((stage, "first", "deep", "dawn", "nap")):
+            item = await bridge.pending_tx(
+                "dream_chapter",
+                start.date().isoformat(),
+                now,
+                slot=f"{window.kind}:{candidate}",
+            )
+            if item:
+                return item
+        return None
+
     async def tick(self, now: float | None = None) -> str | None:
         ts = time.time() if now is None else now
         if ts >= self._next_prune:
@@ -178,19 +194,41 @@ class DreamEngine:
             if not await self._quiet_tx(visit, policy, ts):
                 return None
         hit = draw_slot(slot, policy)
+
+        async def still_eligible_tx(at: float) -> bool:
+            return (
+                self.window(at) == window
+                and current_slot(window, policy, at) == slot
+                and (await self.journal.settings_tx())[1] == revision
+                and not await self.journal.occupied_tx(slot.key)
+                and await self._quiet_tx(visit, policy, at)
+            )
+
+        bridge = getattr(self.service, "automation_bridge", None)
+        if hit and bridge and bridge.enabled:
+            # Keep the chapter claim and insertion atomic. A miss still collects all local
+            # materials outside the transaction, including when an item just expired.
+            async with self.store.transaction():
+                ts = time.time() if now is None else now
+                chapter = await self._chapter_tx(window, slot.stage, ts)
+                if chapter:
+                    if not await still_eligible_tx(ts):
+                        return None
+                    draft = chapter.draft(slot.stage)
+                    if now is None and time.time() >= slot.stop:
+                        return None
+                    entry_id = await self.journal.insert_tx(visit, draft, policy, ts, polished=True)
+                    if entry_id:
+                        await consume_tx(self.store, chapter.id)
+                    return entry_id
+
         signals = await public_images(self.service, policy, ts) if hit else []
         if not await self._modules_idle():
             self._observing = None
             return None
         async with self.store.transaction():
             ts = time.time() if now is None else now
-            if (
-                self.window(ts) != window
-                or current_slot(window, policy, ts) != slot
-                or (await self.journal.settings_tx())[1] != revision
-                or await self.journal.occupied_tx(slot.key)
-                or not await self._quiet_tx(visit, policy, ts)
-            ):
+            if not await still_eligible_tx(ts):
                 return None
             if not hit:
                 await self.journal.skip_tx(slot.key)

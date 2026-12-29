@@ -137,12 +137,18 @@ class Journal:
         )
 
     async def insert_tx(
-        self, window: Window, draft: Draft, policy: DreamSettings, now: float
+        self,
+        window: Window,
+        draft: Draft,
+        policy: DreamSettings,
+        now: float,
+        *,
+        polished: bool = False,
     ) -> str | None:
         entry_id = uuid.uuid4().hex
         cursor = await self.store.db.execute(
             "INSERT INTO dream_entries(window,id,day,rest_kind,created_at,wake_at,fresh_at,"
-            "expires_at,settled_at,payload) VALUES (?,?,?,?,?,?,?,?,?,?) "
+            "expires_at,settled_at,payload,polished) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(window) DO NOTHING",
             (
                 window.key,
@@ -155,6 +161,7 @@ class Journal:
                 now + policy.retention_days * DAY,
                 None if policy.afterglow else now,
                 self._seal(window.key, entry_id, draft),
+                int(polished),
             ),
         )
         if not cursor.rowcount:
@@ -178,6 +185,26 @@ class Journal:
                     "(SELECT window FROM dream_letters ORDER BY sent_at DESC LIMIT 3)"
                 )
         return entry_id
+
+    async def public_progress_tx(self, now: float) -> list[dict[str, Any]]:
+        """Only awakened fiction, without entry keys, source images or attribution proofs."""
+        rows = await self.store.all(
+            "SELECT * FROM dream_entries WHERE payload IS NOT NULL AND expires_at>? "
+            "AND created_at<=? AND wake_at<=? AND settled_at<=? "
+            "ORDER BY created_at DESC,rowid DESC LIMIT 5",
+            (now, now, now, now),
+        )
+        return [
+            {
+                "day": row["day"],
+                **draft.model_dump(
+                    include={"kind", "world", "chapter", "guest", "theme", "mood", "title"}
+                ),
+                "summary": draft.body[:90],
+            }
+            for row in rows
+            if (draft := self._draft(row))
+        ]
 
     async def revoke(self, entry_id: str, now: float) -> None:
         async with self.store.transaction():

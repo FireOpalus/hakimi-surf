@@ -57,17 +57,24 @@ def _has_opaque_number(text: str) -> bool:
     return False
 
 
-def valid_prose(text: str, secrets: tuple[str, ...] = ()) -> bool:
-    if not isinstance(text, str) or not 100 <= len(text.strip()) <= 260:
-        return False
+def valid_fiction_text(text: str, secrets: tuple[str, ...] = ()) -> bool:
+    """Shared content boundary for fiction, independent of the paid editor's length limit."""
     clean = unicodedata.normalize("NFKC", text)
     return (
-        sum("\u4e00" <= c <= "\u9fff" for c in clean) >= 50
-        and not any(c != "\n" and unicodedata.category(c).startswith("C") for c in clean)
+        not any(c != "\n" and unicodedata.category(c).startswith("C") for c in clean)
         and not _UNSAFE.search(clean)
         and not _has_opaque_number(clean)
         and not CREDENTIAL_RE.search(clean)
         and not any(secret in clean for secret in secrets if len(secret) >= 6)
+    )
+
+
+def valid_prose(text: str, secrets: tuple[str, ...] = ()) -> bool:
+    return (
+        isinstance(text, str)
+        and 100 <= len(text.strip()) <= 260
+        and sum("\u4e00" <= c <= "\u9fff" for c in unicodedata.normalize("NFKC", text)) >= 50
+        and valid_fiction_text(text, secrets)
     )
 
 

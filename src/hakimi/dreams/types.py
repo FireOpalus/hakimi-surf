@@ -138,7 +138,7 @@ class Draft(Input):
     guest: str | None = None
     ending_index: int = Field(default=0, ge=0)
     title: str
-    body: str = Field(min_length=100, max_length=260)
+    body: str = Field(min_length=100, max_length=600)
     world: str
     style: str
     mood: Mood

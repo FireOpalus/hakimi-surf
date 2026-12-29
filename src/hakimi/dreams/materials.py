@@ -135,13 +135,18 @@ async def public_images(
 
 
 async def diary_images_tx(
-    diary: PatrolDiary, policy: DreamSettings, now: float, *, review: Review | None = None
+    diary: PatrolDiary,
+    policy: DreamSettings,
+    now: float,
+    *,
+    review: Review | None = None,
+    today_only: bool = False,
 ) -> list[Image]:
     """Use the same snapshot for withdrawals, public markers and local composition."""
     store = diary.store
     today = diary.local(now).date()
     # PatrolDiary.prune drops days strictly older than this inclusive cutoff.
-    days = [(today - timedelta(days=i)).isoformat() for i in range(9)]
+    days = [(today - timedelta(days=i)).isoformat() for i in range(1 if today_only else 9)]
     images: list[Image] = []
     if policy.group_activity:
         rows = await store.all(

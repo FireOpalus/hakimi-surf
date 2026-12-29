@@ -27,6 +27,10 @@ from hakimi_plugin_sdk.mc_common import resolve_mc_strategy
 from . import automation_staging
 from .bili_drafts import MAX_DRAFT_TEXT_CHARS, MAX_PENDING_DRAFTS, MAX_SOURCE_REF_CHARS
 from .digest_receipts import digest_cost_tx
+from .dreams.composer import MOTIFS, STORIES, WORLDS
+from .dreams.materials import diary_images_tx, public_images
+from .dreams.prose import valid_fiction_text
+from .dreams.types import Draft, Image, Kind, Mood, RestKind, Stage, Theme
 from .gemini_wire import WireLifePlan
 from .life_agenda import MORNING_INTENT_LIMIT, PUBLIC_PLAN_MOODS
 from .memory_compressor import check_memory_text
@@ -81,6 +85,7 @@ VALID_INBOX_KINDS = frozenset(
         "world_morning_plan",
         "bili_study_note",
         "owner_digest",
+        "dream_chapter",
     }
 )
 VALID_RECEIPT_STATUSES = frozenset({"applied", "rejected", "skipped", "failed"})
@@ -306,6 +311,62 @@ class WorldMorningPlanItem(DatedItem):
                 else:
                     datetime.strptime(post.due_at_local, "%Y-%m-%d %H:%M")
         return plan
+
+
+class DreamChapterItem(DatedItem):
+    kind: Literal["dream_chapter"]
+    rest_kind: RestKind = "sleep"
+    stage: Stage = "first"
+    dream_kind: Kind
+    theme: Theme
+    world: str
+    style: str
+    mood: Mood
+    chapter: int = Field(ge=1)
+    guest: str | None = Field(default=None, max_length=60)
+    title: str = Field(min_length=1, max_length=60)
+    body: str = Field(min_length=100, max_length=600)
+    motifs: list[str] = Field(min_length=2, max_length=2)
+
+    @field_validator("world", "style", "motifs")
+    @classmethod
+    def _catalog(cls, value, info):
+        if info.field_name == "motifs":
+            if any(m not in MOTIFS for m in value):
+                raise ValueError("unknown motif")
+        elif value not in (WORLDS if info.field_name == "world" else STORIES):
+            raise ValueError("unknown dream world or style")
+        return value
+
+    @field_validator("title", "body", "guest")
+    @classmethod
+    def _fiction(cls, value):
+        if value is not None and not valid_fiction_text(value):
+            raise ValueError("unsafe fiction")
+        return value
+
+    @property
+    def slot(self) -> str:
+        return f"{self.rest_kind}:{self.stage}"
+
+    def expires(self, zone: ZoneInfo) -> float:
+        return self.created + 48 * 3600
+
+    def draft(self, stage: Stage) -> Draft:
+        # Only a catalog motif was supplied. Never manufacture proof of a source event.
+        return Draft(
+            kind=self.dream_kind,
+            stage=stage,
+            theme=self.theme,
+            world=self.world,
+            style=self.style,
+            mood=self.mood,
+            chapter=self.chapter,
+            guest=self.guest,
+            title=self.title,
+            body=self.body,
+            images=(Image(motif=self.motifs[0]), Image(motif=self.motifs[1])),
+        )
 
 
 class DiarySummaryItem(BaseModel):
@@ -607,7 +668,8 @@ AutomationInboxItem = Annotated[
     | WorldMorningSeedItem
     | BiliStudyNoteItem
     | OwnerDigestItem
-    | WorldMorningPlanItem,
+    | WorldMorningPlanItem
+    | DreamChapterItem,
     Field(discriminator="kind"),
 ]
 
@@ -1017,6 +1079,44 @@ class AutomationBridge:
             return self.current_config()
 
     # ── 0-LLM Export Builders ────────────────────────────────────────────────
+
+    async def _export_dreams(self, now: float) -> dict[str, Any]:
+        block = {
+            "enabled": False,
+            "mode": "local",
+            "worlds": list(WORLDS),
+            "styles": list(STORIES),
+            "motif_catalog": list(MOTIFS),
+            "motifs": [],
+            "recent": [],
+        }
+        journal = getattr(getattr(self.svc, "dreams", None), "journal", None)
+        if not journal:
+            return block
+        try:
+            async with self.store.lock:
+                if not await self._table_exists("dream_settings"):
+                    return block
+                policy, revision = await journal.settings_tx()
+                block.update(policy.model_dump(include={"enabled", "mode", "naps", "night_slots"}))
+                if not policy.enabled:
+                    return block
+            images = await public_images(self.svc, policy, now)
+            async with self.store.lock:
+                if (await journal.settings_tx())[1] != revision:
+                    return {**block, "enabled": False}
+                block["recent"] = await journal.public_progress_tx(now)
+                if self._diary() and await self._table_exists("roaming_events"):
+                    images.extend(
+                        await diary_images_tx(self._diary(), policy, now, today_only=True)
+                    )
+            day = datetime.fromtimestamp(now, self.zone).date().isoformat()
+            block["motifs"] = sorted(
+                {i.motif for i in images if i.day in ("", day) and i.motif in MOTIFS}
+            )
+        except Exception:
+            log.info("event=automation_dreams_export_unavailable")
+        return block
 
     async def _export_owner_digest(self, today: date) -> dict[str, Any]:
         day = today.isoformat()
@@ -1718,6 +1818,7 @@ class AutomationBridge:
             "generated_at": local_dt.isoformat(timespec="seconds"),
             "day": today_str,
             "owner_digest_context": await self._export_owner_digest(today_date),
+            "dreams": await self._export_dreams(ts),
             "patrol_diary": await self._export_patrol_diary(today_str, today_date),
             "minecraft": await self._export_minecraft(ts),
             "bilibili": await self._export_bilibili(ts),
@@ -1851,6 +1952,10 @@ class AutomationBridge:
                 today = datetime.fromtimestamp(now, self.zone).date()
                 if not today <= date.fromisoformat(cleaned.day) <= today + timedelta(days=1):
                     raise Rejected("invalid_plan_day")
+            if isinstance(cleaned, DreamChapterItem):
+                today = datetime.fromtimestamp(now, self.zone).date()
+                if abs((date.fromisoformat(cleaned.day) - today).days) > 1:
+                    raise Rejected("invalid_dream_day")
             if isinstance(cleaned, OwnerDigestItem) and (
                 cleaned.day != datetime.fromtimestamp(now, self.zone).date().isoformat()
                 or cleaned.day
