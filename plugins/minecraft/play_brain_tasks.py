@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .play_brain_goto import _ActionExecutionResult
+from .play_brain_housing import bedroom_target, shared_home, survey_target
 from .play_brain_models import (
     _READY_SAFE_FOODS,
     McBrainDecision,
@@ -174,19 +175,91 @@ class _PlayBrainTasksMixin:
             and math.dist(pos, anchor) <= _CAMP_RADIUS
         ]
 
-    def _nearest_farm(self, snap: Any) -> Position | None:
+    def _nearest_farm(self, snap: Any, *, productive: bool = False) -> Position | None:
         plots = (self._camp_pos("farm"), self._camp_pos("farm_outpost"))
         return min(
-            (pos for pos in plots if pos),
+            (
+                pos
+                for pos in plots
+                if pos and (not productive or not self._field_unavailable(snap, pos))
+            ),
             key=lambda pos: math.dist(snap.pos, pos),
             default=None,
         )
+
+    def _field_unavailable(self, snap: Any, pos: Position) -> bool:
+        if math.dist(snap.pos, pos) <= 10 and snap.ripe_crops is not None:
+            return not snap.ripe_crops
+        return self._objective.field_empty(pos, self.plugin.clock())
+
+    def _remember_field_scan(self, snap: Any, *, empty: bool) -> None:
+        if snap.dimension != "overworld" or not isinstance(snap.pos, tuple):
+            return
+        plot = self._nearest_farm(snap)
+        if not plot or math.dist(snap.pos, plot) > 10:
+            return
+        if self._objective.check_field(plot, self.plugin.clock(), empty=empty):
+            if not empty:
+                # New evidence supersedes a prior failed scan of this field.
+                self._objective.stalled = [
+                    s
+                    for s in self._objective.stalled
+                    if not (
+                        s.dimension == "overworld"
+                        and s.key.startswith("farm:harvest:")
+                        and math.dist(s.pos, plot) <= 12
+                    )
+                ]
+            self._schedule_progression_save()
+
+    def _dry_field_retry(self, snap: Any, decision: McBrainDecision) -> bool:
+        """Apply the same field cooldown to model proposals and automatic relays."""
+        if (
+            not self._local_survival_enabled(snap)
+            or self._has_manual_objective()
+            or self._objective.recovering
+            or self._is_night_time(snap)
+            or snap.in_water
+        ):
+            return False
+        if decision.action == "goto":
+            dest = (decision.x, decision.y, decision.z)
+            if any(
+                (site := self._camp_pos(name)) and math.dist(site, dest) <= 1
+                for name in ("home", "camp_bed", "bedroom", "cave_entry")
+            ):
+                return False
+            return any(
+                (plot := self._camp_pos(name))
+                and math.dist(plot, dest) <= 3
+                and self._field_unavailable(snap, plot)
+                for name in ("farm", "farm_outpost")
+            )
+        if decision.action == "farm" and decision.mode == "harvest":
+            crop = normalize_item_alias(decision.item_name or decision.block_type)
+            return crop in _HARVEST and snap.ripe_crops is not None and crop not in snap.ripe_crops
+        if decision.action == "acquire" and decision.item_name in ("bread", "wheat"):
+            inv = snap.inventory_counts
+            return (
+                snap.ripe_crops == []
+                and inv.get("wheat", 0) < 3
+                and not inv.get("hay_block")
+                and "hay_block" not in snap.nearby_resources
+                and "wheat" in snap.nearby_resources
+            )
+        return False
 
     def _task_steps_for_food(self, snap: Any, *, urgent: bool) -> Iterator[Step]:
         inv = snap.inventory_counts
         ready = sum(inv.get(name, 0) for name in _READY_SAFE_FOODS)
         need = max(0, _FOOD_RESERVE - ready)
         anchor = self._objective.anchor
+        if (
+            shared_home(self)
+            and (camp := self._camp_pos("camp_bed"))
+            and math.dist(camp, snap.pos) <= 48
+        ):
+            anchor = camp
         stores = self._camp_sites("chest", anchor) if anchor else []
         if not need:
             if ready > _FOOD_RESERVE and stores:
@@ -231,8 +304,9 @@ class _PlayBrainTasksMixin:
                 )
         if "hay_block" in snap.nearby_resources:
             yield _get("food", "bread", "收集干草制作面包", inv.get("bread", 0) + need)
+        harvestable = snap.ripe_crops if snap.ripe_crops is not None else snap.nearby_resources
         for crop in _HARVEST:
-            if crop in snap.nearby_resources:
+            if crop in harvestable:
                 yield _step(
                     "food",
                     "farm",
@@ -243,7 +317,32 @@ class _PlayBrainTasksMixin:
                 )
         if "melon" in snap.nearby_resources:
             yield _step("food", "gather", "收集可直接食用的西瓜片", block_type="melon", count=1)
-        farm = self._nearest_farm(snap)
+        if (
+            low
+            and urgent
+            and snap.health > 6
+            and snap.food > 6
+            and snap.sky_exposed is True
+            and not self._has_nearby_hostile(snap)
+            and ("furnace" in snap.nearby_resources or "furnace" in inv)
+        ):
+            # No distant pursuit when injured. L0 also excludes animal pens
+            # and rechecks the live mob, line of sight and nearby threats.
+            nearby = sorted(
+                (
+                    e
+                    for e in map(_parse_nearby_entity, snap.nearby_entities)
+                    if e.name in _WILD
+                    and not e.blocked
+                    and e.dist_m is not None
+                    and e.dist_m <= 7
+                    and abs(e.dy or 0) < 3
+                ),
+                key=lambda e: e.dist_m,
+            )
+            if nearby:
+                yield _get("food", _WILD[nearby[0].name], "就近获取一份熟食")
+        farm = self._nearest_farm(snap, productive=True)
         farm_dist = math.dist(farm, snap.pos) if farm else math.inf
         if farm and 5 < farm_dist <= (12 if low else 48):
             yield _go("food", farm, "去已知农田补给")
@@ -267,7 +366,7 @@ class _PlayBrainTasksMixin:
                 yield _step(
                     "food", "farm", "在水边播种补充口粮", mode="auto", item_name="wheat", count=3
                 )
-        if urgent and not self._objective.food_walks:
+        if urgent and not self._objective.food_walks and snap.ripe_crops is None:
             yield _get("food", "bread", "在附近查找可用粮食", inv.get("bread", 0) + 1)
 
     def _camp_steps(self, snap: Any, anchor: Position) -> Iterator[Step]:
@@ -302,7 +401,8 @@ class _PlayBrainTasksMixin:
             and not _has_pick_materials(inv)
         ):
             yield _go("tools", origin, "带着木料返回刚才的工作台")
-        if not self._camp_sites("workbench", anchor) and not table_near:
+        borrowed = bool(shared_home(self))
+        if not borrowed and not self._camp_sites("workbench", anchor) and not table_near:
             yield install("crafting_table", "在营地安放工作台")
         if not has_pick:
             yield _get("tools", "stone_pickaxe", "取得石镐")
@@ -315,9 +415,9 @@ class _PlayBrainTasksMixin:
                 yield install(bed, "在营地固定床位")
             else:
                 yield _get("camp", "bed", "备齐同色羊毛制作床")
-        if not self._camp_sites("chest", anchor):
+        if not borrowed and not self._camp_sites("chest", anchor):
             yield install("chest", "在营地安放储物箱")
-        if has_pick and not self._camp_sites("furnace", anchor):
+        if not borrowed and has_pick and not self._camp_sites("furnace", anchor):
             yield install("furnace", "在营地安放熔炉")
         yield from self._task_steps_for_food(snap, urgent=False)
         if not has_pick or (snap.safe_food_count or 0) < _FOOD_RESERVE:
@@ -384,7 +484,11 @@ class _PlayBrainTasksMixin:
     def _update_cave_exit(self, snap: Any) -> None:
         task = self._objective
         cave = task.cave
-        if snap.sky_exposed is True and not snap.in_water and not self._is_sheltered(snap):
+        if (
+            (snap.sky_exposed is True or snap.inside_home)
+            and not snap.in_water
+            and not self._is_sheltered(snap)
+        ):
             if cave:
                 task.cave = None
                 self._goto_relay = None
@@ -472,7 +576,7 @@ class _PlayBrainTasksMixin:
         task = self._objective
         inv = snap.inventory_counts
         home = self._camp_pos("home")
-        if not task.anchor and home:
+        if home and (not task.anchor or shared_home(self)):
             task.anchor = home
         anchor = task.anchor
         if snap.in_water:
@@ -501,12 +605,31 @@ class _PlayBrainTasksMixin:
                 yield Step(step.phase, step.decision, cave_exit=True)
             return
         if self._is_night_time(snap):
+            bedroom = bedroom_target(self, snap)
+            sunset = snap.time_of_day == "sunset"
+            distance = math.dist(snap.pos, bedroom) if bedroom else math.inf
+            # Sunset starts before the server allows sleeping. Enter while
+            # there is light, without spending both sleep retries too early.
+            if sunset and snap.inside_home:
+                return
+            if (
+                bedroom
+                and not snap.inside_home
+                and not self._has_manual_objective()
+                and not self._has_nearby_hostile(snap)
+                and ((snap.health >= 12 and snap.food >= 9) or distance <= 8)
+                and ((sunset and distance <= 64) or 14 < distance <= 24)
+            ):
+                yield _go("survey", bedroom, "趁天色尚可，步行返回室内床")
             if not self._has_nearby_hostile(snap) and (
-                snap.nearby_bed_pos or any(i.endswith("_bed") for i in inv)
+                snap.nearby_bed_pos or any(i.endswith("_bed") for i in inv) or distance <= 16
             ):
                 yield _step("safe", "sleep", "附近安全，先用床过夜")
+            if snap.inside_home:
+                return
             if (
                 home
+                and not shared_home(self)
                 and 4 < math.dist(snap.pos, home) <= 16
                 and snap.health >= 12
                 and not self._has_nearby_hostile(snap)
@@ -529,6 +652,11 @@ class _PlayBrainTasksMixin:
             return
         if urgent and self._has_any_safe_food(snap):
             # Mineflayer owns eating; do not start a long movement while it is healing.
+            return
+        if snap.inside_home and not self._has_manual_objective():
+            if urgent and inv.get("wheat", 0) >= 3:
+                yield _get("food", "bread", "用随身小麦补充口粮", inv.get("bread", 0) + 1)
+            yield _step("safe", "explore", "白天从门口离开住宅，去室外活动")
             return
         # A batch may outlive a goal or a Surf restart. The client verifies
         # ownership and the exact furnace, and never reloads on this command.
@@ -612,6 +740,8 @@ class _PlayBrainTasksMixin:
             return
         if self._has_manual_objective() or self._has_active_goto_relay(snap) or task.recovering:
             return
+        if target := survey_target(self, snap):
+            yield _go("survey", target, "步行查看已发现的卧室或旧地标附近的住处")
         if not anchor and snap.sky_exposed is True:
             anchor = task.anchor = snap.pos
         if anchor:
@@ -759,8 +889,28 @@ class _PlayBrainTasksMixin:
                 "mc_paused",
                 "mc_goal_busy",
                 "drop_junk_busy",
+                "not_night_or_thunder",
             )
         ):
+            if not interrupted and decision.action == "farm":
+                if raw.get("reason") == "no_ripe_crops" and not current.ripe_crops:
+                    self._remember_field_scan(snap, empty=True)
+                elif raw.get("harvested_count"):
+                    self._remember_field_scan(snap, empty=False)
+            if task.phase == "survey" and decision.action == "goto" and task.target == key:
+                # Inspect the next snapshot before every leg. A sighting, dusk
+                # or a threat can replace the rest of the route immediately.
+                self._goto_relay = None
+                target = (decision.x, decision.y, decision.z)
+                room = current.sheltered_bed_pos or snap.sheltered_bed_pos
+                visiting_room = room and math.dist(room, target) <= 1
+                now = self.plugin.clock()
+                if not interrupted and (
+                    (outcome == "blocked" and task.failed_here(key, snap, now))
+                    or (visiting_room and current.inside_home)
+                    or (not visiting_room and current.pos and math.dist(current.pos, target) <= 10)
+                ):
+                    task.mark_surveyed(target, now)
             if cave_exit and task.cave and not interrupted:
                 cave = task.cave
                 if decision.action == "goto":
@@ -850,6 +1000,7 @@ class _PlayBrainTasksMixin:
             and not task.cave
             and not snap.in_water
             and not self._is_night_time(snap)
+            and not snap.inside_home
             and not task.recovering
             and snap.free_slots is not None
             and snap.free_slots <= 3
@@ -878,6 +1029,8 @@ class _PlayBrainTasksMixin:
             return False
         self._vital_wait = None
         task.prune(self.plugin.clock())
+        if snap.ripe_crops is not None and not snap.in_water and snap.sky_exposed is True:
+            self._remember_field_scan(snap, empty=not snap.ripe_crops)
         if task.food_walks and (
             (snap.safe_food_count or 0) >= _FOOD_RESERVE
             or (urgent and self._has_any_safe_food(snap))
@@ -893,6 +1046,8 @@ class _PlayBrainTasksMixin:
             ):
                 continue
             decision = candidate.decision
+            if self._dry_field_retry(snap, decision):
+                continue
             key = goal_key(decision, snap)
             if not candidate.cave_exit and task.blocked(key, snap, self.plugin.clock()):
                 if snap.in_water:
@@ -925,6 +1080,10 @@ class _PlayBrainTasksMixin:
                 cave_exit=candidate.cave_exit,
             )
             self._last_decision_at = self._now()
+            return True
+        if snap.inside_home and self._is_night_time(snap):
+            self._last_reason = "屋内等候，保留原有陈设"
+            self._last_decision_at = now
             return True
         if task.cave and not urgent and not snap.in_water and self._is_underground_overworld(snap):
             remaining = max(0, task.cave.recheck_at - self.plugin.clock())

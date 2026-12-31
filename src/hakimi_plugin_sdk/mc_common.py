@@ -415,6 +415,10 @@ SNAPSHOT_FIELD_KEYS: frozenset[str] = frozenset(
         "has_water_bucket",
         "is_sleeping",
         "nearby_bed_pos",
+        "shared_homes",
+        "sheltered_bed_pos",
+        "inside_home",
+        "ripe_crops",
         "updated_at",
     }
 )
@@ -1303,6 +1307,12 @@ class MinecraftSnapshot(BaseModel):
     has_water_bucket: bool = False
     is_sleeping: bool = False
     nearby_bed_pos: tuple[float, float, float] | None = None
+    shared_homes: bool = False
+    sheltered_bed_pos: tuple[float, float, float] | None = None
+    inside_home: bool = False
+    ripe_crops: list[Literal["wheat", "carrots", "potatoes", "beetroots"]] | None = Field(
+        default=None, max_length=4
+    )
     updated_at: float = 0.0
 
     @field_validator("equipment")
@@ -1389,7 +1399,14 @@ class MinecraftSnapshot(BaseModel):
             raise ValueError("numeric_bool_forbidden")
         return value
 
-    @field_validator("pos", "last_death_pos", "cave_entry_pos", "nearby_bed_pos", mode="before")
+    @field_validator(
+        "pos",
+        "last_death_pos",
+        "cave_entry_pos",
+        "nearby_bed_pos",
+        "sheltered_bed_pos",
+        mode="before",
+    )
     @classmethod
     def _reject_bool_coords(cls, value: Any) -> Any:
         if isinstance(value, (list, tuple)) and any(isinstance(v, bool) for v in value):
@@ -1605,6 +1622,26 @@ def sanitize_snapshot_dict(
     is_sleeping = bool(data.get("is_sleeping")) if connected else False
     raw_bed_pos = normalize_pos(data.get("nearby_bed_pos"), allow_str=False) if connected else None
     nearby_bed_pos = raw_bed_pos if isinstance(raw_bed_pos, tuple) else None
+    shared_homes = data.get("shared_homes") is True
+    survey = connected and shared_homes and dimension == "overworld" and isinstance(pos, tuple)
+    bedroom = normalize_pos(data.get("sheltered_bed_pos"), allow_str=False) if survey else None
+    if not (
+        isinstance(bedroom, tuple)
+        and all(float(v).is_integer() for v in bedroom)
+        and -64 <= bedroom[1] <= 320
+        and max(abs(bedroom[0]), abs(bedroom[2])) <= 30_000_000
+        and math.dist(pos, bedroom) <= 82
+    ):
+        bedroom = None
+    raw_ripe = data.get("ripe_crops")
+    ripe = None
+    if (
+        connected
+        and isinstance(raw_ripe, list)
+        and len(raw_ripe) <= 4
+        and all(name in ("wheat", "carrots", "potatoes", "beetroots") for name in raw_ripe)
+    ):
+        ripe = list(dict.fromkeys(raw_ripe))
 
     return MinecraftSnapshot(
         connected=connected,
@@ -1642,6 +1679,10 @@ def sanitize_snapshot_dict(
         has_water_bucket=has_water_bucket,
         is_sleeping=is_sleeping,
         nearby_bed_pos=nearby_bed_pos,
+        shared_homes=shared_homes,
+        sheltered_bed_pos=bedroom,
+        inside_home=survey and data.get("inside_home") is True,
+        ripe_crops=ripe,
         updated_at=updated_at,
     )
 

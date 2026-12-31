@@ -121,8 +121,8 @@ MC_PLAY_RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 MC_PLAY_TASK_INSTRUCTION = (
-    "依据state(含waypoints/pending_build_ideas)、session_intent、active_plan、macro_strategy、recent_turns、recent_chats、self_memories、routing_hint与trigger，"
-    "只输出Schema Minecraft JSON决策。\n"
+    "依据state、session_intent、active_plan、近期对话与routing_hint、trigger，"
+    "只输出符合Schema的Minecraft JSON。\n"
     '- say: 公屏中文短句(<=120字;无需填"";禁/指令)。\n'
     "- action: none/stay/follow/gather/mine/craft/acquire/smelt/hunt/attack/farm/interact/"
     "sleep/chest/drop_junk/place/give/shelter/guard/evade/explore/goto/look_signs/observe/idle。\n"
@@ -142,8 +142,7 @@ MC_PLAY_TASK_INSTRUCTION = (
     "drop_junk 1..12(0自动);chest/give 1..64;余0。\n"
     "- x,y,z: goto填坐标(<=2048格分段)；place可选坐标(全0自动)，余0。\n"
     '- reason/next_goal: 简短中文(<=60字;无则"")。\n'
-    "全流程策略：\n"
-    "1. progression_stage 按序推进："
+    "1. progression_stage："
     "wood(石镐石剑)→stone(缺食先批量hunt 3-4或持种子近水farm种麦"
     "+mine staircase Y=16挖铁做铁镐/铁甲/盾)"
     "→iron(建home床+营地箱/farm熟食)→shelter_camp(mine staircase/branch Y=16铁/Y=-58挖钻做钻镐)"
@@ -154,7 +153,8 @@ MC_PLAY_TASK_INSTRUCTION = (
     "2. food>=18才回血；缺食批量hunt+smelt或farm/acquire bread，勿连续explore空转；"
     "in_water先explore上岸或goto last_dry_pos；"
     "nearby_entities含距离/blocked/up/down，勿对隔墙/远处怪空转evade，遇phantom用shelter/sleep。\n"
-    "3. 仅主世界夜可sleep(下界/末地禁!优先复用placed_bed/nearby_bed_pos)，"
+    "3. 仅主世界夜可sleep(先sheltered_bed_pos再nearby_bed_pos)，"
+    "inside_home借住勿拆放、翻箱、动炉料。ripe_crops空则换食源。"
     "无床用shelter(遇unsafe_shelter_ground换陆地)，天亮或非主世界尽快shelter exit；"
     "回地表走cave_entry或mine(staircase,target_y>当前Y)；"
     "阵亡评last_death。free_slots<=4先drop_junk再回camp_chests，勿乱放箱。"

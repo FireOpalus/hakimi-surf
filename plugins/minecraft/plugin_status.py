@@ -96,6 +96,13 @@ class _MinecraftPluginStatusMixin:
             out["is_sleeping"] = True
         if isinstance(snap.nearby_bed_pos, tuple):
             out["nearby_bed_pos"] = [float(v) for v in snap.nearby_bed_pos]
+        if snap.shared_homes:
+            out["shared_homes"] = True
+            out["inside_home"] = snap.inside_home
+            if snap.sheltered_bed_pos:
+                out["sheltered_bed_pos"] = list(snap.sheltered_bed_pos)
+        if snap.ripe_crops is not None:
+            out["ripe_crops"] = list(snap.ripe_crops)
         if isinstance(snap.cave_entry_pos, tuple):
             out["cave_entry_pos"] = [float(v) for v in snap.cave_entry_pos]
         if isinstance(snap.last_death_pos, tuple):

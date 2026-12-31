@@ -275,7 +275,10 @@ class _PlayBrainDecisionMixin:
             trigger != "player_chat"
             and not cave_exit
             and not (decision.action == "sleep" and self._is_sheltered(snap))
-            and self._objective.blocked(key, snap, self.plugin.clock())
+            and (
+                self._objective.blocked(key, snap, self.plugin.clock())
+                or self._dry_field_retry(snap, decision)
+            )
         ):
             if decision.action == "goto":
                 self._goto_relay = None

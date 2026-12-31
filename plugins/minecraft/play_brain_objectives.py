@@ -15,7 +15,17 @@ Height = Annotated[float, Field(ge=-64, le=320, allow_inf_nan=False)]
 Position = tuple[Coordinate, Height, Coordinate]
 GoalKey = Annotated[str, Field(pattern=r"^[a-z0-9_.,:-]{0,96}$")]
 Stage = Literal[
-    "idle", "plan", "recover", "food", "safe", "camp", "tools", "iron", "ready", "relocate"
+    "idle",
+    "plan",
+    "recover",
+    "food",
+    "safe",
+    "camp",
+    "tools",
+    "iron",
+    "ready",
+    "relocate",
+    "survey",
 ]
 Outcome = Literal["", "completed", "progressed", "blocked", "interrupted"]
 _LIMIT = 16
@@ -70,6 +80,14 @@ class CaveExit(BaseModel):
         self.recheck_at = now + _EXIT_RECHECK_SECONDS[self.backoff - 1]
 
 
+class SiteVisit(BaseModel):
+    """A physically observed overworld site, independent of the bot's later location."""
+
+    model_config = ConfigDict(extra="forbid")
+    pos: Position
+    updated: float = Field(ge=0, allow_inf_nan=False)
+
+
 class SurvivalObjective(BaseModel):
     """Anchor is the gathering point. A home waypoint still requires a confirmed bed."""
 
@@ -90,6 +108,8 @@ class SurvivalObjective(BaseModel):
     food_walks: int = Field(default=0, ge=0, le=2, strict=True)
     last_food_walk: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     stalled: list[Blockage] = Field(default_factory=list, max_length=_LIMIT)
+    empty_fields: list[SiteVisit] = Field(default_factory=list, max_length=8)
+    surveyed: list[SiteVisit] = Field(default_factory=list, max_length=_LIMIT)
 
     @classmethod
     def restore(cls, raw: Any, now: float) -> SurvivalObjective:
@@ -104,9 +124,35 @@ class SurvivalObjective(BaseModel):
 
     def prune(self, now: float) -> None:
         self.stalled = [s for s in self.stalled if 0 <= now - s.updated < _RETRY_SECONDS]
+        self.empty_fields = [s for s in self.empty_fields if 0 <= now - s.updated < _RETRY_SECONDS]
+        self.surveyed = [s for s in self.surveyed if 0 <= now - s.updated < 3600]
         if not 0 <= now - self.last_food_walk < 90:
             self.food_walks = 0
             self.last_food_walk = 0.0
+
+    def field_empty(self, pos: Position, now: float) -> bool:
+        return any(
+            0 <= now - visit.updated < _RETRY_SECONDS and math.dist(pos, visit.pos) <= 4
+            for visit in self.empty_fields
+        )
+
+    def check_field(self, pos: Position, now: float, *, empty: bool) -> bool:
+        if empty == self.field_empty(pos, now):
+            return False
+        self.empty_fields = [s for s in self.empty_fields if math.dist(pos, s.pos) > 4]
+        if empty:
+            self.empty_fields = [*self.empty_fields[-7:], SiteVisit(pos=pos, updated=now)]
+        return True
+
+    def recently_surveyed(self, pos: Position, now: float, *, radius: float = 12) -> bool:
+        return any(
+            0 <= now - visit.updated < 3600 and math.dist(pos, visit.pos) <= radius
+            for visit in self.surveyed
+        )
+
+    def mark_surveyed(self, pos: Position, now: float) -> None:
+        if not self.recently_surveyed(pos, now, radius=1):
+            self.surveyed = [*self.surveyed[-(_LIMIT - 1) :], SiteVisit(pos=pos, updated=now)]
 
     def local(self, snap: Any, now: float) -> list[Blockage]:
         self.prune(now)
@@ -126,6 +172,9 @@ class SurvivalObjective(BaseModel):
         if blockage.key == "explore:shore":
             return 0 <= now - blockage.updated < 6
         return blockage.should_wait(snap)
+
+    def failed_here(self, key: str, snap: Any, now: float) -> bool:
+        return any(s.key == key for s in self.local(snap, now))
 
     def blocked(self, key: str, snap: Any, now: float) -> bool:
         return bool(key) and any(
@@ -179,11 +228,21 @@ class SurvivalObjective(BaseModel):
         self.prune(now)
         data = self.model_dump(
             mode="json",
-            exclude={"stalled", "version", "last_food_walk", "cave", "tool_origin"},
+            exclude={
+                "stalled",
+                "version",
+                "last_food_walk",
+                "cave",
+                "tool_origin",
+                "surveyed",
+                "empty_fields",
+            },
             exclude_none=True,
         )
         if self.cave:
             data["leaving_cave"] = True
+        if self.empty_fields:
+            data["empty_fields"] = [list(s.pos) for s in self.empty_fields[-2:]]
         if not self.food_walks:
             data.pop("food_walks", None)
         data["avoid_here"] = [

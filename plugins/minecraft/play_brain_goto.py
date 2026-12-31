@@ -48,11 +48,13 @@ class GotoRelayHandler:
         config: Any,
         cur_pos: tuple[float, float, float],
         target: tuple[float, float, float],
+        *,
+        step_limit: float = 64.0,
     ) -> tuple[tuple[float, float, float], bool]:
         """Compute next safe goto waypoint using XZ-first progress, then Y convergence."""
         cx, cy, cz = cur_pos
         tx, ty, tz = target
-        seg_len = max(16.0, min(64.0, float(config.goto_segment_distance)))
+        seg_len = min(step_limit, max(16.0, float(config.goto_segment_distance)))
         y_horiz_thresh = max(4.0, float(config.goto_y_converge_horiz))
         dist = math.dist(cur_pos, target)
         if dist <= seg_len:
@@ -356,7 +358,17 @@ class GotoRelayHandler:
                 relay_terminated=True,
             )
 
-        waypoint, is_segmented = brain._compute_goto_relay_waypoint(cur_pos, target)
+        survey = ctx.survival_step and brain._objective.phase == "survey"
+        if survey:
+            # A 12 s walk over a hill needs room for detours. Replan once
+            # with a nearer landing if the first leg had no walkable path.
+            task = brain._objective
+            retry = task.failed_here(task.target, ctx.snap, brain.plugin.clock())
+            waypoint, is_segmented = self.compute_waypoint(
+                brain.config, cur_pos, target, step_limit=11.0 if retry else 22.0
+            )
+        else:
+            waypoint, is_segmented = brain._compute_goto_relay_waypoint(cur_pos, target)
         y_horiz_thresh = max(4.0, float(brain.config.goto_y_converge_horiz))
         goto_params: dict[str, Any] = {
             "action_type": "goto",
@@ -366,7 +378,7 @@ class GotoRelayHandler:
         }
         if is_segmented and cur_horiz > y_horiz_thresh:
             goto_params["xz_only"] = True
-        if ctx.cave_exit:
+        if ctx.cave_exit or survey:
             goto_params.update(walk_only=True, timeout_ms=12000)
         goto_res = await brain._dispatch_goal_result(goto_params)
         action_ok = brain._receipt_ok(goto_res)

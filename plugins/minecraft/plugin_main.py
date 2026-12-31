@@ -295,6 +295,7 @@ class MinecraftPlugin(
                         or self.paused
                         or self.brain._has_manual_objective()
                         or self.brain._is_sheltered(sanitized)
+                        or (sanitized.inside_home and self.brain._is_night_time(sanitized))
                         or sanitized.is_sleeping
                         or bool(sanitized.nearby_players)
                         or "manual_hold" in sanitized.reflex_modes

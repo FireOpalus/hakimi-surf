@@ -518,6 +518,8 @@ class _PlayBrainProgressionMixin:
             or self._objective.suspended
             or self._objective.recovering
             or self._objective.stalled
+            or self._objective.empty_fields
+            or self._objective.surveyed
             or self.watch.history
             or p.daily_recap.date
         )
@@ -788,9 +790,10 @@ class _PlayBrainProgressionMixin:
         self._track_progression_from_snapshot(snap, cur_dim)
 
         # Ingest explicit L0 cave_entry_pos & last_death_pos if reported on snapshot.
-        dirty_l0 = False
+        dirty_l0 = cur_dim == "overworld" and self._remember_bedroom(snap)
         raw_l0_cave = getattr(snap, "cave_entry_pos", None)
-        if cur_dim == "overworld" and raw_l0_cave is not None:
+        indoors = getattr(snap, "inside_home", False)
+        if cur_dim == "overworld" and not indoors and raw_l0_cave is not None:
             l0_cave = self._coerce_waypoint_pos(raw_l0_cave)
             if l0_cave is not None and self._active_cave_entry != l0_cave:
                 self._active_cave_entry = l0_cave
@@ -826,8 +829,8 @@ class _PlayBrainProgressionMixin:
                     ):
                         already_known_bed = True
                         break
-                if not already_known_bed:
-                    _, bed_dirty = self.record_bed_waypoint(l0_bed, dimension=cur_dim)
+                if not already_known_bed or indoors:
+                    _, bed_dirty = self._record_slept_bed(l0_bed, snap)
                     if bed_dirty:
                         dirty_l0 = True
         raw_l0_death = getattr(snap, "last_death_pos", None)
@@ -885,7 +888,7 @@ class _PlayBrainProgressionMixin:
         x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
 
         # Never treat digging a cramped night shelter pit as a cave entrance descent.
-        if self._is_sheltered(snap):
+        if self._is_sheltered(snap) or indoors:
             if dirty_l0:
                 self._schedule_waypoints_save()
             return dirty_l0

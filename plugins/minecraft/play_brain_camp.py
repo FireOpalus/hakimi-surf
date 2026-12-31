@@ -28,6 +28,7 @@ from .play_brain_models import (
 _CAMP_LANDMARK_ORDER: tuple[str, ...] = (
     "home",
     "camp_bed",
+    "bedroom",
     "chest",
     "furnace",
     "workbench",
@@ -230,8 +231,52 @@ class _PlayBrainCampMixin:
             dirty = True
         return matched_name, dirty
 
+    def _remember_bedroom(self, snap: Any) -> bool:
+        """A room in loaded chunks is a lead, never proof of a successful night."""
+        bedroom = self._coerce_waypoint_pos(getattr(snap, "sheltered_bed_pos", None))
+        if not bedroom or not getattr(snap, "shared_homes", False):
+            return False
+        if self._waypoints.get("home", {}).get("via") == "shared_home":
+            return False
+        previous = self._waypoints.get("bedroom", {})
+        if previous.get("pos") == bedroom and (
+            0 <= self.plugin.clock() - previous.get("updated_at", 0) < 600
+        ):
+            return False
+        return self.record_waypoint("bedroom", bedroom, dimension="overworld")
+
+    def _record_slept_bed(self, bed: Any, snap: Any) -> tuple[str, bool]:
+        """Only a sleep receipt or actual sleeping state may promote an indoor bed."""
+        foot = self._coerce_waypoint_pos(getattr(snap, "sheltered_bed_pos", None))
+        used = self._coerce_waypoint_pos(bed)
+        origin = self._extract_pos_tuple(getattr(snap, "pos", None))
+        if not used:
+            return "", False
+        if foot and math.dist(foot, used) <= 1:
+            if not (
+                snap.connected
+                and snap.dimension == "overworld"
+                and snap.shared_homes
+                and snap.inside_home
+                and origin
+                and math.dist(foot, origin) <= 4.5
+            ):
+                return "", False
+            old = self._camp_pos("home")
+            if old and math.dist(old, foot) > 1:
+                self.record_waypoint("camp_bed", old, dimension="overworld")
+            if not old or list(old) != foot or self._waypoints["home"].get("via") != "shared_home":
+                self.record_waypoint("home", foot, dimension="overworld", via="shared_home")
+                self._waypoints.pop("bedroom", None)
+                self._objective.anchor = tuple(foot)
+                self._objective.cave = None
+                self._schedule_progression_save()
+                return "home", True
+            return "home", False
+        return self.record_bed_waypoint(used, dimension="overworld")
+
     def record_bed_waypoint(self, pos: Any, *, dimension: str = "") -> tuple[str, bool]:
-        """Record bed as `home` if unset or near home; otherwise preserve `home` as `camp_bed`."""
+        """A newly placed or outdoor bed cannot displace a confirmed indoor home."""
         coords = self._coerce_waypoint_pos(pos)
         if coords is None:
             return "", False
@@ -252,7 +297,9 @@ class _PlayBrainCampMixin:
                 (float(coords[0]), float(coords[1]), float(coords[2])),
                 (float(hpos[0]), float(hpos[1]), float(hpos[2])),
             )
-            if dist > _HOME_BED_OVERWRITE_RADIUS:
+            if existing_home.get("via") == "shared_home" and dist <= 1:
+                return "home", False
+            if dist > _HOME_BED_OVERWRITE_RADIUS or existing_home.get("via") == "shared_home":
                 return "camp_bed", self.record_waypoint("camp_bed", coords, dimension=dim)
         return "home", self.record_waypoint("home", coords, dimension=dim)
 

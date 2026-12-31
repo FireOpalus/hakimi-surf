@@ -232,7 +232,7 @@ _MAX_DAILY_RECAP_MILESTONES = 12
 _DAILY_RECAP_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _WAYPOINT_NAME_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 _PINNED_WAYPOINTS = frozenset(
-    {"home", "camp_bed", "last_death", "chest", "furnace", "workbench", "farm"}
+    {"home", "camp_bed", "bedroom", "last_death", "chest", "furnace", "workbench", "farm"}
 )
 _CAMP_STATION_PROTECT_RADIUS = 40.0
 _RARE_IRON_PICK_BLOCKS = frozenset(

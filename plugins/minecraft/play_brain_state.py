@@ -287,6 +287,12 @@ class _PlayBrainStateMixin:
             bed_coords = self._coerce_waypoint_pos(raw_bed)
             if bed_coords is not None:
                 payload["nearby_bed_pos"] = bed_coords
+        if getattr(snap, "sheltered_bed_pos", None):
+            payload["sheltered_bed_pos"] = self._coerce_waypoint_pos(snap.sheltered_bed_pos)
+        if getattr(snap, "inside_home", False):
+            payload["inside_home"] = True
+        if getattr(snap, "ripe_crops", None) is not None:
+            payload["ripe_crops"] = list(snap.ripe_crops)
         if self._nav.consecutive_explore_count >= 2:
             payload["explore_streak"] = self._nav.consecutive_explore_count
         if getattr(snap, "in_water", False):
@@ -623,7 +629,7 @@ class _PlayBrainStateMixin:
         dim = normalize_dimension(getattr(snap, "dimension", "")) or "overworld"
         if dim != "overworld":
             return False
-        if self._is_sheltered(snap):
+        if self._is_sheltered(snap) or getattr(snap, "inside_home", False):
             return False
         return getattr(snap, "sky_exposed", None) is False
 

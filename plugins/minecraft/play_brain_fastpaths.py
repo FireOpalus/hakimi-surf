@@ -220,7 +220,9 @@ class _PlayBrainFastPathsMixin:
             reason="自动续行分段前往",
         )
         key = goal_key(decision, snap)
-        if self._objective.blocked(key, snap, self.plugin.clock()):
+        if self._objective.blocked(key, snap, self.plugin.clock()) or self._dry_field_retry(
+            snap, decision
+        ):
             self._goto_relay = None
             return False
         ctx = _ActionContext(decision=decision, snap=snap, speaking_player="", cur_dim=cur_dim)

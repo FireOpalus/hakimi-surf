@@ -517,9 +517,14 @@ class _PlayBrainActionsMixin(
             and sleep_res.get("bed_pos") is not None
             and (action_ok or (placed_bed and not bed_reclaimed))
         ):
-            _, waypoints_dirty = self.record_bed_waypoint(
-                sleep_res.get("bed_pos"), dimension=ctx.cur_dim
-            )
+            if action_ok and sleep_res.get("slept") is True:
+                _, waypoints_dirty = self._record_slept_bed(
+                    sleep_res["bed_pos"], self.plugin.snapshot
+                )
+            else:
+                _, waypoints_dirty = self.record_bed_waypoint(
+                    sleep_res["bed_pos"], dimension=ctx.cur_dim
+                )
         return _ActionExecutionResult(
             action_ok=action_ok,
             outcome_note=self._format_sleep_outcome(sleep_res),
@@ -722,6 +727,7 @@ class _PlayBrainActionsMixin(
         if action == "explore" and (
             ctx.cave_exit
             or ctx.snap.in_water
+            or ctx.snap.inside_home
             or (ctx.survival_step and self._objective.phase == "food")
         ):
             params.update(walk_only=True, timeout_ms=12000)
